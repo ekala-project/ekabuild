@@ -9,6 +9,20 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+ekabuild-core.workspace = true
+ekacas.workspace = true
+ekabuild-nar.workspace = true
+ekabuild-db.workspace = true
+blake3.workspace = true
+zstd.workspace = true
+thiserror.workspace = true
+parking_lot.workspace = true
+rayon.workspace = true
+rustix.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+proptest.workspace = true
 
 [lints]
 workspace = true

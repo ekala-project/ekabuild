@@ -1,0 +1,431 @@
+//! Pack files: the append-only writer, the verifying reader and the
+//! recovery scanner.
+
+use std::collections::HashMap;
+use std::fs::{self, File, OpenOptions};
+use std::io;
+use std::os::unix::fs::FileExt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use ekacas::Digest;
+use parking_lot::{Mutex, MutexGuard, RwLock};
+
+use super::format::{
+    EncodedRecord, PACK_HEADER_LEN, RECORD_MAGIC, RecordError, decode_payload, entry_of,
+    header_len, pack_header, parse_header, parse_pack_header, parse_record,
+};
+use super::{ObjectEntry, ObjectError, ObjectIndex, ObjectKind, ObjectLocation};
+
+/// A pack is rotated before a record would take it past this size (256
+/// MiB). A single record larger than this gets a pack of its own.
+pub const PACK_TARGET_SIZE: u64 = 256 << 20;
+
+/// The file name of pack `id`: `pack-<id, 10 digits>.ekp`.
+pub fn pack_file_name(id: u32) -> String {
+    format!("pack-{id:010}.ekp")
+}
+
+fn parse_pack_file_name(name: &str) -> Option<u32> {
+    let digits = name.strip_prefix("pack-")?.strip_suffix(".ekp")?;
+    if digits.len() != 10 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+fn io_err(op: &'static str, path: &Path) -> impl FnOnce(io::Error) -> ObjectError {
+    let path = path.to_path_buf();
+    move |source| ObjectError::Io { op, path, source }
+}
+
+/// The packs in `dir`, sorted by id. Other files are ignored.
+pub fn list_packs(dir: &Path) -> Result<Vec<(u32, PathBuf)>, ObjectError> {
+    let mut out = Vec::new();
+    for entry in fs::read_dir(dir).map_err(io_err("reading pack directory", dir))? {
+        let entry = entry.map_err(io_err("reading pack directory", dir))?;
+        if let Some(id) = entry.file_name().to_str().and_then(parse_pack_file_name) {
+            out.push((id, entry.path()));
+        }
+    }
+    out.sort_unstable_by_key(|(id, _)| *id);
+    Ok(out)
+}
+
+#[derive(Debug)]
+struct Active {
+    id: u32,
+    path: PathBuf,
+    file: Arc<File>,
+    len: u64,
+    /// Length known durable (fdatasynced).
+    synced_len: u64,
+}
+
+/// The single writer's state. Callers hold its lock across their dedup check
+/// and [`append`](Self::append).
+#[derive(Debug)]
+pub(crate) struct Writer {
+    dir: PathBuf,
+    target_size: u64,
+    active: Option<Active>,
+    next_id: u32,
+    /// Packs abandoned after a write error that still hold pending records.
+    unsynced: Vec<(PathBuf, Arc<File>)>,
+    /// A pack was created since the directory was last fsynced.
+    dir_dirty: bool,
+    /// Set after a failed fsync; nothing written since can be trusted to be
+    /// durable, so every later write and sync fails.
+    failed: Option<String>,
+}
+
+impl Writer {
+    fn check_failed(&self) -> Result<(), ObjectError> {
+        match &self.failed {
+            Some(msg) => Err(ObjectError::WriterFailed(msg.clone())),
+            None => Ok(()),
+        }
+    }
+
+    fn fail(&mut self, e: ObjectError) -> ObjectError {
+        self.failed = Some(e.to_string());
+        e
+    }
+
+    fn create_pack(&mut self) -> Result<&mut Active, ObjectError> {
+        let (id, path, file) = loop {
+            let id = self.next_id;
+            let path = self.dir.join(pack_file_name(id));
+            match OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(f) => break (id, path, f),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    self.next_id = id.checked_add(1).ok_or_else(|| ObjectError::Io {
+                        op: "allocating pack id",
+                        path: path.clone(),
+                        source: io::Error::other("pack ids exhausted"),
+                    })?;
+                }
+                Err(e) => return Err(io_err("creating pack", &path)(e)),
+            }
+        };
+        self.next_id = id.saturating_add(1);
+        self.dir_dirty = true;
+        file.write_all_at(&pack_header(id), 0)
+            .map_err(io_err("writing pack header", &path))?;
+        Ok(self.active.insert(Active {
+            id,
+            path,
+            file: Arc::new(file),
+            len: PACK_HEADER_LEN,
+            synced_len: 0,
+        }))
+    }
+
+    /// Appends `rec` and returns its location. The record is not durable
+    /// until [`sync`](Self::sync).
+    pub(crate) fn append(&mut self, rec: &EncodedRecord) -> Result<ObjectLocation, ObjectError> {
+        self.check_failed()?;
+        let rec_len = rec.bytes.len() as u64;
+        if let Some(a) = &self.active
+            && a.len > PACK_HEADER_LEN
+            && a.len.saturating_add(rec_len) > self.target_size
+        {
+            if a.len > a.synced_len {
+                let r = a.file.sync_data().map_err(io_err("syncing pack", &a.path));
+                if let Err(e) = r {
+                    return Err(self.fail(e));
+                }
+            }
+            self.active = None;
+        }
+        let a = match self.active.as_mut() {
+            Some(a) => a,
+            None => self.create_pack()?,
+        };
+        let offset = a.len;
+        match a.file.write_all_at(&rec.bytes, offset) {
+            Ok(()) => {
+                a.len += rec_len;
+                Ok(rec.location(a.id, offset))
+            }
+            Err(e) => {
+                // The tail of this pack is now unknown; never append to it
+                // again, but it still holds pending records that need a sync.
+                let err = io_err("appending to pack", &a.path)(e);
+                if let Some(a) = self.active.take() {
+                    self.unsynced.push((a.path, a.file));
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// Makes every record appended so far durable: fdatasync of the active
+    /// (and any abandoned) pack, then an fsync of the pack directory if a
+    /// pack was created since the last sync.
+    pub(crate) fn sync(&mut self) -> Result<(), ObjectError> {
+        self.check_failed()?;
+        let mut res = Ok(());
+        for (path, file) in &self.unsynced {
+            if let Err(e) = file.sync_data() {
+                res = Err(io_err("syncing pack", path)(e));
+                break;
+            }
+        }
+        if res.is_ok() {
+            self.unsynced.clear();
+        }
+        if res.is_ok()
+            && let Some(a) = self.active.as_mut()
+            && a.len > a.synced_len
+        {
+            match a.file.sync_data() {
+                Ok(()) => a.synced_len = a.len,
+                Err(e) => res = Err(io_err("syncing pack", &a.path)(e)),
+            }
+        }
+        if res.is_ok() && self.dir_dirty {
+            match File::open(&self.dir).and_then(|d| d.sync_all()) {
+                Ok(()) => self.dir_dirty = false,
+                Err(e) => res = Err(io_err("syncing pack directory", &self.dir)(e)),
+            }
+        }
+        res.map_err(|e| self.fail(e))
+    }
+
+    /// The active pack's id and the length of it known to be durable
+    /// (fdatasynced, with the directory entry synced).
+    pub(crate) fn synced_extent(&self) -> Option<(u32, u64)> {
+        let a = self.active.as_ref()?;
+        (!self.dir_dirty && a.synced_len > 0).then_some((a.id, a.synced_len))
+    }
+}
+
+/// The pack directory: one writer, many readers.
+#[derive(Debug)]
+pub(crate) struct Packs {
+    dir: PathBuf,
+    writer: Mutex<Writer>,
+    readers: RwLock<HashMap<u32, Arc<File>>>,
+}
+
+impl Packs {
+    /// Opens (creating if needed) the pack directory. No pack is created
+    /// until the first write, and it is always a fresh one.
+    pub(crate) fn open(dir: &Path, target_size: u64) -> Result<Self, ObjectError> {
+        fs::create_dir_all(dir).map_err(io_err("creating pack directory", dir))?;
+        let next_id = list_packs(dir)?
+            .last()
+            .map_or(0, |(id, _)| id.saturating_add(1));
+        Ok(Self {
+            dir: dir.to_path_buf(),
+            writer: Mutex::new(Writer {
+                dir: dir.to_path_buf(),
+                target_size,
+                active: None,
+                next_id,
+                unsynced: Vec::new(),
+                dir_dirty: false,
+                failed: None,
+            }),
+            readers: RwLock::new(HashMap::new()),
+        })
+    }
+
+    pub(crate) fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    pub(crate) fn writer(&self) -> MutexGuard<'_, Writer> {
+        self.writer.lock()
+    }
+
+    fn reader(&self, pack: u32) -> io::Result<Arc<File>> {
+        if let Some(f) = self.readers.read().get(&pack) {
+            return Ok(Arc::clone(f));
+        }
+        let f = Arc::new(File::open(self.dir.join(pack_file_name(pack)))?);
+        Ok(Arc::clone(self.readers.write().entry(pack).or_insert(f)))
+    }
+
+    /// Reads and verifies the record of `(kind, digest)` at `loc`, returning
+    /// its raw bytes.
+    pub(crate) fn read(
+        &self,
+        kind: ObjectKind,
+        digest: Digest,
+        loc: &ObjectLocation,
+    ) -> Result<Vec<u8>, ObjectError> {
+        let corrupt = |reason| ObjectError::Corrupt {
+            kind,
+            digest,
+            pack: loc.pack,
+            offset: loc.offset,
+            reason,
+        };
+        let path = || self.dir.join(pack_file_name(loc.pack));
+        let file = match self.reader(loc.pack) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Err(corrupt(RecordError::PackMissing));
+            }
+            Err(e) => return Err(io_err("opening pack", &path())(e)),
+        };
+        let hlen = header_len(kind);
+        let mut buf = vec![0u8; hlen + loc.stored_len as usize];
+        match file.read_exact_at(&mut buf, loc.offset) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                return Err(corrupt(RecordError::Truncated));
+            }
+            Err(e) => return Err(io_err("reading pack", &path())(e)),
+        }
+        let h = parse_header(&buf).map_err(corrupt)?;
+        if h.kind != kind
+            || h.digest != digest
+            || h.codec != loc.codec
+            || h.raw_len != loc.raw_len
+            || h.stored_len != loc.stored_len
+        {
+            return Err(corrupt(RecordError::HeaderMismatch));
+        }
+        decode_payload(&h, &buf[hlen..]).map_err(corrupt)
+    }
+}
+
+/// A region of a pack that the scanner skipped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScanIssue {
+    /// Offset of the first byte that did not parse as a verified record.
+    pub offset: u64,
+    /// Bytes skipped (to the next verified record, or to end of file).
+    pub len: u64,
+    /// Why the record at `offset` was rejected.
+    pub reason: RecordError,
+}
+
+/// The result of [`scan_pack`].
+#[derive(Debug, Clone)]
+pub struct PackScan {
+    /// Pack id (from the file name).
+    pub pack: u32,
+    /// Every verified record, in pack order.
+    pub entries: Vec<ObjectEntry>,
+    /// Pack file length.
+    pub file_len: u64,
+    /// The pack header is missing or wrong (records are still scanned).
+    pub bad_header: bool,
+    /// Corrupt regions followed by at least one verified record.
+    pub corrupt: Vec<ScanIssue>,
+    /// Trailing bytes after the last verified record (a torn tail).
+    pub torn_tail: Option<ScanIssue>,
+}
+
+/// Scans pack `pack` at `path`, verifying every record.
+///
+/// The whole pack is read into memory (at most a little over
+/// [`PACK_TARGET_SIZE`] for packs this writer produced).
+pub fn scan_pack(pack: u32, path: &Path) -> Result<PackScan, ObjectError> {
+    let buf = fs::read(path).map_err(io_err("reading pack", path))?;
+    let bad_header = parse_pack_header(&buf) != Some(pack);
+    let len = buf.len();
+    let mut entries = Vec::new();
+    let mut corrupt = Vec::new();
+    let mut torn_tail = None;
+    let mut pos = (PACK_HEADER_LEN as usize).min(len);
+    while pos < len {
+        match parse_record(&buf[pos..]) {
+            Ok((h, n)) => {
+                entries.push(entry_of(&h, pack, pos as u64));
+                pos += n;
+            }
+            Err(reason) => match find_next_record(&buf, pos + 1) {
+                Some(next) => {
+                    corrupt.push(ScanIssue {
+                        offset: pos as u64,
+                        len: (next - pos) as u64,
+                        reason,
+                    });
+                    pos = next;
+                }
+                None => {
+                    torn_tail = Some(ScanIssue {
+                        offset: pos as u64,
+                        len: (len - pos) as u64,
+                        reason,
+                    });
+                    break;
+                }
+            },
+        }
+    }
+    Ok(PackScan {
+        pack,
+        entries,
+        file_len: len as u64,
+        bad_header,
+        corrupt,
+        torn_tail,
+    })
+}
+
+/// The offset of the first record magic at or after `from` that starts a
+/// fully verified record.
+fn find_next_record(buf: &[u8], from: usize) -> Option<usize> {
+    let mut pos = from;
+    while pos + RECORD_MAGIC.len() <= buf.len() {
+        let rel = buf[pos..]
+            .windows(RECORD_MAGIC.len())
+            .position(|w| w == RECORD_MAGIC)?;
+        let at = pos + rel;
+        if parse_record(&buf[at..]).is_ok() {
+            return Some(at);
+        }
+        pos = at + 1;
+    }
+    None
+}
+
+/// The result of [`rebuild_index`].
+#[derive(Debug, Clone, Default)]
+pub struct RebuildReport {
+    /// Packs scanned.
+    pub packs: usize,
+    /// Verified records found (duplicates included).
+    pub records: usize,
+    /// Packs with a bad header.
+    pub bad_headers: Vec<u32>,
+    /// Corrupt regions skipped in the middle of packs.
+    pub corrupt: Vec<(u32, ScanIssue)>,
+    /// Torn tails ignored.
+    pub torn_tails: Vec<(u32, ScanIssue)>,
+}
+
+/// Rebuilds `index` from every pack in `packs_dir`: inserts each verified
+/// record (first occurrence of a key wins, in pack order), one batch per
+/// pack. Torn tails and corrupt regions are reported, not indexed.
+pub fn rebuild_index(
+    packs_dir: &Path,
+    index: &dyn ObjectIndex,
+) -> Result<RebuildReport, ObjectError> {
+    let mut report = RebuildReport::default();
+    for (id, path) in list_packs(packs_dir)? {
+        let scan = scan_pack(id, &path)?;
+        index.insert_batch(&scan.entries)?;
+        report.packs += 1;
+        report.records += scan.entries.len();
+        if scan.bad_header {
+            report.bad_headers.push(id);
+        }
+        report
+            .corrupt
+            .extend(scan.corrupt.into_iter().map(|i| (id, i)));
+        report.torn_tails.extend(scan.torn_tail.map(|i| (id, i)));
+    }
+    Ok(report)
+}

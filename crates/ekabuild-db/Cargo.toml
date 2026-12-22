@@ -1,0 +1,21 @@
+[package]
+name = "ekabuild-db"
+description = "ekabuild metadata DB and read-only access to Nix's db.sqlite"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+ekabuild-core.workspace = true
+rusqlite.workspace = true
+thiserror.workspace = true
+parking_lot.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

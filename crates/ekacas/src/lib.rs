@@ -17,6 +17,10 @@
 //! - **Symlinks**, which have no object of their own. The target is stored
 //!   inline in the parent directory.
 //!
+//! Blobs above the threshold are described by a [`BlobIndex`] (`blob.v1`,
+//! see [`blob`]), stored under the blob digest and verified by re-hashing
+//! the concatenated chunks.
+//!
 //! This maps one-to-one onto NAR. Names and targets are raw bytes
 //! ([`Name`], [`SymlinkTarget`]) with Nix's NAR limits, and only the
 //! executable bit is kept.
@@ -27,19 +31,22 @@
 //! casita's `casita.directory.v1` (Decision 19). So blob and directory digests
 //! match casita, snix and ekapkgs blob digests, and directories match casita.
 //!
-//! **These formats are frozen.** The directory encoding, the digest
+//! **These formats are frozen.** The directory encoding, the `blob.v1`
+//! chunk-list encoding, the digest
 //! definitions and the chunking parameters (min/avg/max 4/16/64 KiB, FastCDC
 //! v2020 from `fastcdc =3.2.1`) define stored data. Changing any of them
 //! invalidates existing digests or breaks dedup continuity. Golden tests pin
 //! the exact bytes, digests and cut points. A change needs a new format
 //! version, not an updated golden value.
 
+pub mod blob;
 pub mod chunking;
 pub mod digest;
 pub mod directory;
 pub mod name;
 pub mod node;
 
+pub use blob::{BlobChunk, BlobIndex, BlobIndexError, BlobVerifier, BlobVerifyError};
 pub use digest::{BlobDigest, ChunkDigest, DIGEST_LEN, Digest, DigestError, DirectoryDigest};
 pub use directory::{DecodeError, Directory, DirectoryError};
 pub use name::{MAX_NAME_LEN, MAX_TARGET_LEN, Name, NameError, SymlinkTarget, SymlinkTargetError};
