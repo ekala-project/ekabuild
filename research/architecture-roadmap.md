@@ -77,7 +77,7 @@ The C++ GC deletes every `/nix/store` entry that isn't valid in *its* DB, and ig
 
 ### 2.6 Builds and scheduler ([build-execution](nix-daemon/build-execution.md), [nixos-nix-build-sandbox](upstream/nixos-nix-build-sandbox.md))
 
-- **One global scheduler** over all clients:
+- **One global scheduler** over all clients. `max-jobs`, `cores` and `max-substitution-jobs` are **daemon-wide**; client values can only lower a request's share (Decision 22):
   - a token pool exported to builders as a GNU make jobserver;
   - cgroup-v2 memory admission;
   - consumable resources;
@@ -147,7 +147,7 @@ Each milestone ends in something usable and is gated by the conformance phase sh
 
 | # | Milestone | Scope | Exit criteria | Test gate |
 |---|---|---|---|---|
-| **M0** | Foundations | Workspace and crates above (stubs); `ekacas` formats with golden encodings; codecs with upstream golden vectors; `nix-upstream` pin; test shim control run against the C++ daemon | All upstream protocol `.bin` vectors pass; control run green | Conformance phases 0–1 |
+| **M0** ✅ | Foundations | Workspace and crates above (stubs); `ekacas` formats with golden encodings; codecs with upstream golden vectors; `nix-upstream` pin; test shim control run against the C++ daemon | All upstream protocol `.bin` vectors pass; control run green | Conformance phases 0–1 |
 | **M1** | Store core | DB schema; CAS v1 (file blobs, packs, zstd, single-pass hashing); NAR render; materialiser (copy/reflink, verify-then-publish); read-only import from `db.sqlite`; fence lock and conflict detection | Import this machine's store and re-render every NAR with a byte-identical narHash; crash-loop invariant checker clean | Crash-safety subset (phase 6 §5.2, early) |
 | **M2** | Store daemon (no builds) | Acceptor + privhelper (model B); all non-build ops; `--stdio`; ops 48–50; in-memory validity/temp roots; group commit; parallel `AddMultipleToStore`; stock NAR substitution; GC with gcroots conventions and Determinate's improvements | Evaluation, `nix copy`, `nix-store --gc`, and substitution of cached closures work with unmodified Nix 2.18…2.37 and Determinate clients | Difftest fast tier; ~40 upstream store-op functional tests |
 | **M3** | Local builds (dogfood) | Sandbox helper; global scheduler with jobserver and memory admission; exact builder contract; output registration incl. CA/dynamic; FOD netns + pasta; cgroup stats; logs; NixOS module (`services.ekabuild`, fence, `store = daemon`) | Rebuild of a NixOS system closure matches C++ narHashes outside a known non-reproducible set; replaces nix-daemon on a dev machine | Builder-contract probes; VM tests incl. CVE regression rows (phases 4–5) |
@@ -155,6 +155,10 @@ Each milestone ends in something usable and is gated by the conformance phase sh
 | **M5** | Orchestrator (a) | Affinity placement over stock ssh-ng builders (path inventories, wait+ship+run), lazy copy-back, signature-checked import, trust classes | Beats `nix build --builders` on a 3-machine fleet; no unsigned imports | `remote-builds{,-ssh-ng}` VM tests × client matrix |
 | **M6** | Peers and lease | iroh peer protocol (same objects and pack stream), `lease` executor, chunk-level affinity, bao streaming, byte-level wire deltas (casita slicing / `zstd --patch-from`) for hash-only rebuilds | Peer-to-peer intermediates never touch home; resumable large transfers | Peer difftest; fault injection on peer loss |
 | **M7** | Mesh and extensions | Multi-orchestrator reservations + fair share; speculative/duplicate execution; mode C (unprivileged) + AppArmor profile; composefs materialisation option; v3 deltas (zstd patch-from, slicing); evaluator co-design (`AddTrees`/`DirRef` with iets; nix-grpc-store `NixRemote` front-end) | Each feature behind a flag, with its own benchmark | Phase 7 benchmarks; rootless CI |
+
+**M0 status (2026-12-22): done.**
+- `ekabuild-core`, `ekacas` (casita-vector-exact) and `ekabuild-wire` are implemented; all 66 upstream golden vectors round-trip byte-exact.
+- The control run of upstream's functional suite through the shim is green: 218 pass, 26 skip, 0 fail (`conformance/upstream/expectations.toml`).
 
 **Critical path:** M0 → M1 → M2 → M3 makes a trustworthy drop-in. M4 is the headline feature and can start, for its `ekacas` and publisher parts, in parallel with M3.
 

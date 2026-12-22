@@ -268,6 +268,12 @@ Context for these decisions is in [orchestrator.md](orchestrator.md) §7.
 20. **Channel-bump measurement approved** (network use). Results go into [experiments/dedup-results.md](experiments/dedup-results.md).
 21. **Relicense ekapkgs-cli to `MIT OR Apache-2.0`.** Merged as ekapkgs-cli PR #65. All 269 commits on master are by the copyright holder.
 
+22. **`max-jobs` (and `cores`) are daemon-wide settings, not per-invocation.** One machine-wide token pool limits concurrent local builds across *all* clients, so many clients issuing builds can't oversubscribe the machine. Today upstream applies `max-jobs` per client request (each `Worker` gets its own semaphores), and any client, trusted or not, can set it ([build-execution §0](nix-daemon/build-execution.md)).
+    - A client's `max-jobs`/`cores` from `SetOptions` can only **lower** its own share (`min(client, daemon)`), never raise the daemon limit.
+    - Client `max-jobs = 0` keeps its meaning: "no local builds for this request" (remote/orchestrator only).
+    - `cores` handed to a builder comes from the daemon's allocation (jobserver tokens), not from the client value.
+    - Concurrent substitutions (`max-substitution-jobs`) are likewise daemon-wide.
+
 Written: [substitution-protocol.md](substitution-protocol.md) (chunk-aware substitution + signing), [rust-stack.md](rust-stack.md), [privilege-model.md](privilege-model.md), [coexistence.md](coexistence.md), [conformance-testing.md](conformance-testing.md), [eval-store-load.md](eval-store-load.md). Also written: [iets-inspiration.md](iets-inspiration.md), [architecture-roadmap.md](architecture-roadmap.md). All research items above are complete. Measuring a real channel bump waits on approval for network use.
 
 ## Housekeeping notes

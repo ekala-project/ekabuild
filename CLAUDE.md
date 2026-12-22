@@ -28,6 +28,19 @@ isn't substituted locally and would build the toolchain from source. Outside a d
 shell, a C compiler for `-sys` crates is at
 `/nix/store/zk145xfmvgslc2525hwixyyagbkl4iz5-gcc-wrapper-15.2.0/bin`.
 
+## Upstream functional tests (conformance)
+
+`checks.x86_64-linux.conformance-control` runs upstream Nix's functional test suite (same
+pin as `$EKABUILD_NIX_SRC`) against the C++ daemon behind `conformance/upstream/shim.nix`.
+It needs network (substitutes ~150 MiB) and takes a few minutes:
+
+```sh
+nix build .#checks.x86_64-linux.conformance-control --builders '' -L
+```
+
+Baseline: 218 pass, 26 skip, 0 fail. Per-test expectations live in
+`conformance/upstream/expectations.toml`. From M2 the same shim points at `ekabuildd`.
+
 ## Conventions
 
 - Match upstream Nix exactly where behaviour is observable on the wire or on disk, and
