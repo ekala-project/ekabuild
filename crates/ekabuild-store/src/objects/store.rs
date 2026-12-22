@@ -128,15 +128,23 @@ impl ObjectStore {
 
     /// Stores `raw` under `(kind, digest)` unless it exists. Returns the
     /// record bytes written, or `None` if it already existed. The caller
-    /// vouches that `digest` is right for `raw`.
+    /// vouches that `digest` is right for `raw`. If `track` is given, the
+    /// key is added to it unless the object is already committed.
     fn put_raw(
         &self,
         kind: ObjectKind,
         digest: Digest,
         raw: &[u8],
+        track: Option<&mut CommitSet>,
     ) -> Result<Option<u64>, ObjectError> {
         let key = ObjectKey { kind, digest };
-        if self.locate(&key)?.is_some() {
+        if self.pending.read().contains_key(&key) {
+            if let Some(t) = track {
+                t.keys.push(key);
+            }
+            return Ok(None);
+        }
+        if self.index.lookup(&key)?.is_some() {
             return Ok(None);
         }
         let too_large = || ObjectError::TooLarge {
@@ -151,6 +159,9 @@ impl ObjectStore {
             encode_record(kind, digest, codec, raw_len, stored, check).ok_or_else(too_large)?;
 
         let mut writer = self.packs.writer();
+        if let Some(t) = track {
+            t.keys.push(key);
+        }
         // Re-check under the writer lock: a concurrent ingest of the same
         // content may have just written it.
         if self.pending.read().contains_key(&key) {
@@ -172,7 +183,7 @@ impl ObjectStore {
         }
         let digest = ChunkDigest::of(bytes);
         let new = self
-            .put_raw(ObjectKind::Chunk, digest.digest(), bytes)?
+            .put_raw(ObjectKind::Chunk, digest.digest(), bytes, None)?
             .is_some();
         Ok((digest, new))
     }
@@ -180,10 +191,28 @@ impl ObjectStore {
     /// Stores a directory's `directory.v1` encoding. Returns its digest and
     /// whether it was newly written.
     pub fn put_directory(&self, dir: &Directory) -> Result<(DirectoryDigest, bool), ObjectError> {
+        self.put_directory_impl(dir, None)
+    }
+
+    /// [`put_directory`](Self::put_directory), adding the directory to
+    /// `set` unless it is already committed.
+    pub fn put_directory_tracked(
+        &self,
+        dir: &Directory,
+        set: &mut CommitSet,
+    ) -> Result<(DirectoryDigest, bool), ObjectError> {
+        self.put_directory_impl(dir, Some(set))
+    }
+
+    fn put_directory_impl(
+        &self,
+        dir: &Directory,
+        set: Option<&mut CommitSet>,
+    ) -> Result<(DirectoryDigest, bool), ObjectError> {
         let bytes = dir.encode();
         let digest = DirectoryDigest::new(Digest::of(&bytes));
         let new = self
-            .put_raw(ObjectKind::Directory, digest.digest(), &bytes)?
+            .put_raw(ObjectKind::Directory, digest.digest(), &bytes, set)?
             .is_some();
         Ok((digest, new))
     }
@@ -207,7 +236,12 @@ impl ObjectStore {
             }
         }
         Ok(self
-            .put_raw(ObjectKind::BlobIndex, digest.digest(), &index.encode())?
+            .put_raw(
+                ObjectKind::BlobIndex,
+                digest.digest(),
+                &index.encode(),
+                None,
+            )?
             .is_some())
     }
 
@@ -252,12 +286,38 @@ impl ObjectStore {
     /// The objects are pending until committed (see the
     /// [module docs](super)).
     pub fn put_file<R: Read>(&self, reader: R, size: u64) -> Result<StoredFile, ObjectError> {
+        self.put_file_impl(reader, size, None)
+    }
+
+    /// [`put_file`](Self::put_file), adding every object the file needs
+    /// (its chunks and blob index) that is not yet committed to `set`,
+    /// whether this call wrote it or a concurrent one did.
+    pub fn put_file_tracked<R: Read>(
+        &self,
+        reader: R,
+        size: u64,
+        set: &mut CommitSet,
+    ) -> Result<StoredFile, ObjectError> {
+        self.put_file_impl(reader, size, Some(set))
+    }
+
+    fn put_file_impl<R: Read>(
+        &self,
+        reader: R,
+        size: u64,
+        mut set: Option<&mut CommitSet>,
+    ) -> Result<StoredFile, ObjectError> {
         let mut new_objects = 0usize;
         let mut new_bytes = 0u64;
         let mut chunks = 0usize;
         let blob = chunk_reader(reader, size, |digest, bytes| {
             chunks += 1;
-            if let Some(n) = self.put_raw(ObjectKind::Chunk, digest.digest(), bytes)? {
+            if let Some(n) = self.put_raw(
+                ObjectKind::Chunk,
+                digest.digest(),
+                bytes,
+                set.as_deref_mut(),
+            )? {
                 new_objects += 1;
                 new_bytes += n;
             }
@@ -268,8 +328,12 @@ impl ObjectStore {
             other => ObjectError::Input(other.to_string()),
         })?;
         if let Some(index) = &blob.index
-            && let Some(n) =
-                self.put_raw(ObjectKind::BlobIndex, blob.digest.digest(), &index.encode())?
+            && let Some(n) = self.put_raw(
+                ObjectKind::BlobIndex,
+                blob.digest.digest(),
+                &index.encode(),
+                set,
+            )?
         {
             new_objects += 1;
             new_bytes += n;
@@ -325,7 +389,7 @@ impl ObjectStore {
     /// Makes every object written so far durable (see the ordering
     /// contract in the [module docs](super)).
     pub fn sync(&self) -> Result<(), ObjectError> {
-        self.packs.writer().sync()
+        self.packs.sync()
     }
 
     /// The active pack's id and how much of it is durable, if any of it
@@ -359,6 +423,36 @@ impl ObjectStore {
         Ok(entries)
     }
 
+    /// Steps 1–2 of a commit for the objects in `set` only: the entries of
+    /// those still pending, after a [`sync`](Self::sync). Commit them (with
+    /// the rows that reference them, in one transaction), then call
+    /// [`mark_committed`](Self::mark_committed).
+    ///
+    /// Unlike [`prepare_commit`](Self::prepare_commit) this does not pick up
+    /// objects of unrelated concurrent ingests, so concurrent committers
+    /// don't insert each other's rows; and because `set` holds every
+    /// uncommitted object the caller depends on, the caller's transaction
+    /// is self-contained even if a concurrent one fails.
+    pub fn prepare_commit_set(&self, set: &CommitSet) -> Result<Vec<ObjectEntry>, ObjectError> {
+        let entries: Vec<ObjectEntry> = {
+            let pending = self.pending.read();
+            let mut seen = std::collections::HashSet::with_capacity(set.keys.len());
+            set.keys
+                .iter()
+                .filter(|k| seen.insert(**k))
+                .filter_map(|k| {
+                    pending.get(k).map(|l| ObjectEntry {
+                        kind: k.kind,
+                        digest: k.digest,
+                        location: *l,
+                    })
+                })
+                .collect()
+        };
+        self.sync()?;
+        Ok(entries)
+    }
+
     /// Drops committed rows from the pending set. Call only after they are
     /// committed to the index.
     pub fn mark_committed(&self, entries: &[ObjectEntry]) {
@@ -380,6 +474,30 @@ impl ObjectStore {
         self.index.insert_batch(&entries)?;
         self.mark_committed(&entries);
         Ok(entries.len())
+    }
+}
+
+/// The uncommitted objects one ingest wrote or depends on
+/// ([`ObjectStore::put_file_tracked`], [`ObjectStore::prepare_commit_set`]).
+#[derive(Debug, Default, Clone)]
+pub struct CommitSet {
+    keys: Vec<ObjectKey>,
+}
+
+impl CommitSet {
+    /// An empty set.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Number of keys recorded (with repeats).
+    pub fn len(&self) -> usize {
+        self.keys.len()
+    }
+
+    /// Whether nothing was recorded.
+    pub fn is_empty(&self) -> bool {
+        self.keys.is_empty()
     }
 }
 

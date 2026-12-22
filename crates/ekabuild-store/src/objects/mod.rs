@@ -97,7 +97,7 @@ pub use pack::{
     PACK_TARGET_SIZE, PackScan, RebuildReport, ScanIssue, list_packs, pack_file_name,
     rebuild_index, scan_pack,
 };
-pub use store::{FileReader, ObjectStore, StoreOptions, StoredFile};
+pub use store::{CommitSet, FileReader, ObjectStore, StoreOptions, StoredFile};
 
 /// The kind of a stored object (the record's `kind` byte).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]

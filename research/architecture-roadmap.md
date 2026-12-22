@@ -148,7 +148,7 @@ Each milestone ends in something usable and is gated by the conformance phase sh
 | # | Milestone | Scope | Exit criteria | Test gate |
 |---|---|---|---|---|
 | **M0** ✅ | Foundations | Workspace and crates above (stubs); `ekacas` formats with golden encodings; codecs with upstream golden vectors; `nix-upstream` pin; test shim control run against the C++ daemon | All upstream protocol `.bin` vectors pass; control run green | Conformance phases 0–1 |
-| **M1** | Store core | DB schema; CAS v1 (file blobs, packs, zstd, single-pass hashing); NAR render; materialiser (copy/reflink, verify-then-publish); read-only import from `db.sqlite`; fence lock and conflict detection | Import this machine's store and re-render every NAR with a byte-identical narHash; crash-loop invariant checker clean | Crash-safety subset (phase 6 §5.2, early) |
+| **M1** ✅ | Store core | DB schema; CAS v1 (file blobs, packs, zstd, single-pass hashing); NAR render; materialiser (copy/reflink, verify-then-publish); read-only import from `db.sqlite`; fence lock and conflict detection | Import this machine's store and re-render every NAR with a byte-identical narHash; crash-loop invariant checker clean | Crash-safety subset (phase 6 §5.2, early) |
 | **M2** | Store daemon (no builds) | Acceptor + privhelper (model B); all non-build ops; `--stdio`; ops 48–50; in-memory validity/temp roots; group commit; parallel `AddMultipleToStore`; stock NAR substitution; GC with gcroots conventions and Determinate's improvements | Evaluation, `nix copy`, `nix-store --gc`, and substitution of cached closures work with unmodified Nix 2.18…2.37 and Determinate clients | Difftest fast tier; ~40 upstream store-op functional tests |
 | **M3** | Local builds (dogfood) | Sandbox helper; global scheduler with jobserver and memory admission; exact builder contract; output registration incl. CA/dynamic; FOD netns + pasta; cgroup stats; logs; NixOS module (`services.ekabuild`, fence, `store = daemon`) | Rebuild of a NixOS system closure matches C++ narHashes outside a known non-reproducible set; replaces nix-daemon on a dev machine | Builder-contract probes; VM tests incl. CVE regression rows (phases 4–5) |
 | **M4** | Cheap updates | ekacas substitution v1 (manifests, `CASSig`, packs, static layout); `ekabuild push`; ekapkgs-serve adopts `ekacas`; cold tier + retention policy + local-substituter semantics | Measured daily and weekly update transfer ≈ blob delta (target ≥5× below NAR transfer); rollback within the materialisation budget | Update-delta benchmark (phase 7) |
@@ -159,6 +159,13 @@ Each milestone ends in something usable and is gated by the conformance phase sh
 **M0 status (2026-12-22): done.**
 - `ekabuild-core`, `ekacas` (casita-vector-exact) and `ekabuild-wire` are implemented; all 66 upstream golden vectors round-trip byte-exact.
 - The control run of upstream's functional suite through the shim is green: 218 pass, 26 skip, 0 fail (`conformance/upstream/expectations.toml`).
+
+**M1 status (2026-12-22): done** ([docs/m1-results.md](../docs/m1-results.md)):
+- Full-store dry pass: 72,387 of 72,388 paths match `db.sqlite`; the only mismatch is the one path modified on disk.
+- Import and re-render: 4,022 of 4,022 paths byte-identical (38 GiB of NAR into a 13.7 GiB CAS, 35.9%).
+- Materialise: 200 of 200 verified.
+- Crash loop: 25 SIGKILLs, all invariant checks clean.
+- Open: single large paths still ingest on one thread.
 
 **Critical path:** M0 → M1 → M2 → M3 makes a trustworthy drop-in. M4 is the headline feature and can start, for its `ekacas` and publisher parts, in parallel with M3.
 

@@ -1,6 +1,6 @@
 # M1 design: store core
 
-*Status: agreed scope for milestone M1. See `research/architecture-roadmap.md` §2.2–2.3 and §5.*
+*Status: agreed scope for milestone M1. See `research/architecture-roadmap.md` §2.2–2.3 and §5. Phase 2 (SQLite object index, NAR ingest/render, materialiser, import, check tool) is implemented; exit-criteria results are in `docs/m1-results.md`.*
 
 **Exit criteria:**
 - Import a large sample of this machine's store (read-only), and re-render every NAR with a byte-identical narHash.

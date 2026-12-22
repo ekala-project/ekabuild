@@ -74,6 +74,9 @@ pub(crate) struct Writer {
     unsynced: Vec<(PathBuf, Arc<File>)>,
     /// A pack was created since the directory was last fsynced.
     dir_dirty: bool,
+    /// Packs created so far (to tell whether `dir_dirty` is still covered
+    /// by a directory fsync that started earlier).
+    created: u64,
     /// Set after a failed fsync; nothing written since can be trusted to be
     /// durable, so every later write and sync fails.
     failed: Option<String>,
@@ -115,6 +118,7 @@ impl Writer {
         };
         self.next_id = id.saturating_add(1);
         self.dir_dirty = true;
+        self.created += 1;
         file.write_all_at(&pack_header(id), 0)
             .map_err(io_err("writing pack header", &path))?;
         Ok(self.active.insert(Active {
@@ -127,7 +131,7 @@ impl Writer {
     }
 
     /// Appends `rec` and returns its location. The record is not durable
-    /// until [`sync`](Self::sync).
+    /// until [`Packs::sync`].
     pub(crate) fn append(&mut self, rec: &EncodedRecord) -> Result<ObjectLocation, ObjectError> {
         self.check_failed()?;
         let rec_len = rec.bytes.len() as u64;
@@ -165,39 +169,6 @@ impl Writer {
         }
     }
 
-    /// Makes every record appended so far durable: fdatasync of the active
-    /// (and any abandoned) pack, then an fsync of the pack directory if a
-    /// pack was created since the last sync.
-    pub(crate) fn sync(&mut self) -> Result<(), ObjectError> {
-        self.check_failed()?;
-        let mut res = Ok(());
-        for (path, file) in &self.unsynced {
-            if let Err(e) = file.sync_data() {
-                res = Err(io_err("syncing pack", path)(e));
-                break;
-            }
-        }
-        if res.is_ok() {
-            self.unsynced.clear();
-        }
-        if res.is_ok()
-            && let Some(a) = self.active.as_mut()
-            && a.len > a.synced_len
-        {
-            match a.file.sync_data() {
-                Ok(()) => a.synced_len = a.len,
-                Err(e) => res = Err(io_err("syncing pack", &a.path)(e)),
-            }
-        }
-        if res.is_ok() && self.dir_dirty {
-            match File::open(&self.dir).and_then(|d| d.sync_all()) {
-                Ok(()) => self.dir_dirty = false,
-                Err(e) => res = Err(io_err("syncing pack directory", &self.dir)(e)),
-            }
-        }
-        res.map_err(|e| self.fail(e))
-    }
-
     /// The active pack's id and the length of it known to be durable
     /// (fdatasynced, with the directory entry synced).
     pub(crate) fn synced_extent(&self) -> Option<(u32, u64)> {
@@ -211,6 +182,9 @@ impl Writer {
 pub(crate) struct Packs {
     dir: PathBuf,
     writer: Mutex<Writer>,
+    /// Serialises [`Packs::sync`] callers (so concurrent commits coalesce
+    /// behind one fdatasync) without blocking appends.
+    sync_lock: Mutex<()>,
     readers: RwLock<HashMap<u32, Arc<File>>>,
 }
 
@@ -231,8 +205,10 @@ impl Packs {
                 next_id,
                 unsynced: Vec::new(),
                 dir_dirty: false,
+                created: 0,
                 failed: None,
             }),
+            sync_lock: Mutex::new(()),
             readers: RwLock::new(HashMap::new()),
         })
     }
@@ -243,6 +219,71 @@ impl Packs {
 
     pub(crate) fn writer(&self) -> MutexGuard<'_, Writer> {
         self.writer.lock()
+    }
+
+    /// Makes every record appended before the call durable: fdatasync of
+    /// the active (and any abandoned) pack, then an fsync of the pack
+    /// directory if a pack was created since the last sync.
+    /// The writer lock is held only to snapshot what needs syncing and to
+    /// record the result, so other threads keep appending meanwhile, and
+    /// a caller that queued behind another's sync often finds its records
+    /// already covered.
+    pub(crate) fn sync(&self) -> Result<(), ObjectError> {
+        let _serial = self.sync_lock.lock();
+        let (unsynced, active, dir_dirty, created) = {
+            let mut w = self.writer.lock();
+            w.check_failed()?;
+            let active = w
+                .active
+                .as_ref()
+                .filter(|a| a.len > a.synced_len)
+                .map(|a| (a.id, a.path.clone(), Arc::clone(&a.file), a.len));
+            (
+                std::mem::take(&mut w.unsynced),
+                active,
+                w.dir_dirty,
+                w.created,
+            )
+        };
+        let mut res = Ok(());
+        for (path, file) in &unsynced {
+            if let Err(e) = file.sync_data() {
+                res = Err(io_err("syncing pack", path)(e));
+                break;
+            }
+        }
+        if res.is_ok()
+            && let Some((_, path, file, _)) = &active
+            && let Err(e) = file.sync_data()
+        {
+            res = Err(io_err("syncing pack", path)(e));
+        }
+        if res.is_ok()
+            && dir_dirty
+            && let Err(e) = File::open(&self.dir).and_then(|d| d.sync_all())
+        {
+            res = Err(io_err("syncing pack directory", &self.dir)(e));
+        }
+        let mut w = self.writer.lock();
+        match res {
+            Ok(()) => {
+                if let Some((id, _, _, len)) = active
+                    && let Some(a) = w.active.as_mut()
+                    && a.id == id
+                {
+                    a.synced_len = a.synced_len.max(len);
+                }
+                if dir_dirty && w.created == created {
+                    w.dir_dirty = false;
+                }
+                Ok(())
+            }
+            Err(e) => {
+                // Keep the abandoned packs for a later attempt's error path.
+                w.unsynced.extend(unsynced);
+                Err(w.fail(e))
+            }
+        }
     }
 
     fn reader(&self, pack: u32) -> io::Result<Arc<File>> {
