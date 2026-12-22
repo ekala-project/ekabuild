@@ -1,0 +1,19 @@
+### dataset B: 3000 random store dirs (seeded shuf)
+store paths: 3000  regular files: 577448  dirs: 203750  symlinks: 210298  read errors: 0
+logical file bytes: 35.40 GiB
+files containing store hashes: 62967  hash occurrences: 401194 (~2.3 MiB patch list at 6 B each)
+files < 1 KiB: 204640 (0.10 GiB)
+files < 16 KiB: 496964 (1.26 GiB)
+files < 64 KiB: 548501 (2.80 GiB)
+
+strategy           items       unique    uniq GiB  % of log   zstd3 GiB  % of log
+file              577448       350041       33.23      93.9       12.16      34.4
+file-mask         577448       345387       33.13      93.6           -         -
+cdc16            2303114      1734650       28.43      80.3           -         -
+cdc16-mask       2304202      1730699       28.39      80.2           -         -
+cdc64             969609       676752       29.53      83.4       11.40      32.2
+cdc64-mask        969635       671998       29.46      83.2       11.37      32.1
+
+real	1m11.991s
+user	13m32.240s
+sys	0m48.658s

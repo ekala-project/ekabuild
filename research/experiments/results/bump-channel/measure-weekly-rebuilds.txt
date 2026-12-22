@@ -1,0 +1,45 @@
+### wkrebuild A (paths-r7d.txt)
+store paths: 781  regular files: 101523  dirs: 27942  symlinks: 35800  read errors: 0
+logical file bytes: 7.77 GiB
+files containing store hashes: 10512  hash occurrences: 33182 (~0.2 MiB patch list at 6 B each)
+files < 1 KiB: 32008 (0.01 GiB)
+files < 16 KiB: 82705 (0.22 GiB)
+files < 64 KiB: 93624 (0.54 GiB)
+
+strategy           items       unique    uniq MiB  % of log   zstd3 MiB  % of log
+file              101523        92312      7716.2      97.0      2489.1      31.3
+file-mask         101523        92229      7712.4      96.9      2486.9      31.3
+cdc16             479777       423661      7032.4      88.4      2650.9      33.3
+cdc16-mask        479749       423550      7031.2      88.4      2649.8      33.3
+cdc64             190362       172367      7263.1      91.3      2566.2      32.3
+cdc64-mask        190364       172285      7261.3      91.3      2565.0      32.2
+### wkrebuild AuB (union-r7d-rebuilds.txt)
+store paths: 1453  regular files: 162317  dirs: 46323  symlinks: 44686  read errors: 0
+logical file bytes: 13.86 GiB
+files containing store hashes: 19871  hash occurrences: 59491 (~0.3 MiB patch list at 6 B each)
+files < 1 KiB: 46683 (0.02 GiB)
+files < 16 KiB: 128018 (0.37 GiB)
+files < 64 KiB: 147796 (0.96 GiB)
+
+strategy           items       unique    uniq MiB  % of log   zstd3 MiB  % of log
+file              162317       101559     11894.3      83.8      3890.2      27.4
+file-mask         162317        97013     11667.6      82.2      3814.5      26.9
+cdc16             839492       494133      8398.7      59.2      3185.7      22.5
+cdc16-mask        839970       489875      8361.8      58.9      3168.9      22.3
+cdc64             321078       198690      8935.4      63.0      3173.6      22.4
+cdc64-mask        321110       193877      8851.7      62.4      3139.9      22.1
+### wkrebuild new (new-r7d-r0-rebuilds.txt)
+store paths: 672  regular files: 60794  dirs: 18381  symlinks: 8886  read errors: 0
+logical file bytes: 6.09 GiB
+files containing store hashes: 9359  hash occurrences: 26309 (~0.2 MiB patch list at 6 B each)
+files < 1 KiB: 14675 (0.01 GiB)
+files < 16 KiB: 45313 (0.15 GiB)
+files < 64 KiB: 54172 (0.41 GiB)
+
+strategy           items       unique    uniq MiB  % of log   zstd3 MiB  % of log
+file               60794        55878      6009.5      96.4      1987.6      31.9
+file-mask          60794        55795      6005.7      96.3      1985.5      31.9
+cdc16             359715       312895      5421.9      87.0      2096.3      33.6
+cdc16-mask        360221       313283      5420.7      87.0      2095.3      33.6
+cdc64             130716       117938      5625.3      90.2      2034.8      32.6
+cdc64-mask        130746       117884      5623.5      90.2      2033.7      32.6

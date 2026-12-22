@@ -1,0 +1,39 @@
+--- /home/jon/projects/ekabuild/research/experiments/dedup-measure/src/main.rs	2026-12-21 08:00:19.472603524 -0800
++++ /tmp/ekabuild-bump/dm2/src/main.rs	2026-12-22 11:24:13.398048441 -0800
+@@ -95,6 +95,28 @@
+     n
+ }
+ 
++/// Additionally drop the `-name-version` part that follows a (masked) store hash,
++/// i.e. normalise the whole store path basename. Variable-length: shifts bytes.
++fn mask_name(data: &[u8]) -> Vec<u8> {
++    let pat: &[u8] = b"/nix/store/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
++    let mut out = Vec::with_capacity(data.len());
++    let mut i = 0;
++    while i < data.len() {
++        if data[i] == b'/' && data.len() - i >= pat.len() && &data[i..i + pat.len()] == pat {
++            out.extend_from_slice(pat);
++            i += pat.len();
++            if i < data.len() && data[i] == b'-' {
++                i += 1;
++                while i < data.len() && (data[i].is_ascii_alphanumeric() || b"+._?=-".contains(&data[i])) { i += 1; }
++            }
++            continue;
++        }
++        out.push(data[i]);
++        i += 1;
++    }
++    out
++}
++
+ fn main() {
+     let roots: Vec<PathBuf> = io::stdin()
+         .lock()
+@@ -151,6 +173,7 @@
+         v[2].add_cdc(&data, 4096, 16384, 65536);
+         v[4].add_cdc(&data, 16384, 65536, 262144);
+         let n = mask(&mut data);
++        let data = if std::env::var_os("MASK_NAME").is_some() { mask_name(&data) } else { data };
+         occurrences.fetch_add(n, Relaxed);
+         if n > 0 {
+             masked_files.fetch_add(1, Relaxed);

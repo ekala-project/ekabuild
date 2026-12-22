@@ -1,0 +1,66 @@
+### ingest gens threads=1  (source warm)
+ingest threads=1 cdc=false
+  store paths        1818
+  files              239209
+  logical            10724.7 MiB
+  unique raw stored  10011.8 MiB
+  compressed stored  4407.6 MiB (41.1% of logical)
+  objects loose=31532 packed=180940 chunked-files=0
+  wall               41.31 s (walk 1.33 s)
+  cpu (user+sys)     32.01 s
+  throughput         259.6 MiB/s logical, 335.0 MiB/s per cpu-second
+### ingest gens threads=24  (source warm)
+ingest threads=24 cdc=false
+  store paths        1818
+  files              239209
+  logical            10724.7 MiB
+  unique raw stored  10011.8 MiB
+  compressed stored  4407.6 MiB (41.1% of logical)
+  objects loose=31532 packed=180940 chunked-files=0
+  wall               8.73 s (walk 1.28 s)
+  cpu (user+sys)     132.99 s
+  throughput         1228.4 MiB/s logical, 80.6 MiB/s per cpu-second
+### ingest gens threads=1 --cdc (source warm)
+ingest threads=1 cdc=true
+  store paths        1818
+  files              239209
+  logical            10724.7 MiB
+  unique raw stored  9480.5 MiB
+  compressed stored  4453.9 MiB (41.5% of logical)
+  objects loose=121067 packed=181625 chunked-files=3437
+  wall               45.39 s (walk 0.94 s)
+  cpu (user+sys)     34.09 s
+  throughput         236.3 MiB/s logical, 314.6 MiB/s per cpu-second
+### ingest gens threads=24 --cdc (source warm)
+ingest threads=24 cdc=true
+  store paths        1818
+  files              239209
+  logical            10724.7 MiB
+  unique raw stored  9480.5 MiB
+  compressed stored  4453.9 MiB (41.5% of logical)
+  objects loose=121067 packed=181625 chunked-files=3437
+  wall               6.77 s (walk 0.96 s)
+  cpu (user+sys)     86.82 s
+  throughput         1584.2 MiB/s logical, 123.5 MiB/s per cpu-second
+### ingest gens threads=24 --cdc (source evicted)
+ingest threads=24 cdc=true
+  store paths        1818
+  files              239209
+  logical            10724.7 MiB
+  unique raw stored  9480.5 MiB
+  compressed stored  4453.9 MiB (41.5% of logical)
+  objects loose=121067 packed=181625 chunked-files=3437
+  wall               7.52 s (walk 1.07 s)
+  cpu (user+sys)     85.00 s
+  throughput         1425.5 MiB/s logical, 126.2 MiB/s per cpu-second
+### ingest gens threads=24 (source evicted)
+ingest threads=24 cdc=false
+  store paths        1818
+  files              239209
+  logical            10724.7 MiB
+  unique raw stored  10011.8 MiB
+  compressed stored  4407.6 MiB (41.1% of logical)
+  objects loose=31532 packed=180940 chunked-files=0
+  wall               8.46 s (walk 0.84 s)
+  cpu (user+sys)     126.96 s
+  throughput         1268.3 MiB/s logical, 84.5 MiB/s per cpu-second

@@ -1,0 +1,278 @@
+# ekabuild research: a Rust nix-daemon with a block CAS store
+
+*Compiled 2026-12-21. This is research only; nothing was implemented.*
+
+## Scope and assumptions
+
+- **"Just the build daemon"** is read as follows: replace `nix-daemon` (worker-protocol server, local store + DB, builds, substitution, GC) with a Rust implementation. The C++ `nix` CLI/evaluator keeps working as an **unmodified client** over the existing worker protocol. See [Decisions](#decisions-2026-12-21).
+- **"Block content-addressed store"** means chunk-level, deduplicated, compressed storage of store-path contents in the style of casita, the ekapkgs-cli castore, and snix castore.
+
+### Sources examined
+
+| Source | Version |
+|---|---|
+| NixOS/nix | 2.37.0 @ `2984107c` |
+| DeterminateSystems/nix-src | 2.36.1-based @ `1064a644` |
+| cachix/casita | @ `fe0da38c` |
+| ekapkgs-cli | @ `532cc424` |
+
+Plus snix, attic and harmonia clones, GitHub issues/PRs/advisories/RFCs, and project docs.
+
+## Index
+
+| Document | What it is |
+|---|---|
+| [nix-daemon/protocol-and-store.md](nix-daemon/protocol-and-store.md) | **Behaviour spec**: process model, full worker-protocol opcode table and type encodings, serve protocol, on-disk layout, SQLite schema, locks, canonicalisation, optimise, NAR format, GC, settings, compatibility hazards |
+| [nix-daemon/build-execution.md](nix-daemon/build-execution.md) | **Behaviour spec**: goal scheduler, builder env contract, Linux sandbox construction, output registration, Darwin/FreeBSD, substitution, remote-build hook, logging, weaknesses |
+| [cas/design-space.md](cas/design-space.md) | **Synthesis**: how a block CAS fits under a Nix daemon. Materialisation options, object model, DB, GC, transfer, op mapping |
+| [cas/casita.md](cas/casita.md) | casita deep-dive and fit assessment |
+| [cas/ekapkgs-cli.md](cas/ekapkgs-cli.md) | ekapkgs-cli castore/negotiation deep-dive, with defects found |
+| [prior-art.md](prior-art.md) | snix/tvix, Lix, attic, harmonia, other Rust worker-protocol crates, casync family, composefs/EROFS/FUSE |
+| [upstream/nixos-nix-store-daemon.md](upstream/nixos-nix-store-daemon.md) | NixOS/nix issues/PRs/RFCs: store, daemon, protocol, GC, substitution, dedup (~145 queries) |
+| [upstream/nixos-nix-build-sandbox.md](upstream/nixos-nix-build-sandbox.md) | NixOS/nix issues/PRs/RFCs and 21 security advisories: builds, sandbox, scheduling, remote builds, CA/dynamic derivations |
+| [upstream/determinate-nix.md](upstream/determinate-nix.md) | Determinate Nix divergences (code-diffed against 2.36.1), protocol extensions, determinate-nixd, issues/PRs |
+| [experiments/dedup-results.md](experiments/dedup-results.md) | **Measured** dedup/compression ratios and **update deltas** on this machine's `/nix/store` (tool in `experiments/dedup-measure/`) |
+| [architecture-roadmap.md](architecture-roadmap.md) | **Start here for the plan**: consolidated architecture, workspace layout, milestones M0–M7, risks, open items |
+| [substitution-protocol.md](substitution-protocol.md) | ekacas substitution design: signed manifests, client-computed missing set, static S3 layout, trust |
+| [coexistence.md](coexistence.md) | Living alongside C++ Nix: read-only `db.sqlite`, detection, the verified GC hazard, fence mode, gcroots, Determinate GC improvements |
+| [privilege-model.md](privilege-model.md) | Root vs privsep vs unprivileged daemon, CVE mapping, root helper API |
+| [rust-stack.md](rust-stack.md) | MIT/Apache crate stack, in-house components, licence risks |
+| [conformance-testing.md](conformance-testing.md) | Upstream functional tests via `test-daemon`, golden vectors, differential harness, CVE tests, phases |
+| [eval-store-load.md](eval-store-load.md) | What evaluation costs the daemon (measured) and how to cut it |
+| [iets-inspiration.md](iets-inspiration.md) | Ideas from numtide's iets evaluator |
+| [experiments/materialisation.md](experiments/materialisation.md) | Measured cost of writing CAS content back out as files on ext4 (update ~1 s; full closure ~10–33 s) |
+| [orchestrator.md](orchestrator.md) | Promoting the daemon into a build orchestrator with builder affinity: prior art, chunk-level affinity cost model, ssh-ng driving of stock daemons, phased plan |
+
+---
+
+## Executive summary
+
+1. **The project is feasible, and nobody has done it yet.**
+   - No Rust project is a complete drop-in `nix-daemon`.
+   - **harmonia** (MIT) has the most reusable pieces: protocol framework and client, a `db.sqlite` crate, and a GC that is compatible with a live nix-daemon.
+   - **snix** (GPL-3.0) has the best CAS-backed daemon design, but no builds, `AddToStore`, or GC.
+   - Lix is replacing the *protocol* (Cap'n Proto) rather than rewriting the daemon, and plans to drop the classic protocol. Supporting Lix clients long-term is therefore a separate decision.
+
+2. **Drop-in compatibility is a wider surface than the socket.** C++ clients bypass the daemon in places:
+   - They read NARs and logs from disk directly.
+   - Root with `store=auto` opens `db.sqlite` itself.
+   - They create perm-root symlinks themselves.
+   - They assume implicit temp roots for paths they just added.
+   - The `ssh-ng://` remote side execs `nix-daemon --stdio`.
+
+   So `db.sqlite` schema v10, `flock` locks, temp roots and the GC socket, the log layout, and `/nix/store` contents must all stay interoperable. See [protocol-and-store §0, §7](nix-daemon/protocol-and-store.md).
+
+3. **Measured storage efficiency comes mostly from compression, not chunking.** On this machine's store ([dedup-results](experiments/dedup-results.md)):
+
+   | Measure | Dedup only | With zstd-3 |
+   |---|---|---|
+   | Whole-file dedup (≈ today's `optimise`) | 76–94% of logical bytes | — |
+   | FastCDC dedup | 57–88% | — |
+   | Stored bytes, either strategy | — | **23–41%** |
+   | CDC's advantage over whole-file | 5–19 points | 0–2.4 points |
+
+   - casita's NixOS-rebuild benchmark agrees: ~10.6% new bytes per rebuild.
+   - **Reference masking** gave ~1 point over CDC here. Upstream #1644 reports 24% vs *whole-NAR* storage. Re-measure on a hash-only mass-rebuild before investing.
+
+   Because builds and runtime need decompressed real files, **the key design decision is materialisation, not chunking** ([design-space §1–2](cas/design-space.md)).
+
+4. **Recommended CAS architecture** (see Decisions: with a separate DB allowed, metadata and CAS can share one store):
+   - The CAS (BLAKE3 per-file blobs, FastCDC inside large files, packed small objects, per-chunk zstd) is the source of truth for content.
+   - `/nix/store` is a materialised view. Use reflinks where available; avoid hardlinks by default, because upstream now considers them observable (Wine breakage, the `.links` bug tail).
+   - Cold paths live only compressed in the CAS and are exposed to clients as a **zero-latency local substituter**. The client contract stays "valid ⇒ real files".
+   - composefs/EROFS or FUSE passthrough are later options for runtime/CI.
+   - Keep `db.sqlite` compatible, and put CAS tables in a separate DB.
+
+5. **The biggest wins beyond storage are structural fixes that upstream can't easily make.**
+   - **One machine-wide, resource-aware scheduler.** Today `max-jobs` is *per client request*, set by any client. The goal loop is single-threaded and blocks on fork, the SSH hook handshake, and output registration. You filed #7091 on load limits years ago; it's still open.
+   - **Fold remote builds into the scheduler.** The external hook bypasses daemon locks and signature checks and causes deadlocks/starvation.
+   - **Handle-based (dirfd/`openat2`) build-tree operations.** Four of the last nine build CVEs were path-vs-handle TOCTOU bugs.
+   - **A per-build network namespace for FODs.** Upstream FODs still share the host netns; Lix already isolates them.
+
+6. **Determinate Nix compatibility is cheap.** All of its worker-protocol extensions are feature-negotiated (7 feature strings, ops 48/50, stringly stderr messages), *except* `BuildResult` status 15/16, which ekabuild must accept as a client but never emit. Several Determinate designs are directly portable:
+   - parallel NAR extraction plus one-transaction registration (`nix copy` 2.5× faster);
+   - GC marking that stops at known-alive paths (2.4×);
+   - `clone3(CLONE_INTO_CGROUP)`;
+   - `temp_store=memory`;
+   - an active-builds API.
+
+---
+
+## Prioritised recommendations
+
+The source documents carry citations; this is the distilled list.
+
+### A. Compatibility (must-match from day one)
+
+1. **Wire protocol.**
+   - Speak 1.18–1.38 plus feature-set negotiation (from 1.38). Take `min` of the two versions.
+   - Implement all live opcodes, including batch ops 49 (AddTempRoots) and 50 (QueryPathInfos).
+   - Treat 48–50 as allocated.
+   - Mimic error semantics exactly: errors before `startWork` are sent twice and the connection closes; afterwards the connection stays usable.
+2. **`--stdio` mode** (ssh-ng remote side, and splice-to-daemon for non-root), plus `--process-ops`/trust flags.
+3. **On-disk interop with concurrent C++ processes.** `flock` locks (big-lock, gc.lock, per-path `.lock`, temproots), the GC socket, the log layout, and canonical file metadata. *`db.sqlite` compatibility is no longer required (Decision 2); guard against root `store = auto` opening it instead.*
+4. **Builder contract.** Exact env vars and order, `/build`, `/etc/passwd`, UID 1000/GID 100, seccomp rules, `ADDR_NO_RANDOMIZE`, PTY output, structured attrs, `passAsFile`.
+5. **Output registration semantics.**
+   - CA scratch paths, rewriting, and masked self-reference hashing (including the #15837 position-hashing fix).
+   - FOD fd-smuggling copy.
+   - Wrong-hash FODs are still registered.
+   - `OutputRejected` on the wire.
+   - Results may be shorter than requests.
+6. **Strict NAR parsing.** Sorted names, depth < 64, name ≤ 255 bytes, zero padding.
+7. **Testing.**
+   - Golden vectors in `nix/src/libstore-tests/data/`.
+   - `numtide/nix-wire` (MIT) for record/replay of real client sessions.
+   - Upstream functional tests run against ekabuild.
+
+### B. Store and CAS
+
+8. Adopt the CAS architecture from the executive summary ([design-space](cas/design-space.md)). Specifically:
+   - Byte (not UTF-8) names.
+   - Canonical directory encoding (casita's `directory.v1` is a good template).
+   - Domain-separated BLAKE3.
+   - Compute SHA-256 narHash and BLAKE3 in one streaming pass. SHA-256 was 39% of CPU in a profiled `nix copy`.
+   - Verify narHash on ingest. ekapkgs's server doesn't.
+9. **Ingest pipeline.**
+   - Write and fsync chunks outside the transaction, then commit metadata in one short transaction (re-check reused chunks against GC).
+   - Batch whole closures: parallel extract, one commit (the Determinate pattern).
+   - Resumable by construction.
+10. **GC.**
+    - Load the path graph into memory once (Mic92's fast-nix-gc: 20 s → 1 s; Determinate's stop-at-alive marking).
+    - Daemon-owned in-memory temp roots per session, while still honouring the file/socket protocol for C++ processes.
+    - Epoch mark/sweep for chunks, an orphan sweep, and **pack compaction**.
+    - LRU/min-age/"only substitutable" policies (top-requested upstream).
+11. **SQLite hygiene** (ekapkgs production lessons): WAL checkpoint (TRUNCATE) on a timer, at shutdown and at startup; `WITHOUT ROWID` digest tables; no blobs in SQLite; `temp_store=memory`; no pre-release SQLite engines (casita's Turso risk).
+
+### C. Builds, sandbox, scheduling
+
+12. **One global scheduler** over local and remote machines, with no build hook:
+    - a token pool exported to builders as a GNU make jobserver;
+    - cgroup-v2 memory admission;
+    - consumable resources;
+    - client priority;
+    - persistent builder connections;
+    - structured "why not placed" reasons.
+13. **A fully async engine.** Never block the loop on fork, SSH, hashing or SQLite. Pipeline ingest of outputs off the critical path.
+14. **Sandbox hardening.**
+    - dirfd/`openat2(RESOLVE_BENEATH|NO_SYMLINKS)` everywhere (cap-std/rustix).
+    - A daemon-owned 0700 build root.
+    - Verify-then-publish via private staging.
+    - Per-build netns + pasta for FODs, with the Landlock abstract-socket scope.
+    - fd-based mount API.
+    - `clone3`/`posix_spawn` with no allocation between fork and exec.
+    - cgroup.kill plus a pidfd reaping sequence.
+15. **Build-user models.** Static nixbld, auto-allocated UID ranges, and an unprivileged daemon via subuid. Fail loudly when user namespaces are missing.
+16. **CA/dynamic derivations.** Follow RFC 203's direction (shallow build traces, restricted builder RPC instead of full recursive Nix). Its wire format is still open, so this is a chance to influence it.
+
+### D. Transfer, substitution, observability
+
+17. **Substitution.** Query substituters in parallel, verify `FileHash`, and degrade gracefully when a cache is down. Consume RFC 195 (HLSSI cache index) when it lands.
+18. **Chunk-aware transfer between ekabuild peers.** Single-round-trip negotiation (the ekapkgs idea, fixed); casita-style sliced deltas over SSH (8× fewer bytes for rebuilt closures); bao-verified, resumable streams.
+19. **Observability.**
+    - `nix ps`-style active-builds API (op 48, *with* a trust check, unlike Determinate).
+    - Per-build cgroup stats in `BuildResult`.
+    - The `tracing` → OpenTelemetry subset that Determinate negotiates.
+    - Optional unsigned provenance blob per path.
+
+### E. Reuse candidates and licences
+
+| Candidate | Licence | Use |
+|---|---|---|
+| harmonia crates (protocol, store-db, store-gc, file-nar, ref-scan, signature) | MIT (`harmonia-protocol` EUPL-1.2 OR MIT) | Strong code-reuse candidates. Git deps only (not on crates.io) |
+| snix castore/store/nix-compat | GPL-3.0 code; MIT/OSL protos | Formats and design only, unless GPL is acceptable |
+| casita | Apache-2.0 | Design reference + potential interop target. Pre-release, Turso risk; ask about the private "Obrador" Nix layer first |
+| ekapkgs-cli | MPL-2.0 declared, no LICENSE file | Yours. Reusable: NAR codec, packs, signing fingerprint normalisation, negotiate protocol |
+| composefs-rs | MIT/Apache-2.0 | Later materialisation backend |
+| numtide/nix-wire, Tweag nix-remote | MIT | Conformance testing |
+| Cachix `nix-archive`/`nix-narinfo`/`nix-derivation` crates | Apache-2.0 | NAR/narinfo/drv parsing |
+
+---
+
+## Issues found in ekapkgs-cli along the way
+
+See [cas/ekapkgs-cli.md](cas/ekapkgs-cli.md); I spot-checked the first item. **Update 2026-12-21:** the bloom and NAR-hash bugs are fixed, merged as ekapkgs-cli PR #64.
+
+- **Bloom false positives skip paths.** A false positive in `NegotiateChunks` makes the server omit a chunk the client lacks. NAR reassembly for that path then fails and the path is skipped, while `cas_pull` still returns success if any other path imported (`crates/ekapkgs/src/cas_pull.rs:183-243`). Nix's normal substitution later papers over it, so the failure is quiet and costly, not corrupting. A path missing *k* chunks survives with probability ≈ 0.99^k.
+- **NAR hashes aren't checked.**
+  - `verify_nar_hash` (`cas_pull.rs:248-258`) only understands `sha256:<hex>`, and returns `true` for anything without the `sha256:` prefix. The server passes the narinfo's `NarHash` through unchanged (`negotiate.rs:105`), so:
+    - narinfos uploaded by `nix copy` (`sha256:<nix32>`) would always *fail* the hex comparison and fall back;
+    - pushes by ekapkgs copy `narHash` from `nix path-info --json`, which in recent Nix is, I believe, SRI `sha256-…`, so they skip verification entirely. This part is unverified; check against your Nix version.
+  - Either way the check needs to parse every Nix hash format (the server's `signing.rs:51-146` normaliser already does).
+  - The server never checks an uploaded NAR against its narinfo `NarHash`.
+- **Castore protos use UTF-8 `string`** for names and symlink targets, which rejects valid NARs. Chunk files are not fsynced. There is no pack compaction. GC eviction ignores references.
+- **No LICENSE file**, although the workspace declares MPL-2.0 and member crates don't inherit it.
+
+## Decisions (2026-12-21)
+
+The user answered the open questions. Each decision is followed by what it changes in the recommendations.
+
+1. **Compatibility floor: unmodified CppNix clients.** Adopt features from Determinate, Lix or other forks only where they are advantageous.
+   - Determinate's negotiated extensions (batched ops 49/50, active builds) are candidates on their merits.
+   - Lix's Cap'n Proto RPC is out of scope.
+2. **Break compatibility only when necessary, with no obligation to stay compatible.** A separate DB is acceptable.
+   - ekabuild can own its metadata (paths + CAS in one transactional store, which fixes upstream's two-sources-of-truth problem). `db.sqlite` compatibility is dropped as a requirement.
+   - **The one hazard to handle:** a C++ `nix` run as root with `store = auto` opens `/nix/var/nix/db` directly and would see a stale or empty DB, and could write to it.
+   - Mitigations: ship `store = daemon` in `nix.conf`, and/or make the legacy DB path unopenable or read-only (e.g. a stub `db.sqlite` holding no valid paths behind a lock that forces failure).
+   - `/nix/store` contents, log layout, and the temp-roots/GC-socket protocol still matter for unmodified clients.
+3. **Goal: cheap frequent updates.** Store paths stay real and runnable; the CAS should make daily or weekly updates cost only their small divergence. See [update deltas](experiments/dedup-results.md#update-deltas-what-an-update-costs-when-the-previous-generation-is-present).
+   - A real system update needed ~31 MiB instead of ~220 MiB (~7× less) with content-level dedup, and **whole-file dedup already captures almost all of it**.
+   - CDC helps more for rebuild-heavy updates (~22% better than whole-file).
+   - **Update (2026-12-22): real nixos-unstable channel bumps contradict the "whole-file suffices" finding.** Whole-file dedup ≈ stock (daily 130→132 MiB; weekly glibc bump 1797→1801 MiB). CDC 16K: 91 and 855 MiB (~30% and 2.1× less). So chunking is needed from v1. Hash-only masking adds only 1–3.5%; rebuilt binaries differ by tens of bytes, which points to byte-level wire deltas as the next lever.
+   - **Therefore, the key feature is file/chunk-granular substitution** against a CAS-aware cache (ekapkgs-serve castore, or ekabuild peers), with NAR fallback for stock caches. Second is cheap local retention of previous generations.
+   - The materialisation tier (§2 of design-space) stays as recommended: hot = real files, cold/previous = compressed CAS.
+4. **Linux first.** Drop macOS-specific work from the initial scope: sandbox-exec, the NAR case-hack, and APFS clones.
+5. **No engagement with Cachix about casita.** ekabuild builds its own store, borrowing formats and ideas.
+
+### Build orchestrator decisions
+
+Context for these decisions is in [orchestrator.md](orchestrator.md) §7.
+
+6. **Topology: one protocol, where a central orchestrator is a degenerate mesh.**
+   - Every daemon orchestrates its own clients' builds over its configured executors, and can itself serve as an executor.
+   - The builder side starts with a simple policy: local clients first, then FIFO across remote orchestrators, with a per-orchestrator slot cap. Fair-share and late binding come later.
+   - A central orchestrator is just configuration.
+7. **Trust is per executor**, in three classes:
+   - `trusted`: signed by the builder's key.
+   - `verified`: a second builder must produce the same narHash.
+   - `untrusted`: FODs and non-consumed check jobs only.
+
+   Secret-adjacent inputs stay on `trusted` executors, and remote work never gets trusted-user powers on the lender.
+8. **Lazy copy-back.** Only requested outputs come home. Intermediates stay on the builder and move builder-to-builder when needed. Two knobs:
+   - `keep-intermediates = none | small | all` does a background copy-home.
+   - Build logs always stream home.
+9. **`lease` becomes an ekabuild executor type**, with the lender running the ekabuild peer protocol.
+10. **Lix builders are not a target**, so driving them is not required.
+
+### Further decisions (2026-12-21)
+
+11. **Licence: MIT/Apache-2.0.** GPL code (snix crates) cannot be reused. Only its MIT-licensed formats and protos and its design can. Reuse candidates are harmonia (MIT), Cachix crates (Apache) and composefs-rs (MIT/Apache). See [rust-stack.md](rust-stack.md).
+12. **Coexistence with C++ Nix:**
+    - Treat a Nix `db.sqlite` as **read-only**. Never write it.
+    - Detect when Nix (nix-daemon or a direct local-store user) is running, to avoid contention on `/nix/store`.
+    - Respect the gcroots conventions (`/nix/var/nix/gcroots`, profiles, auto/indirect roots, runtime roots).
+    - Adopt Determinate's GC improvements.
+
+    See [coexistence.md](coexistence.md).
+13. **Conformance testing:** build an equivalent of upstream's functional tests plus protocol record/replay and golden vectors. See [conformance-testing.md](conformance-testing.md).
+14. **Support content-addressed and dynamic derivations.** Track RFC 203.
+15. **Daemon privilege model:** pros and cons requested. See [privilege-model.md](privilege-model.md).
+16. **Evaluator load on the daemon:** further research requested. See [eval-store-load.md](eval-store-load.md).
+17. **Write a consolidated architecture and roadmap document.** Done: [architecture-roadmap.md](architecture-roadmap.md).
+18. **Coexistence mode: fence.**
+    - When ekabuild owns the store, it holds Nix's `db/big-lock` exclusively. The fd is kept in systemd's fd store so the lock survives restarts. Any C++ process opening the local store then blocks instead of writing or garbage-collecting.
+    - Combined with `store = daemon` in `nix.conf` and masking the Nix GC timers/units.
+    - `db.sqlite` is read only (import/migration). Rollback goes through `nix-store --load-db`, run by C++ Nix.
+    - The reason: C++ Nix's GC deletes every `/nix/store` entry not valid in *its* DB, and ignores roots pointing at such paths (verified at `gc.cc:835-850`, `gc.cc:238-241`). See [coexistence.md](coexistence.md).
+
+19. **Hashing: plain BLAKE3 with casita-style `directory.v1`.** This gives interop with casita, snix and ekapkgs blob digests. Domain separation comes from the object kind/namespace, not from keyed hashing.
+20. **Channel-bump measurement approved** (network use). Results go into [experiments/dedup-results.md](experiments/dedup-results.md).
+21. **Relicense ekapkgs-cli to `MIT OR Apache-2.0`.** Merged as ekapkgs-cli PR #65. All 269 commits on master are by the copyright holder.
+
+Written: [substitution-protocol.md](substitution-protocol.md) (chunk-aware substitution + signing), [rust-stack.md](rust-stack.md), [privilege-model.md](privilege-model.md), [coexistence.md](coexistence.md), [conformance-testing.md](conformance-testing.md), [eval-store-load.md](eval-store-load.md). Also written: [iets-inspiration.md](iets-inspiration.md), [architecture-roadmap.md](architecture-roadmap.md). All research items above are complete. Measuring a real channel bump waits on approval for network use.
+
+## Housekeeping notes
+
+- **Scratch clones are in `/tmp/ekabuild-src/`**: shallow clones of upstream refs plus snix/attic/harmonia, and Determinate diff material.
+  - The Determinate agent downloaded the closed-source determinate-nixd v3.25.0 binaries into `/tmp/ekabuild-src/det-diff/web/dnixd-bin/`. They were only inspected with `strings` and never executed. Delete them if you prefer.
+  - Raw query data from the build-issues agent is in `/tmp/ekb-build-data/`.
+- **The dedup tool** (`experiments/dedup-measure/`) builds offline. It needs a C compiler on PATH for zstd-sys; I used an existing gcc-wrapper from the store.

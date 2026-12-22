@@ -1,0 +1,28 @@
+pairs 654
+{'files': 60453, 'bytes': 6191.6, 'same': 50223, 'same_b': 1877.3, 'mask': 5572, 'mask_b': 233.0, 'bid': 15, 'bid_b': 0.6, 'diffsize_b': 319.5, 'missing_b': 1009.8} (byte fields in MiB)
+miss 1009 MiB
+   130 hcmgmryrfi3v619wgr7kcydxc3nvlnr0-rustc-1.99.1/lib/rustlib/x86_64-unknown-linux-gnu/lib/librustc_driver-62b271621deeadb2.so
+   130 hcmgmryrfi3v619wgr7kcydxc3nvlnr0-rustc-1.99.1/lib/librustc_driver-62b271621deeadb2.so
+   64 hcmgmryrfi3v619wgr7kcydxc3nvlnr0-rustc-1.99.1/lib/rustlib/x86_64-unknown-linux-gnu/lib/libcore-18cd7b94f40ce9ec.rmeta
+   43 hcmgmryrfi3v619wgr7kcydxc3nvlnr0-rustc-1.99.1/lib/rustlib/wasm32-unknown-unknown/lib/libcore-c866c894fa325f96.rmeta
+   43 hcmgmryrfi3v619wgr7kcydxc3nvlnr0-rustc-1.99.1/lib/rustlib/wasm32v1-none/lib/libcore-2ebe4e570de40eab.rmeta
+   42 hcmgmryrfi3v619wgr7kcydxc3nvlnr0-rustc-1.99.1/lib/rustlib/bpfel-unknown-none/lib/libcore-b94ed7229490631a.rmeta
+   42 hcmgmryrfi3v619wgr7kcydxc3nvlnr0-rustc-1.99.1/lib/rustlib/bpfeb-unknown-none/lib/libcore-b09715e324388c73.rmeta
+   31 hcmgmryrfi3v619wgr7kcydxc3nvlnr0-rustc-1.99.1/lib/rustlib/x86_64-unknown-linux-gnu/lib/librustc_middle-49837832d8307cf4.rmeta
+   15 hcmgmryrfi3v619wgr7kcydxc3nvlnr0-rustc-1.99.1/lib/rustlib/x86_64-unknown-linux-gnu/lib/librustc_query_impl-7c426d1f7efa9336.rmeta
+   8 hcmgmryrfi3v619wgr7kcydxc3nvlnr0-rustc-1.99.1/lib/rustlib/x86_64-unknown-linux-gnu/lib/libobject-ffe3b5733d82c4c5.rmeta
+   8 hcmgmryrfi3v619wgr7kcydxc3nvlnr0-rustc-1.99.1/lib/rustlib/wasm32-unknown-unknown/lib/libobject-92f4b99bbac3f2c7.rmeta
+   8 hcmgmryrfi3v619wgr7kcydxc3nvlnr0-rustc-1.99.1/lib/rustlib/x86_64-unknown-linux-gnu/lib/libobject-e167758b9b157383.rmeta
+other 2751 MiB
+   216 ghjh5jq4pb9dcx2q8ibkldf42g13qayw-vscodium-1.143.17232/lib/vscode/codium
+   127 z24ykmlljjpap45cdv0lbfdb4igh0897-webkitgtk-2.54.3+abi=4.1/lib/libwebkit2gtk-4.1.so.0.24.6
+   62 n7053xcwycmzvwih47nyph4wgplbnrnc-openjdk-minimal-jre-21.0.13.1+2/lib/modules
+   51 vcl03wprz13z197xl5bjsyi575bglqxg-gcc-16.2.0/libexec/gcc/x86_64-unknown-linux-gnu/16.2.0/cc1plus
+   48 vcl03wprz13z197xl5bjsyi575bglqxg-gcc-16.2.0/libexec/gcc/x86_64-unknown-linux-gnu/16.2.0/cc1
+   46 vcl03wprz13z197xl5bjsyi575bglqxg-gcc-16.2.0/bin/lto-dump
+   46 vcl03wprz13z197xl5bjsyi575bglqxg-gcc-16.2.0/libexec/gcc/x86_64-unknown-linux-gnu/16.2.0/lto1
+   40 iqnka43wx4prwvvdbnjrxqldar95zscn-openvino-2026.4.0-lib/lib/openvino/libopenvino_intel_gpu_plugin.so
+   39 z24ykmlljjpap45cdv0lbfdb4igh0897-webkitgtk-2.54.3+abi=4.1/lib/libjavascriptcoregtk-4.1.so.0.11.10
+   33 vgjmzmg46v3q5yrsv36iap58rndw37yl-lapack-3/lib/liblapacke.so.3
+   33 vgjmzmg46v3q5yrsv36iap58rndw37yl-lapack-3/lib/liblapack.so.3
+   33 4lixkfjhgxz1cjb359wpvwvyqs9a3hb6-blas-3/lib/libcblas.so.3

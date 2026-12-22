@@ -1,0 +1,15 @@
+[package]
+name = "dedup-measure"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+blake3 = "1.8"
+fastcdc = "3.2"
+zstd = "0.13"
+rayon = "1.12"
+walkdir = "2.5"
+
+[profile.release]
+debug = false

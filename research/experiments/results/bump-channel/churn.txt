@@ -1,0 +1,30 @@
+### r1d -> r0
+new paths 6: same-name-version rebuilds 4, version changes 2, other/new names 0
+  all       n=   6 narSize=    529.4 MiB  FileSize(download)=   129.7 MiB
+  rebuilds  n=   4 narSize=    128.4 MiB  FileSize(download)=    25.5 MiB
+  version   n=   2 narSize=    401.0 MiB  FileSize(download)=   104.2 MiB
+  other     n=   0 narSize=      0.0 MiB  FileSize(download)=     0.0 MiB
+  A closure: paths=782 nar=7993.1 MiB dl=1800.0 MiB
+  B closure: paths=782 nar=7993.1 MiB dl=1800.0 MiB
+  version changes: firefox-162.0.1, firefox-unwrapped-162.0.1
+  other: 
+### r2d -> r1d
+new paths 23: same-name-version rebuilds 20, version changes 3, other/new names 0
+  all       n=  23 narSize=    497.2 MiB  FileSize(download)=   134.1 MiB
+  rebuilds  n=  20 narSize=    458.3 MiB  FileSize(download)=   116.6 MiB
+  version   n=   3 narSize=     38.9 MiB  FileSize(download)=    17.5 MiB
+  other     n=   0 narSize=      0.0 MiB  FileSize(download)=     0.0 MiB
+  A closure: paths=782 nar=7993.3 MiB dl=1800.0 MiB
+  B closure: paths=782 nar=7993.1 MiB dl=1800.0 MiB
+  version changes: boost-1.93.0, linux-6.18.68, upower-1.91.6
+  other: 
+### r7d -> r0
+new paths 764: same-name-version rebuilds 672, version changes 90, other/new names 2
+  all       n= 764 narSize=   7983.3 MiB  FileSize(download)=  1797.3 MiB
+  rebuilds  n= 672 narSize=   6250.7 MiB  FileSize(download)=  1435.0 MiB
+  version   n=  90 narSize=   1732.2 MiB  FileSize(download)=   362.3 MiB
+  other     n=   2 narSize=      0.5 MiB  FileSize(download)=     0.1 MiB
+  A closure: paths=781 nar=7987.9 MiB dl=1799.8 MiB
+  B closure: paths=782 nar=7993.1 MiB dl=1800.0 MiB
+  version changes: ada-4.1.1, apache-httpd-2.4.72, attica-6.33.0, boost-1.93.0, breeze-icons-6.33.0, expat-2.11.0, firefox-162.0.1, firefox-unwrapped-162.0.1, fontconfig-2.18.4, fontconfig-2.18.4-lib, getconf-glibc-2.44-79, glibc-2.44-79, glibc-2.44-79-bin, glibc-2.44-79-dev, gnutls-3.8.14, hdrhistogram_c-0.12.1, imagemagick-7.1.2-37, karchive-6.33.0, kauth-6.33.0, kbookmarks-6.33.0, kcmutils-6.33.0, kcodecs-6.33.0, kcolorscheme-6.33.0, kcompletion-6.33.0, kconfig-6.33.0, kconfigwidgets-6.33.0, kcoreaddons-6.33.0, kcrash-6.33.0, kdbusaddons-6.33.0, kdoctools-6.33.0, kglobalaccel-6.33.0, kguiaddons-6.33.0, ki18n-6.33.0, kiconthemes-6.33.0, kio-6.33.0, kirigami-6.33.0, kitemviews-6.33.0, kjobwidgets-6.33.0, knewstuff-6.33.0, knotifications-6.33.0, knotifyconfig-6.33.0, konsole-26.12.0, kpackage-6.33.0, kparts-6.33.0, kpty-6.33.0, kservice-6.33.0, ktextwidgets-6.33.0, kwallet-6.33.0, kwidgetsaddons-6.33.0, kwindowsystem-6.33.0, kxmlgui-6.33.0, libffi-3.8.1, libseccomp-2.6.2-lib, libyaml-0.2.6, linux-6.18.68, linux-pam-1.7.3, llvm-23.1.6-lib, nbytes-0.1.5, neovim-0.13.0, neovim-unwrapped-0.13.0, nss-3.135, openexr-3.5.4, pipewire-1.6.12, qqc2-desktop-style-6.33.0, qt5compat-6.12.1, qtbase-6.12.1, qtbase-6.12.1-only-plugins-qml, qtdeclarative-6.12.1, qtmultimedia-6.12.1, qtquick3d-6.12.1, qtshadertools-6.12.1, qtspeech-6.12.1, qtsvg-6.12.1, qttools-6.12.1, qttranslations-6.12.1, qtwayland-6.12.1, s2n-tls-1.7.14, solid-6.33.0, sonnet-6.33.0, sqlite-3.54.1, syndication-6.33.0, tree-sitter-c-neovim-0.13.0, tree-sitter-lua-neovim-0.13.0, tree-sitter-markdown-neovim-0.13.0, tree-sitter-markdown_inline-neovim-0.13.0, tree-sitter-query-neovim-0.13.0, tree-sitter-vim-neovim-0.13.0, tree-sitter-vimdoc-neovim-0.13.0, upower-1.91.6, zstd-1.6.0
+  other: nixos-rebuild-27.05, tree-sitter-diff-neovim-0.13.0

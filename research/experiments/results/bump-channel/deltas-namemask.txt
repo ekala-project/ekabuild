@@ -1,0 +1,24 @@
+== daily: new-paths logical 532 MiB
+strategy     delta raw  delta zstd  new-only raw  new-only zstd
+file             400.8       132.4         511.8          167.5
+file-mask        370.3       121.3         511.8          167.5
+cdc16            201.3        90.9         497.4          189.9
+cdc16-mask       197.3        89.6         497.3          189.8
+cdc64            227.6        92.0         505.0          180.0
+cdc64-mask       219.7        89.2         505.0          180.0
+== dailyb: new-paths logical 492 MiB
+strategy     delta raw  delta zstd  new-only raw  new-only zstd
+file             438.6       150.7         494.2          169.0
+file-mask        430.8       148.0         494.2          168.9
+cdc16            237.8       110.5         490.7          193.8
+cdc16-mask       236.1       110.0         490.7          193.8
+cdc64            258.6       109.5         493.3          183.2
+cdc64-mask       255.8       108.5         493.3          183.2
+== weekly: new-paths logical 7946 MiB
+strategy     delta raw  delta zstd  new-only raw  new-only zstd
+file            5469.8      1800.7        7711.9         2487.7
+file-mask       3797.6      1220.5        7707.3         2485.0
+cdc16           2167.1       855.0        7032.9         2651.7
+cdc16-mask      2062.2       818.7        7031.0         2650.3
+cdc64           2560.5       931.3        7262.2         2566.2
+cdc64-mask      2328.1       848.2        7259.9         2564.6

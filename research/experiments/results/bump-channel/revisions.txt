@@ -1,0 +1,8 @@
+nixos-unstable channel releases (from releases.nixos.org bucket listing; date = LastModified of git-revision object)
+R0   nixos-27.05pre1143916.23bf3288d87f  23bf3288d87fd6d46b0f2ef6e7050b770839f5d6  2026-12-17T15:36Z  (current channel head on 2026-12-22)
+R-1d nixos-27.05pre1143173.0e38b80e8995  0e38b80e89954d74990f056730ca713b6d95cdd6  2026-12-16T10:28Z  (29 h older)
+R-2d nixos-27.05pre1142255.39b5f66b5e5b  39b5f66b5e5b20ccd09f8bb68dfb44126068fe94  2026-12-15T12:17Z  (extra daily pair: R-2d -> R-1d, 22 h)
+R-7d nixos-27.05pre1139489.a349d4b3ce42  a349d4b3ce421fa2a68b233bf13609665ebf0884  2026-12-11T11:31Z  (6.2 days older)
+Package set: see scripts/pkgs.nix; thunderbird dropped (not on cache.nixos.org at any rev).
+File naming: paths-<rev>.txt closures; new-<A>-<B>.txt = B\A; union-<A>-<B>.txt; measure*.txt raw dedup-measure output; deltas*.txt computed deltas (MiB).
+measure-namemask.txt uses dedup-measure + namemask.patch with MASK_NAME=1 (*-mask rows also drop "-name-version" after the hash).

@@ -1,0 +1,60 @@
+### --mode full --threads 1 --fsync syncfs
+  wall 22.32 s (dirs 0.72, files 19.86, syncfs 1.74)  cpu 13.84 s
+### --mode link --objects objects --threads 1 --fsync syncfs
+  wall 34.81 s (dirs 0.64, files 27.94, syncfs 6.23)  cpu 16.15 s
+### --mode link --objects objects --threads 1 --fsync syncfs
+  wall 3.56 s (dirs 0.94, files 1.83, syncfs 0.78)  cpu 2.10 s
+### --mode copy --objects objects --threads 1 --fsync syncfs
+  wall 26.90 s (dirs 0.86, files 20.64, syncfs 5.41)  cpu 10.54 s
+### cp -a t=1 syncfs
+  wall 41022.54 s
+### --mode full --threads 1 --fsync syncfs
+  wall 30.90 s (dirs 0.60, files 24.18, syncfs 6.13)  cpu 14.51 s
+### --mode link --objects objects --threads 1 --fsync syncfs
+  wall 37.66 s (dirs 0.63, files 31.18, syncfs 5.85)  cpu 16.45 s
+### --mode link --objects objects --threads 1 --fsync syncfs
+  wall 3.12 s (dirs 0.53, files 2.05, syncfs 0.53)  cpu 2.25 s
+### --mode copy --objects objects --threads 1 --fsync syncfs
+  wall 31.33 s (dirs 0.58, files 26.00, syncfs 4.75)  cpu 11.02 s
+### cp -a t=1 syncfs
+  wall 38.91 s
+### --mode full --threads 1 --fsync syncfs
+  wall 32.95 s (dirs 0.58, files 26.72, syncfs 5.65)  cpu 15.03 s
+### --mode link --objects objects --threads 1 --fsync syncfs
+  wall 33.98 s (dirs 0.84, files 27.08, syncfs 6.05)  cpu 17.07 s
+### --mode link --objects objects --threads 1 --fsync syncfs
+  wall 4.23 s (dirs 0.96, files 2.48, syncfs 0.79)  cpu 2.31 s
+### --mode copy --objects objects --threads 1 --fsync syncfs
+  wall 42.21 s (dirs 1.11, files 35.56, syncfs 5.54)  cpu 10.18 s
+### cp -a t=1 syncfs
+  wall 65.23 s
+### --mode full --threads 24 --fsync syncfs
+  wall 32.87 s (dirs 0.66, files 19.38, syncfs 12.84)  cpu 132.04 s
+### --mode link --objects objects --threads 24 --fsync syncfs
+  wall 27.43 s (dirs 0.63, files 13.81, syncfs 12.99)  cpu 111.21 s
+### --mode link --objects objects --threads 24 --fsync syncfs
+  wall 5.64 s (dirs 2.24, files 2.22, syncfs 1.18)  cpu 9.71 s
+### --mode copy --objects objects --threads 24 --fsync syncfs
+  wall 29.23 s (dirs 1.20, files 14.25, syncfs 13.78)  cpu 27.04 s
+### cp -a t=24 syncfs
+  wall 36.05 s
+### --mode full --threads 24 --fsync syncfs
+  wall 24.23 s (dirs 0.51, files 12.08, syncfs 11.64)  cpu 95.79 s
+### --mode link --objects objects --threads 24 --fsync syncfs
+  wall 28.79 s (dirs 1.98, files 14.13, syncfs 12.69)  cpu 100.82 s
+### --mode link --objects objects --threads 24 --fsync syncfs
+  wall 3.29 s (dirs 0.82, files 1.58, syncfs 0.89)  cpu 8.47 s
+### --mode copy --objects objects --threads 24 --fsync syncfs
+  wall 15.48 s (dirs 0.37, files 8.18, syncfs 6.92)  cpu 29.06 s
+### cp -a t=24 syncfs
+  wall 20.92 s
+### --mode full --threads 24 --fsync syncfs
+  wall 14.53 s (dirs 0.61, files 6.47, syncfs 7.46)  cpu 102.13 s
+### --mode link --objects objects --threads 24 --fsync syncfs
+  wall 12.42 s (dirs 0.85, files 5.43, syncfs 6.15)  cpu 73.47 s
+### --mode link --objects objects --threads 24 --fsync syncfs
+  wall 1.51 s (dirs 0.41, files 0.73, syncfs 0.37)  cpu 8.65 s
+### --mode copy --objects objects --threads 24 --fsync syncfs
+  wall 19.77 s (dirs 0.38, files 9.91, syncfs 9.48)  cpu 24.28 s
+### cp -a t=24 syncfs
+  wall 24.68 s

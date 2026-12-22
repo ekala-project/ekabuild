@@ -1,0 +1,12 @@
+### originals (du of the listed /nix/store paths; hardlinks from auto-optimise counted once)
+gens originals                                          apparent    10731 MiB   allocated    11862 MiB
+CAS whole-file zstd-3 (gens)                            apparent     4457 MiB   allocated     4524 MiB   inodes 31856
+CAS whole-file + FastCDC 64K zstd-3 (gens)              apparent     4510 MiB   allocated     4762 MiB   inodes 121391
+object dir, uncompressed (g32 only)                     apparent     9935 MiB   allocated    10441 MiB   inodes 210806
+object dir, uncompressed (gens)                         apparent    10012 MiB   allocated    10522 MiB   inodes 212731
+materialised tree, full copies (gens)                   apparent    10731 MiB   allocated    11862 MiB   inodes 412347
+materialised tree, hardlinked (gens) [du counts objects once] apparent    10018 MiB   allocated    11084 MiB   inodes 412347
+objects + hardlinked tree together                      allocated    11107 MiB
+  unique objects 212473  max refs to one object 842
+### max st_nlink in object dir after hardlinking gens
+843

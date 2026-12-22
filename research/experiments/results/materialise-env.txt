@@ -1,0 +1,95 @@
+### uname -r
+6.18.44
+### nproc / RAM
+24
+               total        used        free      shared  buff/cache   available
+Mem:              46           6           3           0          38          40
+### fs
+TARGET     SOURCE                     FSTYPE OPTIONS
+/nix/store /dev/nvme0n1p2[/nix/store] ext4   ro,nosuid,nodev,relatime
+TARGET SOURCE         FSTYPE
+/      /dev/nvme0n1p2 ext4
+NAME    MODEL                  ROTA
+nvme0n1 WD_BLACK SN850X 1000GB    0
+### /proc/filesystems (erofs|overlay|fuse)
+	fuseblk
+nodev	fuse
+nodev	fusectl
+### loaded modules
+fuse                  282624  5
+### module files
+/run/booted-system/kernel-modules/lib/modules/6.18.44/kernel/fs/erofs:
+erofs.ko.xz
+
+/run/booted-system/kernel-modules/lib/modules/6.18.44/kernel/fs/fuse:
+cuse.ko.xz
+fuse.ko.xz
+virtiofs.ko.xz
+
+/run/booted-system/kernel-modules/lib/modules/6.18.44/kernel/fs/overlayfs:
+overlay.ko.xz
+### /sys/module/overlay/parameters
+ls: cannot access '/sys/module/overlay/parameters': No such file or directory
+### /sys/fs/fuse
+connections
+### /sys/fs/ext4/features
+batched_discard
+casefold
+encrypted_casefold
+encryption
+fast_commit
+lazy_itable_init
+meta_bg_resize
+metadata_csum_seed
+test_dummy_encryption_v2
+verity
+verity: supported
+### kernel config
+CONFIG_BLK_DEV_LOOP=m
+CONFIG_BLK_DEV_LOOP_MIN_COUNT=8
+CONFIG_FS_VERITY=y
+CONFIG_FS_VERITY_BUILTIN_SIGNATURES=y
+CONFIG_FUSE_FS=m
+CONFIG_FUSE_PASSTHROUGH=y
+CONFIG_OVERLAY_FS=m
+# CONFIG_OVERLAY_FS_REDIRECT_DIR is not set
+CONFIG_OVERLAY_FS_REDIRECT_ALWAYS_FOLLOW=y
+# CONFIG_OVERLAY_FS_INDEX is not set
+# CONFIG_OVERLAY_FS_XINO_AUTO is not set
+# CONFIG_OVERLAY_FS_METACOPY is not set
+# CONFIG_OVERLAY_FS_DEBUG is not set
+CONFIG_FSCACHE=y
+CONFIG_FSCACHE_STATS=y
+CONFIG_CACHEFILES=m
+# CONFIG_CACHEFILES_DEBUG is not set
+# CONFIG_CACHEFILES_ERROR_INJECTION is not set
+# CONFIG_CACHEFILES_ONDEMAND is not set
+CONFIG_EROFS_FS=m
+# CONFIG_EROFS_FS_DEBUG is not set
+CONFIG_EROFS_FS_XATTR=y
+CONFIG_EROFS_FS_POSIX_ACL=y
+CONFIG_EROFS_FS_SECURITY=y
+CONFIG_EROFS_FS_BACKED_BY_FILE=y
+CONFIG_EROFS_FS_ZIP=y
+# CONFIG_EROFS_FS_ZIP_LZMA is not set
+CONFIG_EROFS_FS_ZIP_DEFLATE=y
+CONFIG_EROFS_FS_ZIP_ZSTD=y
+# CONFIG_EROFS_FS_ZIP_ACCEL is not set
+# CONFIG_EROFS_FS_ONDEMAND is not set
+# CONFIG_EROFS_FS_PCPU_KTHREAD is not set
+### user namespaces
+189673
+### tools (which)
+mkcomposefs: missing
+composefs-info: missing
+mount.composefs: missing
+mkfs.erofs: missing
+dump.erofs: missing
+erofsfuse: missing
+fsverity: missing
+tune2fs: /run/current-system/sw/bin/tune2fs
+fincore: /run/current-system/sw/bin/fincore
+### /nix/store builds
+none
+FS_IOC_ENABLE_VERITY on 0.00390625 MiB file: Operation not supported (os error 95) (0.000 s)
+FS_IOC_ENABLE_VERITY on 256 MiB file: Operation not supported (os error 95) (0.000 s)

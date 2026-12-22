@@ -1,0 +1,135 @@
+### daily A (paths-r1d.txt)
+store paths: 782  regular files: 101668  dirs: 27969  symlinks: 35916  read errors: 0
+logical file bytes: 7.77 GiB
+files containing store hashes: 10517  hash occurrences: 33107 (~0.2 MiB patch list at 6 B each)
+files < 1 KiB: 32027 (0.02 GiB)
+files < 16 KiB: 82812 (0.22 GiB)
+files < 64 KiB: 93763 (0.54 GiB)
+
+strategy           items       unique    uniq MiB  % of log   zstd3 MiB  % of log
+file              101668        92462      7721.4      97.0      2490.8      31.3
+file-mask         101668        92260      7716.7      96.9      2488.1      31.3
+cdc16             481175       424928      7041.2      88.4      2654.4      33.3
+cdc16-mask        481137       424697      7039.3      88.4      2653.1      33.3
+cdc64             190774       172786      7270.9      91.3      2569.0      32.3
+cdc64-mask        190755       172565      7268.6      91.3      2567.5      32.3
+### daily AuB (union-r1d-r0.txt)
+store paths: 788  regular files: 104157  dirs: 28740  symlinks: 36001  read errors: 0
+logical file bytes: 8.29 GiB
+files containing store hashes: 10723  hash occurrences: 34799 (~0.2 MiB patch list at 6 B each)
+files < 1 KiB: 32534 (0.02 GiB)
+files < 16 KiB: 84541 (0.23 GiB)
+files < 64 KiB: 95914 (0.56 GiB)
+
+strategy           items       unique    uniq MiB  % of log   zstd3 MiB  % of log
+file              104157        92653      8122.2      95.7      2623.2      30.9
+file-mask         104157        92284      8087.0      95.3      2609.4      30.7
+cdc16             509479       435254      7242.5      85.3      2745.3      32.3
+cdc16-mask        509440       434847      7236.6      85.2      2742.7      32.3
+cdc64             199574       175716      7498.5      88.3      2661.0      31.3
+cdc64-mask        199554       175321      7488.3      88.2      2656.7      31.3
+### daily new (new-r1d-r0.txt)
+store paths: 6  regular files: 2489  dirs: 771  symlinks: 85  read errors: 0
+logical file bytes: 0.52 GiB
+files containing store hashes: 206  hash occurrences: 1692 (~0.0 MiB patch list at 6 B each)
+files < 1 KiB: 507 (0.00 GiB)
+files < 16 KiB: 1729 (0.01 GiB)
+files < 64 KiB: 2151 (0.02 GiB)
+
+strategy           items       unique    uniq MiB  % of log   zstd3 MiB  % of log
+file                2489         2305       511.8      96.8       167.5      31.7
+file-mask           2489         2305       511.8      96.8       167.5      31.7
+cdc16              28304        26563       497.4      94.1       189.9      35.9
+cdc16-mask         28303        26562       497.3      94.1       189.8      35.9
+cdc64               8800         8298       505.0      95.5       180.0      34.1
+cdc64-mask          8799         8297       505.0      95.5       180.0      34.0
+### dailyb A (paths-r2d.txt)
+store paths: 782  regular files: 101668  dirs: 27969  symlinks: 35916  read errors: 0
+logical file bytes: 7.77 GiB
+files containing store hashes: 10517  hash occurrences: 33106 (~0.2 MiB patch list at 6 B each)
+files < 1 KiB: 32027 (0.02 GiB)
+files < 16 KiB: 82811 (0.22 GiB)
+files < 64 KiB: 93762 (0.54 GiB)
+
+strategy           items       unique    uniq MiB  % of log   zstd3 MiB  % of log
+file              101668        92456      7721.5      97.0      2490.8      31.3
+file-mask         101668        92254      7716.9      96.9      2488.1      31.3
+cdc16             481048       424595      7037.7      88.4      2653.1      33.3
+cdc16-mask        481011       424365      7035.8      88.4      2651.7      33.3
+cdc64             190762       172731      7268.6      91.3      2568.4      32.3
+cdc64-mask        190743       172510      7266.2      91.3      2566.8      32.2
+### dailyb AuB (union-r2d-r1d.txt)
+store paths: 805  regular files: 103592  dirs: 29098  symlinks: 36122  read errors: 0
+logical file bytes: 8.26 GiB
+files containing store hashes: 10848  hash occurrences: 34906 (~0.2 MiB patch list at 6 B each)
+files < 1 KiB: 32383 (0.02 GiB)
+files < 16 KiB: 84194 (0.23 GiB)
+files < 64 KiB: 95477 (0.56 GiB)
+
+strategy           items       unique    uniq MiB  % of log   zstd3 MiB  % of log
+file              103592        92662      8160.1      96.5      2641.5      31.2
+file-mask         103592        92345      8147.7      96.3      2636.1      31.2
+cdc16             507531       436912      7275.5      86.0      2763.6      32.7
+cdc16-mask        507492       436555      7271.9      86.0      2761.7      32.7
+cdc64             198687       176150      7527.2      89.0      2677.9      31.7
+cdc64-mask        198668       175807      7522.0      88.9      2675.3      31.6
+### dailyb new (new-r2d-r1d.txt)
+store paths: 23  regular files: 1924  dirs: 1129  symlinks: 206  read errors: 0
+logical file bytes: 0.48 GiB
+files containing store hashes: 331  hash occurrences: 1800 (~0.0 MiB patch list at 6 B each)
+files < 1 KiB: 356 (0.00 GiB)
+files < 16 KiB: 1383 (0.00 GiB)
+files < 64 KiB: 1715 (0.01 GiB)
+
+strategy           items       unique    uniq MiB  % of log   zstd3 MiB  % of log
+file                1924         1881       494.2      99.5       169.0      34.0
+file-mask           1924         1881       494.2      99.5       168.9      34.0
+cdc16              26483        26117       490.7      98.8       193.8      39.0
+cdc16-mask         26481        26115       490.7      98.8       193.8      39.0
+cdc64               7925         7841       493.3      99.3       183.2      36.9
+cdc64-mask          7925         7841       493.3      99.3       183.2      36.9
+### weekly A (paths-r7d.txt)
+store paths: 781  regular files: 101523  dirs: 27942  symlinks: 35800  read errors: 0
+logical file bytes: 7.77 GiB
+files containing store hashes: 10512  hash occurrences: 33182 (~0.2 MiB patch list at 6 B each)
+files < 1 KiB: 32008 (0.01 GiB)
+files < 16 KiB: 82705 (0.22 GiB)
+files < 64 KiB: 93624 (0.54 GiB)
+
+strategy           items       unique    uniq MiB  % of log   zstd3 MiB  % of log
+file              101523        92312      7716.2      97.0      2489.1      31.3
+file-mask         101523        92110      7711.6      96.9      2486.4      31.3
+cdc16             479777       423661      7032.4      88.4      2650.9      33.3
+cdc16-mask        479721       423414      7030.5      88.4      2649.5      33.3
+cdc64             190362       172367      7263.1      91.3      2566.2      32.3
+cdc64-mask        190366       172169      7260.7      91.3      2564.6      32.2
+### weekly AuB (union-r7d-r0.txt)
+store paths: 1545  regular files: 202119  dirs: 55795  symlinks: 71712  read errors: 0
+logical file bytes: 15.53 GiB
+files containing store hashes: 21026  hash occurrences: 66286 (~0.4 MiB patch list at 6 B each)
+files < 1 KiB: 63730 (0.03 GiB)
+files < 16 KiB: 164546 (0.44 GiB)
+files < 64 KiB: 186329 (1.08 GiB)
+
+strategy           items       unique    uniq MiB  % of log   zstd3 MiB  % of log
+file              202119       106011     13186.0      82.9      4289.8      27.0
+file-mask         202119        98727     11509.2      72.4      3706.9      23.3
+cdc16             959574       536401      9199.5      57.8      3505.9      22.0
+cdc16-mask        959480       528062      9092.7      57.2      3468.2      21.8
+cdc64             380003       213092      9823.6      61.8      3497.5      22.0
+cdc64-mask        379988       205325      9588.8      60.3      3412.8      21.5
+### weekly new (new-r7d-r0.txt)
+store paths: 764  regular files: 100596  dirs: 27853  symlinks: 35912  read errors: 0
+logical file bytes: 7.76 GiB
+files containing store hashes: 10514  hash occurrences: 33104 (~0.2 MiB patch list at 6 B each)
+files < 1 KiB: 31722 (0.01 GiB)
+files < 16 KiB: 81841 (0.22 GiB)
+files < 64 KiB: 92705 (0.54 GiB)
+
+strategy           items       unique    uniq MiB  % of log   zstd3 MiB  % of log
+file              100596        91401      7711.9      97.0      2487.7      31.3
+file-mask         100596        91199      7707.3      96.9      2485.0      31.3
+cdc16             479797       423634      7032.9      88.5      2651.7      33.4
+cdc16-mask        479759       423403      7031.0      88.4      2650.3      33.3
+cdc64             189641       171677      7262.2      91.3      2566.2      32.3
+cdc64-mask        189622       171456      7259.9      91.3      2564.6      32.3

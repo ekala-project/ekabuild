@@ -1,0 +1,6 @@
+/nix/store/5bvppkbc14zch2a160dynn43bxr5289w-firefox-162.0.1
+/nix/store/6ypgdxkjg9rqz6a1dnid8lab5bq0hndm-gimp-3.2.8-man
+/nix/store/akj67qcrln6nh6if7zlbkw4imycwy4ld-firefox-unwrapped-162.0.1
+/nix/store/j69zrlranjvk6yxnq1gy8q8hp99zly28-vips-8.19.0
+/nix/store/p1h2mvdq9mwykb5rnyyf4j4jg9rr7bi9-gimp-3.2.8
+/nix/store/s3fqzv6dcc0i7nxdssry4glpsprwgaws-appstream-1.2.3

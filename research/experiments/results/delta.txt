@@ -1,0 +1,90 @@
+### g32
+store paths: 1722  regular files: 236570  dirs: 90335  symlinks: 57287  read errors: 0
+logical file bytes: 9.97 GiB
+files containing store hashes: 37583  hash occurrences: 85931 (~0.5 MiB patch list at 6 B each)
+files < 1 KiB: 59814 (0.03 GiB)
+files < 16 KiB: 202577 (0.60 GiB)
+files < 64 KiB: 224983 (1.25 GiB)
+
+strategy           items       unique    uniq MiB  % of log   zstd3 MiB  % of log
+file              236570       210547      9934.9      97.3      4376.2      42.8
+file-mask         236570       207793      9885.3      96.8      4354.9      42.6
+cdc16             709735       632376      9181.8      89.9      4496.0      44.0
+cdc16-mask        709838       629500      9155.1      89.6      4483.9      43.9
+cdc64             345512       309505      9392.5      92.0      4423.9      43.3
+cdc64-mask        345516       306660      9348.8      91.5      4405.1      43.1
+### gens
+store paths: 1818  regular files: 239792  dirs: 91508  symlinks: 81682  read errors: 0
+logical file bytes: 10.50 GiB
+files containing store hashes: 37796  hash occurrences: 87814 (~0.5 MiB patch list at 6 B each)
+files < 1 KiB: 60716 (0.03 GiB)
+files < 16 KiB: 205200 (0.61 GiB)
+files < 64 KiB: 228033 (1.27 GiB)
+
+strategy           items       unique    uniq MiB  % of log   zstd3 MiB  % of log
+file              239792       212472     10011.8      93.1      4407.4      41.0
+file-mask         239792       209685      9958.9      92.7      4384.7      40.8
+cdc16             739641       637573      9252.1      86.1      4526.9      42.1
+cdc16-mask        739750       634663      9225.2      85.8      4514.7      42.0
+cdc64             355182       312105      9464.3      88.1      4454.1      41.4
+cdc64-mask        355186       309226      9420.1      87.6      4435.2      41.3
+### new33
+store paths: 96  regular files: 3222  dirs: 1173  symlinks: 24395  read errors: 0
+logical file bytes: 0.52 GiB
+files containing store hashes: 213  hash occurrences: 1883 (~0.0 MiB patch list at 6 B each)
+files < 1 KiB: 902 (0.00 GiB)
+files < 16 KiB: 2623 (0.01 GiB)
+files < 64 KiB: 3050 (0.02 GiB)
+
+strategy           items       unique    uniq MiB  % of log   zstd3 MiB  % of log
+file                3222         3037       524.7      98.1       220.2      41.2
+file-mask           3222         3037       524.7      98.1       220.2      41.2
+cdc16              29906        29011       520.4      97.3       244.5      45.7
+cdc16-mask         29912        29017       520.4      97.3       244.5      45.7
+cdc64               9670         9339       522.7      97.7       233.6      43.7
+cdc64-mask          9670         9339       522.7      97.7       233.6      43.7
+### p1
+store paths: 200  regular files: 11899  dirs: 3139  symlinks: 1617  read errors: 0
+logical file bytes: 1.34 GiB
+files containing store hashes: 3671  hash occurrences: 15635 (~0.1 MiB patch list at 6 B each)
+files < 1 KiB: 1552 (0.00 GiB)
+files < 16 KiB: 7352 (0.03 GiB)
+files < 64 KiB: 10336 (0.13 GiB)
+
+strategy           items       unique    uniq MiB  % of log   zstd3 MiB  % of log
+file               11899        10858      1328.0      96.5       400.8      29.1
+file-mask          11899        10858      1328.0      96.5       400.7      29.1
+cdc16              75457        67863      1238.2      90.0       435.8      31.7
+cdc16-mask         75523        67926      1238.2      90.0       435.6      31.7
+cdc64              25990        23739      1266.2      92.0       422.5      30.7
+cdc64-mask         25990        23739      1266.2      92.0       422.4      30.7
+### p12
+store paths: 400  regular files: 23379  dirs: 6467  symlinks: 3766  read errors: 0
+logical file bytes: 2.46 GiB
+files containing store hashes: 7253  hash occurrences: 30738 (~0.2 MiB patch list at 6 B each)
+files < 1 KiB: 4033 (0.00 GiB)
+files < 16 KiB: 15550 (0.06 GiB)
+files < 64 KiB: 20595 (0.23 GiB)
+
+strategy           items       unique    uniq MiB  % of log   zstd3 MiB  % of log
+file               23379        16804      2371.9      94.0       704.9      27.9
+file-mask          23379        14921      2336.2      92.6       690.6      27.4
+cdc16             142223       106063      1925.7      76.3       695.1      27.5
+cdc16-mask        142329       104194      1906.5      75.5       686.6      27.2
+cdc64              50022        38246      2062.7      81.7       695.8      27.6
+cdc64-mask         50021        36341      2032.2      80.5       682.9      27.1
+### p2only
+store paths: 200  regular files: 11480  dirs: 3328  symlinks: 2149  read errors: 0
+logical file bytes: 1.12 GiB
+files containing store hashes: 3582  hash occurrences: 15103 (~0.1 MiB patch list at 6 B each)
+files < 1 KiB: 2481 (0.00 GiB)
+files < 16 KiB: 8198 (0.03 GiB)
+files < 64 KiB: 10259 (0.09 GiB)
+
+strategy           items       unique    uniq MiB  % of log   zstd3 MiB  % of log
+file               11480        10390      1136.5      99.0       332.5      29.0
+file-mask          11480        10390      1136.5      99.0       332.4      29.0
+cdc16              66766        59428      1021.1      89.0       351.9      30.7
+cdc16-mask         66806        59468      1021.1      89.0       351.8      30.6
+cdc64              24032        21764      1044.1      91.0       341.3      29.7
+cdc64-mask         24031        21763      1044.1      91.0       341.2      29.7

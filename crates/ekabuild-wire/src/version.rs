@@ -1,0 +1,190 @@
+//! Protocol versions and worker-protocol features.
+//!
+//! Mirrors `WorkerProto::Version` (`nix:src/libstore/include/nix/store/worker-protocol.hh`,
+//! `nix:src/libstore/worker-protocol.cc`) and `ServeProto::Version`
+//! (`nix:src/libstore/include/nix/store/serve-protocol.hh`).
+
+use std::cmp::Ordering;
+use std::collections::BTreeSet;
+use std::fmt;
+
+/// A `major.minor` protocol version number, encoded `(major << 8) | minor`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct VersionNumber {
+    pub major: u8,
+    pub minor: u8,
+}
+
+impl VersionNumber {
+    pub const fn new(major: u8, minor: u8) -> Self {
+        Self { major, minor }
+    }
+
+    /// `(major << 8) | minor`.
+    pub const fn to_wire(self) -> u64 {
+        ((self.major as u64) << 8) | self.minor as u64
+    }
+
+    /// Decode, ignoring bits above the low 16 (as upstream `fromWire`,
+    /// which masks with `0xff00` / `0x00ff`).
+    pub const fn from_wire(wire: u64) -> Self {
+        Self {
+            major: ((wire & 0xff00) >> 8) as u8,
+            minor: (wire & 0x00ff) as u8,
+        }
+    }
+}
+
+impl fmt::Display for VersionNumber {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}.{}", self.major, self.minor)
+    }
+}
+
+/// The serve protocol's version is a bare number.
+pub type ServeVersion = VersionNumber;
+
+/// A worker protocol feature name.
+pub type Feature = String;
+
+/// `DrvOutput` is `(drvPath, outputName)` and `UnkeyedRealisation` is
+/// `(outPath, sigs)`; changes `BuildResult.builtOutputs`.
+pub const FEATURE_REALISATION_WITH_PATH: &str = "realisation-with-path-not-hash";
+/// `CollectGarbage` carries a tagged `GCPaths`.
+pub const FEATURE_DELETE_DEAD_SPECIFIC_REFERRERS: &str = "delete-dead-specific-referrers";
+/// The client must not send `SetOptions` (recursive daemons).
+pub const FEATURE_DISABLE_SET_OPTIONS: &str = "disable-set-options";
+/// Op 1001 `AddToStoreScanning` is allowed (recursive daemons).
+pub const FEATURE_ADD_TO_STORE_SCANNING: &str = "add-to-store-scanning";
+/// Op 1000 `SubmitOutput` is allowed (`builder-rpc-v0` daemons).
+pub const FEATURE_SUBMIT_OUTPUT: &str = "submit-output";
+/// Op 49 `AddTempRoots` may be used.
+pub const FEATURE_ADD_TEMP_ROOTS: &str = "addTempRoots";
+
+/// The version at which features are exchanged in the handshake.
+pub const FEATURES_SINCE: VersionNumber = VersionNumber::new(1, 38);
+
+/// A negotiated worker protocol version: number plus feature set
+/// (`WorkerProto::Version`).
+///
+/// Ordering is partial, as upstream: `a <= b` iff `a.number <= b.number`
+/// and `a.features ⊆ b.features`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct WorkerVersion {
+    pub number: VersionNumber,
+    pub features: BTreeSet<Feature>,
+}
+
+impl WorkerVersion {
+    /// A version with no features.
+    pub fn new(major: u8, minor: u8) -> Self {
+        Self {
+            number: VersionNumber::new(major, minor),
+            features: BTreeSet::new(),
+        }
+    }
+
+    /// Add features.
+    pub fn with_features<I, S>(mut self, features: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.features.extend(features.into_iter().map(Into::into));
+        self
+    }
+
+    /// Whether the number is at least `major.minor` (features ignored,
+    /// which is what upstream's `version >= Version{.number = {..}}` means).
+    pub fn at_least(&self, major: u8, minor: u8) -> bool {
+        self.number >= VersionNumber::new(major, minor)
+    }
+
+    /// Whether `feature` was negotiated.
+    pub fn has_feature(&self, feature: &str) -> bool {
+        self.features.contains(feature)
+    }
+
+    /// `WorkerProto::latest`: 1.38 with the features a normal 2.37 daemon
+    /// advertises.
+    pub fn latest() -> Self {
+        Self::new(1, 38).with_features([
+            FEATURE_REALISATION_WITH_PATH,
+            FEATURE_DELETE_DEAD_SPECIFIC_REFERRERS,
+            FEATURE_ADD_TEMP_ROOTS,
+        ])
+    }
+
+    /// `WorkerProto::minimum`: 1.18.
+    pub fn minimum() -> Self {
+        Self::new(1, 18)
+    }
+
+    /// `WorkerProto::builderRpcV0`: the fixed set for `builder-rpc-v0`
+    /// sockets (observable by derivations, so never changes).
+    pub fn builder_rpc_v0() -> Self {
+        Self::new(1, 38).with_features([
+            FEATURE_REALISATION_WITH_PATH,
+            FEATURE_DISABLE_SET_OPTIONS,
+            FEATURE_ADD_TO_STORE_SCANNING,
+            FEATURE_SUBMIT_OUTPUT,
+        ])
+    }
+}
+
+impl PartialOrd for WorkerVersion {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        let num = self.number.cmp(&other.number);
+        let this_sub = self.features.is_subset(&other.features);
+        let other_sub = other.features.is_subset(&self.features);
+        if num == Ordering::Equal && this_sub && other_sub {
+            Some(Ordering::Equal)
+        } else if num != Ordering::Greater && this_sub {
+            Some(Ordering::Less)
+        } else if num != Ordering::Less && other_sub {
+            Some(Ordering::Greater)
+        } else {
+            None
+        }
+    }
+}
+
+impl fmt::Display for WorkerVersion {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.number)?;
+        if !self.features.is_empty() {
+            let fs: Vec<&str> = self.features.iter().map(String::as_str).collect();
+            write!(f, " [{}]", fs.join(", "))?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn v(minor: u8, fs: &[&str]) -> WorkerVersion {
+        WorkerVersion::new(1, minor).with_features(fs.iter().copied())
+    }
+
+    #[test]
+    fn wire() {
+        assert_eq!(VersionNumber::new(1, 38).to_wire(), 0x126);
+        assert_eq!(
+            VersionNumber::from_wire(0x1_0126),
+            VersionNumber::new(1, 38)
+        );
+    }
+
+    #[test]
+    fn partial_order() {
+        // Mirrors upstream `WorkerProtoVersion` unit tests.
+        assert!(v(20, &["a", "b"]) < v(30, &["a", "b"]));
+        assert!(v(30, &["a"]) < v(30, &["a", "b"]));
+        assert_eq!(v(20, &["a", "c"]).partial_cmp(&v(20, &["a", "b"])), None);
+        assert_eq!(v(30, &["a"]).partial_cmp(&v(20, &["a", "b"])), None);
+        assert!(v(20, &[]) < v(30, &["a"]));
+        assert!(WorkerVersion::minimum() < WorkerVersion::latest());
+    }
+}

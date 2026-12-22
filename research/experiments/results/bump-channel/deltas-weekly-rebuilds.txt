@@ -1,0 +1,8 @@
+== wkrebuild: new-paths logical 6236 MiB
+strategy     delta raw  delta zstd  new-only raw  new-only zstd
+file            4178.1      1401.1        6009.5         1987.6
+file-mask       3955.2      1327.6        6005.7         1985.5
+cdc16           1366.3       534.8        5421.9         2096.3
+cdc16-mask      1330.6       519.1        5420.7         2095.3
+cdc64           1672.3       607.4        5625.3         2034.8
+cdc64-mask      1590.4       574.9        5623.5         2033.7

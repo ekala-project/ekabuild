@@ -1,0 +1,19 @@
+### dataset A: system-32 ∪ system-33 closures
+store paths: 1818  regular files: 239792  dirs: 91508  symlinks: 81682  read errors: 0
+logical file bytes: 10.50 GiB
+files containing store hashes: 37796  hash occurrences: 87814 (~0.5 MiB patch list at 6 B each)
+files < 1 KiB: 60716 (0.03 GiB)
+files < 16 KiB: 205200 (0.61 GiB)
+files < 64 KiB: 228033 (1.27 GiB)
+
+strategy           items       unique    uniq GiB  % of log   zstd3 GiB  % of log
+file              239792       212472        9.78      93.1        4.30      41.0
+file-mask         239792       209685        9.73      92.7           -         -
+cdc16             739641       637573        9.04      86.1           -         -
+cdc16-mask        739750       634663        9.01      85.8           -         -
+cdc64             355182       312105        9.24      88.1        4.35      41.4
+cdc64-mask        355186       309226        9.20      87.6        4.33      41.3
+
+real	0m16.236s
+user	4m16.926s
+sys	0m12.143s

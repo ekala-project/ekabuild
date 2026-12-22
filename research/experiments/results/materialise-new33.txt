@@ -1,0 +1,274 @@
+### ingest new33 threads=1  (source warm)
+ingest threads=1 cdc=false
+  store paths        96
+  files              3222
+  logical            534.8 MiB
+  unique raw stored  524.7 MiB
+  compressed stored  220.2 MiB (41.2% of logical)
+  objects loose=594 packed=2443 chunked-files=0
+  wall               2.46 s (walk 0.18 s)
+  cpu (user+sys)     2.15 s
+  throughput         217.5 MiB/s logical, 248.6 MiB/s per cpu-second
+### ingest new33 threads=24  (source warm)
+ingest threads=24 cdc=false
+  store paths        96
+  files              3222
+  logical            534.8 MiB
+  unique raw stored  524.7 MiB
+  compressed stored  220.2 MiB (41.2% of logical)
+  objects loose=594 packed=2443 chunked-files=0
+  wall               1.15 s (walk 0.06 s)
+  cpu (user+sys)     3.77 s
+  throughput         463.1 MiB/s logical, 141.7 MiB/s per cpu-second
+### ingest new33 threads=1 --cdc (source warm)
+ingest threads=1 cdc=true
+  store paths        96
+  files              3222
+  logical            534.8 MiB
+  unique raw stored  522.7 MiB
+  compressed stored  233.6 MiB (43.7% of logical)
+  objects loose=6797 packed=2463 chunked-files=106
+  wall               1.89 s (walk 0.07 s)
+  cpu (user+sys)     1.87 s
+  throughput         282.8 MiB/s logical, 285.6 MiB/s per cpu-second
+### ingest new33 threads=24 --cdc (source warm)
+ingest threads=24 cdc=true
+  store paths        96
+  files              3222
+  logical            534.8 MiB
+  unique raw stored  522.7 MiB
+  compressed stored  233.6 MiB (43.7% of logical)
+  objects loose=6797 packed=2463 chunked-files=106
+  wall               1.22 s (walk 0.08 s)
+  cpu (user+sys)     3.51 s
+  throughput         439.8 MiB/s logical, 152.5 MiB/s per cpu-second
+### ingest new33 threads=24 --cdc (source evicted)
+ingest threads=24 cdc=true
+  store paths        96
+  files              3222
+  logical            534.8 MiB
+  unique raw stored  522.7 MiB
+  compressed stored  233.6 MiB (43.7% of logical)
+  objects loose=6797 packed=2463 chunked-files=106
+  wall               1.31 s (walk 0.09 s)
+  cpu (user+sys)     3.42 s
+  throughput         409.1 MiB/s logical, 156.3 MiB/s per cpu-second
+### ingest new33 threads=24 (source evicted)
+ingest threads=24 cdc=false
+  store paths        96
+  files              3222
+  logical            534.8 MiB
+  unique raw stored  524.7 MiB
+  compressed stored  220.2 MiB (41.2% of logical)
+  objects loose=594 packed=2443 chunked-files=0
+  wall               1.21 s (walk 0.07 s)
+  cpu (user+sys)     4.15 s
+  throughput         441.3 MiB/s logical, 129.0 MiB/s per cpu-second
+### new33 (a) full  t=1 fsync=none cold
+materialise mode=full threads=1 fsync=none
+  store paths 96  dirs 1173  files 3222  symlinks 24395  logical 534.8 MiB
+  unique objects 3037  max refs to one object 165
+  wall 0.92 s (dirs 0.01, files 0.91, syncfs 0.00)  cpu 0.80 s
+  throughput 580.8 MiB/s logical, 3499 files/s
+### new33 (a) full  t=1 fsync=none warm
+materialise mode=full threads=1 fsync=none
+  store paths 96  dirs 1173  files 3222  symlinks 24395  logical 534.8 MiB
+  unique objects 3037  max refs to one object 165
+  wall 0.78 s (dirs 0.02, files 0.76, syncfs 0.00)  cpu 0.78 s
+  throughput 686.7 MiB/s logical, 4137 files/s
+### new33 (b) link  t=1 fsync=none cold, empty object dir (decompress+link)
+materialise mode=link threads=1 fsync=none
+  store paths 96  dirs 1173  files 3222  symlinks 24395  logical 534.8 MiB
+  unique objects 3037  max refs to one object 165
+  objects created on demand 3037 (524.7 MiB)
+  wall 0.95 s (dirs 0.01, files 0.93, syncfs 0.00)  cpu 0.83 s
+  throughput 565.7 MiB/s logical, 3408 files/s
+### new33 (b) link  t=1 fsync=none object dir populated, cold
+materialise mode=link threads=1 fsync=none
+  store paths 96  dirs 1173  files 3222  symlinks 24395  logical 534.8 MiB
+  unique objects 3037  max refs to one object 165
+  objects created on demand 0 (0.0 MiB)
+  wall 0.17 s (dirs 0.01, files 0.16, syncfs 0.00)  cpu 0.17 s
+  throughput 3063.3 MiB/s logical, 18454 files/s
+### new33 (c) copy  t=1 fsync=none object dir populated, cold
+materialise mode=copy threads=1 fsync=none
+  store paths 96  dirs 1173  files 3222  symlinks 24395  logical 534.8 MiB
+  unique objects 3037  max refs to one object 165
+  objects created on demand 0 (0.0 MiB)
+  wall 0.52 s (dirs 0.02, files 0.51, syncfs 0.00)  cpu 0.37 s
+  throughput 1023.5 MiB/s logical, 6166 files/s
+### new33 (c) copy  t=1 fsync=none object dir populated, warm
+materialise mode=copy threads=1 fsync=none
+  store paths 96  dirs 1173  files 3222  symlinks 24395  logical 534.8 MiB
+  unique objects 3037  max refs to one object 165
+  objects created on demand 0 (0.0 MiB)
+  wall 0.28 s (dirs 0.01, files 0.27, syncfs 0.00)  cpu 0.28 s
+  throughput 1915.3 MiB/s logical, 11538 files/s
+### new33 (d) cp -a t=1 fsync=none source cold
+  wall 0.78 s (syncfs 0.00)
+### new33 (a) full  t=1 fsync=syncfs cold
+materialise mode=full threads=1 fsync=syncfs
+  store paths 96  dirs 1173  files 3222  symlinks 24395  logical 534.8 MiB
+  unique objects 3037  max refs to one object 165
+  wall 1.53 s (dirs 0.02, files 0.93, syncfs 0.59)  cpu 0.83 s
+  throughput 348.5 MiB/s logical, 2099 files/s
+### new33 (a) full  t=1 fsync=syncfs warm
+materialise mode=full threads=1 fsync=syncfs
+  store paths 96  dirs 1173  files 3222  symlinks 24395  logical 534.8 MiB
+  unique objects 3037  max refs to one object 165
+  wall 1.18 s (dirs 0.01, files 0.76, syncfs 0.42)  cpu 0.79 s
+  throughput 451.5 MiB/s logical, 2720 files/s
+### new33 (b) link  t=1 fsync=syncfs cold, empty object dir (decompress+link)
+materialise mode=link threads=1 fsync=syncfs
+  store paths 96  dirs 1173  files 3222  symlinks 24395  logical 534.8 MiB
+  unique objects 3037  max refs to one object 165
+  objects created on demand 3037 (524.7 MiB)
+  wall 1.62 s (dirs 0.01, files 0.97, syncfs 0.64)  cpu 0.87 s
+  throughput 329.6 MiB/s logical, 1986 files/s
+### new33 (b) link  t=1 fsync=syncfs object dir populated, cold
+materialise mode=link threads=1 fsync=syncfs
+  store paths 96  dirs 1173  files 3222  symlinks 24395  logical 534.8 MiB
+  unique objects 3037  max refs to one object 165
+  objects created on demand 0 (0.0 MiB)
+  wall 0.28 s (dirs 0.01, files 0.16, syncfs 0.10)  cpu 0.20 s
+  throughput 1939.2 MiB/s logical, 11682 files/s
+### new33 (c) copy  t=1 fsync=syncfs object dir populated, cold
+materialise mode=copy threads=1 fsync=syncfs
+  store paths 96  dirs 1173  files 3222  symlinks 24395  logical 534.8 MiB
+  unique objects 3037  max refs to one object 165
+  objects created on demand 0 (0.0 MiB)
+  wall 0.82 s (dirs 0.01, files 0.51, syncfs 0.29)  cpu 0.39 s
+  throughput 655.0 MiB/s logical, 3946 files/s
+### new33 (c) copy  t=1 fsync=syncfs object dir populated, warm
+materialise mode=copy threads=1 fsync=syncfs
+  store paths 96  dirs 1173  files 3222  symlinks 24395  logical 534.8 MiB
+  unique objects 3037  max refs to one object 165
+  objects created on demand 0 (0.0 MiB)
+  wall 0.81 s (dirs 0.01, files 0.27, syncfs 0.53)  cpu 0.30 s
+  throughput 663.9 MiB/s logical, 4000 files/s
+### new33 (d) cp -a t=1 fsync=syncfs source cold
+  wall 1.09 s (syncfs 0.31)
+### new33 (a) full  t=24 fsync=none cold
+materialise mode=full threads=24 fsync=none
+  store paths 96  dirs 1173  files 3222  symlinks 24395  logical 534.8 MiB
+  unique objects 3037  max refs to one object 165
+  wall 0.60 s (dirs 0.01, files 0.59, syncfs 0.00)  cpu 4.49 s
+  throughput 886.4 MiB/s logical, 5340 files/s
+### new33 (a) full  t=24 fsync=none warm
+materialise mode=full threads=24 fsync=none
+  store paths 96  dirs 1173  files 3222  symlinks 24395  logical 534.8 MiB
+  unique objects 3037  max refs to one object 165
+  wall 0.67 s (dirs 0.01, files 0.66, syncfs 0.00)  cpu 4.66 s
+  throughput 798.0 MiB/s logical, 4807 files/s
+### new33 (b) link  t=24 fsync=none cold, empty object dir (decompress+link)
+materialise mode=link threads=24 fsync=none
+  store paths 96  dirs 1173  files 3222  symlinks 24395  logical 534.8 MiB
+  unique objects 3037  max refs to one object 165
+  objects created on demand 3037 (524.7 MiB)
+  wall 0.69 s (dirs 0.01, files 0.68, syncfs 0.00)  cpu 5.54 s
+  throughput 776.4 MiB/s logical, 4677 files/s
+### new33 (b) link  t=24 fsync=none object dir populated, cold
+materialise mode=link threads=24 fsync=none
+  store paths 96  dirs 1173  files 3222  symlinks 24395  logical 534.8 MiB
+  unique objects 3037  max refs to one object 165
+  objects created on demand 0 (0.0 MiB)
+  wall 0.22 s (dirs 0.01, files 0.21, syncfs 0.00)  cpu 4.47 s
+  throughput 2454.0 MiB/s logical, 14784 files/s
+### new33 (c) copy  t=24 fsync=none object dir populated, cold
+materialise mode=copy threads=24 fsync=none
+  store paths 96  dirs 1173  files 3222  symlinks 24395  logical 534.8 MiB
+  unique objects 3037  max refs to one object 165
+  objects created on demand 0 (0.0 MiB)
+  wall 0.27 s (dirs 0.01, files 0.26, syncfs 0.00)  cpu 3.75 s
+  throughput 1960.9 MiB/s logical, 11813 files/s
+### new33 (c) copy  t=24 fsync=none object dir populated, warm
+materialise mode=copy threads=24 fsync=none
+  store paths 96  dirs 1173  files 3222  symlinks 24395  logical 534.8 MiB
+  unique objects 3037  max refs to one object 165
+  objects created on demand 0 (0.0 MiB)
+  wall 0.21 s (dirs 0.01, files 0.21, syncfs 0.00)  cpu 4.25 s
+  throughput 2489.3 MiB/s logical, 14996 files/s
+### new33 (d) cp -a t=24 fsync=none source cold
+  wall 0.32 s (syncfs 0.00)
+### new33 (a) full  t=24 fsync=syncfs cold
+materialise mode=full threads=24 fsync=syncfs
+  store paths 96  dirs 1173  files 3222  symlinks 24395  logical 534.8 MiB
+  unique objects 3037  max refs to one object 165
+  wall 0.99 s (dirs 0.01, files 0.55, syncfs 0.44)  cpu 4.48 s
+  throughput 539.0 MiB/s logical, 3247 files/s
+### new33 (a) full  t=24 fsync=syncfs warm
+materialise mode=full threads=24 fsync=syncfs
+  store paths 96  dirs 1173  files 3222  symlinks 24395  logical 534.8 MiB
+  unique objects 3037  max refs to one object 165
+  wall 0.83 s (dirs 0.01, files 0.54, syncfs 0.28)  cpu 4.87 s
+  throughput 641.7 MiB/s logical, 3866 files/s
+### new33 (b) link  t=24 fsync=syncfs cold, empty object dir (decompress+link)
+materialise mode=link threads=24 fsync=syncfs
+  store paths 96  dirs 1173  files 3222  symlinks 24395  logical 534.8 MiB
+  unique objects 3037  max refs to one object 165
+  objects created on demand 3037 (524.7 MiB)
+  wall 1.06 s (dirs 0.01, files 0.64, syncfs 0.41)  cpu 5.02 s
+  throughput 505.7 MiB/s logical, 3047 files/s
+### new33 (b) link  t=24 fsync=syncfs object dir populated, cold
+materialise mode=link threads=24 fsync=syncfs
+  store paths 96  dirs 1173  files 3222  symlinks 24395  logical 534.8 MiB
+  unique objects 3037  max refs to one object 165
+  objects created on demand 0 (0.0 MiB)
+  wall 0.31 s (dirs 0.01, files 0.19, syncfs 0.11)  cpu 3.86 s
+  throughput 1740.5 MiB/s logical, 10485 files/s
+### new33 (c) copy  t=24 fsync=syncfs object dir populated, cold
+materialise mode=copy threads=24 fsync=syncfs
+  store paths 96  dirs 1173  files 3222  symlinks 24395  logical 534.8 MiB
+  unique objects 3037  max refs to one object 165
+  objects created on demand 0 (0.0 MiB)
+  wall 0.56 s (dirs 0.01, files 0.27, syncfs 0.28)  cpu 4.00 s
+  throughput 959.6 MiB/s logical, 5781 files/s
+### new33 (c) copy  t=24 fsync=syncfs object dir populated, warm
+materialise mode=copy threads=24 fsync=syncfs
+  store paths 96  dirs 1173  files 3222  symlinks 24395  logical 534.8 MiB
+  unique objects 3037  max refs to one object 165
+  objects created on demand 0 (0.0 MiB)
+  wall 0.52 s (dirs 0.01, files 0.23, syncfs 0.28)  cpu 4.48 s
+  throughput 1032.2 MiB/s logical, 6218 files/s
+### new33 (d) cp -a t=24 fsync=syncfs source cold
+  wall 0.61 s (syncfs 0.29)
+### new33 (a) full  t=1 fsync=file cold
+materialise mode=full threads=1 fsync=file
+  store paths 96  dirs 1173  files 3222  symlinks 24395  logical 534.8 MiB
+  unique objects 3037  max refs to one object 165
+  wall 3.19 s (dirs 0.01, files 3.18, syncfs 0.00)  cpu 1.21 s
+  throughput 167.8 MiB/s logical, 1011 files/s
+### new33 (c) copy  t=1 fsync=file cold
+materialise mode=copy threads=1 fsync=file
+  store paths 96  dirs 1173  files 3222  symlinks 24395  logical 534.8 MiB
+  unique objects 3037  max refs to one object 165
+  objects created on demand 0 (0.0 MiB)
+  wall 2.76 s (dirs 0.01, files 2.74, syncfs 0.00)  cpu 0.55 s
+  throughput 194.1 MiB/s logical, 1169 files/s
+### new33 (b) link  t=1 fsync=file cold, empty object dir (objects fsynced)
+materialise mode=link threads=1 fsync=file
+  store paths 96  dirs 1173  files 3222  symlinks 24395  logical 534.8 MiB
+  unique objects 3037  max refs to one object 165
+  objects created on demand 3037 (524.7 MiB)
+  wall 3.30 s (dirs 0.01, files 3.28, syncfs 0.00)  cpu 1.35 s
+  throughput 162.3 MiB/s logical, 977 files/s
+### new33 (a) full  t=24 fsync=file cold
+materialise mode=full threads=24 fsync=file
+  store paths 96  dirs 1173  files 3222  symlinks 24395  logical 534.8 MiB
+  unique objects 3037  max refs to one object 165
+  wall 1.25 s (dirs 0.01, files 1.24, syncfs 0.00)  cpu 2.52 s
+  throughput 429.0 MiB/s logical, 2584 files/s
+### new33 (c) copy  t=24 fsync=file cold
+materialise mode=copy threads=24 fsync=file
+  store paths 96  dirs 1173  files 3222  symlinks 24395  logical 534.8 MiB
+  unique objects 3037  max refs to one object 165
+  objects created on demand 0 (0.0 MiB)
+  wall 0.62 s (dirs 0.01, files 0.61, syncfs 0.00)  cpu 1.90 s
+  throughput 864.5 MiB/s logical, 5208 files/s
+### new33 (b) link  t=24 fsync=file cold, empty object dir (objects fsynced)
+materialise mode=link threads=24 fsync=file
+  store paths 96  dirs 1173  files 3222  symlinks 24395  logical 534.8 MiB
+  unique objects 3037  max refs to one object 165
+  objects created on demand 3037 (524.7 MiB)
+  wall 1.27 s (dirs 0.01, files 1.26, syncfs 0.00)  cpu 2.93 s
+  throughput 421.1 MiB/s logical, 2537 files/s
