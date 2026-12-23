@@ -1,0 +1,85 @@
+//! Errors.
+
+use std::io;
+use std::path::Path;
+
+use ekabuild_core::store_path::StorePathError;
+
+use crate::collect::AliveReason;
+
+/// A boxed error from the store backend.
+pub type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
+
+/// GC error. Messages match upstream where the client sees them.
+#[derive(Debug, thiserror::Error)]
+pub enum GcError {
+    /// An I/O error, with upstream-style context.
+    #[error("{context}: {source}")]
+    Io {
+        context: String,
+        #[source]
+        source: io::Error,
+    },
+    /// `DeleteSpecific` on a live path (`nix:src/libstore/gc.cc`, exact text).
+    /// `reason` carries Determinate's "why alive" explanation (DetNix #130);
+    /// it is not part of the message so the wire text stays upstream's.
+    #[error(
+        "Cannot delete path '{path}' since it is still alive. To find out why, use: nix-store --query --roots and nix-store --query --referrers"
+    )]
+    StillAlive {
+        path: String,
+        reason: Option<AliveReason>,
+    },
+    /// `DeleteSpecific` with `WholeStore`.
+    #[error("Cannot delete the entire store")]
+    DeleteEntireStore,
+    /// A reference cycle among the paths to delete (`topoSortPaths`).
+    #[error("cycle detected in the references of '{path}' from '{parent}'")]
+    Cycle { path: String, parent: String },
+    /// A malformed store path where upstream uses `parseStorePath` (throws).
+    #[error(transparent)]
+    BadStorePath(#[from] StorePathError),
+    /// The store backend failed.
+    #[error(transparent)]
+    Store(BoxError),
+    /// Deleting a path failed (and `ignore_delete_failure` is off).
+    #[error("deleting '{path}': {source}")]
+    Delete {
+        path: String,
+        #[source]
+        source: BoxError,
+    },
+}
+
+impl GcError {
+    pub(crate) fn io(context: impl Into<String>, source: io::Error) -> Self {
+        Self::Io {
+            context: context.into(),
+            source,
+        }
+    }
+
+    pub(crate) fn io_path(what: &str, path: &Path, source: io::Error) -> Self {
+        Self::io(format!("{what} '{}'", path.display()), source)
+    }
+}
+
+/// Error from [`crate::GcStore::delete_path`].
+#[derive(Debug, thiserror::Error)]
+pub enum DeleteError {
+    /// The path still has valid referrers (upstream `PathInUse` from
+    /// `invalidatePathChecked`). The GC keeps the path alive (DetNix).
+    #[error("{0}")]
+    PathInUse(String),
+    /// Any other failure.
+    #[error(transparent)]
+    Other(BoxError),
+}
+
+/// Errno helpers for upstream's "ignore only permanent failures" rules.
+pub(crate) fn errno_is(e: &io::Error, errs: &[rustix::io::Errno]) -> bool {
+    e.raw_os_error()
+        .is_some_and(|code| errs.iter().any(|x| x.raw_os_error() == code))
+}
+
+pub(crate) use rustix::io::Errno;

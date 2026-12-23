@@ -1,0 +1,400 @@
+//! One binary cache: `http(s)://` (`HttpBinaryCacheStore`) or `file://`
+//! (`LocalBinaryCacheStore`), read-only.
+//!
+//! Upstream behaviour kept (`nix:src/libstore/http-binary-cache-store.cc`,
+//! `binary-cache-store.cc`):
+//! - store URL parameters `priority`, `want-mass-query`, `trusted` and
+//!   `retry-attempts`/`retry-delay`/`retry-delay-rate-limited`/
+//!   `retry-max-delay` override the cache's own `nix-cache-info`;
+//! - `nix-cache-info` with a different `StoreDir` makes the cache unusable;
+//!   an HTTP cache without `nix-cache-info` "does not appear to be a binary
+//!   cache"; a `file://` cache without one uses defaults;
+//! - narinfo 404/403/410 means "absent"; a NAR 404/403/410 means the
+//!   substitute is gone;
+//! - any other transfer error disables an HTTP cache for 60 s
+//!   (`HttpBinaryCacheStore::disable`), so later requests fail fast.
+//!
+//! The NAR is located through the narinfo `URL`, relative to the cache
+//! root (never a hard-coded layout).
+
+use std::io;
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use ekabuild_core::{StoreDir, StorePath};
+use parking_lot::Mutex;
+use reqwest::Url;
+use tokio::io::AsyncReadExt as _;
+use tokio::sync::mpsc;
+use tracing::{debug, error, warn};
+
+use crate::cache_info::{CACHE_INFO_FILE, CacheInfo};
+use crate::error::SubstError;
+use crate::narinfo::{NarInfo, narinfo_file_for};
+use crate::transfer::{RetryOverrides, Transfer, TransferError, TransferErrorKind};
+
+/// Largest narinfo / `nix-cache-info` accepted.
+pub const MAX_METADATA_SIZE: u64 = 16 << 20;
+
+/// Chunk size for `file://` NAR reads.
+const FILE_CHUNK: usize = 256 * 1024;
+
+#[derive(Debug)]
+enum Backend {
+    Http { base: Url },
+    File { root: PathBuf },
+}
+
+/// Parameters from the substituter URI's query string.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CacheParams {
+    pub priority: Option<i32>,
+    pub want_mass_query: Option<bool>,
+    /// `trusted`: substitutes need no signature.
+    pub trusted: bool,
+    pub retry: RetryOverrides,
+}
+
+#[derive(Debug, Default)]
+struct State {
+    info: Option<(Instant, Arc<CacheInfo>)>,
+    disabled: Option<(Instant, String)>,
+}
+
+/// A binary cache used as a substituter.
+#[derive(Debug)]
+pub struct BinaryCache {
+    uri: Arc<str>,
+    backend: Backend,
+    params: CacheParams,
+    transfer: Arc<Transfer>,
+    disable_for: Duration,
+    state: Mutex<State>,
+    init: tokio::sync::Mutex<()>,
+}
+
+fn parse_bool(v: &str) -> Option<bool> {
+    match v {
+        "true" | "1" => Some(true),
+        "false" | "0" => Some(false),
+        _ => None,
+    }
+}
+
+impl BinaryCache {
+    /// Parse a substituter URI such as `https://cache.nixos.org?priority=40`
+    /// or `file:///srv/cache?trusted=1`.
+    pub fn parse(
+        uri: &str,
+        transfer: Arc<Transfer>,
+        disable_for: Duration,
+    ) -> Result<Self, SubstError> {
+        let bad = |reason: &str| SubstError::BadUri {
+            uri: uri.to_owned(),
+            reason: reason.to_owned(),
+        };
+        let mut url = Url::parse(uri).map_err(|e| bad(&e.to_string()))?;
+        let mut params = CacheParams::default();
+        for (k, v) in url.query_pairs() {
+            let num = |v: &str| v.parse::<u64>().map_err(|_| bad(&format!("invalid {k}")));
+            match &*k {
+                "priority" => {
+                    params.priority = Some(v.parse().map_err(|_| bad("invalid priority"))?)
+                }
+                "want-mass-query" => {
+                    params.want_mass_query =
+                        Some(parse_bool(&v).ok_or_else(|| bad("invalid want-mass-query"))?)
+                }
+                "trusted" => {
+                    params.trusted = parse_bool(&v).ok_or_else(|| bad("invalid trusted"))?
+                }
+                "retry-attempts" => params.retry.attempts = Some(num(&v)? as u32),
+                "retry-delay" => params.retry.delay = Some(Duration::from_millis(num(&v)?)),
+                "retry-delay-rate-limited" => {
+                    params.retry.delay_rate_limited = Some(Duration::from_millis(num(&v)?))
+                }
+                "retry-max-delay" => params.retry.max_delay = Some(Duration::from_millis(num(&v)?)),
+                other => warn!("ignoring unknown setting '{other}' of substituter '{uri}'"),
+            }
+        }
+        url.set_query(None);
+        url.set_fragment(None);
+        let display = url.as_str().trim_end_matches('/').to_owned();
+        let backend = match url.scheme() {
+            "http" | "https" => {
+                if url.host_str().is_none_or(str::is_empty) {
+                    return Err(bad("requires a non-empty authority"));
+                }
+                let mut base = url.clone();
+                if !base.path().ends_with('/') {
+                    let p = format!("{}/", base.path());
+                    base.set_path(&p);
+                }
+                Backend::Http { base }
+            }
+            "file" => Backend::File {
+                root: url.to_file_path().map_err(|()| bad("not a local path"))?,
+            },
+            s => return Err(bad(&format!("unsupported scheme '{s}'"))),
+        };
+        Ok(Self {
+            uri: Arc::from(display),
+            backend,
+            params,
+            transfer,
+            disable_for,
+            state: Mutex::new(State::default()),
+            init: tokio::sync::Mutex::new(()),
+        })
+    }
+
+    /// The URI without parameters (`getHumanReadableURI`).
+    pub fn uri(&self) -> &str {
+        &self.uri
+    }
+
+    pub(crate) fn uri_arc(&self) -> &Arc<str> {
+        &self.uri
+    }
+
+    pub fn params(&self) -> &CacheParams {
+        &self.params
+    }
+
+    /// `trusted` parameter.
+    pub fn is_trusted(&self) -> bool {
+        self.params.trusted
+    }
+
+    /// The cache's `nix-cache-info`, if fetched.
+    pub fn info(&self) -> Option<Arc<CacheInfo>> {
+        self.state.lock().info.as_ref().map(|(_, i)| i.clone())
+    }
+
+    /// Effective priority: URI parameter, else `nix-cache-info`, else 0.
+    pub fn priority(&self) -> i32 {
+        self.params
+            .priority
+            .or_else(|| self.info().and_then(|i| i.priority))
+            .unwrap_or(0)
+    }
+
+    /// Effective `want-mass-query` (default false).
+    pub fn want_mass_query(&self) -> bool {
+        self.params
+            .want_mass_query
+            .or_else(|| self.info().and_then(|i| i.want_mass_query))
+            .unwrap_or(false)
+    }
+
+    fn check_enabled(&self) -> Result<(), SubstError> {
+        let mut st = self.state.lock();
+        if let Some((until, cause)) = &st.disabled {
+            if Instant::now() < *until {
+                return Err(SubstError::Disabled {
+                    cache: self.uri.to_string(),
+                    cause: cause.clone(),
+                });
+            }
+            debug!("re-enabling binary cache '{}'", self.uri);
+            st.disabled = None;
+        }
+        Ok(())
+    }
+
+    fn disable(&self, e: &TransferError) {
+        if e.kind == TransferErrorKind::Cancelled || !matches!(self.backend, Backend::Http { .. }) {
+            return;
+        }
+        let mut st = self.state.lock();
+        if st.disabled.is_some() || self.disable_for.is_zero() {
+            return;
+        }
+        error!(
+            "disabling binary cache '{}' for {} seconds",
+            self.uri,
+            self.disable_for.as_secs()
+        );
+        st.disabled = Some((Instant::now() + self.disable_for, e.to_string()));
+    }
+
+    fn http_url(&self, base: &Url, rel: &str) -> Result<Url, SubstError> {
+        base.join(rel).map_err(|e| SubstError::BadUri {
+            uri: format!("{base}{rel}"),
+            reason: e.to_string(),
+        })
+    }
+
+    fn file_path(&self, root: &Path, rel: &str) -> Result<PathBuf, SubstError> {
+        let p = Path::new(rel);
+        if rel.is_empty()
+            || !p
+                .components()
+                .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+        {
+            return Err(SubstError::BadUri {
+                uri: format!("{}/{rel}", self.uri),
+                reason: "file outside the binary cache".into(),
+            });
+        }
+        Ok(root.join(p))
+    }
+
+    /// GET a small file; `Ok(None)` if it is missing.
+    async fn get_small(&self, rel: &str) -> Result<Option<Vec<u8>>, SubstError> {
+        self.check_enabled()?;
+        match &self.backend {
+            Backend::Http { base } => {
+                let url = self.http_url(base, rel)?;
+                match self
+                    .transfer
+                    .get(&url, &self.params.retry, MAX_METADATA_SIZE)
+                    .await
+                {
+                    Ok(b) => Ok(Some(b)),
+                    Err(e) if e.is_missing() => Ok(None),
+                    Err(e) => {
+                        self.disable(&e);
+                        Err(e.into())
+                    }
+                }
+            }
+            Backend::File { root } => {
+                let path = self.file_path(root, rel)?;
+                match tokio::fs::read(&path).await {
+                    Ok(b) if b.len() as u64 > MAX_METADATA_SIZE => Err(TransferError::new(
+                        TransferErrorKind::Misc,
+                        path.display().to_string(),
+                        format!("'{}' is too large", path.display()),
+                    )
+                    .into()),
+                    Ok(b) => Ok(Some(b)),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+                    Err(e) => Err(TransferError::new(
+                        TransferErrorKind::Misc,
+                        path.display().to_string(),
+                        format!("reading '{}': {e}", path.display()),
+                    )
+                    .into()),
+                }
+            }
+        }
+    }
+
+    /// Fetch (or reuse, within `meta_ttl`) `nix-cache-info` and check it.
+    pub async fn ensure_init(
+        &self,
+        store_dir: &StoreDir,
+        meta_ttl: Duration,
+    ) -> Result<(), SubstError> {
+        let fresh = |st: &State| {
+            st.info
+                .as_ref()
+                .is_some_and(|(at, _)| at.elapsed() < meta_ttl)
+        };
+        if fresh(&self.state.lock()) {
+            return Ok(());
+        }
+        let _guard = self.init.lock().await;
+        if fresh(&self.state.lock()) {
+            return Ok(());
+        }
+        let info = match self.get_small(CACHE_INFO_FILE).await? {
+            Some(b) => CacheInfo::parse(&String::from_utf8_lossy(&b)).map_err(|source| {
+                SubstError::CacheInfo {
+                    cache: self.uri.to_string(),
+                    source,
+                }
+            })?,
+            None if matches!(self.backend, Backend::File { .. }) => CacheInfo::default(),
+            None => return Err(SubstError::NotABinaryCache(self.uri.to_string())),
+        };
+        if let Some(sd) = &info.store_dir
+            && sd != store_dir.as_str()
+        {
+            return Err(SubstError::StoreDirMismatch {
+                cache: self.uri.to_string(),
+                theirs: sd.clone(),
+                ours: store_dir.as_str().to_owned(),
+            });
+        }
+        self.state.lock().info = Some((Instant::now(), Arc::new(info)));
+        Ok(())
+    }
+
+    /// Fetch and parse the narinfo for `path`'s hash part; `Ok(None)` if the
+    /// cache doesn't have it.
+    pub async fn get_narinfo(
+        &self,
+        store_dir: &StoreDir,
+        path: &StorePath,
+    ) -> Result<Option<NarInfo>, SubstError> {
+        let file = narinfo_file_for(path);
+        let Some(bytes) = self.get_small(&file).await? else {
+            return Ok(None);
+        };
+        Ok(Some(NarInfo::parse(
+            store_dir,
+            &String::from_utf8_lossy(&bytes),
+            &file,
+        )?))
+    }
+
+    /// Stream the file at `rel` (a narinfo `URL`) into `tx`. Returns the
+    /// bytes delivered. A missing file is [`SubstError::Gone`].
+    pub async fn stream_file(
+        &self,
+        rel: &str,
+        tx: &mpsc::Sender<io::Result<Bytes>>,
+    ) -> Result<u64, SubstError> {
+        self.check_enabled()?;
+        let gone = || SubstError::Gone {
+            file: rel.to_owned(),
+            cache: self.uri.to_string(),
+        };
+        match &self.backend {
+            Backend::Http { base } => {
+                let url = self.http_url(base, rel)?;
+                match self.transfer.stream(&url, &self.params.retry, tx).await {
+                    Ok(n) => Ok(n),
+                    Err(e) if e.is_missing() => Err(gone()),
+                    Err(e) if e.kind == TransferErrorKind::Cancelled => Err(SubstError::Cancelled),
+                    Err(e) => {
+                        self.disable(&e);
+                        Err(e.into())
+                    }
+                }
+            }
+            Backend::File { root } => {
+                let path = self.file_path(root, rel)?;
+                let io_err = |e: io::Error| {
+                    SubstError::from(TransferError::new(
+                        TransferErrorKind::Misc,
+                        path.display().to_string(),
+                        format!("reading '{}': {e}", path.display()),
+                    ))
+                };
+                let mut f = match tokio::fs::File::open(&path).await {
+                    Ok(f) => f,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(gone()),
+                    Err(e) => return Err(io_err(e)),
+                };
+                let mut total = 0u64;
+                loop {
+                    let mut buf = vec![0u8; FILE_CHUNK];
+                    let n = f.read(&mut buf).await.map_err(io_err)?;
+                    if n == 0 {
+                        return Ok(total);
+                    }
+                    buf.truncate(n);
+                    total += n as u64;
+                    if tx.send(Ok(Bytes::from(buf))).await.is_err() {
+                        return Err(SubstError::Cancelled);
+                    }
+                }
+            }
+        }
+    }
+}

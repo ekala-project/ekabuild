@@ -1,0 +1,623 @@
+//! Substitution across all configured binary caches.
+//!
+//! Mirrors upstream:
+//! - `querySubstitutablePathInfos` (`nix:src/libstore/misc.cc`) and
+//!   `querySubstitutablePaths` (`store-api.cc`);
+//! - `StoreObjectSubstitutionGoal` and `findFromSubstituters`
+//!   (`nix:src/libstore/build/store-object-substitution-goal.cc`,
+//!   `build/substituters.hh`): caches are tried in priority order; a cache
+//!   whose narinfo lacks a trusted signature is skipped (unless the cache
+//!   is `trusted`); references are substituted first; a NAR that is gone is
+//!   a warning, any other failure marks the result "transient"; an error
+//!   while *asking* a cache is logged when the next one is tried and, if
+//!   nothing had the path, returned unless `fallback` is set.
+//!
+//! Improvements adopted from `research/upstream/`:
+//! - narinfo lookups go to **all** caches concurrently (NixOS/nix#649,
+//!   #5118); the answer is still taken in priority order;
+//! - concurrent substitutions of one path share a single download
+//!   (NixOS/nix#15555, DetNix #398);
+//! - a cache whose `nix-cache-info` cannot be fetched is skipped and
+//!   retried later (upstream drops it for the process lifetime);
+//! - the signature is checked before the NAR is downloaded (#13339), and
+//!   `FileHash`/`FileSize` are verified (upstream ignores them).
+//!
+//! Seam for chunked (ekacas) substitution: [`NarInfo::extra`] keeps the
+//! `CAS*` narinfo fields and [`CacheInfo::fields`](crate::CacheInfo) keeps
+//! `CASLayout`; a CAS fetch plan would replace [`Substituter::fetch_into`]
+//! per path, falling back to it.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt;
+use std::io;
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::Bytes;
+use ekabuild_core::{StoreDir, StorePath, ValidPathInfo};
+use futures::future::{BoxFuture, FutureExt as _, Shared, join_all};
+use futures::stream::{self, StreamExt as _};
+use parking_lot::Mutex;
+use tokio::sync::{Semaphore, mpsc};
+use tracing::{debug, error, info, warn};
+
+use crate::cache::BinaryCache;
+use crate::compression::CompressionError;
+use crate::config::SubstConfig;
+use crate::error::SubstError;
+use crate::narinfo::NarInfo;
+use crate::narinfo_cache::{Lookup, NarInfoCache};
+use crate::pipeline::{self, ChannelReader, Expected};
+use crate::signing::{PublicKeys, TrustPolicy};
+use crate::sink::{NarSink, VerifiedNar};
+use crate::transfer::Transfer;
+
+/// Paths whose narinfos are looked up at once by the batch queries.
+const QUERY_CONCURRENCY: usize = 256;
+
+/// Download chunks buffered between the network and the decoder.
+const CHANNEL_DEPTH: usize = 16;
+
+/// What `QuerySubstitutablePathInfos` reports for a path
+/// (`SubstitutablePathInfo`), also the input of `QueryMissing`'s sizes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubstitutablePathInfo {
+    pub deriver: Option<StorePath>,
+    pub references: BTreeSet<StorePath>,
+    /// `FileSize` (0 if unknown).
+    pub download_size: u64,
+    pub nar_size: u64,
+}
+
+/// A path that was substituted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Substituted {
+    /// The cache it came from.
+    pub cache: String,
+    /// The metadata handed to the sink.
+    pub info: ValidPathInfo,
+    /// What was verified.
+    pub verified: VerifiedNar,
+}
+
+/// Result of [`Substituter::substitute`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SubstituteOutcome {
+    /// The path was valid already (`AlreadyValid`).
+    AlreadyValid,
+    /// The path was downloaded and committed (`Substituted`).
+    Substituted(Box<Substituted>),
+}
+
+type Flight = Shared<BoxFuture<'static, Result<SubstituteOutcome, Arc<SubstError>>>>;
+
+struct Inner {
+    store_dir: StoreDir,
+    caches: Vec<Arc<BinaryCache>>,
+    policy: TrustPolicy,
+    fallback: bool,
+    meta_ttl: Duration,
+    jobs: Arc<Semaphore>,
+    narinfos: NarInfoCache,
+    flights: Mutex<HashMap<StorePath, Flight>>,
+}
+
+/// The substituter: all configured caches plus the trust policy. Cheap to
+/// clone; clones share caches, the narinfo cache and the job limit.
+#[derive(Clone)]
+pub struct Substituter {
+    inner: Arc<Inner>,
+}
+
+impl fmt::Debug for Substituter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Substituter")
+            .field(
+                "caches",
+                &self
+                    .inner
+                    .caches
+                    .iter()
+                    .map(|c| c.uri())
+                    .collect::<Vec<_>>(),
+            )
+            .field("require_sigs", &self.inner.policy.require_sigs)
+            .field("fallback", &self.inner.fallback)
+            .finish_non_exhaustive()
+    }
+}
+
+async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> Result<T, SubstError> + Send + 'static,
+) -> Result<T, SubstError> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| SubstError::Sink(Box::new(e)))?
+}
+
+impl Substituter {
+    /// Set up the caches of `config` (no I/O yet; each cache fetches its
+    /// `nix-cache-info` on first use). Fails only if the HTTP client cannot
+    /// be created.
+    pub fn new(config: &SubstConfig) -> Result<Self, SubstError> {
+        let transfer = Arc::new(Transfer::new(config.transfer.clone())?);
+        // Like `getDefaultSubstituters`: an unusable URI is warned about
+        // and skipped.
+        let caches = config
+            .substituters
+            .iter()
+            .filter_map(|u| {
+                match BinaryCache::parse(u, transfer.clone(), config.disable_after_error) {
+                    Ok(c) => Some(Arc::new(c)),
+                    Err(e) => {
+                        warn!("{e}");
+                        None
+                    }
+                }
+            })
+            .collect();
+        let policy = TrustPolicy {
+            require_sigs: config.require_sigs,
+            keys: PublicKeys::from_settings(&config.trusted_public_keys, &config.secret_key_files),
+        };
+        Ok(Self::with_caches(config, caches, policy))
+    }
+
+    /// Like [`Substituter::new`] with caches and policy built by the caller.
+    pub fn with_caches(
+        config: &SubstConfig,
+        caches: Vec<Arc<BinaryCache>>,
+        policy: TrustPolicy,
+    ) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                store_dir: config.store_dir.clone(),
+                caches,
+                policy,
+                fallback: config.fallback,
+                meta_ttl: config.narinfo_cache_meta_ttl,
+                jobs: Arc::new(Semaphore::new(config.max_substitution_jobs.max(1))),
+                narinfos: NarInfoCache::new(
+                    config.narinfo_cache_positive_ttl,
+                    config.narinfo_cache_negative_ttl,
+                    config.narinfo_cache_max_entries,
+                ),
+                flights: Mutex::new(HashMap::new()),
+            }),
+        }
+    }
+
+    pub fn store_dir(&self) -> &StoreDir {
+        &self.inner.store_dir
+    }
+
+    /// The caches in configuration order.
+    pub fn caches(&self) -> &[Arc<BinaryCache>] {
+        &self.inner.caches
+    }
+
+    pub fn policy(&self) -> &TrustPolicy {
+        &self.inner.policy
+    }
+
+    /// The narinfo lookup cache (e.g. to forget a cache on `--refresh`).
+    pub fn narinfo_cache(&self) -> &NarInfoCache {
+        &self.inner.narinfos
+    }
+
+    /// The caches that are usable now, by priority (stable).
+    pub async fn active_caches(&self) -> Vec<Arc<BinaryCache>> {
+        let inner = &self.inner;
+        let res = join_all(inner.caches.iter().map(|c| async move {
+            (
+                c.clone(),
+                c.ensure_init(&inner.store_dir, inner.meta_ttl).await,
+            )
+        }))
+        .await;
+        let mut caches = Vec::with_capacity(res.len());
+        for (c, r) in res {
+            match r {
+                Ok(()) => caches.push(c),
+                Err(e @ SubstError::Disabled { .. }) => debug!("{e}"),
+                Err(e) => warn!("{e}"),
+            }
+        }
+        caches.sort_by_key(|c| c.priority());
+        caches
+    }
+
+    /// The narinfo for `path` in `cache`, through the narinfo cache. A
+    /// narinfo for the same hash part but another name counts as absent.
+    async fn lookup(
+        &self,
+        cache: &BinaryCache,
+        path: &StorePath,
+    ) -> Result<Option<Arc<NarInfo>>, SubstError> {
+        let inner = &self.inner;
+        let ni = match inner.narinfos.get(cache.uri_arc(), path.hash_part()) {
+            Lookup::Present(n) => Some(n),
+            Lookup::Absent => None,
+            Lookup::Unknown => {
+                let r = cache
+                    .get_narinfo(&inner.store_dir, path)
+                    .await?
+                    .map(Arc::new);
+                inner
+                    .narinfos
+                    .insert(cache.uri_arc(), path.hash_part(), r.clone());
+                r
+            }
+        };
+        Ok(ni.filter(|n| {
+            let same = n.path == *path;
+            if !same {
+                debug!("'{}' has '{}' instead of '{}'", cache.uri(), n.path, path);
+            }
+            same
+        }))
+    }
+
+    async fn lookup_all(
+        &self,
+        caches: &[Arc<BinaryCache>],
+        path: &StorePath,
+    ) -> Vec<Result<Option<Arc<NarInfo>>, SubstError>> {
+        join_all(caches.iter().map(|c| self.lookup(c, path))).await
+    }
+
+    /// The first cache (by priority) that has `path`, with its narinfo.
+    async fn find(
+        &self,
+        caches: &[Arc<BinaryCache>],
+        path: &StorePath,
+    ) -> Result<Option<(Arc<BinaryCache>, Arc<NarInfo>)>, SubstError> {
+        let mut last_err = None;
+        for (c, r) in caches.iter().zip(self.lookup_all(caches, path).await) {
+            if let Some(e) = last_err.take() {
+                error!("{e}");
+            }
+            match r {
+                Ok(Some(n)) => return Ok(Some((c.clone(), n))),
+                Ok(None) => {}
+                Err(e) => last_err = Some(e),
+            }
+        }
+        self.settle(last_err)?;
+        Ok(None)
+    }
+
+    /// The tail of `findFromSubstituters`: a deferred error is returned
+    /// unless `fallback` is set, in which case it is only logged.
+    fn settle(&self, last_err: Option<SubstError>) -> Result<(), SubstError> {
+        if let Some(e) = last_err {
+            if !self.inner.fallback {
+                return Err(e);
+            }
+            error!("{e}");
+        }
+        Ok(())
+    }
+
+    /// The narinfo of `path` from the highest-priority cache having it.
+    pub async fn query_path_info(
+        &self,
+        path: &StorePath,
+    ) -> Result<Option<(Arc<BinaryCache>, Arc<NarInfo>)>, SubstError> {
+        let caches = self.active_caches().await;
+        self.find(&caches, path).await
+    }
+
+    /// `querySubstitutablePathInfos`: info for every path some cache has.
+    /// Paths are queried concurrently. Without `fallback`, an error from
+    /// the last cache asked for a path that nobody had fails the query.
+    pub async fn query_path_infos(
+        &self,
+        paths: impl IntoIterator<Item = StorePath>,
+    ) -> Result<BTreeMap<StorePath, SubstitutablePathInfo>, SubstError> {
+        let caches = self.active_caches().await;
+        let caches = &caches;
+        let results: Vec<_> = stream::iter(paths)
+            .map(|p| async move {
+                let r = self.find(caches, &p).await;
+                (p, r)
+            })
+            .buffer_unordered(QUERY_CONCURRENCY)
+            .collect()
+            .await;
+        let mut out = BTreeMap::new();
+        for (p, r) in results {
+            if let Some((_, ni)) = r? {
+                out.insert(
+                    p,
+                    SubstitutablePathInfo {
+                        deriver: ni.deriver.clone(),
+                        references: ni.references.clone(),
+                        download_size: ni.file_size,
+                        nar_size: ni.nar_size,
+                    },
+                );
+            }
+        }
+        Ok(out)
+    }
+
+    /// `querySubstitutablePaths`: which `paths` some cache with
+    /// `want-mass-query` has. Errors are logged and count as absent.
+    pub async fn query_substitutable_paths(
+        &self,
+        paths: impl IntoIterator<Item = StorePath>,
+    ) -> BTreeSet<StorePath> {
+        let mut remaining: BTreeSet<StorePath> = paths.into_iter().collect();
+        let mut res = BTreeSet::new();
+        for cache in self.active_caches().await {
+            if remaining.is_empty() {
+                break;
+            }
+            if !cache.want_mass_query() {
+                continue;
+            }
+            let cache = &cache;
+            let found: Vec<(StorePath, bool)> = stream::iter(remaining.iter().cloned())
+                .map(|p| async move {
+                    let r = self.lookup(cache, &p).await;
+                    let has = match r {
+                        Ok(r) => r.is_some(),
+                        Err(e) => {
+                            warn!("{e}");
+                            false
+                        }
+                    };
+                    (p, has)
+                })
+                .buffer_unordered(QUERY_CONCURRENCY)
+                .collect()
+                .await;
+            for (p, has) in found {
+                if has {
+                    remaining.remove(&p);
+                    res.insert(p);
+                }
+            }
+        }
+        res
+    }
+
+    /// Substitute `path` and, first, its missing references, into `sink`.
+    ///
+    /// Concurrent calls for the same path share one attempt. The
+    /// daemon-wide `max-substitution-jobs` limit applies to downloads.
+    /// Errors map to upstream's `BuildResult` statuses:
+    /// [`SubstError::NoSubstituters`] (and [`SubstError::is_no_substituters`]
+    /// in general) means "build it instead",
+    /// [`SubstError::SubstitutersFailed`] a transient failure, and
+    /// [`SubstError::DependencyFailed`] a failed reference.
+    pub async fn substitute(
+        &self,
+        path: &StorePath,
+        sink: Arc<dyn NarSink>,
+    ) -> Result<SubstituteOutcome, SubstError> {
+        self.substitute_shared(path.clone(), sink, Arc::new(Vec::new()))
+            .await
+    }
+
+    fn substitute_shared(
+        &self,
+        path: StorePath,
+        sink: Arc<dyn NarSink>,
+        ancestors: Arc<Vec<StorePath>>,
+    ) -> BoxFuture<'static, Result<SubstituteOutcome, SubstError>> {
+        if ancestors.contains(&path) {
+            let p = self.inner.store_dir.display(&path);
+            return futures::future::ready(Err(SubstError::ReferenceCycle(p))).boxed();
+        }
+        let flight = {
+            let mut flights = self.inner.flights.lock();
+            match flights.get(&path) {
+                Some(f) => f.clone(),
+                None => {
+                    let this = self.clone();
+                    let p = path.clone();
+                    let f = async move {
+                        this.substitute_one(p, sink, ancestors)
+                            .await
+                            .map_err(Arc::new)
+                    }
+                    .boxed()
+                    .shared();
+                    flights.insert(path.clone(), f.clone());
+                    f
+                }
+            }
+        };
+        let this = self.clone();
+        async move {
+            let r = flight.clone().await;
+            let mut flights = this.inner.flights.lock();
+            if flights.get(&path).is_some_and(|f| f.ptr_eq(&flight)) {
+                flights.remove(&path);
+            }
+            r.map_err(SubstError::Shared)
+        }
+        .boxed()
+    }
+
+    async fn substitute_one(
+        &self,
+        path: StorePath,
+        sink: Arc<dyn NarSink>,
+        ancestors: Arc<Vec<StorePath>>,
+    ) -> Result<SubstituteOutcome, SubstError> {
+        let inner = &self.inner;
+        let shown = inner.store_dir.display(&path);
+        {
+            let (s, p) = (sink.clone(), path.clone());
+            if blocking(move || s.is_valid(&p).map_err(SubstError::Sink)).await? {
+                return Ok(SubstituteOutcome::AlreadyValid);
+            }
+        }
+
+        let caches = self.active_caches().await;
+        let lookups = self.lookup_all(&caches, &path).await;
+        let mut chain = (*ancestors).clone();
+        chain.push(path.clone());
+        let chain = Arc::new(chain);
+
+        let mut some_failed = false;
+        let mut substituter_failed = false;
+        let mut last_err: Option<SubstError> = None;
+        for (cache, r) in caches.iter().zip(lookups) {
+            if let Some(e) = last_err.take() {
+                error!("{e}");
+            }
+            let ni = match r {
+                Ok(Some(ni)) => ni,
+                Ok(None) => continue,
+                Err(e) => {
+                    some_failed = true;
+                    last_err = Some(e);
+                    continue;
+                }
+            };
+            let info = ni.to_path_info();
+
+            // Bail out before downloading if the signature is missing.
+            if !cache.is_trusted() && inner.policy.is_untrusted(&inner.store_dir, &info) {
+                warn!(
+                    "ignoring substitute for '{shown}' from '{}', as it's not signed by any \
+                     of the keys in 'trusted-public-keys'",
+                    cache.uri()
+                );
+                continue;
+            }
+
+            // The closure invariant: references first.
+            let refs: Vec<StorePath> = info
+                .info
+                .references
+                .iter()
+                .filter(|r| **r != path)
+                .cloned()
+                .collect();
+            let failures: Vec<SubstError> = join_all(
+                refs.iter()
+                    .map(|r| self.substitute_shared(r.clone(), sink.clone(), chain.clone())),
+            )
+            .await
+            .into_iter()
+            .filter_map(Result::err)
+            .collect();
+            if !failures.is_empty() {
+                for f in &failures {
+                    debug!("reference of '{shown}': {f}");
+                }
+                return Err(SubstError::DependencyFailed {
+                    path: shown,
+                    only_lack_of_substituters: failures.iter().all(SubstError::is_no_substituters),
+                });
+            }
+            {
+                let (s, refs) = (sink.clone(), refs.clone());
+                let missing = blocking(move || {
+                    for r in refs {
+                        if !s.is_valid(&r).map_err(SubstError::Sink)? {
+                            return Ok(Some(r));
+                        }
+                    }
+                    Ok(None)
+                })
+                .await;
+                match missing {
+                    Ok(None) => {}
+                    Ok(Some(r)) => {
+                        some_failed = true;
+                        last_err = Some(SubstError::InvalidReference {
+                            reference: inner.store_dir.display(&r),
+                            path: shown.clone(),
+                        });
+                        continue;
+                    }
+                    Err(e) => {
+                        some_failed = true;
+                        last_err = Some(e);
+                        continue;
+                    }
+                }
+            }
+
+            let _job = inner.jobs.acquire().await;
+            info!("copying path '{shown}' from '{}'", cache.uri());
+            match self.fetch_into(cache, &ni, info, &sink).await {
+                Ok(o) => return Ok(o),
+                Err(e @ SubstError::Gone { .. }) => warn!("{e}"),
+                Err(SubstError::Cancelled) => return Err(SubstError::Cancelled),
+                Err(e) => {
+                    error!("{e}");
+                    substituter_failed = true;
+                }
+            }
+        }
+
+        self.settle(last_err)?;
+        if substituter_failed || some_failed {
+            Err(SubstError::SubstitutersFailed(shown))
+        } else {
+            Err(SubstError::NoSubstituters(shown))
+        }
+    }
+
+    /// Download the NAR of `ni` from `cache`, verify it and hand it to
+    /// `sink` (the stock-NAR fetch plan).
+    async fn fetch_into(
+        &self,
+        cache: &BinaryCache,
+        ni: &NarInfo,
+        info: ValidPathInfo,
+        sink: &Arc<dyn NarSink>,
+    ) -> Result<SubstituteOutcome, SubstError> {
+        if !ni.compression.can_decode() {
+            return Err(CompressionError::Unsupported(ni.compression).into());
+        }
+        let exp = Expected {
+            path: self.inner.store_dir.display(&ni.path),
+            compression: ni.compression,
+            file_hash: ni.file_hash.clone(),
+            file_size: ni.file_size,
+            nar_hash: ni.nar_hash.clone(),
+            nar_size: ni.nar_size,
+            ca: ni.ca.clone(),
+        };
+        let (tx, rx) = mpsc::channel::<io::Result<Bytes>>(CHANNEL_DEPTH);
+        let (s, i) = (sink.clone(), info.clone());
+        let pipe =
+            tokio::task::spawn_blocking(move || -> Result<Option<VerifiedNar>, SubstError> {
+                let Some(ingest) = s.begin(&i).map_err(SubstError::Sink)? else {
+                    return Ok(None);
+                };
+                pipeline::run(ChannelReader::new(rx), &exp, ingest).map(Some)
+            });
+        let download = async {
+            let r = cache.stream_file(&ni.url, &tx).await;
+            if let Err(e) = &r {
+                // Make sure the pipeline sees a failure, not a clean EOF.
+                let _ = tx.send(Err(io::Error::other(e.to_string()))).await;
+            }
+            drop(tx);
+            r
+        };
+        let (dl, pipe) = tokio::join!(download, pipe);
+        let pipe = pipe.map_err(|e| SubstError::Sink(Box::new(e)))?;
+        match (dl, pipe) {
+            (_, Ok(None)) => Ok(SubstituteOutcome::AlreadyValid),
+            (Ok(_), Ok(Some(verified))) => {
+                Ok(SubstituteOutcome::Substituted(Box::new(Substituted {
+                    cache: cache.uri().to_owned(),
+                    info,
+                    verified,
+                })))
+            }
+            (Err(SubstError::Cancelled), Err(e)) | (Ok(_), Err(e)) => Err(e),
+            (Err(e), _) => Err(e),
+        }
+    }
+}

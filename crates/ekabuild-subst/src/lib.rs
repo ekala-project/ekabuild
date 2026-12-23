@@ -1,4 +1,42 @@
-//! Substitution: narinfo/NAR client and ekacas client (M2/M4).
+//! Substitution from stock Nix binary caches (M2b).
 //!
-//! Placeholder; see `research/architecture-roadmap.md` for the milestone that
-//! fills this crate in.
+//! - [`narinfo`] and [`cache_info`]: the binary-cache metadata formats,
+//!   exactly as upstream parses and prints them.
+//! - [`signing`]: Ed25519 keys, path fingerprints and the `require-sigs`
+//!   policy (content-addressed paths need no signature).
+//! - [`compression`]: streaming decoders for `none`, `xz`, `bzip2`, `zstd`,
+//!   `br` and `gzip`.
+//! - [`transfer`] and [`cache`]: an HTTP(S) client with upstream's retry,
+//!   timeout and concurrency behaviour, plus `file://` caches.
+//! - [`narinfo_cache`]: positive/negative lookup cache with upstream TTLs.
+//! - [`Substituter`]: queries across caches in priority order, and
+//!   substitution with signature checks, fallback and verification before
+//!   anything is committed to a [`NarSink`].
+//!
+//! The chunked (ekacas) protocol of `research/substitution-protocol.md` is
+//! later work; see [`substituter`] for the seam.
+
+pub mod cache;
+pub mod cache_info;
+pub mod compression;
+pub mod config;
+pub mod error;
+mod hashing;
+pub mod narinfo;
+pub mod narinfo_cache;
+mod pipeline;
+pub mod signing;
+pub mod sink;
+pub mod substituter;
+pub mod transfer;
+
+pub use cache::BinaryCache;
+pub use cache_info::CacheInfo;
+pub use compression::Compression;
+pub use config::SubstConfig;
+pub use error::{SinkError, SubstError};
+pub use narinfo::NarInfo;
+pub use signing::{PublicKey, PublicKeys, SecretKey, TrustPolicy};
+pub use sink::{NarIngest, NarSink, VerifiedNar};
+pub use substituter::{SubstitutablePathInfo, SubstituteOutcome, Substituted, Substituter};
+pub use transfer::{TransferError, TransferSettings};

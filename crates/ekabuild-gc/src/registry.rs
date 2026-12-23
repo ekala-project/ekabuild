@@ -1,0 +1,434 @@
+//! In-process temp roots and GC epochs: the daemon's replacement for
+//! upstream's per-worker `temproots/<pid>` files plus the `gc-socket`
+//! handshake. See the crate docs for the protocol and why it is race-free.
+
+use std::collections::hash_map::RandomState;
+use std::collections::{BTreeSet, HashMap};
+use std::fmt;
+use std::hash::BuildHasher;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use ekabuild_core::StorePath;
+use parking_lot::{Condvar, Mutex};
+
+use crate::roots::{CENSORED, Roots};
+
+const SHARDS: usize = 64;
+
+/// Hash part of a store path (32 nix32 chars), the unit temp roots are
+/// compared by (so `<path>.lock`, `.chroot`, `.check` siblings are covered).
+type HashPart = Box<str>;
+
+#[derive(Default)]
+struct GcState {
+    /// A GC is running (between [`TempRootRegistry::begin_gc`] and the drop
+    /// of its [`GcEpoch`]).
+    running: bool,
+    /// Hash part the running GC is visiting or deleting right now.
+    pending: Option<HashPart>,
+    /// Roots that only live for this GC run: `gc-socket` clients and
+    /// `temproots/*` files read at GC start.
+    gc_scoped: Vec<HashPart>,
+}
+
+/// The registry of temp roots held by daemon sessions, and the GC epoch
+/// state that synchronises them with a running GC.
+pub struct TempRootRegistry {
+    hasher: RandomState,
+    /// Hash part → number of holders (sessions + GC-scoped entries).
+    shards: Box<[Mutex<HashMap<HashPart, u32>>]>,
+    sessions: Mutex<HashMap<u64, SessionEntry>>,
+    next_session: AtomicU64,
+    epoch: AtomicU64,
+    gc: Mutex<GcState>,
+    /// Signalled when `pending` changes or a GC ends.
+    wakeup: Condvar,
+}
+
+struct SessionEntry {
+    label: String,
+    paths: Arc<Mutex<BTreeSet<StorePath>>>,
+}
+
+impl fmt::Debug for TempRootRegistry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TempRootRegistry")
+            .field("epoch", &self.epoch.load(Ordering::Relaxed))
+            .field("sessions", &self.sessions.lock().len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for TempRootRegistry {
+    fn default() -> Self {
+        Self {
+            hasher: RandomState::new(),
+            shards: (0..SHARDS).map(|_| Mutex::new(HashMap::new())).collect(),
+            sessions: Mutex::new(HashMap::new()),
+            next_session: AtomicU64::new(0),
+            epoch: AtomicU64::new(0),
+            gc: Mutex::new(GcState::default()),
+            wakeup: Condvar::new(),
+        }
+    }
+}
+
+impl TempRootRegistry {
+    /// A new, empty registry.
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    fn shard(&self, hash: &str) -> &Mutex<HashMap<HashPart, u32>> {
+        let i = self.hasher.hash_one(hash) as usize % SHARDS;
+        &self.shards[i]
+    }
+
+    fn incr(&self, hash: &str) {
+        *self.shard(hash).lock().entry(hash.into()).or_insert(0) += 1;
+    }
+
+    fn decr(&self, hash: &str) {
+        let mut shard = self.shard(hash).lock();
+        if let Some(n) = shard.get_mut(hash) {
+            *n -= 1;
+            if *n == 0 {
+                shard.remove(hash);
+            }
+        }
+    }
+
+    /// Block while the running GC is deleting `hash`. Called *after* the root
+    /// is visible in its shard (see the crate docs).
+    fn wait_not_pending(&self, hash: &str) {
+        let mut gc = self.gc.lock();
+        while gc.pending.as_deref() == Some(hash) {
+            tracing::debug!("synchronising with deletion of '{hash}'");
+            self.wakeup.wait(&mut gc);
+        }
+    }
+
+    /// Whether `hash` is currently temp-rooted by anyone.
+    pub fn is_temp_root(&self, path: &StorePath) -> bool {
+        self.shard(path.hash_part())
+            .lock()
+            .contains_key(path.hash_part())
+    }
+
+    /// Open a session (one per client connection). `label` names it in
+    /// `FindRoots` as `{temp:<label>}`; upstream uses the worker PID.
+    pub fn session(self: &Arc<Self>, label: impl Into<String>) -> TempRootSession {
+        let id = self.next_session.fetch_add(1, Ordering::Relaxed);
+        let paths = Arc::new(Mutex::new(BTreeSet::new()));
+        self.sessions.lock().insert(
+            id,
+            SessionEntry {
+                label: label.into(),
+                paths: paths.clone(),
+            },
+        );
+        TempRootSession {
+            registry: self.clone(),
+            id,
+            paths,
+        }
+    }
+
+    /// Every session root with its label (`{temp:<label>}` or censored), for
+    /// `FindRoots`.
+    pub fn session_roots(&self, censor: bool, roots: &mut Roots) {
+        for s in self.sessions.lock().values() {
+            let label = if censor {
+                CENSORED.to_owned()
+            } else {
+                format!("{{temp:{}}}", s.label)
+            };
+            for p in s.paths.lock().iter() {
+                roots.entry(p.clone()).or_default().insert(label.clone());
+            }
+        }
+    }
+
+    /// Whether a GC is running now.
+    pub fn gc_running(&self) -> bool {
+        self.gc.lock().running
+    }
+
+    /// Number of GC runs started so far.
+    pub fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Acquire)
+    }
+
+    /// Start a GC run, blocking while another one is running (the in-process
+    /// half of upstream's exclusive `gc.lock`).
+    pub fn begin_gc(self: &Arc<Self>) -> GcEpoch {
+        let mut gc = self.gc.lock();
+        if gc.running {
+            tracing::info!("waiting for the big garbage collector lock...");
+        }
+        while gc.running {
+            self.wakeup.wait(&mut gc);
+        }
+        gc.running = true;
+        gc.pending = None;
+        let number = self.epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        GcEpoch {
+            registry: self.clone(),
+            number,
+        }
+    }
+
+    /// Add a root that lives until the running GC ends (a `gc-socket`
+    /// client). Blocks while that path is being deleted, then returns: the
+    /// caller may re-create it. Without a running GC this is a no-op, since
+    /// the client also writes its temp-roots file.
+    pub fn add_gc_scoped(&self, path: &StorePath) {
+        let hash = path.hash_part();
+        {
+            let mut gc = self.gc.lock();
+            if !gc.running {
+                return;
+            }
+            gc.gc_scoped.push(hash.into());
+        }
+        self.incr(hash);
+        self.wait_not_pending(hash);
+    }
+}
+
+/// A client session's temp roots. Dropping it releases them, as a worker
+/// exiting releases `temproots/<pid>`.
+pub struct TempRootSession {
+    registry: Arc<TempRootRegistry>,
+    id: u64,
+    paths: Arc<Mutex<BTreeSet<StorePath>>>,
+}
+
+impl fmt::Debug for TempRootSession {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TempRootSession")
+            .field("id", &self.id)
+            .field("roots", &self.paths.lock().len())
+            .finish()
+    }
+}
+
+impl TempRootSession {
+    /// Temp-root `path` (ops 11 `AddTempRoot`, 49 `AddTempRoots`, and every
+    /// path the daemon adds or builds for this session *before* it becomes
+    /// valid). Once this returns the running GC (if any) will not delete
+    /// `path`; if it was being deleted, this waited for the deletion to
+    /// finish so the caller can re-create it.
+    ///
+    /// Blocks only while the GC deletes this exact path; call it from a
+    /// blocking context (`spawn_blocking`/`block_in_place`) when
+    /// [`TempRootRegistry::gc_running`].
+    pub fn add(&self, path: &StorePath) {
+        if !self.paths.lock().insert(path.clone()) {
+            return;
+        }
+        let hash = path.hash_part();
+        self.registry.incr(hash);
+        self.registry.wait_not_pending(hash);
+    }
+
+    /// [`Self::add`] for several paths.
+    pub fn add_all<'a>(&self, paths: impl IntoIterator<Item = &'a StorePath>) {
+        for p in paths {
+            self.add(p);
+        }
+    }
+
+    /// The roots this session holds.
+    pub fn roots(&self) -> BTreeSet<StorePath> {
+        self.paths.lock().clone()
+    }
+}
+
+impl Drop for TempRootSession {
+    fn drop(&mut self) {
+        self.registry.sessions.lock().remove(&self.id);
+        for p in self.paths.lock().iter() {
+            self.registry.decr(p.hash_part());
+        }
+    }
+}
+
+/// A running GC. Exactly one exists at a time per registry. Dropping it ends
+/// the run: GC-scoped roots are released and waiters woken.
+pub struct GcEpoch {
+    registry: Arc<TempRootRegistry>,
+    number: u64,
+}
+
+impl fmt::Debug for GcEpoch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GcEpoch")
+            .field("number", &self.number)
+            .finish()
+    }
+}
+
+impl GcEpoch {
+    /// This run's epoch number.
+    pub fn number(&self) -> u64 {
+        self.number
+    }
+
+    /// The registry this run belongs to.
+    pub fn registry(&self) -> &Arc<TempRootRegistry> {
+        &self.registry
+    }
+
+    /// The GC-side check: if `path` is temp-rooted return `true`; otherwise
+    /// mark its hash part `pending` (so a concurrent `add` of it waits) and
+    /// return `false`. Atomic with respect to `add` (see the crate docs).
+    pub fn check_temp_root_or_pend(&self, path: &StorePath) -> bool {
+        let hash = path.hash_part();
+        let shard = self.registry.shard(hash).lock();
+        if shard.contains_key(hash) {
+            return true;
+        }
+        self.registry.gc.lock().pending = Some(hash.into());
+        drop(shard);
+        false
+    }
+
+    /// Clear `pending` and wake waiters (after each deletion and after each
+    /// candidate's traversal).
+    pub fn clear_pending(&self) {
+        let mut gc = self.registry.gc.lock();
+        if gc.pending.take().is_some() {
+            self.registry.wakeup.notify_all();
+        }
+    }
+
+    /// Register a root for the duration of this run without waiting (roots
+    /// found in `temproots/*` at GC start).
+    pub fn add_scoped(&self, path: &StorePath) {
+        let hash = path.hash_part();
+        self.registry.gc.lock().gc_scoped.push(hash.into());
+        self.registry.incr(hash);
+    }
+
+    /// Snapshot of every session root, for the GC's root set.
+    pub fn session_root_paths(&self) -> BTreeSet<StorePath> {
+        let mut out = BTreeSet::new();
+        for s in self.registry.sessions.lock().values() {
+            out.extend(s.paths.lock().iter().cloned());
+        }
+        out
+    }
+}
+
+impl Drop for GcEpoch {
+    fn drop(&mut self) {
+        let scoped = {
+            let mut gc = self.registry.gc.lock();
+            gc.pending = None;
+            std::mem::take(&mut gc.gc_scoped)
+        };
+        for h in &scoped {
+            self.registry.decr(h);
+        }
+        let mut gc = self.registry.gc.lock();
+        gc.running = false;
+        self.registry.wakeup.notify_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
+
+    fn sp(n: &str) -> StorePath {
+        StorePath::from_base_name(&format!("{}-{n}", "0".repeat(31) + &n[..1])).expect("valid")
+    }
+
+    #[test]
+    fn session_roots_released_on_drop() {
+        let r = TempRootRegistry::new();
+        let a = sp("a");
+        let s1 = r.session("1");
+        let s2 = r.session("2");
+        s1.add(&a);
+        s2.add(&a);
+        assert!(r.is_temp_root(&a));
+        drop(s1);
+        assert!(r.is_temp_root(&a));
+        let mut roots = Roots::new();
+        r.session_roots(false, &mut roots);
+        assert_eq!(roots[&a].iter().collect::<Vec<_>>(), vec!["{temp:2}"]);
+        drop(s2);
+        assert!(!r.is_temp_root(&a));
+    }
+
+    #[test]
+    fn check_sees_prior_add() {
+        let r = TempRootRegistry::new();
+        let s = r.session("x");
+        let a = sp("a");
+        let b = sp("b");
+        s.add(&a);
+        let gc = r.begin_gc();
+        assert!(gc.check_temp_root_or_pend(&a));
+        assert!(!gc.check_temp_root_or_pend(&b));
+        gc.clear_pending();
+    }
+
+    #[test]
+    fn add_waits_for_pending_deletion() {
+        let r = TempRootRegistry::new();
+        let a = sp("a");
+        let gc = r.begin_gc();
+        assert!(!gc.check_temp_root_or_pend(&a));
+        let deleted = Arc::new(AtomicBool::new(false));
+        let s = r.session("x");
+        let t = {
+            let deleted = deleted.clone();
+            std::thread::spawn(move || {
+                s.add(&a);
+                // `add` returned, so the deletion must be over.
+                assert!(deleted.load(Ordering::SeqCst));
+                s
+            })
+        };
+        std::thread::sleep(Duration::from_millis(50));
+        deleted.store(true, Ordering::SeqCst);
+        gc.clear_pending();
+        let s = t.join().expect("thread");
+        // After the deletion the root is visible to the GC.
+        assert!(gc.check_temp_root_or_pend(&sp("a")));
+        drop(s);
+    }
+
+    #[test]
+    fn gc_scoped_roots_end_with_epoch() {
+        let r = TempRootRegistry::new();
+        let a = sp("a");
+        r.add_gc_scoped(&a);
+        assert!(!r.is_temp_root(&a), "no-op without a GC");
+        let gc = r.begin_gc();
+        r.add_gc_scoped(&a);
+        assert!(r.is_temp_root(&a));
+        assert_eq!(gc.number(), 1);
+        drop(gc);
+        assert!(!r.is_temp_root(&a));
+        assert!(!r.gc_running());
+    }
+
+    #[test]
+    fn one_gc_at_a_time() {
+        let r = TempRootRegistry::new();
+        let gc = r.begin_gc();
+        let r2 = r.clone();
+        let t = std::thread::spawn(move || r2.begin_gc().number());
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(!t.is_finished());
+        drop(gc);
+        assert_eq!(t.join().expect("thread"), 2);
+    }
+}
