@@ -414,6 +414,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 
 [[package]]
+name = "ekabuild-build"
+version = "0.0.0"
+
+[[package]]
+name = "ekabuild-builtins"
+version = "0.0.0"
+
+[[package]]
 name = "ekabuild-coexist"
 version = "0.0.0"
 dependencies = [
