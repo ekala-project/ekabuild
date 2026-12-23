@@ -416,10 +416,36 @@ checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 [[package]]
 name = "ekabuild-build"
 version = "0.0.0"
+dependencies = [
+ "ekabuild-core",
+ "ekabuild-db",
+ "ekabuild-nar",
+ "ekabuild-store",
+ "memchr",
+ "proptest",
+ "rustix",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+]
 
 [[package]]
 name = "ekabuild-builtins"
 version = "0.0.0"
+dependencies = [
+ "bytes",
+ "bzip2",
+ "ekabuild-core",
+ "ekabuild-nar",
+ "ekabuild-subst",
+ "flate2",
+ "lzma-rust2",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
 
 [[package]]
 name = "ekabuild-coexist"
@@ -473,6 +499,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "ekabuild-difftest"
+version = "0.0.0"
+dependencies = [
+ "ekabuild-core",
+ "ekabuild-wire",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "ekabuild-gc"
 version = "0.0.0"
 dependencies = [
@@ -489,9 +528,13 @@ dependencies = [
 name = "ekabuild-nar"
 version = "0.0.0"
 dependencies = [
+ "blake3",
  "ekabuild-core",
+ "md-5",
  "proptest",
+ "rustix",
  "serde_json",
+ "sha1",
  "sha2 0.11.3",
  "tempfile",
  "thiserror",
@@ -509,6 +552,7 @@ version = "0.0.0"
 name = "ekabuild-sandbox"
 version = "0.0.0"
 dependencies = [
+ "ekabuild-sys",
  "rustix",
  "serde",
  "serde_json",
@@ -519,6 +563,15 @@ dependencies = [
 [[package]]
 name = "ekabuild-sched"
 version = "0.0.0"
+dependencies = [
+ "bytes",
+ "ekabuild-core",
+ "futures",
+ "parking_lot",
+ "proptest",
+ "tokio",
+ "tracing",
+]
 
 [[package]]
 name = "ekabuild-store"
@@ -575,6 +628,7 @@ dependencies = [
 name = "ekabuild-sys"
 version = "0.0.0"
 dependencies = [
+ "libc",
  "rustix",
  "tempfile",
  "thiserror",

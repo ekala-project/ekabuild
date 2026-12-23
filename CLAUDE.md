@@ -59,6 +59,42 @@ New files must be `git add`ed (or `git add -N`) before the flake sees them.
 Control baseline: 218 pass, 26 skip, 0 fail. Per-test timeout is 600 s (nixpkgs' meson
 hook disables timeouts; `nix/conformance.nix` restores them).
 
+**A subset** (one test or a few, not the whole suite): `conformance/run.sh` (or
+`nix run .#conformance --`) takes `suite/name` or `name` selectors (meson globs allowed),
+runs only those against ekabuildd (`--control`: the C++ daemon) and gates the tests
+that ran on `expectations.toml`:
+
+```sh
+conformance/run.sh main/simple ca/build    # ekabuildd from this checkout (--impure)
+conformance/run.sh --control 'gc*'         # C++ daemon
+NIX_BUILD_ARGS=--rebuild conformance/run.sh --print-log main/simple   # rerun, print log
+```
+
+It builds `self.lib.conformance { system; backend; tests; }` from `nix/conformance.nix`,
+so ekabuildd is the flake package. Meson selects by name (and by suite when every
+selector names one), so it may run a small superset. Results are in
+`result-conformance/report.txt` and `result-conformance-testlog/testlog.txt`.
+
+**Differential builds** (`crates/ekabuild-difftest`, m3-design §8 item 5): the probes in
+`conformance/difftest/default.nix` are instantiated with the pinned C++ client and built
+on two isolated daemons in turn (same store path), over the worker protocol. The tool
+compares `BuildResult`s, output path infos and NAR hashes. Until M3, ekabuildd reports
+every probe `unsupported` (exit 0; `--strict` makes that fail).
+
+```sh
+nix run .#difftest                          # C++ vs ekabuildd (flake package)
+nix run .#difftest -- --candidate cpp       # harness self-check, C++ vs C++
+nix run .#difftest -- --ekabuildd $PWD/target/debug/ekabuildd --probe trivial --keep
+nix build .#checks.x86_64-linux.difftest-control --builders '' -L   # in the sandbox
+```
+
+**NixOS module and VM tests** (`nix/module.nix`, `nixosModules.default`):
+`nix build .#checks.x86_64-linux.vm-module --builders '' -L` boots `services.ekabuild`
+(isolated, VM-local store) and drives it with the C++ client (needs KVM, about a minute).
+`checks.*.module-owner-units` evaluates owner mode next to `nix.enable`.
+`vmTests.<system>.m3-builds` is the M3 skeleton; only its driver is a check until
+ekabuildd builds.
+
 ## Conventions
 
 - Match upstream Nix exactly where behaviour is observable on the wire or on disk, and

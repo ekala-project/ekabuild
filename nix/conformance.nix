@@ -12,6 +12,12 @@
 #   failures, passes or skips, new or missing tests). `$out` holds the log
 #   and the report. For the control backend `xfail` entries (ekabuildd
 #   gaps) must pass (`compare --control`).
+#
+# `tests` restricts the run to a subset (`conformance/run.sh`): entries are
+# `suite/name` or `name` (meson globs allowed, e.g. `ca/*`). Meson selects
+# by name and, when every entry names a suite, by suite too, so the run can
+# be a superset (`ca/build main/simple` also runs `main/build`). `check`
+# then compares only the tests that ran.
 {
   lib,
   runCommand,
@@ -23,6 +29,9 @@
   # "control" (C++ daemon of the pin) or "ekabuild" (`ekabuildd`).
   backend,
   expectations ? ../conformance/upstream/expectations.toml,
+  tests ? [ ],
+  jq,
+  gawk,
 }:
 
 assert lib.elem backend [
@@ -31,6 +40,37 @@ assert lib.elem backend [
 ];
 
 let
+  parsed = map (
+    t:
+    let
+      parts = lib.splitString "/" t;
+    in
+    if lib.length parts == 2 then
+      {
+        suite = lib.elemAt parts 0;
+        name = lib.elemAt parts 1;
+      }
+    else if lib.length parts == 1 then
+      {
+        suite = null;
+        name = t;
+      }
+    else
+      throw "conformance: bad test selector '${t}' (want suite/name or name)"
+  ) tests;
+  allQualified = tests != [ ] && lib.all (p: p.suite != null) parsed;
+  # `meson test [--suite S]... NAME...`.
+  selectFlags =
+    lib.optionals allQualified (
+      lib.concatMap (s: [
+        "--suite"
+        s
+      ]) (lib.unique (map (p: p.suite) parsed))
+    )
+    ++ lib.unique (map (p: p.name) parsed);
+  subset = tests != [ ];
+  suffix = lib.optionalString subset "-subset";
+
   shim = callPackage ../conformance/upstream/shim.nix {
     inherit (upstream) nix-cli;
     ekabuild = if backend == "ekabuild" then ekabuild else null;
@@ -38,7 +78,7 @@ let
 
   testlog =
     (upstream.nix-functional-tests.override {
-      pname = "ekabuild-conformance-${backend}";
+      pname = "ekabuild-conformance-${backend}${suffix}";
       test-daemon = shim;
     }).overrideAttrs
       (prev: {
@@ -58,7 +98,7 @@ let
         # restore upstream's 300 s per test, doubled for loaded builders, so a
         # hung daemon can't hang the run.
         dontAddTimeoutMultiplier = true;
-        mesonCheckFlags = (prev.mesonCheckFlags or [ ]) ++ [ "--timeout-multiplier=2" ];
+        mesonCheckFlags = (prev.mesonCheckFlags or [ ]) ++ [ "--timeout-multiplier=2" ] ++ selectFlags;
 
         # Keep going on test failures: outcomes are gated by `check` below.
         # Calling the phase in an `||` list disables `set -e` inside it, so
@@ -80,16 +120,48 @@ let
       });
 
   check =
-    runCommand "ekabuild-conformance-${backend}-check"
+    runCommand "ekabuild-conformance-${backend}${suffix}-check"
       {
-        nativeBuildInputs = [ ekabuild ];
+        nativeBuildInputs = [
+          ekabuild
+        ]
+        ++ lib.optionals subset [
+          jq
+          gawk
+        ];
         passthru = { inherit testlog; };
       }
       ''
         mkdir -p $out
         ln -s ${testlog}/testlog.json ${testlog}/testlog.txt $out/
+        expectations=${expectations}
+        ${lib.optionalString subset ''
+          # Keep only the expectations of tests that ran, as (suite, name)
+          # pairs split like `ekabuild-conformance` does.
+          jq -r '.name
+            | if contains(" - ") then
+                (split(" - ") | [(.[0] | split("+")[0]), (.[1:] | join(" - ") | split(":") | last)])
+              else
+                (split(":") | [.[0], (.[1:] | join(":"))])
+              end
+            | @tsv' ${testlog}/testlog.json > ran.tsv
+          echo "conformance subset: $(wc -l < ran.tsv) tests ran"
+          awk -F'\t' '
+            NR == FNR { keep[$1 "\t" $2] = 1; next }
+            /^\[/ { suite = substr($0, 2, length($0) - 2); print; next }
+            /^"/ {
+              match($0, /^"[^"]*"/)
+              if ((suite "\t" substr($0, 2, RLENGTH - 2)) in keep) print
+              next
+            }
+            { print }
+          ' ran.tsv ${expectations} > $out/expectations-subset.toml
+          expectations=$out/expectations-subset.toml
+        ''}
         status=0
-        ekabuild-conformance compare ${lib.optionalString (backend == "control") "--control "}${testlog}/testlog.json ${expectations} \
+        ekabuild-conformance compare ${
+          lib.optionalString (backend == "control") "--control "
+        }${testlog}/testlog.json "$expectations" \
           > $out/report.txt || status=$?
         cat $out/report.txt
         if [ "$status" != 0 ]; then
