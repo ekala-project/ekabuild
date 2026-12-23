@@ -8,7 +8,28 @@ rust-version.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "ekabuild-builtins"
+path = "src/main.rs"
+
 [dependencies]
+ekabuild-core.workspace = true
+ekabuild-nar.workspace = true
+ekabuild-subst.workspace = true
+bytes.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+bzip2.workspace = true
+flate2.workspace = true
+lzma-rust2 = { workspace = true, features = ["encoder"] }
+tempfile.workspace = true
 
 [lints]
 workspace = true
