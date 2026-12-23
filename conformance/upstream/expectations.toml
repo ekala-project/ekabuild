@@ -10,22 +10,25 @@
 #
 # When ekabuildd becomes the backend (M2), each entry stays "pass" or "skip",
 # or becomes `{ xfail = "<decision-N | no-dot-links | local-store-only |
-# client-only | bug>: <why>" }`. An unexpected pass counts as a failure. Skip
-# reasons aren't recorded yet; the runner (research/conformance-testing.md
-# §1.8) will capture them from meson's testlog.json.
-
+# client-only | bug>: <why>" }`. An unexpected pass counts as a failure.
+#
+# Skips record the reason `skipTest` printed, captured from meson's
+# testlog.json; a skip for any other reason is a mismatch. `"skip"` without a
+# reason accepts any. Gate: `ekabuild-conformance compare <testlog.json>
+# <this file>`; regenerate with `ekabuild-conformance seed <testlog.json>
+# <this file>` (keeps xfail reasons).
 
 [ca]
 "build" = "pass"
 "build-cache" = "pass"
 "build-delete" = "pass"
-"build-trace-delete" = "skip"
+"build-trace-delete" = { skip = "Can't run through the daemon (command 'nix store build-trace delete' can’t be used with the daemon)" }
 "build-with-garbage-path" = "pass"
-"concurrent-builds" = "skip"
+"concurrent-builds" = { skip = "Can't run through the daemon (For some reason, this deadlocks with the daemon)" }
 "derivation-advanced-attributes" = "pass"
 "derivation-json" = "pass"
 "duplicate-realisation-in-closure" = "pass"
-"eval-store" = "skip"
+"eval-store" = { skip = "Can't run through the daemon (“--eval-store” doesn't achieve much with the daemon)" }
 "gc" = "pass"
 "import-from-derivation" = "pass"
 "issue-13247" = "pass"
@@ -39,7 +42,7 @@
 "repl" = "pass"
 "selfref-gc" = "pass"
 "signatures" = "pass"
-"substitute" = "skip"
+"substitute" = { skip = "Can't run through the daemon (“--no-require-sigs” can’t be used with the daemon)" }
 "why-depends" = "pass"
 
 [dyn-drv]
@@ -107,7 +110,7 @@
 "simple" = "pass"
 "submodules" = "pass"
 "symlinked-repo" = "pass"
-"verified-fetches" = "skip"
+"verified-fetches" = { skip = "ssh-keygen not installed" }
 
 [git-sha256]
 "exact-rev-fetch-bucketed-refs" = "pass"
@@ -118,7 +121,7 @@
 "simple" = "pass"
 "submodules" = "pass"
 "symlinked-repo" = "pass"
-"verified-fetches" = "skip"
+"verified-fetches" = { skip = "ssh-keygen not installed" }
 
 [libstoreconsumer]
 "test-libstoreconsumer" = "pass"
@@ -141,7 +144,7 @@
 "add" = "pass"
 "add-scanning" = "pass"
 "bash-profile" = "pass"
-"binary-cache" = "skip"
+"binary-cache" = { skip = "Can't run through the daemon ('--no-require-sigs' can’t be used with the daemon)" }
 "binary-cache-build-remote" = "pass"
 "binary-cache-compression" = "pass"
 "build" = "pass"
@@ -159,7 +162,7 @@
 "build-remote-with-mounted-ssh-ng" = "pass"
 "ca-old-daemon" = "pass"
 "characterisation-test-infra" = "pass"
-"check" = "skip"
+"check" = { skip = "Can't run through the daemon (see #4813)" }
 "check-refs" = "pass"
 "check-reqs" = "pass"
 "chroot-store" = "pass"
@@ -173,15 +176,15 @@
 "dependencies" = "pass"
 "derivation-advanced-attributes" = "pass"
 "derivation-json" = "pass"
-"dump-db" = "skip"
+"dump-db" = { skip = "Can't run through the daemon (--dump-db requires a local store)" }
 "eval" = "pass"
-"eval-store" = "skip"
+"eval-store" = { skip = "Can't run through the daemon (“--eval-store” doesn't achieve much with the daemon)" }
 "eval-write-to" = "pass"
 "experimental-features" = "pass"
 "export" = "pass"
 "export-graph" = "pass"
-"external-builders" = "skip"
-"extra-sandbox-profile" = "skip"
+"external-builders" = { skip = "Can't run through the daemon ('--external-builders' can’t be used with the daemon)" }
+"extra-sandbox-profile" = { skip = "Need Darwin" }
 "fetchClosure" = "pass"
 "fetchMercurial" = "pass"
 "fetchPath" = "pass"
@@ -194,29 +197,29 @@
 "formatter" = "pass"
 "function-trace" = "pass"
 "gc" = "pass"
-"gc-auto" = "skip"
+"gc-auto" = { skip = "Can't run through the daemon (“min-free” and “max-free” are daemon options)" }
 "gc-closure" = "pass"
 "gc-concurrent" = "pass"
-"gc-non-blocking" = "skip"
+"gc-non-blocking" = { skip = "Can't run through the daemon (the GC test needs a synchronisation point)" }
 "gc-runtime" = "pass"
 "hash-convert" = "pass"
 "hash-path" = "pass"
-"help" = "skip"
+"help" = { skip = "'man' not installed" }
 "import-from-derivation" = "pass"
 "impure-derivations" = "pass"
 "impure-env" = "pass"
 "impure-eval" = "pass"
 "json" = "pass"
 "lang" = "pass"
-"lang-gc" = "skip"
+"lang-gc" = { skip = "Too memory intensive for CI. Attempt to reduce memory usage was unsuccessful, because it made detection of the bug unreliable." }
 "legacy-ssh-store" = "pass"
-"linux-sandbox" = "skip"
+"linux-sandbox" = { skip = "Can't run through the daemon (the sandbox only runs on the builder side, so it makes no sense to test it with the daemon)" }
 "logging" = "pass"
-"long-socket-path" = "skip"
+"long-socket-path" = { skip = "Can't run through the daemon (the daemon socket path is part of this test)" }
 "make-content-addressed" = "pass"
 "misc" = "pass"
 "multiple-outputs" = "pass"
-"multiple-outputs-substitute-failure" = "skip"
+"multiple-outputs-substitute-failure" = { skip = "Can't run through the daemon ('--no-require-sigs' can’t be used with the daemon)" }
 "nar-access" = "pass"
 "nars" = "pass"
 "nested-sandboxing" = "pass"
@@ -239,13 +242,13 @@
 "placeholders" = "pass"
 "post-hook" = "pass"
 "pure-eval" = "pass"
-"read-only-store" = "skip"
+"read-only-store" = { skip = "Can't run through the daemon (cannot open store read-only when daemon has already opened it writable)" }
 "readfile-context" = "pass"
 "recursive" = "pass"
-"referrers" = "skip"
-"register-validity" = "skip"
+"referrers" = { skip = "Can't run through the daemon (uses some low-level store manipulations that aren’t available through the daemon)" }
+"register-validity" = { skip = "Can't run through the daemon (uses nix-store --register-validity)" }
 "remote-store" = "pass"
-"repair" = "skip"
+"repair" = { skip = "Can't run through the daemon (--repair needs a local store)" }
 "repl" = "pass"
 "restricted" = "pass"
 "search" = "pass"
@@ -261,14 +264,14 @@
 "structured-attrs" = "pass"
 "substitute-with-invalid-ca" = "pass"
 "suggestions" = "pass"
-"supplementary-groups" = "skip"
+"supplementary-groups" = { skip = "Can't run through the daemon (The test uses --store always so we would just be bypassing the daemon)" }
 "symlinks" = "pass"
 "tarball" = "pass"
 "test-infra" = "pass"
-"timeout" = "skip"
+"timeout" = { skip = "Can't run through the daemon (see #4813)" }
 "toString-path" = "pass"
 "user-envs" = "pass"
-"user-envs-migration" = "skip"
+"user-envs-migration" = { skip = "Daemon is too new" }
 "why-depends" = "pass"
 
 [plugins]

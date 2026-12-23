@@ -30,16 +30,34 @@ shell, a C compiler for `-sys` crates is at
 
 ## Upstream functional tests (conformance)
 
-`checks.x86_64-linux.conformance-control` runs upstream Nix's functional test suite (same
-pin as `$EKABUILD_NIX_SRC`) against the C++ daemon behind `conformance/upstream/shim.nix`.
-It needs network (substitutes ~150 MiB) and takes a few minutes:
+Upstream Nix's functional test suite (same pin as `$EKABUILD_NIX_SRC`) runs against a
+daemon behind `conformance/upstream/shim.nix`, with `conformance/upstream/overrides.sh`
+sourced after `common/functions.sh` (`startDaemon` kills a daemon that never makes its
+socket; `doClearStore` stops the daemon, wipes store, state and ekabuild state, then
+restarts it). Wiring is in `nix/conformance.nix`; `nix/package.nix` is the workspace
+package (`packages.<system>.ekabuild`). Two checks, each needing network (substitutes
+from cache.nixos.org, vendors crates) and a few minutes:
 
 ```sh
+# Control: the C++ daemon of the pin. Must stay green; validates the harness.
 nix build .#checks.x86_64-linux.conformance-control --builders '' -L
+# ekabuildd (shim: `nix daemon`/`nix-daemon` -> `ekabuildd --coexistence isolated`).
+nix build .#checks.x86_64-linux.conformance-ekabuild --builders '' -L
 ```
 
-Baseline: 218 pass, 26 skip, 0 fail. Per-test expectations live in
-`conformance/upstream/expectations.toml`. From M2 the same shim points at `ekabuildd`.
+Each check builds `<check>.testlog` (the suite; test failures don't fail it; `$out`
+holds meson's `testlog.json` and `testlog.txt`) and then gates it with
+`ekabuild-conformance compare <testlog.json> conformance/upstream/expectations.toml`,
+which reports unexpected failures, passes and skips (skip reasons must match), and new
+or missing tests, and exits 1 on any. To inspect a run, build the log alone, e.g.
+`nix build .#checks.x86_64-linux.conformance-ekabuild.testlog --builders '' -o result-log`,
+then `cargo run -p ekabuild-conformance -- compare result-log/testlog.json
+conformance/upstream/expectations.toml`. `ekabuild-conformance seed <testlog.json>
+[<old expectations>]` prints fresh `[suite]` tables (keeping `xfail` reasons).
+New files must be `git add`ed (or `git add -N`) before the flake sees them.
+
+Control baseline: 218 pass, 26 skip, 0 fail. Per-test timeout is 600 s (nixpkgs' meson
+hook disables timeouts; `nix/conformance.nix` restores them).
 
 ## Conventions
 

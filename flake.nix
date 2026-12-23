@@ -44,19 +44,33 @@
 
       formatter = forAllSystems (pkgs: pkgs.nixfmt-rfc-style);
 
+      packages = forAllSystems (pkgs: rec {
+        ekabuild = pkgs.callPackage ./nix/package.nix { };
+        default = ekabuild;
+      });
+
       checks = forAllSystems (
         pkgs:
         let
-          upstream = nix-upstream.packages.${pkgs.stdenv.hostPlatform.system};
-          shim = backend: pkgs.callPackage ./conformance/upstream/shim.nix { inherit backend; };
+          system = pkgs.stdenv.hostPlatform.system;
+          conformance =
+            backend:
+            pkgs.callPackage ./nix/conformance.nix {
+              inherit backend;
+              upstream = nix-upstream.packages.${system};
+              ekabuild = self.packages.${system}.ekabuild;
+            };
         in
         {
-          # Upstream's functional tests with the C++ daemon of the same pin
-          # behind the shim. Must stay green; it validates the harness.
-          conformance-control = upstream.nix-functional-tests.override {
-            pname = "ekabuild-conformance-control";
-            test-daemon = shim upstream.nix-cli;
-          };
+          # Upstream's functional tests against the C++ daemon of the same
+          # pin behind the shim, with overrides.sh applied. Must stay green
+          # (match expectations.toml exactly); it validates the harness.
+          # The raw meson log is `conformance-control.testlog`.
+          conformance-control = (conformance "control").check;
+
+          # The same suite against ekabuildd, gated on expectations.toml.
+          # The raw meson log is `conformance-ekabuild.testlog`.
+          conformance-ekabuild = (conformance "ekabuild").check;
         }
       );
     };

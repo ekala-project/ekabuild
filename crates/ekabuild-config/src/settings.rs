@@ -1,0 +1,689 @@
+//! Typed daemon settings with upstream names, aliases, defaults and value
+//! parsing.
+//!
+//! Upstream declares these across `nix:src/libstore/include/nix/store/`
+//! `globals.hh`, `local-settings.hh`, `worker-settings.hh`,
+//! `filetransfer.hh` and (for `trusted-users`/`allowed-users`)
+//! `nix:src/nix/unix/daemon.cc`; value parsing is in
+//! `nix:src/libutil/configuration.cc` and `nix:src/libstore/globals.cc`.
+
+use std::collections::BTreeMap;
+
+/// Which upstream `Config` object owns a setting. Only [`Scope::Store`]
+/// settings can be changed by a client's `SetOptions`: upstream applies
+/// overrides with `settings.set(…)` and `fileTransferSettings.set(…)` only
+/// (`nix:src/libstore/daemon.cc`, `ClientSettings::apply`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scope {
+    /// libstore `Settings` (incl. local, worker, log-file and narinfo-cache
+    /// settings) or `fileTransferSettings`.
+    Store,
+    /// Any other global config of the `nix` binary: `AuthorizationSettings`
+    /// in the daemon, evaluator, fetcher, flake, logger and
+    /// experimental-feature settings, and a few command-local ones.
+    Other,
+}
+
+/// Static description of a known setting.
+#[derive(Debug, Clone, Copy)]
+pub struct SettingInfo {
+    /// Canonical name.
+    pub name: &'static str,
+    /// Deprecated alternative names (`Setting` `aliases`).
+    pub aliases: &'static [&'static str],
+    /// Owning config.
+    pub scope: Scope,
+    /// Whether `extra-<name>` appends (list, set and map types upstream).
+    pub appendable: bool,
+}
+
+const fn s(name: &'static str, aliases: &'static [&'static str], appendable: bool) -> SettingInfo {
+    SettingInfo {
+        name,
+        aliases,
+        scope: Scope::Store,
+        appendable,
+    }
+}
+
+const fn o(name: &'static str, aliases: &'static [&'static str], appendable: bool) -> SettingInfo {
+    SettingInfo {
+        name,
+        aliases,
+        scope: Scope::Other,
+        appendable,
+    }
+}
+
+/// Every global setting of upstream Nix 2.37 (names and aliases from the
+/// headers listed in the module docs, plus `libexpr`, `libfetchers`,
+/// `libflake`, `libcmd`, `libmain/plugin.cc` and `libutil/logging.hh`).
+/// Names not in this table produce an "unknown setting" warning.
+pub static KNOWN_SETTINGS: &[SettingInfo] = &[
+    // nix:src/nix/unix/daemon.cc AuthorizationSettings
+    o("trusted-users", &[], true),
+    o("allowed-users", &[], true),
+    // nix:src/libstore/include/nix/store/globals.hh
+    s("keep-build-log", &["build-keep-log"], false),
+    s("compress-build-log", &["build-compress-log"], false),
+    s("narinfo-cache-negative-ttl", &[], false),
+    s("narinfo-cache-positive-ttl", &[], false),
+    s("narinfo-cache-meta-ttl", &[], false),
+    s("store", &[], false),
+    s("use-sqlite-wal", &[], false),
+    s("keep-failed", &[], false),
+    s("print-missing", &[], false),
+    s("system", &[], false),
+    s("trusted-public-keys", &["binary-cache-public-keys"], true),
+    s("secret-key-files", &[], true),
+    s("require-sigs", &[], false),
+    s("extra-platforms", &[], true),
+    s("system-features", &[], true),
+    s("trusted-substituters", &["trusted-binary-caches"], true),
+    s("use-xdg-base-directories", &[], false),
+    s("warn-large-path-threshold", &[], false),
+    // nix:src/libstore/include/nix/store/local-settings.hh
+    s("keep-outputs", &["gc-keep-outputs"], false),
+    s("keep-derivations", &["gc-keep-derivations"], false),
+    s("min-free", &[], false),
+    s("max-free", &[], false),
+    s("min-free-check-interval", &[], false),
+    s("gc-reserved-space", &[], false),
+    s("cores", &["build-cores"], false),
+    s("fsync-metadata", &[], false),
+    s("fsync-store-paths", &[], false),
+    s("sync-before-registering", &[], false),
+    s("auto-optimise-store", &[], false),
+    s("allow-symlinked-store", &[], false),
+    s("build-users-group", &[], false),
+    s("auto-allocate-uids", &[], false),
+    s("start-id", &[], false),
+    s("id-count", &[], false),
+    s("use-cgroups", &[], false),
+    s("sandbox", &["build-use-chroot", "build-use-sandbox"], false),
+    s(
+        "sandbox-paths",
+        &["build-chroot-dirs", "build-sandbox-paths"],
+        true,
+    ),
+    s("sandbox-fallback", &[], false),
+    s("require-drop-supplementary-groups", &[], false),
+    s("sandbox-dev-shm-size", &[], false),
+    s("sandbox-build-dir", &[], false),
+    s("build-dir", &[], false),
+    s("allowed-impure-host-deps", &[], true),
+    s("darwin-log-sandbox-violations", &[], false),
+    s("run-diff-hook", &[], false),
+    s("diff-hook", &[], false),
+    s("pre-build-hook", &[], false),
+    s("filter-syscalls", &[], false),
+    s("allow-new-privileges", &[], false),
+    s("ignored-acls", &[], true),
+    s("impure-env", &[], true),
+    s("hashed-mirrors", &[], true),
+    s("external-builders", &[], false),
+    s("nar-buffer-size", &[], false),
+    // nix:src/libstore/include/nix/store/worker-settings.hh
+    s("keep-going", &[], false),
+    s("fallback", &["build-fallback"], false),
+    s("log-lines", &[], false),
+    s("max-jobs", &["build-max-jobs"], false),
+    s("max-substitution-jobs", &["substitution-max-jobs"], false),
+    s("max-silent-time", &["build-max-silent-time"], false),
+    s("timeout", &["build-timeout"], false),
+    s("build-hook", &[], true),
+    s("build-hook-kill-timeout", &[], false),
+    s("builders", &[], false),
+    s("always-allow-substitutes", &[], false),
+    s("builders-use-substitutes", &[], false),
+    s("substitute", &["build-use-substitutes"], false),
+    s("substituters", &["binary-caches"], true),
+    s("max-build-log-size", &["build-max-log-size"], false),
+    s("build-poll-interval", &[], false),
+    s("post-build-hook", &[], false),
+    // nix:src/libstore/include/nix/store/filetransfer.hh
+    s("connect-timeout", &[], false),
+    s(
+        "http-connections",
+        &["binary-caches-parallel-connections"],
+        false,
+    ),
+    s("http2", &[], false),
+    s("http3", &[], false),
+    s("user-agent-suffix", &[], false),
+    s("netrc-file", &[], false),
+    s("ssl-cert-file", &[], false),
+    s("download-speed", &[], false),
+    s("stalled-download-timeout", &[], false),
+    s("download-buffer-size", &[], false),
+    s("filetransfer-retry-attempts", &["download-attempts"], false),
+    s("filetransfer-retry-delay", &[], false),
+    s("filetransfer-retry-delay-rate-limited", &[], false),
+    s("filetransfer-retry-jitter", &[], false),
+    s("filetransfer-retry-max-delay", &[], false),
+    // nix:src/libutil/include/nix/util/configuration.hh, logging.hh, archive.cc, fs-sink.cc
+    o("experimental-features", &[], true),
+    o("show-trace", &[], false),
+    o("json-log-path", &[], false),
+    o("use-case-hack", &[], false),
+    o("preallocate-contents", &[], false),
+    // nix:src/libmain/plugin.cc
+    o("plugin-files", &[], true),
+    // nix:src/libexpr/include/nix/expr/eval-settings.hh
+    o("abort-on-warn", &[], false),
+    o("allowed-uris", &[], true),
+    o("allow-import-from-derivation", &[], false),
+    o("allow-unsafe-native-code-during-evaluation", &[], false),
+    o("debugger-on-trace", &[], false),
+    o("debugger-on-warn", &[], false),
+    o("eval-attrset-update-layer-merge-threshold", &[], false),
+    o("eval-attrset-update-layer-ratio", &[], false),
+    o(
+        "eval-attrset-update-layer-size-threshold",
+        &["eval-attrset-update-layer-rhs-threshold"],
+        false,
+    ),
+    o("eval-cache", &[], false),
+    o("eval-profile-file", &[], false),
+    o("eval-profiler", &[], false),
+    o("eval-profiler-frequency", &[], false),
+    o("eval-system", &[], false),
+    o("ignore-try", &[], false),
+    o("lint-absolute-path-literals", &[], false),
+    o("lint-short-path-literals", &[], false),
+    o("lint-url-literals", &[], false),
+    o("max-call-depth", &[], false),
+    o("nix-path", &[], true),
+    o("pure-eval", &[], false),
+    o("restrict-eval", &[], false),
+    o("trace-function-calls", &[], false),
+    o("trace-import-from-derivation", &[], false),
+    o("trace-verbose", &[], false),
+    // nix:src/libfetchers/include/nix/fetchers/fetch-settings.hh
+    o("access-tokens", &[], true),
+    o("allow-dirty", &[], false),
+    o("allow-dirty-locks", &[], false),
+    o("flake-registry", &[], false),
+    o("tarball-ttl", &[], false),
+    o("trust-tarballs-from-git-forges", &[], false),
+    o("warn-dirty", &[], false),
+    // nix:src/libflake/include/nix/flake/settings.hh
+    o("accept-flake-config", &[], false),
+    o(
+        "commit-lock-file-summary",
+        &["commit-lockfile-summary"],
+        false,
+    ),
+    o("use-registries", &[], false),
+    // nix:src/libcmd/include/nix/cmd/compatibility-settings.hh, nix/*.cc
+    o("nix-shell-always-looks-for-shell-nix", &[], false),
+    o("nix-shell-shebang-arguments-relative-to-script", &[], false),
+    o("keep-env-derivations", &["env-keep-derivations"], false),
+    o("upgrade-nix-store-path-url", &[], false),
+    o("bash-prompt", &[], false),
+    o("bash-prompt-prefix", &[], false),
+    o("bash-prompt-suffix", &[], false),
+];
+
+/// Look up a setting by canonical name or alias (exact match, no `extra-`).
+pub fn lookup(name: &str) -> Option<&'static SettingInfo> {
+    KNOWN_SETTINGS
+        .iter()
+        .find(|i| i.name == name || i.aliases.contains(&name))
+}
+
+/// Resolve a name as upstream `Config::set`: an exact name or alias first,
+/// then `extra-<name>` for an appendable setting. Returns the setting and
+/// whether this is an append.
+pub fn resolve(name: &str) -> Option<(&'static SettingInfo, bool)> {
+    if let Some(i) = lookup(name) {
+        return Some((i, false));
+    }
+    let base = name.strip_prefix("extra-")?;
+    lookup(base).filter(|i| i.appendable).map(|i| (i, true))
+}
+
+/// An invalid setting value. Messages are upstream's.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ValueError {
+    /// `BaseSetting<bool>::parse`.
+    #[error("Boolean setting '{0}' has invalid value '{1}'")]
+    Bool(String, String),
+    /// `BaseSetting<T>::parse` for integers.
+    #[error("setting '{0}' has invalid value '{1}'")]
+    Int(String, String),
+    /// `BaseSetting<SandboxMode>::parse`.
+    #[error("option '{0}' has invalid value '{1}'")]
+    Sandbox(String, String),
+    /// `MaxBuildJobsSetting::parse`.
+    #[error("configuration setting '{0}' should be 'auto' or an integer")]
+    MaxJobs(String),
+}
+
+/// The `sandbox` setting (`SandboxMode`, `nix:src/libstore/globals.cc`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SandboxMode {
+    /// `true`.
+    Enabled,
+    /// `relaxed`: derivations may opt out with `__noChroot`.
+    Relaxed,
+    /// `false`.
+    Disabled,
+}
+
+impl SandboxMode {
+    /// Upstream's string form.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Enabled => "true",
+            Self::Relaxed => "relaxed",
+            Self::Disabled => "false",
+        }
+    }
+}
+
+/// Settings relevant to the daemon, with upstream defaults.
+///
+/// Known settings without a typed field are kept verbatim in [`Self::other`]
+/// (their values are not validated, and `extra-…` appends to the stored
+/// string rather than to upstream's built-in default).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DaemonSettings {
+    /// `trusted-users` (default `root`); `@group` and `*` allowed.
+    pub trusted_users: Vec<String>,
+    /// `allowed-users` (default `*`); `@group` and `*` allowed.
+    pub allowed_users: Vec<String>,
+    /// `require-sigs` (default `true`).
+    pub require_sigs: bool,
+    /// `trusted-public-keys` (default the cache.nixos.org key).
+    pub trusted_public_keys: Vec<String>,
+    /// `secret-key-files` (default empty).
+    pub secret_key_files: Vec<String>,
+    /// `max-jobs` (default 1; `auto` is the number of CPUs). 0 means no
+    /// local builds.
+    pub max_jobs: u32,
+    /// `cores` (default 0, meaning all available cores).
+    pub cores: u32,
+    /// `max-substitution-jobs` (default 16; values below 1 act as 1).
+    pub max_substitution_jobs: u32,
+    /// `sandbox` (default `true` on Linux).
+    pub sandbox: SandboxMode,
+    /// `build-users-group` (default `nixbld` when running as root, else
+    /// empty).
+    pub build_users_group: String,
+    /// `max-silent-time` in seconds (default 0: no limit).
+    pub max_silent_time: i64,
+    /// `timeout` in seconds (default 0: no limit).
+    pub timeout: i64,
+    /// `build-poll-interval` in seconds (default 5).
+    pub build_poll_interval: u32,
+    /// `keep-failed` (default `false`).
+    pub keep_failed: bool,
+    /// `keep-going` (default `false`).
+    pub keep_going: bool,
+    /// `fallback` (default `false`).
+    pub fallback: bool,
+    /// `substitute` (default `true`).
+    pub substitute: bool,
+    /// `substituters` (default `https://cache.nixos.org/`).
+    pub substituters: Vec<String>,
+    /// `trusted-substituters` (default empty; a set upstream, deduplicated).
+    pub trusted_substituters: Vec<String>,
+    /// `builders` (default `@<conf_dir>/machines`).
+    pub builders: String,
+    /// `post-build-hook` (default empty).
+    pub post_build_hook: String,
+    /// `connect-timeout` in seconds (default 15).
+    pub connect_timeout: u64,
+    /// `keep-outputs` (default `false`).
+    pub keep_outputs: bool,
+    /// `keep-derivations` (default `true`).
+    pub keep_derivations: bool,
+    /// `min-free` in bytes (default 0).
+    pub min_free: u64,
+    /// `max-free` in bytes (default `i64::MAX`).
+    pub max_free: u64,
+    /// `narinfo-cache-negative-ttl` (default 3600).
+    pub narinfo_cache_negative_ttl: u32,
+    /// `narinfo-cache-positive-ttl` (default 30 days).
+    pub narinfo_cache_positive_ttl: u32,
+    /// `narinfo-cache-meta-ttl` (default 7 days).
+    pub narinfo_cache_meta_ttl: u32,
+    /// `keep-build-log` (default `true`).
+    pub keep_build_log: bool,
+    /// `compress-build-log` (default `true`).
+    pub compress_build_log: bool,
+    /// `max-build-log-size` in bytes (default 0: no limit).
+    pub max_build_log_size: u64,
+    /// `log-lines` (default 25).
+    pub log_lines: u64,
+    /// Other known settings, by canonical name, as written.
+    pub other: BTreeMap<String, String>,
+}
+
+impl Default for DaemonSettings {
+    /// Defaults for a daemon **not** running as root (Decision 23).
+    fn default() -> Self {
+        Self::new(false, std::path::Path::new(crate::paths::DEFAULT_CONF_DIR))
+    }
+}
+
+impl DaemonSettings {
+    /// Upstream defaults. `is_root` selects the `build-users-group` default
+    /// (`nixbld` for root); `conf_dir` gives the `builders` default.
+    pub fn new(is_root: bool, conf_dir: &std::path::Path) -> Self {
+        Self {
+            trusted_users: vec!["root".into()],
+            allowed_users: vec!["*".into()],
+            require_sigs: true,
+            trusted_public_keys: vec![
+                "cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=".into(),
+            ],
+            secret_key_files: Vec::new(),
+            max_jobs: 1,
+            cores: 0,
+            max_substitution_jobs: 16,
+            sandbox: SandboxMode::Enabled,
+            build_users_group: if is_root {
+                "nixbld".into()
+            } else {
+                String::new()
+            },
+            max_silent_time: 0,
+            timeout: 0,
+            build_poll_interval: 5,
+            keep_failed: false,
+            keep_going: false,
+            fallback: false,
+            substitute: true,
+            substituters: vec!["https://cache.nixos.org/".into()],
+            trusted_substituters: Vec::new(),
+            builders: format!("@{}", conf_dir.join("machines").display()),
+            post_build_hook: String::new(),
+            connect_timeout: 15,
+            keep_outputs: false,
+            keep_derivations: true,
+            min_free: 0,
+            max_free: i64::MAX as u64,
+            narinfo_cache_negative_ttl: 3600,
+            narinfo_cache_positive_ttl: 30 * 24 * 3600,
+            narinfo_cache_meta_ttl: 7 * 24 * 3600,
+            keep_build_log: true,
+            compress_build_log: true,
+            max_build_log_size: 0,
+            log_lines: 25,
+            other: BTreeMap::new(),
+        }
+    }
+
+    /// Set a setting by name as upstream `Config::set`: aliases and
+    /// `extra-<name>` (append) are accepted. Returns `Ok(None)` for an
+    /// unknown name, else the resolved setting.
+    pub fn set(
+        &mut self,
+        name: &str,
+        value: &str,
+    ) -> Result<Option<&'static SettingInfo>, ValueError> {
+        let Some((info, append)) = resolve(name) else {
+            return Ok(None);
+        };
+        self.set_resolved(info, value, append)?;
+        Ok(Some(info))
+    }
+
+    /// Set an already resolved setting.
+    pub(crate) fn set_resolved(
+        &mut self,
+        info: &SettingInfo,
+        value: &str,
+        append: bool,
+    ) -> Result<(), ValueError> {
+        let n = info.name;
+        let b = |v: &str| parse_bool(n, v);
+        let set_list = |field: &mut Vec<String>, dedup: bool| {
+            if !append {
+                field.clear();
+            }
+            for t in tokens(value) {
+                if !(dedup && field.iter().any(|x| x == t)) {
+                    field.push(t.to_owned());
+                }
+            }
+        };
+        match n {
+            "trusted-users" => set_list(&mut self.trusted_users, false),
+            "allowed-users" => set_list(&mut self.allowed_users, false),
+            "require-sigs" => self.require_sigs = b(value)?,
+            "trusted-public-keys" => set_list(&mut self.trusted_public_keys, false),
+            "secret-key-files" => set_list(&mut self.secret_key_files, false),
+            "max-jobs" => self.max_jobs = parse_max_jobs(n, value)?,
+            "cores" => self.cores = parse_int(n, value)?,
+            "max-substitution-jobs" => self.max_substitution_jobs = parse_int(n, value)?,
+            "sandbox" => self.sandbox = parse_sandbox(n, value)?,
+            "build-users-group" => self.build_users_group = value.to_owned(),
+            "max-silent-time" => self.max_silent_time = parse_int(n, value)?,
+            "timeout" => self.timeout = parse_int(n, value)?,
+            "build-poll-interval" => self.build_poll_interval = parse_int(n, value)?,
+            "keep-failed" => self.keep_failed = b(value)?,
+            "keep-going" => self.keep_going = b(value)?,
+            "fallback" => self.fallback = b(value)?,
+            "substitute" => self.substitute = b(value)?,
+            "substituters" => set_list(&mut self.substituters, false),
+            "trusted-substituters" => set_list(&mut self.trusted_substituters, true),
+            "builders" => self.builders = value.to_owned(),
+            "post-build-hook" => self.post_build_hook = value.to_owned(),
+            "connect-timeout" => self.connect_timeout = parse_int(n, value)?,
+            "keep-outputs" => self.keep_outputs = b(value)?,
+            "keep-derivations" => self.keep_derivations = b(value)?,
+            "min-free" => self.min_free = parse_int(n, value)?,
+            "max-free" => self.max_free = parse_int(n, value)?,
+            "narinfo-cache-negative-ttl" => self.narinfo_cache_negative_ttl = parse_int(n, value)?,
+            "narinfo-cache-positive-ttl" => self.narinfo_cache_positive_ttl = parse_int(n, value)?,
+            "narinfo-cache-meta-ttl" => self.narinfo_cache_meta_ttl = parse_int(n, value)?,
+            "keep-build-log" => self.keep_build_log = b(value)?,
+            "compress-build-log" => self.compress_build_log = b(value)?,
+            "max-build-log-size" => self.max_build_log_size = parse_int(n, value)?,
+            "log-lines" => self.log_lines = parse_int(n, value)?,
+            _ => {
+                let joined = tokens(value).collect::<Vec<_>>().join(" ");
+                let entry = self.other.entry(n.to_owned()).or_default();
+                if append && !entry.is_empty() {
+                    if !joined.is_empty() {
+                        entry.push(' ');
+                        entry.push_str(&joined);
+                    }
+                } else {
+                    *entry = joined;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn tokens(s: &str) -> impl Iterator<Item = &str> {
+    s.split([' ', '\t', '\n', '\r']).filter(|t| !t.is_empty())
+}
+
+/// `BaseSetting<bool>::parse`: `true`/`yes`/`1` and `false`/`no`/`0`.
+pub fn parse_bool(name: &str, v: &str) -> Result<bool, ValueError> {
+    match v {
+        "true" | "yes" | "1" => Ok(true),
+        "false" | "no" | "0" => Ok(false),
+        _ => Err(ValueError::Bool(name.to_owned(), v.to_owned())),
+    }
+}
+
+fn parse_sandbox(name: &str, v: &str) -> Result<SandboxMode, ValueError> {
+    match v {
+        "true" => Ok(SandboxMode::Enabled),
+        "relaxed" => Ok(SandboxMode::Relaxed),
+        "false" => Ok(SandboxMode::Disabled),
+        _ => Err(ValueError::Sandbox(name.to_owned(), v.to_owned())),
+    }
+}
+
+/// `MaxBuildJobsSetting::parse`: `auto` (CPU count, at least 1) or a plain
+/// integer; unlike other integer settings, no unit suffix.
+pub fn parse_max_jobs(name: &str, v: &str) -> Result<u32, ValueError> {
+    if v == "auto" {
+        let n = std::thread::available_parallelism().map_or(1, |n| n.get());
+        return Ok(u32::try_from(n).unwrap_or(u32::MAX).max(1));
+    }
+    string2int::<u32>(v).ok_or_else(|| ValueError::MaxJobs(name.to_owned()))
+}
+
+/// Upstream `string2Int`: optional `-` (signed types only) and decimal
+/// digits, nothing else.
+fn string2int<N: TryFrom<i128>>(s: &str) -> Option<N> {
+    let digits = s.strip_prefix('-').unwrap_or(s);
+    if digits.is_empty() || !digits.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let v: i128 = s.parse().ok()?;
+    N::try_from(v).ok()
+}
+
+/// Integer settings (`string2IntWithUnitPrefix`): an optional
+/// case-insensitive `K`, `M`, `G` or `T` suffix multiplies by a power of
+/// 1024. Overflow is an error (upstream silently wraps).
+pub fn parse_int<N: TryFrom<i128>>(name: &str, v: &str) -> Result<N, ValueError> {
+    let err = || ValueError::Int(name.to_owned(), v.to_owned());
+    let (num, mult): (&str, i128) = match v.as_bytes().last().map(u8::to_ascii_uppercase) {
+        Some(b'K') => (&v[..v.len() - 1], 1 << 10),
+        Some(b'M') => (&v[..v.len() - 1], 1 << 20),
+        Some(b'G') => (&v[..v.len() - 1], 1 << 30),
+        Some(b'T') => (&v[..v.len() - 1], 1 << 40),
+        Some(c) if c.is_ascii_alphabetic() => return Err(err()),
+        _ => (v, 1),
+    };
+    let n: i128 = string2int(num).ok_or_else(err)?;
+    let signed_ok = N::try_from(-1).is_ok();
+    if n < 0 && !signed_ok {
+        return Err(err());
+    }
+    n.checked_mul(mult)
+        .and_then(|x| N::try_from(x).ok())
+        .ok_or_else(err)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults() {
+        let d = DaemonSettings::default();
+        assert_eq!(d.trusted_users, ["root"]);
+        assert_eq!(d.allowed_users, ["*"]);
+        assert_eq!(d.max_jobs, 1);
+        assert_eq!(d.build_users_group, "");
+        assert_eq!(d.builders, "@/etc/nix/machines");
+        assert_eq!(d.max_free, 9223372036854775807);
+        let r = DaemonSettings::new(true, std::path::Path::new("/t/etc"));
+        assert_eq!(r.build_users_group, "nixbld");
+        assert_eq!(r.builders, "@/t/etc/machines");
+    }
+
+    // Mirrors nix:src/libutil-tests/config.cc setUndefinedSetting,
+    // setDefinedSetting, setSettingAlias.
+    #[test]
+    fn set_and_aliases() {
+        let mut d = DaemonSettings::default();
+        assert!(d.set("undefined-key", "value").unwrap().is_none());
+        assert!(d.set("build-max-jobs", "4").unwrap().is_some());
+        assert_eq!(d.max_jobs, 4);
+        d.set("max-jobs", "2").unwrap();
+        assert_eq!(d.max_jobs, 2);
+        d.set("gc-keep-outputs", "yes").unwrap();
+        assert!(d.keep_outputs);
+        d.set("build-use-sandbox", "relaxed").unwrap();
+        assert_eq!(d.sandbox, SandboxMode::Relaxed);
+        d.set("binary-caches", "a b").unwrap();
+        assert_eq!(d.substituters, ["a", "b"]);
+    }
+
+    // Mirrors addSetting: `extra-` only for appendable settings.
+    #[test]
+    fn extra_appends() {
+        let mut d = DaemonSettings::default();
+        d.set("extra-substituters", "https://x").unwrap();
+        assert_eq!(d.substituters, ["https://cache.nixos.org/", "https://x"]);
+        d.set("extra-binary-caches", "https://y").unwrap();
+        assert_eq!(d.substituters.len(), 3);
+        d.set("substituters", "z").unwrap();
+        assert_eq!(d.substituters, ["z"]);
+        d.set("extra-trusted-users", "@wheel alice").unwrap();
+        assert_eq!(d.trusted_users, ["root", "@wheel", "alice"]);
+        d.set("extra-trusted-substituters", "a a b").unwrap();
+        d.set("extra-trusted-substituters", "b c").unwrap();
+        assert_eq!(d.trusted_substituters, ["a", "b", "c"]);
+        // Not appendable: unknown.
+        assert!(d.set("extra-max-jobs", "3").unwrap().is_none());
+        // `extra-platforms` is itself a setting; `extra-extra-platforms` appends.
+        d.set("extra-platforms", "i686-linux").unwrap();
+        d.set("extra-extra-platforms", "armv7l-linux").unwrap();
+        assert_eq!(d.other["extra-platforms"], "i686-linux armv7l-linux");
+    }
+
+    #[test]
+    fn values() {
+        let mut d = DaemonSettings::default();
+        for (v, want) in [
+            ("true", true),
+            ("yes", true),
+            ("1", true),
+            ("false", false),
+            ("no", false),
+            ("0", false),
+        ] {
+            d.set("require-sigs", v).unwrap();
+            assert_eq!(d.require_sigs, want);
+        }
+        assert_eq!(
+            d.set("require-sigs", "on").unwrap_err().to_string(),
+            "Boolean setting 'require-sigs' has invalid value 'on'"
+        );
+        assert!(d.set("sandbox", "yes").is_err());
+        d.set("max-jobs", "auto").unwrap();
+        assert!(d.max_jobs >= 1);
+        d.set("max-jobs", "0").unwrap();
+        assert_eq!(d.max_jobs, 0);
+        assert_eq!(
+            d.set("max-jobs", "4K").unwrap_err().to_string(),
+            "configuration setting 'max-jobs' should be 'auto' or an integer"
+        );
+        d.set("min-free", "1G").unwrap();
+        assert_eq!(d.min_free, 1 << 30);
+        d.set("max-free", "3k").unwrap();
+        assert_eq!(d.max_free, 3072);
+        d.set("max-silent-time", "-5").unwrap();
+        assert_eq!(d.max_silent_time, -5);
+        for bad in ["-1", "1X", "", "+1", " 1", "99999999999999999999999T"] {
+            assert!(d.set("min-free", bad).is_err(), "{bad}");
+        }
+        assert!(d.set("cores", "4294967296").is_err());
+        d.set("builders", "").unwrap();
+        assert_eq!(d.builders, "");
+    }
+
+    #[test]
+    fn other_settings_verbatim() {
+        let mut d = DaemonSettings::default();
+        d.set("experimental-features", "nix-command").unwrap();
+        d.set("extra-experimental-features", "flakes").unwrap();
+        assert_eq!(d.other["experimental-features"], "nix-command flakes");
+        d.set("build-chroot-dirs", "/a").unwrap();
+        assert_eq!(d.other["sandbox-paths"], "/a");
+    }
+
+    #[test]
+    fn table_has_no_duplicates() {
+        let mut seen = std::collections::BTreeSet::new();
+        for i in KNOWN_SETTINGS {
+            for n in std::iter::once(&i.name).chain(i.aliases) {
+                assert!(seen.insert(*n), "duplicate {n}");
+            }
+        }
+    }
+}

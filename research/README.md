@@ -271,6 +271,7 @@ Context for these decisions is in [orchestrator.md](orchestrator.md) §7.
 22. **`max-jobs` (and `cores`) are daemon-wide settings, not per-invocation.** One machine-wide token pool limits concurrent local builds across *all* clients, so many clients issuing builds can't oversubscribe the machine. Today upstream applies `max-jobs` per client request (each `Worker` gets its own semaphores), and any client, trusted or not, can set it ([build-execution §0](nix-daemon/build-execution.md)).
     - A client's `max-jobs`/`cores` from `SetOptions` can only **lower** its own share (`min(client, daemon)`), never raise the daemon limit.
     - Client `max-jobs = 0` keeps its meaning: "no local builds for this request" (remote/orchestrator only).
+    - *Refinement (M2a, 2026-12-22):* C++ clients always send `max-jobs` in the fixed `SetOptions` field (default 1) and erase it from the overrides map (`nix:src/libstore/remote-store.cc:139,150`), so an explicit `-j1` is indistinguishable from the default. The fixed field therefore honours only `0`; any other value defers to the daemon limit. An explicit `max-jobs` override (trusted, non-C++ clients) is still clamped by `min`.
     - `cores` handed to a builder comes from the daemon's allocation (jobserver tokens), not from the client value.
     - Concurrent substitutions (`max-substitution-jobs`) are likewise daemon-wide.
 
