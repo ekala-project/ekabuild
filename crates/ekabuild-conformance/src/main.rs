@@ -2,21 +2,22 @@
 //! `conformance/upstream/expectations.toml`.
 //!
 //! ```text
-//! ekabuild-conformance compare <testlog.json> <expectations.toml>
+//! ekabuild-conformance compare [--control] <testlog.json> <expectations.toml>
 //! ekabuild-conformance seed <testlog.json> [<previous-expectations.toml>]
 //! ```
 //!
 //! `compare` exits 1 on any mismatch (unexpected failure, pass or skip, or a
-//! test that is new or missing) and 2 on usage or input errors. `seed` prints
+//! test that is new or missing) and 2 on usage or input errors. With
+//! `--control` (the C++ daemon), `xfail` entries must pass. `seed` prints
 //! `[suite]` tables for a new expectations file to stdout.
 
 use std::collections::BTreeMap;
 use std::process::ExitCode;
 
-use ekabuild_conformance::{compare, parse_expectations, parse_testlog, report, seed};
+use ekabuild_conformance::{compare, for_control, parse_expectations, parse_testlog, report, seed};
 
 const USAGE: &str = "usage:
-  ekabuild-conformance compare <testlog.json> <expectations.toml>
+  ekabuild-conformance compare [--control] <testlog.json> <expectations.toml>
   ekabuild-conformance seed <testlog.json> [<previous-expectations.toml>]";
 
 fn read(path: &str) -> Result<String, String> {
@@ -24,15 +25,22 @@ fn read(path: &str) -> Result<String, String> {
 }
 
 fn run(args: &[String]) -> Result<ExitCode, String> {
-    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let mut args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let control = args.len() > 1 && args[0] == "compare" && args[1] == "--control";
+    if control {
+        args.remove(1);
+    }
     match args.as_slice() {
         ["compare", log, exp] => {
             let outcomes = parse_testlog(&read(log)?).map_err(|e| format!("{log}: {e}"))?;
             if outcomes.is_empty() {
                 return Err(format!("{log}: no test results"));
             }
-            let expectations =
+            let mut expectations =
                 parse_expectations(&read(exp)?).map_err(|e| format!("{exp}: {e}"))?;
+            if control {
+                expectations = for_control(expectations);
+            }
             let c = compare(&outcomes, &expectations);
             print!("{}", report(&c));
             Ok(if c.mismatches.is_empty() {

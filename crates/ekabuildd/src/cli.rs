@@ -1,0 +1,134 @@
+//! Command line, compatible with `nix-daemon` and `nix daemon`
+//! (`nix:src/nix/unix/daemon.cc`, `main_nix_daemon` and `CmdDaemon`).
+
+use std::path::PathBuf;
+
+/// The Nix version ekabuildd reports (`--version`, the handshake).
+pub(crate) const NIX_VERSION: &str = "2.37.0";
+
+pub(crate) const USAGE: &str = "\
+Usage: ekabuildd [OPTIONS]
+
+  --stdio                 serve one session on standard input/output
+  --force-trusted         trust every client
+  --force-untrusted       trust no client
+  --default-trust         decide trust from trusted-users (default)
+  --process-ops           process operations even when the store is a daemon
+  --socket-path PATH      listen on PATH (default: $NIX_DAEMON_SOCKET_PATH)
+  --store URI             store to serve with --stdio (auto, daemon, unix://PATH)
+  --coexistence MODE      auto, guest, owner or isolated (default: auto)
+  --version               print the Nix version this daemon implements
+";
+
+/// How the store relates to C++ Nix (`--coexistence`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum CoexistenceArg {
+    #[default]
+    Auto,
+    Guest,
+    Owner,
+    Isolated,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum Action {
+    #[default]
+    Run,
+    Version,
+    Help,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Args {
+    pub(crate) action: Action,
+    pub(crate) stdio: bool,
+    /// `Some(true)`: `--force-trusted`; `Some(false)`: `--force-untrusted`.
+    pub(crate) force_trust: Option<bool>,
+    pub(crate) process_ops: bool,
+    pub(crate) socket_path: Option<PathBuf>,
+    pub(crate) store: Option<String>,
+    pub(crate) coexistence: CoexistenceArg,
+}
+
+impl Args {
+    pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Self, String> {
+        let mut a = Self::default();
+        let mut it = args.into_iter();
+        while let Some(arg) = it.next() {
+            let mut value = |name: &str| {
+                it.next()
+                    .ok_or_else(|| format!("flag '{name}' requires an argument"))
+            };
+            match arg.as_str() {
+                "--stdio" => a.stdio = true,
+                "--force-trusted" => a.force_trust = Some(true),
+                "--force-untrusted" => a.force_trust = Some(false),
+                "--default-trust" => a.force_trust = None,
+                "--process-ops" => a.process_ops = true,
+                // Ignored for backwards compatibility, as upstream.
+                "--daemon" => {}
+                "--version" => a.action = Action::Version,
+                "--help" => a.action = Action::Help,
+                "--socket-path" => a.socket_path = Some(PathBuf::from(value("--socket-path")?)),
+                "--store" => a.store = Some(value("--store")?),
+                "--coexistence" => {
+                    a.coexistence = match value("--coexistence")?.as_str() {
+                        "auto" => CoexistenceArg::Auto,
+                        "guest" => CoexistenceArg::Guest,
+                        "owner" => CoexistenceArg::Owner,
+                        "isolated" => CoexistenceArg::Isolated,
+                        other => {
+                            return Err(format!(
+                                "invalid --coexistence '{other}' (want auto, guest, owner or isolated)"
+                            ));
+                        }
+                    }
+                }
+                // Logging flags `nix` accepts everywhere; ekabuildd logs
+                // plain lines to stderr.
+                "--log-format" => {
+                    value("--log-format")?;
+                }
+                "-v" | "--verbose" | "--quiet" | "--debug" | "--print-build-logs" | "-L" => {}
+                s if s.starts_with("-v") && s[1..].chars().all(|c| c == 'v') => {}
+                other => return Err(format!("unrecognised flag '{other}'")),
+            }
+        }
+        if a.stdio && a.socket_path.is_some() {
+            return Err("'--stdio' and '--socket-path' are incompatible".into());
+        }
+        Ok(a)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    fn parse(s: &[&str]) -> Result<Args, String> {
+        Args::parse(s.iter().map(|s| (*s).to_owned()))
+    }
+
+    #[test]
+    fn flags() {
+        let a = parse(&["--coexistence", "isolated", "--stdio", "--force-untrusted"]).unwrap();
+        assert!(a.stdio);
+        assert_eq!(a.force_trust, Some(false));
+        assert_eq!(a.coexistence, CoexistenceArg::Isolated);
+        let a = parse(&["--force-trusted", "--default-trust", "--process-ops"]).unwrap();
+        assert_eq!(a.force_trust, None);
+        assert!(a.process_ops);
+        assert_eq!(parse(&["--version"]).unwrap().action, Action::Version);
+        assert!(parse(&["--frobnicate"]).is_err());
+        assert!(parse(&["--stdio", "--socket-path", "/x"]).is_err());
+        assert!(parse(&["--coexistence", "maybe"]).is_err());
+        assert_eq!(
+            parse(&["--stdio", "--store", "daemon"])
+                .unwrap()
+                .store
+                .as_deref(),
+            Some("daemon")
+        );
+    }
+}

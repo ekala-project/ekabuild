@@ -29,7 +29,9 @@ use crate::aio::{self, ReadLimits, shapes};
 use crate::codec::{WireContext, WireEncode};
 use crate::error::WireError;
 use crate::primitives::{DEFAULT_MAX_STRING_LEN, write_strings, write_u64};
-use crate::version::{FEATURES_SINCE, VersionNumber, WorkerVersion};
+use crate::version::{
+    FEATURE_EKABUILD_FORCE_UNTRUSTED, FEATURES_SINCE, VersionNumber, WorkerVersion,
+};
 use crate::worker::{
     ClientHandshakeInfo, MINIMUM_PROTOCOL_VERSION, TrustedFlag, WORKER_MAGIC_1, WORKER_MAGIC_2,
 };
@@ -176,7 +178,7 @@ impl ServerConnection {
     pub async fn handshake<R, W>(
         reader: R,
         writer: W,
-        config: ServerConfig,
+        mut config: ServerConfig,
     ) -> Result<Self, ServeError>
     where
         R: AsyncRead + Send + Unpin + 'static,
@@ -218,6 +220,11 @@ impl ServerConnection {
         };
         if number < MINIMUM_PROTOCOL_VERSION {
             return Err(ServeError::ClientTooOld(number));
+        }
+        // A client may ask to be distrusted (never the reverse).
+        if client_features.contains(FEATURE_EKABUILD_FORCE_UNTRUSTED) {
+            config.trusted = false;
+            config.remote_trusts_us = Some(TrustedFlag::NotTrusted);
         }
 
         // Post-handshake (`worker-protocol-connection.cc:213-223`).

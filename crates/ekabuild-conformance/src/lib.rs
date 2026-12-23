@@ -320,6 +320,18 @@ impl Mismatch {
     }
 }
 
+/// The expectations for the control backend (the C++ daemon): an `xfail`
+/// records a gap in ekabuildd, so the control run must pass it.
+pub fn for_control(expectations: BTreeMap<TestId, Expectation>) -> BTreeMap<TestId, Expectation> {
+    expectations
+        .into_iter()
+        .map(|(id, e)| match e {
+            Expectation::Xfail(_) => (id, Expectation::Pass),
+            e => (id, e),
+        })
+        .collect()
+}
+
 /// Whether `actual` satisfies `expected`.
 pub fn matches(expected: &Expectation, actual: &Outcome) -> bool {
     match (expected, actual) {
@@ -539,6 +551,18 @@ b = "skip"
         ] {
             assert!(parse_expectations(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn control_treats_xfail_as_pass() {
+        let exp: BTreeMap<TestId, Expectation> = [
+            (id("m", "a"), Expectation::Xfail("M3: builds".into())),
+            (id("m", "b"), Expectation::Skip(None)),
+        ]
+        .into();
+        let ctl = for_control(exp);
+        assert_eq!(ctl[&id("m", "a")], Expectation::Pass);
+        assert_eq!(ctl[&id("m", "b")], Expectation::Skip(None));
     }
 
     #[test]

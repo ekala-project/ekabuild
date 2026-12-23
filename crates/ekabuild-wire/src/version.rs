@@ -66,6 +66,13 @@ pub const FEATURE_QUERY_PATH_INFOS: &str = "queryPathInfos";
 /// Op 48 `QueryActiveBuilds` may be used (Determinate Nix,
 /// `det:src/libstore/daemon.cc:1185-1192`; not in upstream 2.37).
 pub const FEATURE_QUERY_ACTIVE_BUILDS: &str = "queryActiveBuilds";
+/// ekabuild extension, client side only: "treat this connection as
+/// untrusted". Lowering one's own privilege is always safe, so the server
+/// honours it from any peer. `ekabuildd --stdio --force-untrusted` sends it
+/// when splicing to a daemon socket, in place of upstream's in-process
+/// proxy (`nix:src/nix/unix/daemon.cc`, `runDaemon`). Never advertised by
+/// the server, so it is not part of the negotiated set.
+pub const FEATURE_EKABUILD_FORCE_UNTRUSTED: &str = "ekabuild-force-untrusted";
 
 /// The version at which features are exchanged in the handshake.
 pub const FEATURES_SINCE: VersionNumber = VersionNumber::new(1, 38);

@@ -8,9 +8,12 @@
 #   date:    2026-12-22
 #   result:  218 pass, 26 skip, 0 fail
 #
-# When ekabuildd becomes the backend (M2), each entry stays "pass" or "skip",
-# or becomes `{ xfail = "<decision-N | no-dot-links | local-store-only |
-# client-only | bug>: <why>" }`. An unexpected pass counts as a failure.
+# With ekabuildd as the backend (M2), each entry stays "pass" or "skip",
+# or becomes `{ xfail = "<M3 | M2b | decision-N | no-dot-links |
+# local-store-only | client-only | bug>: <why>" }`, where a milestone names
+# the missing feature (M3: builds, M2b: GC and substitution). An unexpected
+# pass counts as a failure. The control run treats `xfail` as "pass"
+# (`compare --control`).
 #
 # Skips record the reason `skipTest` printed, captured from meson's
 # testlog.json; a skip for any other reason is a mismatch. `"skip"` without a
@@ -19,85 +22,85 @@
 # <this file>` (keeps xfail reasons).
 
 [ca]
-"build" = "pass"
-"build-cache" = "pass"
-"build-delete" = "pass"
+"build" = { xfail = "M3: builds (BuildPaths fails with the M3 stub)" }
+"build-cache" = { xfail = "M3: builds (BuildPaths fails with the M3 stub)" }
+"build-delete" = { xfail = "M3: builds (BuildPaths fails with the M3 stub)" }
 "build-trace-delete" = { skip = "Can't run through the daemon (command 'nix store build-trace delete' can’t be used with the daemon)" }
-"build-with-garbage-path" = "pass"
+"build-with-garbage-path" = { xfail = "M3: builds (BuildPaths fails with the M3 stub)" }
 "concurrent-builds" = { skip = "Can't run through the daemon (For some reason, this deadlocks with the daemon)" }
 "derivation-advanced-attributes" = "pass"
 "derivation-json" = "pass"
-"duplicate-realisation-in-closure" = "pass"
+"duplicate-realisation-in-closure" = { xfail = "M3: builds (BuildPaths fails with the M3 stub)" }
 "eval-store" = { skip = "Can't run through the daemon (“--eval-store” doesn't achieve much with the daemon)" }
-"gc" = "pass"
-"import-from-derivation" = "pass"
-"issue-13247" = "pass"
-"multiple-outputs" = "pass"
-"new-build-cmd" = "pass"
-"nix-copy" = "pass"
-"nix-run" = "pass"
-"nix-shell" = "pass"
-"post-hook" = "pass"
-"recursive" = "pass"
-"repl" = "pass"
-"selfref-gc" = "pass"
-"signatures" = "pass"
+"gc" = { xfail = "M3: builds (BuildPaths fails with the M3 stub)" }
+"import-from-derivation" = { xfail = "M3: builds (BuildPaths fails with the M3 stub)" }
+"issue-13247" = { xfail = "M3: builds (BuildPaths fails with the M3 stub)" }
+"multiple-outputs" = { xfail = "M3: builds (BuildPaths fails with the M3 stub)" }
+"new-build-cmd" = { xfail = "M3: builds (BuildPaths fails with the M3 stub)" }
+"nix-copy" = { xfail = "M3: builds (BuildPaths fails with the M3 stub)" }
+"nix-run" = { xfail = "M3: builds (BuildPaths fails with the M3 stub)" }
+"nix-shell" = { xfail = "M3: builds (BuildPaths fails with the M3 stub)" }
+"post-hook" = { xfail = "M3: builds (BuildPaths fails with the M3 stub)" }
+"recursive" = { xfail = "M3: builds (BuildPaths fails with the M3 stub)" }
+"repl" = { xfail = "M3: builds (BuildPaths fails with the M3 stub)" }
+"selfref-gc" = { xfail = "M3: builds (BuildPaths fails with the M3 stub)" }
+"signatures" = { xfail = "M3: builds (BuildPaths fails with the M3 stub)" }
 "substitute" = { skip = "Can't run through the daemon (“--no-require-sigs” can’t be used with the daemon)" }
-"why-depends" = "pass"
+"why-depends" = { xfail = "M3: builds (BuildPaths fails with the M3 stub)" }
 
 [dyn-drv]
-"build-built-drv" = "pass"
-"dep-built-drv" = "pass"
-"dep-built-drv-2" = "pass"
-"dep-built-drv-submitted" = "pass"
+"build-built-drv" = { xfail = "M3: builds (BuildPaths fails with the M3 stub)" }
+"dep-built-drv" = { xfail = "M3: builds (BuildPaths fails with the M3 stub)" }
+"dep-built-drv-2" = { xfail = "M3: builds (BuildPaths fails with the M3 stub)" }
+"dep-built-drv-submitted" = { xfail = "M3: builds (BuildPaths fails with the M3 stub)" }
 "eval-outputOf" = "pass"
-"failing-outer" = "pass"
-"recursive-mod-json" = "pass"
-"submit-failure" = "pass"
-"submit-reference" = "pass"
-"text-hashed-output" = "pass"
+"failing-outer" = { xfail = "M3: builds (dynamic derivation build failure message)" }
+"recursive-mod-json" = { xfail = "M3: builds (BuildPaths fails with the M3 stub)" }
+"submit-failure" = { xfail = "M3: builds (builder-rpc submit-output)" }
+"submit-reference" = { xfail = "M3: builds (BuildPaths fails with the M3 stub)" }
+"text-hashed-output" = { xfail = "M3: builds (BuildPaths fails with the M3 stub)" }
 
 [flakes]
 "absolute-attr-paths" = "pass"
 "absolute-paths" = "pass"
-"build-paths" = "pass"
-"bundle" = "pass"
-"check" = "pass"
+"build-paths" = { xfail = "M3: builds (BuildPaths fails with the M3 stub)" }
+"bundle" = { xfail = "M3: builds (BuildPaths fails with the M3 stub)" }
+"check" = { xfail = "M3: builds (nix flake check builds the checks)" }
 "circular" = "pass"
 "commit-lock-file-summary" = "pass"
-"config" = "pass"
+"config" = { xfail = "M3: builds (BuildPaths fails with the M3 stub)" }
 "debugger" = "pass"
-"develop" = "pass"
+"develop" = { xfail = "M3: builds (BuildPaths fails with the M3 stub)" }
 "dubious-query" = "pass"
 "edit" = "pass"
-"eval-cache" = "pass"
+"eval-cache" = { xfail = "M3: builds (nix build of the flake)" }
 "flake-in-submodule" = "pass"
-"flakes" = "pass"
+"flakes" = { xfail = "M3: builds (BuildPaths fails with the M3 stub)" }
 "follow-paths" = "pass"
 "get-flake" = "pass"
 "git-rev" = "pass"
 "init" = "pass"
-"inputs" = "pass"
-"mercurial" = "pass"
-"non-flake-inputs" = "pass"
+"inputs" = { xfail = "M3: builds (BuildPaths fails with the M3 stub)" }
+"mercurial" = { xfail = "M3: builds (BuildPaths fails with the M3 stub)" }
+"non-flake-inputs" = { xfail = "M3: builds (BuildPaths fails with the M3 stub)" }
 "old-lockfiles" = "pass"
 "path-values" = "pass"
 "prefetch" = "pass"
 "registry" = "pass"
 "relative-paths" = "pass"
 "relative-paths-lockfile" = "pass"
-"run" = "pass"
-"search-root" = "pass"
-"shebang" = "pass"
+"run" = { xfail = "M3: builds (BuildPaths fails with the M3 stub)" }
+"search-root" = { xfail = "M3: builds (BuildPaths fails with the M3 stub)" }
+"shebang" = { xfail = "M3: builds (BuildPaths fails with the M3 stub)" }
 "show" = "pass"
 "source-paths" = "pass"
 "symlink-paths" = "pass"
-"trace-ifd" = "pass"
+"trace-ifd" = { xfail = "M3: builds (import from derivation)" }
 "type-error-fallback" = "pass"
 "unlocked-override" = "pass"
 
 [git-hashing]
-"fixed" = "pass"
+"fixed" = { xfail = "M3: builds (BuildPaths fails with the M3 stub)" }
 "simple-sha1" = "pass"
 "simple-sha256" = "pass"
 
@@ -124,7 +127,7 @@
 "verified-fetches" = { skip = "ssh-keygen not installed" }
 
 [libstoreconsumer]
-"test-libstoreconsumer" = "pass"
+"test-libstoreconsumer" = { xfail = "M3: builds (the consumer realises simple.drv through the daemon)" }
 
 [local-overlay-store]
 "add-lower" = "pass"
@@ -142,38 +145,38 @@
 [main]
 "absolute-path-literals" = "pass"
 "add" = "pass"
-"add-scanning" = "pass"
+"add-scanning" = { xfail = "M3: builds (BuildPaths fails with the M3 stub)" }
 "bash-profile" = "pass"
 "binary-cache" = { skip = "Can't run through the daemon ('--no-require-sigs' can’t be used with the daemon)" }
 "binary-cache-build-remote" = "pass"
-"binary-cache-compression" = "pass"
-"build" = "pass"
-"build-cores" = "pass"
-"build-delete" = "pass"
-"build-dry" = "pass"
+"binary-cache-compression" = { xfail = "M3: builds (BuildPaths fails with the M3 stub)" }
+"build" = { xfail = "M3: builds (BuildPaths fails with the M3 stub)" }
+"build-cores" = { xfail = "M3: builds (BuildPaths fails with the M3 stub)" }
+"build-delete" = { xfail = "M3: builds (BuildPaths fails with the M3 stub)" }
+"build-dry" = { xfail = "M3: builds (BuildPaths fails with the M3 stub)" }
 "build-remote-content-addressed-fixed" = "pass"
 "build-remote-content-addressed-floating" = "pass"
 "build-remote-input-addressed" = "pass"
-"build-remote-trustless-should-fail-0" = "pass"
+"build-remote-trustless-should-fail-0" = { xfail = "M3: builds (remote ssh-ng builder is ekabuildd --stdio on a chroot store)" }
 "build-remote-trustless-should-pass-0" = "pass"
 "build-remote-trustless-should-pass-1" = "pass"
-"build-remote-trustless-should-pass-2" = "pass"
-"build-remote-trustless-should-pass-3" = "pass"
-"build-remote-with-mounted-ssh-ng" = "pass"
-"ca-old-daemon" = "pass"
+"build-remote-trustless-should-pass-2" = { xfail = "M3: builds (remote ssh-ng builder is ekabuildd --stdio on a chroot store)" }
+"build-remote-trustless-should-pass-3" = { xfail = "M3: builds (remote ssh-ng builder is ekabuildd --stdio on a chroot store)" }
+"build-remote-with-mounted-ssh-ng" = { xfail = "M3: builds (BuildPaths fails with the M3 stub)" }
+"ca-old-daemon" = { xfail = "M3: builds (BuildPaths fails with the M3 stub)" }
 "characterisation-test-infra" = "pass"
 "check" = { skip = "Can't run through the daemon (see #4813)" }
-"check-refs" = "pass"
-"check-reqs" = "pass"
+"check-refs" = { xfail = "M3: builds (BuildPaths fails with the M3 stub)" }
+"check-reqs" = { xfail = "M3: builds (BuildPaths fails with the M3 stub)" }
 "chroot-store" = "pass"
 "chroot-store-readonly" = "pass"
-"cli-characterisation" = "pass"
+"cli-characterisation" = { xfail = "M3: builds (BuildPaths fails with the M3 stub)" }
 "completions" = "pass"
-"compression-levels" = "pass"
+"compression-levels" = { xfail = "M3: builds (BuildPaths fails with the M3 stub)" }
 "config" = "pass"
 "db-migration" = "pass"
-"delete-no-keep" = "pass"
-"dependencies" = "pass"
+"delete-no-keep" = { xfail = "M3: builds (BuildPaths fails with the M3 stub)" }
+"dependencies" = { xfail = "M3: builds (BuildPaths fails with the M3 stub)" }
 "derivation-advanced-attributes" = "pass"
 "derivation-json" = "pass"
 "dump-db" = { skip = "Can't run through the daemon (--dump-db requires a local store)" }
@@ -181,98 +184,98 @@
 "eval-store" = { skip = "Can't run through the daemon (“--eval-store” doesn't achieve much with the daemon)" }
 "eval-write-to" = "pass"
 "experimental-features" = "pass"
-"export" = "pass"
-"export-graph" = "pass"
+"export" = { xfail = "M3: builds (BuildPaths fails with the M3 stub)" }
+"export-graph" = { xfail = "M3: builds (BuildPaths fails with the M3 stub)" }
 "external-builders" = { skip = "Can't run through the daemon ('--external-builders' can’t be used with the daemon)" }
 "extra-sandbox-profile" = { skip = "Need Darwin" }
-"fetchClosure" = "pass"
+"fetchClosure" = { xfail = "M3: builds (BuildPaths fails with the M3 stub)" }
 "fetchMercurial" = "pass"
 "fetchPath" = "pass"
 "fetchTree-file" = "pass"
-"fetchurl" = "pass"
-"filter-source" = "pass"
-"fixed" = "pass"
-"fixed-slow-vs-bad" = "pass"
+"fetchurl" = { xfail = "M3: builds (BuildPaths fails with the M3 stub)" }
+"filter-source" = { xfail = "M3: builds (BuildPaths fails with the M3 stub)" }
+"fixed" = { xfail = "M3: builds (BuildPaths fails with the M3 stub)" }
+"fixed-slow-vs-bad" = { xfail = "M3: builds (fixed-output derivation hash mismatch)" }
 "flamegraph-profiler" = "pass"
-"formatter" = "pass"
+"formatter" = { xfail = "M3: builds (BuildPaths fails with the M3 stub)" }
 "function-trace" = "pass"
-"gc" = "pass"
+"gc" = { xfail = "M3: builds (BuildPaths fails with the M3 stub)" }
 "gc-auto" = { skip = "Can't run through the daemon (“min-free” and “max-free” are daemon options)" }
-"gc-closure" = "pass"
-"gc-concurrent" = "pass"
+"gc-closure" = { xfail = "M3: builds (BuildPaths fails with the M3 stub)" }
+"gc-concurrent" = { xfail = "M3: builds (BuildPaths fails with the M3 stub)" }
 "gc-non-blocking" = { skip = "Can't run through the daemon (the GC test needs a synchronisation point)" }
-"gc-runtime" = "pass"
+"gc-runtime" = { xfail = "M3: builds (BuildPaths fails with the M3 stub)" }
 "hash-convert" = "pass"
 "hash-path" = "pass"
 "help" = { skip = "'man' not installed" }
-"import-from-derivation" = "pass"
-"impure-derivations" = "pass"
-"impure-env" = "pass"
+"import-from-derivation" = { xfail = "M3: builds (BuildPaths fails with the M3 stub)" }
+"impure-derivations" = { xfail = "M3: builds (BuildPaths fails with the M3 stub)" }
+"impure-env" = { xfail = "M3: builds (BuildPaths fails with the M3 stub)" }
 "impure-eval" = "pass"
 "json" = "pass"
 "lang" = "pass"
 "lang-gc" = { skip = "Too memory intensive for CI. Attempt to reduce memory usage was unsuccessful, because it made detection of the bug unreliable." }
 "legacy-ssh-store" = "pass"
 "linux-sandbox" = { skip = "Can't run through the daemon (the sandbox only runs on the builder side, so it makes no sense to test it with the daemon)" }
-"logging" = "pass"
+"logging" = { xfail = "M3: builds (BuildPaths fails with the M3 stub)" }
 "long-socket-path" = { skip = "Can't run through the daemon (the daemon socket path is part of this test)" }
-"make-content-addressed" = "pass"
+"make-content-addressed" = { xfail = "M3: builds (BuildPaths fails with the M3 stub)" }
 "misc" = "pass"
-"multiple-outputs" = "pass"
+"multiple-outputs" = { xfail = "M3: builds (BuildPaths fails with the M3 stub)" }
 "multiple-outputs-substitute-failure" = { skip = "Can't run through the daemon ('--no-require-sigs' can’t be used with the daemon)" }
-"nar-access" = "pass"
+"nar-access" = { xfail = "M3: builds (BuildPaths fails with the M3 stub)" }
 "nars" = "pass"
 "nested-sandboxing" = "pass"
-"nix-build" = "pass"
-"nix-channel" = "pass"
-"nix-collect-garbage-d" = "pass"
-"nix-copy-ssh" = "pass"
-"nix-copy-ssh-ng" = "pass"
+"nix-build" = { xfail = "M3: builds (BuildPaths fails with the M3 stub)" }
+"nix-channel" = { xfail = "M3: builds (BuildPaths fails with the M3 stub)" }
+"nix-collect-garbage-d" = { xfail = "M3: builds (BuildPaths fails with the M3 stub)" }
+"nix-copy-ssh" = { xfail = "M3: builds (BuildPaths fails with the M3 stub)" }
+"nix-copy-ssh-ng" = { xfail = "M3: builds (BuildPaths fails with the M3 stub)" }
 "nix-daemon-acceptor-trust" = "pass"
 "nix-daemon-stdio-trust" = "pass"
-"nix-profile" = "pass"
-"nix-shell" = "pass"
+"nix-profile" = { xfail = "M3: builds (BuildPaths fails with the M3 stub)" }
+"nix-shell" = { xfail = "M3: builds (BuildPaths fails with the M3 stub)" }
 "nix_path" = "pass"
 "no-url-literals" = "pass"
-"optimise-store" = "pass"
-"output-normalization" = "pass"
-"pass-as-file" = "pass"
-"path-from-hash-part" = "pass"
-"path-info" = "pass"
-"placeholders" = "pass"
-"post-hook" = "pass"
+"optimise-store" = { xfail = "M3: builds (BuildPaths fails with the M3 stub)" }
+"output-normalization" = { xfail = "M3: builds (BuildPaths fails with the M3 stub)" }
+"pass-as-file" = { xfail = "M3: builds (BuildPaths fails with the M3 stub)" }
+"path-from-hash-part" = { xfail = "M3: builds (BuildPaths fails with the M3 stub)" }
+"path-info" = { xfail = "M2b: GC (nix-store --delete fails with the CollectGarbage stub)" }
+"placeholders" = { xfail = "M3: builds (BuildPaths fails with the M3 stub)" }
+"post-hook" = { xfail = "M3: builds (BuildPaths fails with the M3 stub)" }
 "pure-eval" = "pass"
 "read-only-store" = { skip = "Can't run through the daemon (cannot open store read-only when daemon has already opened it writable)" }
-"readfile-context" = "pass"
-"recursive" = "pass"
+"readfile-context" = { xfail = "M3: builds (BuildPaths fails with the M3 stub)" }
+"recursive" = { xfail = "M3: builds (BuildPaths fails with the M3 stub)" }
 "referrers" = { skip = "Can't run through the daemon (uses some low-level store manipulations that aren’t available through the daemon)" }
 "register-validity" = { skip = "Can't run through the daemon (uses nix-store --register-validity)" }
-"remote-store" = "pass"
+"remote-store" = { xfail = "M3: builds (nix-env -i builds the profile and foo)" }
 "repair" = { skip = "Can't run through the daemon (--repair needs a local store)" }
-"repl" = "pass"
-"restricted" = "pass"
+"repl" = { xfail = "M3: builds (BuildPaths fails with the M3 stub)" }
+"restricted" = { xfail = "M3: builds (BuildPaths fails with the M3 stub)" }
 "search" = "pass"
-"secure-drv-outputs" = "pass"
-"selfref-gc" = "pass"
-"shell" = "pass"
+"secure-drv-outputs" = { xfail = "M3: builds (BuildPaths fails with the M3 stub)" }
+"selfref-gc" = { xfail = "M3: builds (BuildPaths fails with the M3 stub)" }
+"shell" = { xfail = "M3: builds (BuildPaths fails with the M3 stub)" }
 "short-path-literals" = "pass"
-"signing" = "pass"
-"simple" = "pass"
+"signing" = { xfail = "M3: builds (BuildPaths fails with the M3 stub)" }
+"simple" = { xfail = "M3: builds (BuildPaths fails with the M3 stub)" }
 "ssh-relay" = "pass"
 "store-info" = "pass"
 "store-print-env" = "pass"
-"structured-attrs" = "pass"
-"substitute-with-invalid-ca" = "pass"
+"structured-attrs" = { xfail = "M3: builds (BuildPaths fails with the M3 stub)" }
+"substitute-with-invalid-ca" = { xfail = "M2b: GC (nix-collect-garbage fails with the CollectGarbage stub)" }
 "suggestions" = "pass"
 "supplementary-groups" = { skip = "Can't run through the daemon (The test uses --store always so we would just be bypassing the daemon)" }
-"symlinks" = "pass"
-"tarball" = "pass"
+"symlinks" = { xfail = "M3: builds (BuildPaths fails with the M3 stub)" }
+"tarball" = { xfail = "M3: builds (BuildPaths fails with the M3 stub)" }
 "test-infra" = "pass"
 "timeout" = { skip = "Can't run through the daemon (see #4813)" }
 "toString-path" = "pass"
-"user-envs" = "pass"
+"user-envs" = { xfail = "M3: builds (BuildPaths fails with the M3 stub)" }
 "user-envs-migration" = { skip = "Daemon is too new" }
-"why-depends" = "pass"
+"why-depends" = { xfail = "M3: builds (BuildPaths fails with the M3 stub)" }
 
 [plugins]
 "export-c-api" = "pass"

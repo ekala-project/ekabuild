@@ -10,7 +10,8 @@
 # - `check`: compares `testlog.json` with `expectations.toml` using
 #   `ekabuild-conformance compare`; fails on any mismatch (unexpected
 #   failures, passes or skips, new or missing tests). `$out` holds the log
-#   and the report.
+#   and the report. For the control backend `xfail` entries (ekabuildd
+#   gaps) must pass (`compare --control`).
 {
   lib,
   runCommand,
@@ -88,7 +89,7 @@ let
         mkdir -p $out
         ln -s ${testlog}/testlog.json ${testlog}/testlog.txt $out/
         status=0
-        ekabuild-conformance compare ${testlog}/testlog.json ${expectations} \
+        ekabuild-conformance compare ${lib.optionalString (backend == "control") "--control "}${testlog}/testlog.json ${expectations} \
           > $out/report.txt || status=$?
         cat $out/report.txt
         if [ "$status" != 0 ]; then

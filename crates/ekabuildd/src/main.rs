@@ -1,8 +1,51 @@
-//! The ekabuild daemon (M2).
+//! `ekabuildd`: the ekabuild daemon, a drop-in `nix-daemon` (M2a).
 //!
-//! Placeholder; see `research/architecture-roadmap.md`.
+//! Invoked as `ekabuildd`, `nix-daemon` or (through the shim) `nix daemon`:
+//!
+//! ```text
+//! ekabuildd [--stdio] [--force-trusted|--force-untrusted|--default-trust]
+//!           [--process-ops] [--socket-path PATH] [--store URI]
+//!           [--coexistence auto|guest|owner|isolated] [--version]
+//! ```
+//!
+//! One tokio process, one task per connection; see `docs/m2a-design.md`.
 
-fn main() {
-    eprintln!("ekabuildd: not implemented yet");
-    std::process::exit(1);
+mod add;
+mod cli;
+mod drv;
+mod keys;
+mod peer;
+mod roots;
+mod server;
+mod session;
+mod state;
+
+use std::process::ExitCode;
+
+fn main() -> ExitCode {
+    let args = match cli::Args::parse(std::env::args().skip(1)) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("error: {e}");
+            eprintln!("Try 'ekabuildd --help' for more information.");
+            return ExitCode::FAILURE;
+        }
+    };
+    match args.action {
+        cli::Action::Version => {
+            println!("nix (Nix) {}", cli::NIX_VERSION);
+            ExitCode::SUCCESS
+        }
+        cli::Action::Help => {
+            print!("{}", cli::USAGE);
+            ExitCode::SUCCESS
+        }
+        cli::Action::Run => match server::run(args) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::FAILURE
+            }
+        },
+    }
 }
