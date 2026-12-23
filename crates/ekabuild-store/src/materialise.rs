@@ -3,13 +3,17 @@
 //! Follows `research/experiments/materialisation.md` (strategy "full":
 //! decompress and write fresh files, in parallel) and roadmap §2.2:
 //!
-//! 1. **Stage** every path of the batch under a private directory
-//!    `<state>/cas/staging/batch-<pid>-<n>/<base name>`, on the same
-//!    filesystem as the store dir. Directories are created per path while
+//! 1. **Stage** every path of the batch under a private, `flock`ed
+//!    directory `<store_dir>/tmp-ekabuild-<pid>-<n>/<base name>`
+//!    ([`crate::tmpdir`]): inside the store dir, so on its mount (a
+//!    bind-mounted store, as on NixOS, makes any other directory a
+//!    cross-mount `rename`), and named and locked so that neither GC
+//!    deletes it. Directories are created per path while
 //!    walking the CAS tree; then all regular files and symlinks of the
 //!    batch are written in parallel (rayon) from verified CAS reads. Every
 //!    operation inside the tree is dirfd-relative and never follows a
-//!    symlink (`openat2` with `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`,
+//!    symlink (`openat2` with `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`, or
+//!    a per-component `openat` walk where seccomp refuses `openat2`;
 //!    `O_NOFOLLOW`, `O_EXCL`).
 //! 2. **Canonical metadata**, as Nix's `canonicalisePathMetaData`: files
 //!    0444 (0555 if executable), directories 0555, mtime 1 on everything
@@ -23,8 +27,9 @@
 //!    durable before the DB says so.
 //! 5. **Mark** the published paths `materialised` in one durable DB batch.
 //!
-//! A crash anywhere leaves either staging leftovers (removed when the store
-//! is next opened) or a published tree whose DB state is still cas-only.
+//! A crash anywhere leaves either an unlocked staging directory (removed by
+//! the next GC, or before the next materialisation into that store dir)
+//! or a published tree whose DB state is still cas-only.
 //! The latter is *adopted* by the next materialisation of that path after
 //! re-hashing it against its narHash; anything else in the way is a
 //! conflict and is never replaced.
@@ -33,7 +38,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Write};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use ekabuild_core::StorePath;
 use ekabuild_db::{Durability, PathState};
@@ -41,13 +46,14 @@ use ekacas::Node;
 use parking_lot::Mutex;
 use rayon::prelude::*;
 use rustix::fs::{
-    AtFlags, Mode, OFlags, RenameFlags, fchmod, fstat, futimens, mkdirat, openat, renameat_with,
-    statat, symlinkat, syncfs, utimensat,
+    AtFlags, Mode, OFlags, RenameFlags, fchmod, futimens, mkdirat, openat, renameat_with, statat,
+    symlinkat, syncfs, utimensat,
 };
 
 use crate::error::{NarDigest, StoreError};
 use crate::fsutil::{self, canonical_times};
 use crate::store::{Store, node_from_root};
+use crate::tmpdir::StoreTmpDir;
 use crate::verify::dump_digest;
 
 /// A path that could not be materialised.
@@ -151,19 +157,7 @@ impl Store {
         self.check_writable_store_dir(store_dir)?;
         let mut report = MaterialiseReport::default();
         let store_fd = fsutil::open_dir(store_dir).map_err(StoreError::io("open", store_dir))?;
-        let staging_fd = fsutil::open_dir(self.staging_dir())
-            .map_err(StoreError::io("open", self.staging_dir()))?;
-        let (sd, st) = (
-            fstat(&store_fd).map_err(|e| StoreError::io("stat", store_dir)(e.into()))?,
-            fstat(&staging_fd).map_err(|e| StoreError::io("stat", self.staging_dir())(e.into()))?,
-        );
-        if sd.st_dev != st.st_dev {
-            return Err(StoreError::Other(format!(
-                "staging dir {} is not on the same filesystem as {}",
-                self.staging_dir().display(),
-                store_dir.display()
-            )));
-        }
+        self.sweep_staging_once(store_dir);
 
         // Classify.
         let mut todo: Vec<(StorePath, Node)> = Vec::new();
@@ -229,7 +223,7 @@ impl Store {
         let published = if todo.is_empty() {
             Vec::new()
         } else {
-            self.stage_and_publish(&todo, staging_fd.as_fd(), store_fd.as_fd(), &mut report)?
+            self.stage_and_publish(&todo, store_dir, store_fd.as_fd(), &mut report)?
         };
 
         let mut mark = published.clone();
@@ -251,25 +245,30 @@ impl Store {
     pub(crate) fn stage_and_publish(
         &self,
         todo: &[(StorePath, Node)],
-        staging_fd: BorrowedFd<'_>,
+        store_dir: &Path,
         store_fd: BorrowedFd<'_>,
         report: &mut MaterialiseReport,
     ) -> Result<Vec<StorePath>, StoreError> {
-        let batch_name = format!("batch-{}-{}", std::process::id(), self.next_batch_id());
-        let batch_path: PathBuf = self.staging_dir().join(&batch_name);
-        mkdirat(staging_fd, batch_name.as_str(), Mode::from_raw_mode(0o700))
-            .map_err(|e| StoreError::io("mkdir", &batch_path)(e.into()))?;
-        let result = (|| {
-            let batch_fd = fsutil::open_dir_beneath(staging_fd, batch_name.as_bytes())
-                .map_err(StoreError::io("open", &batch_path))?;
-            self.stage_and_publish_in(todo, batch_fd.as_fd(), store_fd, report)
-        })();
-        // Whatever was not published (failed paths) goes.
-        let cleanup = fsutil::remove_tree_at(staging_fd, batch_name.as_bytes())
+        let batch = StoreTmpDir::new(store_dir)
+            .map_err(StoreError::io("create a staging directory in", store_dir))?;
+        let batch_path = batch.path();
+        let result = self.stage_and_publish_in(todo, batch.fd(), store_fd, report);
+        // Whatever was not published (failed paths) goes, still locked.
+        let cleanup = batch
+            .remove()
             .map_err(StoreError::io("remove", &batch_path));
         let published = result?;
         cleanup?;
         Ok(published)
+    }
+
+    /// Before the first materialisation into `store_dir`: remove staging
+    /// directories left there by a crash (unlocked `tmp-ekabuild-*`).
+    fn sweep_staging_once(&self, store_dir: &Path) {
+        if self.mark_store_dir_swept(store_dir) {
+            // Best effort: a GC removes them too.
+            let _ = crate::tmpdir::sweep_stale(store_dir);
+        }
     }
 
     fn stage_and_publish_in(
@@ -354,7 +353,7 @@ impl Store {
             .sum::<u64>();
 
         // Phase 4: one syncfs for all staged data.
-        syncfs(batch_fd).map_err(|e| StoreError::io("syncfs", self.staging_dir())(e.into()))?;
+        syncfs(batch_fd).map_err(|e| StoreError::io("syncfs", "staging directory")(e.into()))?;
 
         // Phase 5: publish.
         let failures = failures.into_inner();

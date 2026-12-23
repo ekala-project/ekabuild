@@ -176,6 +176,12 @@ Each milestone ends in something usable and is gated by the conformance phase sh
   - Upstream's suite: **110 pass, 26 skip, 108 xfail** (all "M3: builds"), 0 unexpected; `path-info` and `substitute-with-invalid-ca` now pass. Every other GC and substitution test (`gc*`, `nix-collect-garbage-d`, `binary-cache-compression`, `nix-copy*`, `selfref-gc`, …) first fails at the M3 build stub. The control run stays 218/26/0.
   - Open: the NixOS module; the privilege helper (deferred, Decision 23; runtime roots of other users' processes, concern 36); pack compaction; automatic GC (`min-free`/`max-free`).
 
+**M3 status (2026-12-23): M3a done; M3b (sandbox) in progress; M3c open** ([docs/m3-design.md](../docs/m3-design.md), [docs/concerns.md](../docs/concerns.md)):
+- M3a: builds through one global scheduler on an unprivileged daemon (unsandboxed executor with NNP, seccomp and personality), IA/FOD/floating-CA/impure registration, logs, hooks, `--check`, builtins.
+- Floating CA outputs are substituted through the build trace (`build-trace-v2/<drv>/<out>.doi`, signature-checked), and resolution learns input paths from the build trace without fetching them (concern 53 (a)): `ca/build-cache`, `ca/issue-13247` and `ca/signatures` pass.
+- Upstream's suite against ekabuildd: **199 pass, 26 skip, 19 xfail**, 0 unexpected (concern 69 lists the xfails: recursive Nix and dynamic derivations (M3c), the namespace sandbox (M3b), and tests acting on the C++ local store). The control run stays 218/26/0.
+- NixOS module: staging happens inside the store dir's own mount, so a self-bind-mounted `/nix/store` works (concern 57); `openat2` falls back to an `openat` walk, so `RestrictSUIDSGID=` is on (concern 58); Owner mode keeps the fence in systemd's fd store across restarts and stops (concern 56). The module VM test covers isolated (with a bind-mounted store) and owner nodes.
+
 **Critical path:** M0 → M1 → M2 → M3 makes a trustworthy drop-in. M4 is the headline feature and can start, for its `ekacas` and publisher parts, in parallel with M3.
 
 ## 6. Risks

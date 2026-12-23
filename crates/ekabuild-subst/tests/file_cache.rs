@@ -464,3 +464,66 @@ async fn concurrent_substitutions_download_once() {
     assert_eq!(st.begins, 2, "each path downloaded once");
     assert!(st.valid.contains_key(&p) && st.valid.contains_key(&dep));
 }
+
+/// Build-trace entries: `build-trace-v2/<drv>/<output>.doi`, signature
+/// policy and priority order (`BuildTraceEntrySubstitutionGoal`).
+#[tokio::test(flavor = "multi_thread")]
+async fn realisations() {
+    use ekabuild_core::{DrvOutput, UnkeyedRealisation};
+    use ekabuild_subst::cache::realisation_file_for;
+    use ekabuild_subst::signing::sign_realisation;
+
+    let id = DrvOutput {
+        drv_path: path(1, "foo.drv"),
+        output_name: "out".into(),
+    };
+    let write = |root: &std::path::Path, r: &UnkeyedRealisation| {
+        let f = root.join(realisation_file_for(&id));
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(f, r.to_json()).unwrap();
+    };
+    let unsigned = UnkeyedRealisation::new(path(2, "foo"));
+    let mut signed = UnkeyedRealisation::new(path(3, "foo"));
+    sign_realisation(&id, &mut signed, &key());
+
+    let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    write_cache(a.path(), "StoreDir: /nix/store\nPriority: 10\n", &[]);
+    write_cache(b.path(), "StoreDir: /nix/store\nPriority: 20\n", &[]);
+    write(a.path(), &unsigned);
+    write(b.path(), &signed);
+    assert!(
+        realisation_file_for(&id).starts_with("build-trace-v2/"),
+        "{}",
+        realisation_file_for(&id)
+    );
+
+    // The unsigned entry of the first cache is ignored.
+    let sub = Substituter::new(&config(vec![file_uri(a.path()), file_uri(b.path())])).unwrap();
+    let r = sub.query_realisation(&id).await.unwrap();
+    assert_eq!(r.found, Some(signed.clone()));
+    assert!(!r.some_failed);
+
+    // A trusted cache needs no signature; priority decides.
+    let trusted = format!("{}?trusted=1", file_uri(a.path()));
+    let sub = Substituter::new(&config(vec![file_uri(b.path()), trusted])).unwrap();
+    assert_eq!(
+        sub.query_realisation(&id).await.unwrap().found,
+        Some(unsigned)
+    );
+
+    // Absent everywhere.
+    let other = DrvOutput {
+        output_name: "dev".into(),
+        ..id.clone()
+    };
+    let sub = Substituter::new(&config(vec![file_uri(b.path())])).unwrap();
+    assert_eq!(
+        sub.query_realisation(&other).await.unwrap(),
+        Default::default()
+    );
+
+    // A corrupt entry is an error (no fallback).
+    std::fs::write(b.path().join(realisation_file_for(&other)), "{").unwrap();
+    let err = sub.query_realisation(&other).await.unwrap_err();
+    assert!(err.to_string().contains("as a build trace value"), "{err}");
+}

@@ -60,10 +60,11 @@ let
 
   ownerTakesNixDaemon = cfg.coexistence == "owner" && config.nix.enable;
 
-  # The deepest directory containing every writable path. ekabuild
-  # materialises store paths by rename(2) from its state dir, which fails
-  # with EXDEV across two ReadWritePaths= bind mounts even on one file
-  # system, so the unit gets one writable mount covering all of them.
+  # The deepest directory containing every writable path. Materialisation
+  # stages inside the store dir itself (`tmp-ekabuild-*`, concern 57), but
+  # other moves between these directories (build outputs, spooled adds)
+  # would fail with EXDEV across two ReadWritePaths= bind mounts even on
+  # one file system, so the unit gets one writable mount covering all.
   writableDirs = [
     cfg.storeDir
     cfg.stateDir
@@ -284,12 +285,6 @@ in
             directory, so the unit gets one ReadWritePaths= bind mount each; ekabuild's rename(2)
             from its state dir into the store then fails with EXDEV. Put them under one directory.
           ''
-          ++ lib.optional (cfg.storeDir == "/nix/store" && config.boot.nixStoreMountOpts != [ ]) ''
-            services.ekabuild: NixOS bind-mounts /nix/store onto itself (boot.nixStoreMountOpts), so
-            the store is a separate mount from ${cfg.ekabuildStateDir}, and ekabuildd's rename(2)
-            into the store fails with EXDEV (upstream's daemon undoes the bind mount in its own
-            namespace; ekabuildd does not yet). See docs/concerns.md.
-          ''
           ++ lib.optional ownerTakesNixDaemon ''
             services.ekabuild: coexistence = "owner" with nix.enable: nix-daemon.socket and
             nix-daemon.service are masked and ekabuildd serves ${cfg.socketPath}. Clients must use
@@ -330,7 +325,10 @@ in
         ++ lib.optionals (cfg.coexistence == "owner") [
           # The fence opens db/big-lock O_RDWR (`ekabuild-coexist::Fence`),
           # and never creates it.
-          "d ${cfg.stateDir}/db 0755 - - -"
+          # Owned by the daemon user like stateDir itself: systemd-tmpfiles
+          # refuses a root-owned dir under a user-owned one ("unsafe path
+          # transition") and would not create big-lock.
+          "d ${cfg.stateDir}/db 0755 ${cfg.user} ${cfg.group} -"
           "f ${cfg.stateDir}/db/big-lock 0600 ${cfg.user} ${cfg.group} -"
           "z ${cfg.stateDir}/db/big-lock 0600 ${cfg.user} ${cfg.group} -"
         ];
@@ -400,9 +398,9 @@ in
             DelegateSubgroup = cfg.delegateSubgroup;
 
             # The fence fd survives restarts in the fd store (Decision 18,
-            # coexistence.md §7.1 step 4). Needs ekabuildd to send it
-            # (`FDSTORE=1`, `FDNAME=nix-big-lock`) and to adopt it from
-            # LISTEN_FDNAMES on start; see docs/concerns.md.
+            # coexistence.md §7.1 step 4): ekabuildd sends it after taking
+            # the fence (`FDSTORE=1`, `FDNAME=ekabuild-fence`) and adopts it
+            # from LISTEN_FDNAMES on the next start.
             FileDescriptorStoreMax = lib.mkIf (cfg.coexistence == "owner") 8;
             FileDescriptorStorePreserve = lib.mkIf (cfg.coexistence == "owner") "yes";
             NotifyAccess = lib.mkIf (cfg.coexistence == "owner") "main";
@@ -425,6 +423,17 @@ in
             NoNewPrivileges = true;
             RestrictRealtime = true;
             ProtectKernelModules = true;
+            # Its seccomp filter fails openat2() with ENOSYS (it cannot
+            # inspect the mode in `struct open_how`); ekabuild then walks
+            # paths with openat(O_NOFOLLOW) per component instead
+            # (concern 58). It also applies to builders: creating
+            # setuid/setgid files fails with EPERM (upstream's build filter
+            # already refuses chmod to those bits), and builders' own
+            # openat2() calls see ENOSYS, as under older kernels or Docker.
+            # Off by default: builders must see upstream's syscall behaviour
+            # (concern 70). ekabuild itself works with it on (concern 58), so
+            # admins may opt in via systemd.services.ekabuild.serviceConfig.
+            RestrictSUIDSGID = lib.mkDefault false;
 
             # Deliberately NOT set, because the sandbox needs them:
             # - PrivateUsers: SO_PEERCRED uids from outside the unit's user
@@ -454,11 +463,6 @@ in
             # - PrivateDevices: hides /dev/kvm (the `kvm` feature) and the
             #   host devices bound into the chroot.
             PrivateDevices = false;
-            # - RestrictSUIDSGID: its seccomp filter fails openat2() with
-            #   ENOSYS (it cannot inspect the mode in `struct open_how`),
-            #   and ekabuild resolves store and build paths with
-            #   openat2(RESOLVE_BENEATH) without a fallback (design §4.2).
-            RestrictSUIDSGID = false;
             # - ProtectClock: implies a DeviceAllow= list, which turns on the
             #   device cgroup allow-list and denies /dev/kvm (and /dev/ptmx
             #   for build PTYs) to the daemon and its builds.

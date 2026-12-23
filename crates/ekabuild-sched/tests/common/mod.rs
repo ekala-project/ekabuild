@@ -228,6 +228,9 @@ pub struct FakeSubst {
     pub store: Arc<FakeStore>,
     pub paths: Mutex<HashMap<StorePath, SubstBehaviour>>,
     pub calls: Mutex<Vec<StorePath>>,
+    /// Build-trace entries the cache has: `(drv, output)` to path.
+    pub traces: Mutex<HashMap<(StorePath, String), StorePath>>,
+    pub trace_calls: Mutex<Vec<(StorePath, String)>>,
 }
 
 impl FakeSubst {
@@ -237,11 +240,19 @@ impl FakeSubst {
             store: Arc::clone(store),
             paths: Mutex::new(HashMap::new()),
             calls: Mutex::new(Vec::new()),
+            traces: Mutex::new(HashMap::new()),
+            trace_calls: Mutex::new(Vec::new()),
         })
     }
 
     pub fn offer(&self, p: &StorePath, b: SubstBehaviour) {
         self.paths.lock().insert(p.clone(), b);
+    }
+
+    pub fn offer_trace(&self, drv: &StorePath, output: &str, p: &StorePath) {
+        self.traces
+            .lock()
+            .insert((drv.clone(), output.to_owned()), p.clone());
     }
 }
 
@@ -277,6 +288,25 @@ impl Substitute for FakeSubst {
             }
         }
         .boxed()
+    }
+
+    fn substitute_trace_entry(
+        &self,
+        id: &ekabuild_core::DrvOutput,
+    ) -> BoxFuture<'static, Result<ekabuild_core::UnkeyedRealisation, SubstFailure>> {
+        let key = (id.drv_path.clone(), id.output_name.clone());
+        self.trace_calls.lock().push(key.clone());
+        let r = match self.traces.lock().get(&key) {
+            Some(p) => {
+                self.store.realisations.lock().insert(key, p.clone());
+                Ok(ekabuild_core::UnkeyedRealisation::new(p.clone()))
+            }
+            None => Err(SubstFailure {
+                status: BuildFailureStatus::NoSubstituters,
+                msg: String::new(),
+            }),
+        };
+        ready(r)
     }
 }
 

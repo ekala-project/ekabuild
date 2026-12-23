@@ -948,6 +948,62 @@ async fn cores_are_shared_at_admission() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn floating_ca_outputs_are_substituted_through_the_build_trace() {
+    let w = World::with(0, 1, |c| c.xp.ca_derivations = true);
+    let root = w.store.drv_ca("root", &[]);
+    let top = w.store.drv_ca("top", &[&root]);
+    // What resolving `top` gives, with root's output at `root-ca-out`.
+    let root_out = sp("root-ca-out");
+    let mut resolved = w.store.drvs.lock().get(&top).unwrap().clone();
+    resolved.inputs.drvs.clear();
+    resolved.inputs.srcs.insert(root_out.clone());
+    let resolved_path = resolved.store_path(&store_dir()).unwrap();
+    let top_out = sp("top-ca-out");
+
+    let sub = FakeSubst::new("cache", &w.store);
+    sub.offer_trace(&root, "out", &root_out);
+    sub.offer_trace(&resolved_path, "out", &top_out);
+    sub.offer(&top_out, SubstBehaviour::Ok(Duration::ZERO));
+    sub.offer(&root_out, SubstBehaviour::Ok(Duration::ZERO));
+    let mut req = request(vec![built(&top)], RequestOptions::default());
+    req.substituter = Some(sub.clone() as Arc<dyn Substitute>);
+    let res = w.sched.submit(req).finish().await.unwrap();
+    let r = res[0].as_ref().unwrap();
+    // Nothing was built (no slots) and root's output, needed only to
+    // build `top`, was not fetched: resolving needs only its path.
+    assert_eq!(status(r), ok(BuildSuccessStatus::Substituted));
+    if let ekabuild_core::BuildOutcome::Success(s) = &r.outcome {
+        assert_eq!(s.built_outputs["out"].out_path, top_out);
+    }
+    assert!(w.store.is_valid_now(&top_out));
+    assert!(!w.store.is_valid_now(&root_out));
+    assert_eq!(*sub.calls.lock(), vec![top_out.clone()]);
+    // The entries were registered locally.
+    assert_eq!(
+        w.store
+            .realisations
+            .lock()
+            .get(&(resolved_path.clone(), "out".to_owned())),
+        Some(&top_out)
+    );
+    assert_eq!(w.stats().completed("top"), 0);
+
+    // Without the entry the build is attempted, and with max-jobs = 0
+    // rejected.
+    let w2 = World::with(0, 1, |c| c.xp.ca_derivations = true);
+    let top2 = w2.store.drv_ca("top", &[]);
+    let sub = FakeSubst::new("cache", &w2.store);
+    let mut req = request(vec![built(&top2)], RequestOptions::default());
+    req.substituter = Some(sub.clone() as Arc<dyn Substitute>);
+    let res = w2.sched.submit(req).finish().await.unwrap();
+    assert_eq!(
+        status(res[0].as_ref().unwrap()),
+        failed(BuildFailureStatus::InputRejected)
+    );
+    assert_eq!(*sub.trace_calls.lock(), vec![(top2, "out".to_owned())]);
+}
+
+#[tokio::test(start_paused = true)]
 async fn floating_ca_is_resolved() {
     let w = World::with(2, 2, |c| c.xp.ca_derivations = true);
     let dep = w.store.drv("dep", &[], &[]);

@@ -1,6 +1,8 @@
 //! nlohmann `json::dump()` (compact, `ensure_ascii = false`), byte-exact.
 //!
-//! The builder reads `.attrs.json`, so its bytes are part of the build
+//! Used for the canonical `__json` of derivations
+//! ([`crate::derivation::dump_canonical`]) and for the builder's
+//! `.attrs.json` (`ekabuild-build::env`), whose bytes are part of the build
 //! contract. Upstream produces it with nlohmann/json 3.12
 //! (`nlohmann/detail/output/serializer.hpp`, `.../conversions/to_chars.hpp`,
 //! MIT). Floats go through nlohmann's Grisu2, which is *not* always the
@@ -54,7 +56,7 @@ fn dump_value(out: &mut String, v: &Value) {
 }
 
 /// Entries in `std::map<std::string, json>` order (bytewise keys).
-pub(crate) fn sorted_entries(m: &Map<String, Value>) -> Vec<(&String, &Value)> {
+pub fn sorted_entries(m: &Map<String, Value>) -> Vec<(&String, &Value)> {
     let mut entries: Vec<_> = m.iter().collect();
     entries.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
     entries
@@ -442,6 +444,7 @@ fn format_buffer(
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
     use super::*;
 
     #[test]
@@ -465,6 +468,39 @@ mod tests {
         ] {
             assert_eq!(to_chars(x), s, "{x:e}");
         }
+    }
+
+    /// `testdata/nlohmann-floats.txt`: `<f64 bits> <nlohmann dump>` for
+    /// doubles including ones where Grisu2 is not the shortest form; the
+    /// canonical `__json` dump and `.attrs.json` share this printer.
+    #[test]
+    fn nlohmann_float_vectors() {
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/nlohmann-floats.txt");
+        let text = std::fs::read_to_string(path).unwrap();
+        let mut n = 0;
+        for line in text.lines() {
+            let (bits, want) = line.split_once(' ').unwrap();
+            let x = f64::from_bits(u64::from_str_radix(bits, 16).unwrap());
+            assert_eq!(to_chars(x), want, "{bits}");
+            if x.is_finite() {
+                let v = Value::from(x);
+                assert_eq!(
+                    crate::derivation::dump_canonical(&v),
+                    want,
+                    "dump_canonical {bits}"
+                );
+                // Correctly rounded parsing (`float_roundtrip`).
+                let parsed: Value = serde_json::from_str(want).unwrap();
+                assert_eq!(
+                    parsed.as_f64().unwrap().to_bits(),
+                    x.to_bits(),
+                    "parse {want}"
+                );
+            }
+            n += 1;
+        }
+        assert!(n >= 3000);
     }
 
     #[test]

@@ -10,7 +10,7 @@ use ekabuild_core::derivation::resolution::{should_resolve, try_resolve, unresol
 use ekabuild_core::derivation::{BasicDerivation, Derivation, ExperimentalFeature};
 use ekabuild_core::{
     BuildFailure, BuildFailureStatus, BuildOutcome, BuildResult, BuildSuccess, BuildSuccessStatus,
-    OutputsSpec, SingleDerivedPath, StorePath, UnkeyedRealisation,
+    DrvOutput, OutputsSpec, SingleDerivedPath, StorePath, UnkeyedRealisation,
 };
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
@@ -211,6 +211,7 @@ fn output_dep(
     profile: Profile,
     inline: bool,
     store_drv: bool,
+    origins: Arc<Origins>,
 ) -> Dep {
     let key = NodeKey::Output {
         drv_path: drv_path.clone(),
@@ -226,7 +227,7 @@ fn output_dep(
         None,
         Box::new(move |cx| {
             Box::pin(output_node(
-                i, cx, drv_path, drv, output, profile, store_drv,
+                i, cx, drv_path, drv, output, profile, store_drv, origins,
             ))
         }),
     )
@@ -252,6 +253,49 @@ fn build_dep(
         key,
         Some(shown),
         Box::new(move |cx| Box::pin(build_node(i, cx, drv_path, drv, options, mode))),
+    )
+}
+
+fn trace_entry_dep(
+    inner: &Arc<Inner>,
+    parent: Parent,
+    id: DrvOutput,
+    subst: Option<SubstRef>,
+) -> Dep {
+    let key = NodeKey::TraceEntry {
+        id: id.clone(),
+        subst: subst.clone(),
+    };
+    let i = Arc::clone(inner);
+    graph::depend(
+        &inner.graph,
+        parent,
+        key,
+        None,
+        Box::new(move |cx| Box::pin(trace_entry_node(i, cx, id, subst))),
+    )
+}
+
+fn trace_dep(
+    inner: &Arc<Inner>,
+    parent: Parent,
+    drv_path: StorePath,
+    output: String,
+    profile: Profile,
+) -> Dep {
+    let profile = profile.normal();
+    let key = NodeKey::Trace {
+        drv_path: drv_path.clone(),
+        output: output.clone(),
+        profile: profile.clone(),
+    };
+    let i = Arc::clone(inner);
+    graph::depend(
+        &inner.graph,
+        parent,
+        key,
+        None,
+        Box::new(move |cx| Box::pin(trace_node(i, cx, drv_path, output, profile))),
     )
 }
 
@@ -356,8 +400,32 @@ async fn valid(inner: &Inner, path: &StorePath, repair: bool) -> Result<bool, St
     Ok(true)
 }
 
-/// The path of `output`: static, or from the build trace.
+/// The path of `output`: static, or from the local build trace whether or
+/// not it is valid (`DerivationGoal::checkPathValidity`).
 async fn output_path<I>(
+    inner: &Inner,
+    drv_path: &StorePath,
+    drv: &Derivation<I>,
+    output: &str,
+) -> Result<Option<StorePath>, String> {
+    let Some(o) = drv.outputs.get(output) else {
+        return Ok(None);
+    };
+    if let Some(p) = o
+        .path(inner.store_dir(), &drv.name, output)
+        .map_err(|e| e.to_string())?
+    {
+        return Ok(Some(p));
+    }
+    if inner.config.xp.ca_derivations {
+        return inner.store.trace_entry(drv_path, output).await;
+    }
+    Ok(None)
+}
+
+/// Like [`output_path`], but a build-trace entry only counts if its path
+/// is valid (what a build may treat as already there).
+async fn valid_output_path<I>(
     inner: &Inner,
     drv_path: &StorePath,
     drv: &Derivation<I>,
@@ -529,6 +597,7 @@ async fn fan_out(
                 profile.clone(),
                 inline,
                 false,
+                Arc::new(Origins::new()),
             )
         })
         .collect();
@@ -580,7 +649,9 @@ async fn fan_out(
 // ---------------------------------------------------------------------
 // Output node
 
-/// `DerivationGoal` (`derivation-goal.cc:46-382`).
+/// `DerivationGoal` (`derivation-goal.cc:46-382`). `input_origins`: for a
+/// resolved derivation, where its inputs came from (`inputOrigins`).
+#[allow(clippy::too_many_arguments)]
 async fn output_node(
     inner: Arc<Inner>,
     cx: NodeCx,
@@ -589,6 +660,7 @@ async fn output_node(
     output: String,
     profile: Profile,
     store_drv: bool,
+    input_origins: Arc<Origins>,
 ) -> Outcome {
     let sd = inner.store_dir();
     let xp = inner.config.xp;
@@ -616,13 +688,23 @@ async fn output_node(
         .map(|p| inner.root(p))
         .collect();
 
+    // `checkPathValidity`: with `ca-derivations`, a valid output gets its
+    // build-trace entry recorded (a static output built or substituted
+    // without one), so clients can look the output up by derivation.
     let wanted_status = |path: Option<StorePath>| {
         let inner = Arc::clone(&inner);
+        let id = DrvOutput {
+            drv_path: drv_path.clone(),
+            output_name: output.clone(),
+        };
         async move {
             match path {
                 None => Ok::<_, String>(None),
                 Some(p) => {
                     let v = valid(&inner, &p, repair).await?;
+                    if v && inner.config.xp.ca_derivations {
+                        inner.store.register_trace_entry(&id, &p).await?;
+                    }
                     Ok(Some((p, v)))
                 }
             }
@@ -646,18 +728,41 @@ async fn output_node(
         if profile.use_substitutes
             && options.substitutes_allowed(inner.config.always_allow_substitutes)
         {
-            // Without a known path upstream substitutes the build-trace
-            // entry first; that needs realisation-aware substituters
-            // (concern: CA substitution).
+            let failed = |r: &BuildResult| {
+                matches!(&r.outcome,
+                    BuildOutcome::Failure(f) if f.status != BuildFailureStatus::NoSubstituters)
+            };
+            // Without a known path, substitute the build-trace entry
+            // first, then the object it names.
+            let path = match &path {
+                Some(p) => Some(p.clone()),
+                None => {
+                    let id = DrvOutput {
+                        drv_path: drv_path.clone(),
+                        output_name: output.clone(),
+                    };
+                    let mut d = trace_entry_dep(&inner, me, id, profile.subst.clone());
+                    match d.wait().await.as_deref() {
+                        None => return cancelled(),
+                        Some(Err(e)) => return Err(e.clone()),
+                        Some(Ok(r)) => {
+                            substituter_failed |= failed(r);
+                            match &r.outcome {
+                                BuildOutcome::Success(s) => {
+                                    s.built_outputs.get(&output).map(|r| r.out_path.clone())
+                                }
+                                BuildOutcome::Failure(_) => None,
+                            }
+                        }
+                    }
+                }
+            };
             if let Some(p) = &path {
                 let mut d = path_dep(&inner, me, p.clone(), repair, profile.subst.clone());
                 match d.wait().await.as_deref() {
                     None => return cancelled(),
                     Some(Err(e)) => return Err(e.clone()),
-                    Some(Ok(r)) => {
-                        substituter_failed = matches!(&r.outcome,
-                            BuildOutcome::Failure(f) if f.status != BuildFailureStatus::NoSubstituters);
-                    }
+                    Some(Ok(r)) => substituter_failed |= failed(r),
                 }
             }
         }
@@ -695,7 +800,17 @@ async fn output_node(
     // Project down to the `BasicDerivation` the builder consumes, adding
     // the input derivations' outputs to the sources.
     let mut srcs = drv.inputs.srcs.clone();
-    let mut origins: Vec<(StorePath, StorePath, String)> = Vec::new();
+    // Where inputs come from, to obtain them if they are not valid: the
+    // input derivations' outputs, and for a resolved derivation the
+    // origins its resolution recorded.
+    let mut origins: Vec<(StorePath, SingleDerivedPath, String)> = srcs
+        .iter()
+        .filter_map(|p| {
+            input_origins
+                .get(p)
+                .map(|(d, o)| (p.clone(), d.clone(), o.clone()))
+        })
+        .collect();
     for (idrv_path, node) in &drv.inputs.drvs {
         if !node.dynamic_outputs.is_empty() {
             return Err(format!(
@@ -716,7 +831,7 @@ async fn output_node(
                 ));
             };
             srcs.insert(p.clone());
-            origins.push((p, idrv_path.clone(), o.clone()));
+            origins.push((p, SingleDerivedPath::Opaque(idrv_path.clone()), o.clone()));
         }
     }
     let known = known_outputs(&inner, &drv);
@@ -736,7 +851,7 @@ async fn output_node(
         deps.push(goal_dep(
             &inner,
             me,
-            SingleDerivedPath::Opaque(idrv.clone()),
+            idrv.clone(),
             OutputsSpec::names([o.clone()]),
             input_profile.clone(),
         ));
@@ -829,56 +944,113 @@ async fn output_node(
     Ok(res)
 }
 
-/// `DerivationResolutionGoal` and the resolved-derivation branch of
-/// `DerivationGoal` (`derivation-resolution-goal.cc`,
-/// `derivation-goal.cc:157-227`). Inputs are realised through their
-/// goals (upstream only learns their paths from the build trace).
-async fn resolve(
+/// Where the inputs of a resolved derivation came from: the output of
+/// which derivation (`inputOrigins`).
+pub(crate) type Origins = BTreeMap<StorePath, (SingleDerivedPath, String)>;
+
+/// The result of [`resolve_inputs`].
+enum Resolved {
+    Done {
+        path: StorePath,
+        drv: Derivation,
+        origins: Origins,
+    },
+    /// Some input could not be obtained (`dependenciesFailed`).
+    Failed(BuildResult),
+    Cancelled,
+}
+
+/// `DerivationResolutionGoal` (`derivation-resolution-goal.cc`): learn
+/// the path of every input output as `DerivedOutputGoal` does, from the
+/// build trace (statically, locally or from the substituters, without
+/// fetching contents), else by building it; then resolve.
+async fn resolve_inputs(
     inner: &Arc<Inner>,
-    cx: &NodeCx,
+    me: Parent,
     drv_path: &StorePath,
     drv: &Derivation,
-    output: &str,
     profile: &Profile,
-) -> Outcome {
+) -> Result<Resolved, String> {
     let sd = inner.store_dir();
     let xp = inner.config.xp;
-    let me = Parent::Node(cx.id);
     xp.require(ExperimentalFeature::CaDerivations, None)
         .map_err(|e| e.to_string())?;
-    let input_profile = if profile.mode == BuildMode::Repair {
+    let repair = profile.mode == BuildMode::Repair;
+    let input_profile = if repair {
         profile.clone()
     } else {
         profile.normal()
     };
-    let mut inputs: Vec<(SingleDerivedPath, String)> = Vec::new();
+    let inputs: Vec<(SingleDerivedPath, String)> = drv
+        .inputs
+        .to_set()
+        .into_iter()
+        .filter_map(|i| match i {
+            SingleDerivedPath::Built { drv_path, output } => Some((*drv_path, output)),
+            SingleDerivedPath::Opaque(_) => None,
+        })
+        .collect();
+    let mut paths: BTreeMap<(SingleDerivedPath, String), StorePath> = BTreeMap::new();
+
+    // The build trace (`BuildTraceTrampolineGoal`). Dynamic inputs go
+    // straight to their goals below (M3c).
+    let mut traced = Vec::new();
     let mut deps = Vec::new();
-    for input in drv.inputs.to_set() {
-        if let SingleDerivedPath::Built { drv_path, output } = input {
-            deps.push(goal_dep(
-                inner,
-                me,
-                (*drv_path).clone(),
-                OutputsSpec::names([output.clone()]),
-                input_profile.clone(),
-            ));
-            inputs.push((*drv_path, output));
+    for (d, o) in &inputs {
+        if let SingleDerivedPath::Opaque(p) = d {
+            deps.push(trace_dep(inner, me, p.clone(), o.clone(), profile.clone()));
+            traced.push((d.clone(), o.clone()));
         }
+    }
+    let j = join(deps, true).await;
+    if let Some(e) = j.error {
+        return Err(e);
+    }
+    for ((d, o), r) in traced.into_iter().zip(&j.results) {
+        let Some(r) = r.as_deref() else {
+            return Ok(Resolved::Cancelled);
+        };
+        if let Ok(BuildResult {
+            outcome: BuildOutcome::Success(s),
+            ..
+        }) = r
+            && let Some(real) = s.built_outputs.get(&o)
+            // When repairing, obtaining the contents is the point.
+            && (!repair || inner.store.is_valid(&real.out_path).await?)
+        {
+            paths.insert((d, o), real.out_path.clone());
+        }
+    }
+
+    // No entry: obtain the output by building (`DerivedOutputGoal`).
+    let mut built = Vec::new();
+    let mut deps = Vec::new();
+    for (d, o) in &inputs {
+        if paths.contains_key(&(d.clone(), o.clone())) {
+            continue;
+        }
+        deps.push(goal_dep(
+            inner,
+            me,
+            d.clone(),
+            OutputsSpec::names([o.clone()]),
+            input_profile.clone(),
+        ));
+        built.push((d.clone(), o.clone()));
     }
     let j = join(deps, profile.keep_going).await;
     if let Some(e) = j.error {
         return Err(e);
     }
     if j.nr_failed() != 0 {
-        return Ok(failure(
+        return Ok(Resolved::Failed(failure(
             BuildFailureStatus::DependencyFailed,
             msg::dependencies_failed(sd, drv_path, &known_outputs(inner, drv), j.nr_failed()),
-        ));
+        )));
     }
-    let mut paths: BTreeMap<(SingleDerivedPath, String), StorePath> = BTreeMap::new();
-    for ((d, o), r) in inputs.into_iter().zip(&j.results) {
+    for ((d, o), r) in built.into_iter().zip(&j.results) {
         let Some(r) = r.as_deref() else {
-            return cancelled();
+            return Ok(Resolved::Cancelled);
         };
         if let Ok(BuildResult {
             outcome: BuildOutcome::Success(s),
@@ -889,6 +1061,7 @@ async fn resolve(
             paths.insert((d, o), real.out_path.clone());
         }
     }
+
     let attempt = try_resolve(drv, sd, xp, |d, o| {
         paths.get(&(d.clone(), o.to_owned())).cloned()
     })
@@ -899,8 +1072,34 @@ async fn resolve(
             msg::m(sd.display(drv_path))
         ));
     };
-    let resolved_full = unresolve(&resolved);
-    let path_resolved = resolved_full.store_path(sd).map_err(|e| e.to_string())?;
+    let resolved = unresolve(&resolved);
+    let path = resolved.store_path(sd).map_err(|e| e.to_string())?;
+    let origins = paths.into_iter().map(|((d, o), p)| (p, (d, o))).collect();
+    Ok(Resolved::Done {
+        path,
+        drv: resolved,
+        origins,
+    })
+}
+
+/// The resolved-derivation branch of `DerivationGoal`
+/// (`derivation-goal.cc:157-227`).
+async fn resolve(
+    inner: &Arc<Inner>,
+    cx: &NodeCx,
+    drv_path: &StorePath,
+    drv: &Derivation,
+    output: &str,
+    profile: &Profile,
+) -> Outcome {
+    let sd = inner.store_dir();
+    let me = Parent::Node(cx.id);
+    let (path_resolved, resolved_full, origins) =
+        match resolve_inputs(inner, me, drv_path, drv, profile).await? {
+            Resolved::Done { path, drv, origins } => (path, drv, origins),
+            Resolved::Failed(r) => return Ok(r),
+            Resolved::Cancelled => return cancelled(),
+        };
     let mut d = output_dep(
         inner,
         me,
@@ -910,6 +1109,7 @@ async fn resolve(
         profile.clone(),
         true,
         true,
+        Arc::new(origins),
     );
     let Some(r) = d.wait().await else {
         return cancelled();
@@ -938,6 +1138,105 @@ async fn resolve(
             timings: r.timings,
         },
     })
+}
+
+// ---------------------------------------------------------------------
+// Build-trace nodes
+
+/// `BuildTraceEntrySubstitutionGoal`
+/// (`build-trace-entry-substitution-goal.cc`): the local entry, else one
+/// from the substituters, which registers it.
+async fn trace_entry_node(
+    inner: Arc<Inner>,
+    _cx: NodeCx,
+    id: DrvOutput,
+    subst: Option<SubstRef>,
+) -> Outcome {
+    let sd = inner.store_dir();
+    let one = |r: UnkeyedRealisation| BTreeMap::from([(id.output_name.clone(), r)]);
+    if let Some(p) = inner
+        .store
+        .trace_entry(&id.drv_path, &id.output_name)
+        .await?
+    {
+        return Ok(success(
+            BuildSuccessStatus::AlreadyValid,
+            one(UnkeyedRealisation::new(p)),
+        ));
+    }
+    let Some(s) = subst else {
+        return Ok(failure(
+            BuildFailureStatus::NoSubstituters,
+            msg::trace_entry_missing(sd, &id, false),
+        ));
+    };
+    Ok(match s.0.substitute_trace_entry(&id).await {
+        Ok(r) => {
+            let _root = inner.root(&r.out_path);
+            success(BuildSuccessStatus::Substituted, one(r))
+        }
+        Err(f) => match f.status {
+            BuildFailureStatus::NoSubstituters | BuildFailureStatus::TransientFailure => failure(
+                f.status,
+                msg::trace_entry_missing(sd, &id, f.status == BuildFailureStatus::TransientFailure),
+            ),
+            _ => return Err(f.msg),
+        },
+    })
+}
+
+/// `BuildTraceTrampolineGoal` (`build-trace-trampoline-goal.cc`): the
+/// path of a derivation output, statically or from the build trace; a
+/// derivation that may be resolved is looked up under its resolved path.
+/// A `NoSubstituters` failure means "no entry" (whoever needs the output
+/// builds it).
+async fn trace_node(
+    inner: Arc<Inner>,
+    cx: NodeCx,
+    drv_path: StorePath,
+    output: String,
+    profile: Profile,
+) -> Outcome {
+    let sd = inner.store_dir();
+    let xp = inner.config.xp;
+    let me = Parent::Node(cx.id);
+    let no_entry = |msg: String| Ok(failure(BuildFailureStatus::NoSubstituters, msg));
+    let _root = inner.root(&drv_path);
+    let mut key = drv_path.clone();
+    if inner.store.is_valid(&drv_path).await? {
+        let drv = inner.store.read_derivation(&drv_path).await?;
+        let Some(o) = drv.outputs.get(&output) else {
+            return Ok(failure(
+                BuildFailureStatus::MiscFailure,
+                msg::no_output_named(sd, &drv_path, &output),
+            ));
+        };
+        if let Some(p) = o.path(sd, &drv.name, &output).map_err(|e| e.to_string())? {
+            return Ok(success(
+                BuildSuccessStatus::AlreadyValid,
+                BTreeMap::from([(output.clone(), UnkeyedRealisation::new(p))]),
+            ));
+        }
+        if drv.drv_type().map_err(|e| e.to_string())?.is_impure() {
+            return no_entry(msg::impure_no_trace(sd, &drv_path));
+        }
+        if should_resolve(&drv, xp).map_err(|e| e.to_string())? {
+            match resolve_inputs(&inner, me, &drv_path, &drv, &profile).await? {
+                Resolved::Done { path, .. } => key = path,
+                Resolved::Failed(_) => return no_entry(msg::cannot_resolve_trace(sd, &drv_path)),
+                Resolved::Cancelled => return cancelled(),
+            }
+        }
+    }
+    let id = DrvOutput {
+        drv_path: key,
+        output_name: output,
+    };
+    let mut d = trace_entry_dep(&inner, me, id, profile.subst.clone());
+    match d.wait().await {
+        None => cancelled(),
+        Some(r) => (*r).clone(),
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -970,7 +1269,7 @@ async fn build_node(
         let p = if drv_type.is_impure() {
             None
         } else {
-            output_path(&inner, &drv_path, &drv, name).await?
+            valid_output_path(&inner, &drv_path, &drv, name).await?
         };
         outputs.insert(name.clone(), p);
     }

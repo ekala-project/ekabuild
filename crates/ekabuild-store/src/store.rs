@@ -129,7 +129,8 @@ impl StoreConfig {
 /// <state>/lock                    # flock held exclusively while open
 /// <state>/db/ekabuild.sqlite      # metadata DB + object index
 /// <state>/cas/packs/pack-*.ekp    # object packs
-/// <state>/cas/staging/            # materialisation staging
+/// <state>/cas/staging/            # legacy staging (cleaned on open)
+/// <store_dir>/tmp-ekabuild-*/     # materialisation staging (crate::tmpdir)
 /// ```
 ///
 /// Opening takes an exclusive `flock` on `<state>/lock` (released by the
@@ -144,6 +145,8 @@ pub struct Store {
     config: StoreConfig,
     staging: PathBuf,
     staging_cleaned: usize,
+    /// Store dirs whose stale staging directories were swept.
+    swept: parking_lot::Mutex<std::collections::HashSet<PathBuf>>,
     batch_seq: AtomicU64,
     ingest_pool: Option<IngestPool>,
     recovery: RecoveryReport,
@@ -213,6 +216,7 @@ impl Store {
             config,
             staging,
             staging_cleaned,
+            swept: parking_lot::Mutex::new(std::collections::HashSet::new()),
             batch_seq: AtomicU64::new(0),
             ingest_pool,
             recovery,
@@ -292,6 +296,11 @@ impl Store {
 
     pub(crate) fn ingest_pool(&self) -> Option<&IngestPool> {
         self.ingest_pool.as_ref()
+    }
+
+    /// Records that `store_dir` is being swept; `false` if it was before.
+    pub(crate) fn mark_store_dir_swept(&self, store_dir: &Path) -> bool {
+        self.swept.lock().insert(store_dir.to_path_buf())
     }
 
     pub(crate) fn next_batch_id(&self) -> u64 {
@@ -399,9 +408,11 @@ impl Store {
     /// rebuilds or re-substitutes (`replaceValidPath`).
     ///
     /// The path is marked cas-only (durably) before its old tree is moved
-    /// into staging, and materialised again only after the new tree is
-    /// published and synced, so it is never valid without a tree. A crash
-    /// in between leaves it cas-only; staging is cleaned on open.
+    /// into a locked temporary directory in the store dir
+    /// ([`crate::tmpdir`]), and materialised again only after the new tree
+    /// is published and synced, so it is never valid without a tree. A
+    /// crash in between leaves it cas-only and the old tree in an unlocked
+    /// temporary directory, which the next GC removes.
     pub fn repair_from_cas(
         &self,
         store_dir: &Path,
@@ -431,8 +442,9 @@ impl Store {
         let was_valid = rec.state == PathState::Materialised;
 
         let store_fd = fsutil::open_dir(store_dir).map_err(StoreError::io("open", store_dir))?;
-        let staging_fd =
-            fsutil::open_dir(&self.staging).map_err(StoreError::io("open", &self.staging))?;
+        let aside = crate::tmpdir::StoreTmpDir::new(store_dir)
+            .map_err(StoreError::io("create a temporary directory in", store_dir))?;
+        let staging_fd = aside.fd();
         let name = path.base_name();
         if was_valid {
             let p = path.clone();
@@ -458,7 +470,7 @@ impl Store {
                 renameat_with(
                     &store_fd,
                     name,
-                    &staging_fd,
+                    staging_fd,
                     old.as_str(),
                     RenameFlags::NOREPLACE,
                 )
@@ -471,7 +483,7 @@ impl Store {
         let mut report = MaterialiseReport::default();
         let published = self.stage_and_publish(
             &[(path.clone(), node)],
-            staging_fd.as_fd(),
+            store_dir,
             store_fd.as_fd(),
             &mut report,
         );
@@ -480,7 +492,7 @@ impl Store {
             // Put the old tree back, as it was.
             if had_old {
                 let _ = renameat_with(
-                    &staging_fd,
+                    staging_fd,
                     old.as_str(),
                     &store_fd,
                     name,
@@ -497,7 +509,7 @@ impl Store {
                         AtFlags::empty(),
                     );
                 }
-                let _ = fsutil::remove_tree_at(staging_fd.as_fd(), old.as_bytes());
+                let _ = fsutil::remove_tree_at(staging_fd, old.as_bytes());
                 if was_valid {
                     let p = path.clone();
                     self.db.write(Durability::Durable, move |t| {
@@ -513,8 +525,8 @@ impl Store {
             return Err(StoreError::Other(format!("repairing '{path}': {reason}")));
         }
         if had_old {
-            fsutil::remove_tree_at(staging_fd.as_fd(), old.as_bytes())
-                .map_err(StoreError::io("remove", self.staging.join(&old)))?;
+            fsutil::remove_tree_at(staging_fd, old.as_bytes())
+                .map_err(StoreError::io("remove", aside.path().join(&old)))?;
         }
         let p = path.clone();
         self.db.write(Durability::Durable, move |t| {

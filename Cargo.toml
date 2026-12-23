@@ -42,7 +42,9 @@ rayon = "1.12"
 rusqlite = { version = "0.32", features = ["bundled"] }
 rustix = { version = "1.1", features = ["fs", "process", "net", "system"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# `float_roundtrip`: `__json` floats are parsed and re-dumped (`.attrs.json`,
+# canonical `__json`), so parsing must be correctly rounded (concern 45).
+serde_json = { version = "1", features = ["float_roundtrip"] }
 sha1 = "0.11"
 sha2 = "0.11"
 thiserror = "2"

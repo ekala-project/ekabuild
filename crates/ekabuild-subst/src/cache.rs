@@ -23,7 +23,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use ekabuild_core::{StoreDir, StorePath};
+use ekabuild_core::{DrvOutput, StoreDir, StorePath, UnkeyedRealisation};
 use parking_lot::Mutex;
 use reqwest::Url;
 use tokio::io::AsyncReadExt as _;
@@ -33,6 +33,12 @@ use tracing::{debug, error, warn};
 use crate::cache_info::{CACHE_INFO_FILE, CacheInfo};
 use crate::error::SubstError;
 use crate::narinfo::{NarInfo, narinfo_file_for};
+
+/// Where a binary cache keeps the build-trace entry of `id`
+/// (`BinaryCacheStore::makeRealisationPath`).
+pub fn realisation_file_for(id: &DrvOutput) -> String {
+    format!("build-trace-v2/{}/{}.doi", id.drv_path, id.output_name)
+}
 use crate::transfer::{RetryOverrides, Transfer, TransferError, TransferErrorKind};
 
 /// Largest narinfo / `nix-cache-info` accepted.
@@ -340,6 +346,28 @@ impl BinaryCache {
             &String::from_utf8_lossy(&bytes),
             &file,
         )?))
+    }
+
+    /// Fetch and parse the build-trace entry (realisation) of `id`,
+    /// `build-trace-v2/<drv>/<output>.doi`
+    /// (`BinaryCacheStore::queryRealisationUncached`,
+    /// `nix:src/libstore/binary-cache-store.cc:646-680`); `Ok(None)` if the
+    /// cache doesn't have it.
+    pub async fn get_realisation(
+        &self,
+        id: &DrvOutput,
+    ) -> Result<Option<UnkeyedRealisation>, SubstError> {
+        let file = realisation_file_for(id);
+        let Some(bytes) = self.get_small(&file).await? else {
+            return Ok(None);
+        };
+        UnkeyedRealisation::from_json(&String::from_utf8_lossy(&bytes))
+            .map(Some)
+            .map_err(|e| SubstError::BadRealisation {
+                file: file.clone(),
+                key: id.to_string(),
+                reason: e.to_string(),
+            })
     }
 
     /// Stream the file at `rel` (a narinfo `URL`) into `tx`. Returns the

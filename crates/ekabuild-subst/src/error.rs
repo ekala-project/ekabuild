@@ -47,6 +47,14 @@ pub enum SubstError {
     },
     #[error("'{0}' does not appear to be a binary cache")]
     NotABinaryCache(String),
+    /// A build-trace entry that does not parse
+    /// (`while parsing file '…' as a build trace value for key '…'`).
+    #[error("while parsing file '{file}' as a build trace value for key '{key}': {reason}")]
+    BadRealisation {
+        file: String,
+        key: String,
+        reason: String,
+    },
     #[error("invalid substituter URI '{uri}': {reason}")]
     BadUri { uri: String, reason: String },
     #[error(transparent)]

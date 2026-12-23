@@ -11,6 +11,7 @@
 //! - [`derivation`]: derivations (`.drv`): ATerm/JSON, masked hashing,
 //!   output paths, placeholders, options, resolution.
 //! - [`derived_path`]: derived paths and outputs specs.
+//! - [`json`]: nlohmann's `json::dump()`, including its Grisu2 floats.
 //! - [`realisation`]: build-trace entries (`DrvOutput` → output path).
 //! - [`build_result`]: build results and timings.
 //! - [`path_info`]: store object metadata (`ValidPathInfo`).
@@ -20,6 +21,7 @@ pub mod content_address;
 pub mod derivation;
 pub mod derived_path;
 pub mod hash;
+pub mod json;
 pub mod nix32;
 pub mod path_info;
 pub mod realisation;

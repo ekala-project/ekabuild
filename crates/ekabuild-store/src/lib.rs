@@ -32,6 +32,7 @@ pub mod powerloss;
 pub mod recovery;
 mod render;
 mod store;
+pub mod tmpdir;
 mod verify;
 
 pub use coexist::{Coexistence, NixCoexist, StoreMode};
@@ -43,4 +44,5 @@ pub use ingest::{AddNar, AddOutcome, IngestedNar, OutputCommit, Registration};
 pub use materialise::{MaterialiseFailure, MaterialiseReport};
 pub use store::CasRepair;
 pub use store::{Store, StoreConfig};
+pub use tmpdir::StoreTmpDir;
 pub use verify::dump_digest;

@@ -6,6 +6,7 @@
 //! task in this process (Decision 22 needs the single scheduler).
 
 use std::io;
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -28,14 +29,49 @@ use crate::subst::SubstPool;
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
+/// The `FDNAME=` under which the coexistence fence (Owner mode's exclusive
+/// `db/big-lock`) is kept in systemd's fd store, and found again in
+/// `LISTEN_FDNAMES` after a restart (Decision 18).
+pub(crate) const FENCE_FD_NAME: &str = "ekabuild-fence";
+
+/// The inherited fds (`LISTEN_FDS`), sorted: listening sockets, and the
+/// fence fd if systemd's fd store handed one back. Any other fd (e.g. a
+/// stale fd store entry) is closed with a warning rather than failing
+/// startup.
+fn split_activation(
+    fds: Vec<ekabuild_sys::ListenFd>,
+) -> (
+    Vec<(String, std::os::unix::net::UnixListener)>,
+    Option<OwnedFd>,
+) {
+    let mut listeners = Vec::new();
+    let mut fence = None;
+    for l in fds {
+        if l.name == FENCE_FD_NAME {
+            if fence.is_none() {
+                fence = Some(l.fd);
+            } else {
+                eprintln!("warning: ignoring a second inherited '{FENCE_FD_NAME}' fd");
+            }
+            continue;
+        }
+        let name = l.name.clone();
+        match l.into_unix_listener() {
+            Ok(u) => listeners.push((name, u)),
+            Err(e) => eprintln!("warning: ignoring inherited fd '{name}': {e}"),
+        }
+    }
+    (listeners, fence)
+}
+
 /// Runs the daemon until a signal (socket mode) or the end of the session
 /// (`--stdio`).
 pub(crate) fn run(args: Args) -> Result<(), BoxError> {
     // Before any thread exists (`ekabuild-sys` precondition).
-    let activated = if args.stdio {
-        Vec::new()
+    let (activated, fence_fd) = if args.stdio {
+        (Vec::new(), None)
     } else {
-        ekabuild_sys::listen_unix_listeners()?
+        split_activation(ekabuild_sys::listen_fds()?)
     };
     let paths = NixPaths::from_env()?;
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -45,7 +81,7 @@ pub(crate) fn run(args: Args) -> Result<(), BoxError> {
         if args.stdio {
             run_stdio(&args, paths).await
         } else {
-            run_socket(&args, paths, activated).await
+            run_socket(&args, paths, activated, fence_fd).await
         }
     });
     rt.shutdown_timeout(Duration::from_secs(2));
@@ -53,7 +89,12 @@ pub(crate) fn run(args: Args) -> Result<(), BoxError> {
 }
 
 /// Loads the configuration and opens the store.
-fn open_daemon(args: &Args, paths: NixPaths) -> Result<Daemon, BoxError> {
+fn open_daemon(
+    args: &Args,
+    paths: NixPaths,
+    fence_fd: Option<OwnedFd>,
+) -> Result<Daemon, BoxError> {
+    let adopted = fence_fd.is_some();
     let is_root = rustix::process::geteuid().is_root();
     let loaded = load_daemon_config(&paths, LoadOptions::upstream(is_root))?;
     for w in &loaded.warnings {
@@ -67,10 +108,12 @@ fn open_daemon(args: &Args, paths: NixPaths) -> Result<Daemon, BoxError> {
                 CoexistenceArg::Owner => Requested::Owner,
                 _ => Requested::Auto,
             };
-            Coexistence::Nix(
-                NixCoexist::new(NixStateDir::new(&paths.state_dir), requested)
-                    .with_store_dir(paths.store_dir.as_str()),
-            )
+            let mut c = NixCoexist::new(NixStateDir::new(&paths.state_dir), requested)
+                .with_store_dir(paths.store_dir.as_str());
+            if let Some(fd) = fence_fd {
+                c = c.with_fence_fd(fd);
+            }
+            Coexistence::Nix(c)
         }
     };
     let state = &paths.ekabuild_state_dir;
@@ -79,15 +122,50 @@ fn open_daemon(args: &Args, paths: NixPaths) -> Result<Daemon, BoxError> {
     for w in store.coexist_warnings() {
         eprintln!("warning: {w:?}");
     }
+    keep_fence(&store, adopted);
     let tmp = state.join("tmp");
     std::fs::create_dir_all(&tmp).map_err(|e| format!("creating '{}': {e}", tmp.display()))?;
     let subst = SubstPool::new(&loaded.settings, paths.store_dir.clone());
     Ok(Daemon::new(store, paths, loaded.settings, tmp, subst))
 }
 
-async fn open_daemon_async(args: &Args, paths: NixPaths) -> Result<Arc<Daemon>, BoxError> {
+/// Owner mode: hand the fence fd to systemd's fd store (`FDSTORE=1`,
+/// `FDNAME=ekabuild-fence`), so the open file description, and with it the
+/// `flock`, outlives this process across restarts and crashes
+/// (`FileDescriptorStorePreserve=yes`). Sending it again after adopting it
+/// is harmless (systemd drops a duplicate of a stored fd). Otherwise, an
+/// adopted fence that is not held any more is removed from the store
+/// (`FDSTOREREMOVE=1`), or systemd would keep C++ Nix fenced out.
+fn keep_fence(store: &Store, adopted: bool) {
+    use std::os::fd::AsFd;
+    let (msg, fds) = match store.fence() {
+        Some(f) => (
+            ekabuild_sys::notify::fd_store_message(FENCE_FD_NAME),
+            vec![f.as_fd()],
+        ),
+        None if adopted => (
+            ekabuild_sys::notify::fd_store_remove_message(FENCE_FD_NAME),
+            Vec::new(),
+        ),
+        None => return,
+    };
+    match ekabuild_sys::notify::notify_with_fds(&msg, &fds) {
+        Ok(true) => {}
+        // Not under systemd (or no NotifyAccess=): the fence lasts as long
+        // as this process.
+        Ok(false) => {}
+        Err(e) => eprintln!("warning: sending the fence to systemd's fd store: {e}"),
+    }
+}
+
+async fn open_daemon_async(
+    args: &Args,
+    paths: NixPaths,
+    fence_fd: Option<OwnedFd>,
+) -> Result<Arc<Daemon>, BoxError> {
     let args = args.clone();
-    let daemon = Arc::new(tokio::task::spawn_blocking(move || open_daemon(&args, paths)).await??);
+    let daemon =
+        Arc::new(tokio::task::spawn_blocking(move || open_daemon(&args, paths, fence_fd)).await??);
     // The scheduler and executor, from the daemon's settings.
     let _ = daemon.builds();
     Ok(daemon)
@@ -117,12 +195,13 @@ async fn run_socket(
     args: &Args,
     paths: NixPaths,
     activated: Vec<(String, std::os::unix::net::UnixListener)>,
+    fence_fd: Option<OwnedFd>,
 ) -> Result<(), BoxError> {
     let socket_path = args
         .socket_path
         .clone()
         .unwrap_or_else(|| paths.daemon_socket.clone());
-    let daemon = open_daemon_async(args, paths).await?;
+    let daemon = open_daemon_async(args, paths, fence_fd).await?;
 
     let mut owned_socket: Option<PathBuf> = None;
     let std_listeners = if activated.is_empty() {
@@ -276,7 +355,7 @@ async fn run_stdio(args: &Args, paths: NixPaths) -> Result<(), BoxError> {
         let untrusted = args.force_trust == Some(false);
         return forward_stdio(&socket, untrusted).await;
     }
-    let daemon = open_daemon_async(args, paths).await?;
+    let daemon = open_daemon_async(args, paths, None).await?;
     // Nobody to authenticate on a pipe: trusted unless forced
     // (`processStdioConnection(store, forceTrustClientOpt.value_or(Trusted))`).
     let trusted = args.force_trust.unwrap_or(true);
@@ -378,4 +457,38 @@ async fn forward_stdio(socket: &Path, untrusted: bool) -> Result<(), BoxError> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    /// A stored fence fd (or any other non-socket fd) among the inherited
+    /// ones no longer stops the daemon (concern 56).
+    #[test]
+    fn inherited_fds_are_sorted() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = std::os::unix::net::UnixListener::bind(dir.path().join("s")).unwrap();
+        let fence = tempfile::tempfile().unwrap();
+        let other = tempfile::tempfile().unwrap();
+        let fds = vec![
+            ekabuild_sys::ListenFd {
+                fd: OwnedFd::from(sock),
+                name: "nix-daemon.socket".into(),
+            },
+            ekabuild_sys::ListenFd {
+                fd: OwnedFd::from(fence),
+                name: FENCE_FD_NAME.into(),
+            },
+            ekabuild_sys::ListenFd {
+                fd: OwnedFd::from(other),
+                name: "stale".into(),
+            },
+        ];
+        let (listeners, fence) = split_activation(fds);
+        assert_eq!(listeners.len(), 1);
+        assert_eq!(listeners[0].0, "nix-daemon.socket");
+        assert!(fence.is_some());
+    }
 }

@@ -82,6 +82,19 @@ pub(crate) enum NodeKey {
         drv_path: StorePath,
         profile: Profile,
     },
+    /// `BuildTraceEntrySubstitutionGoal`: the build-trace entry of one
+    /// derivation output, locally or from the substituters.
+    TraceEntry {
+        id: ekabuild_core::DrvOutput,
+        subst: Option<SubstRef>,
+    },
+    /// `BuildTraceTrampolineGoal`: the path of a derivation output,
+    /// statically or from the build trace (of the resolved derivation).
+    Trace {
+        drv_path: StorePath,
+        output: String,
+        profile: Profile,
+    },
     /// `DerivationGoal`. `inline`: the derivation came with the request
     /// (or from resolution) rather than from the store.
     Output {
@@ -401,7 +414,10 @@ impl GraphState {
             && f.status != ekabuild_core::BuildFailureStatus::NoSubstituters
             && matches!(
                 e.key,
-                NodeKey::Goal { .. } | NodeKey::Inline { .. } | NodeKey::Path { .. }
+                NodeKey::Goal { .. }
+                    | NodeKey::Inline { .. }
+                    | NodeKey::Path { .. }
+                    | NodeKey::TraceEntry { .. }
             )
         {
             for r in e.reqs.keys() {

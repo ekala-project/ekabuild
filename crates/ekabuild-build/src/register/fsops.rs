@@ -7,7 +7,6 @@ use std::io::{self, Read};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use ekabuild_nar::{Event, NarReader};
 use rustix::fs::{
@@ -17,39 +16,31 @@ use rustix::fs::{
 
 use super::error::RegisterError;
 
-static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
 /// A private directory inside the real store dir (upstream
-/// `createTempDirInStore`), on the store's filesystem and inaccessible to
-/// builders. Removed (recursively) on drop.
+/// `createTempDirInStore`), on the store's mount and inaccessible to
+/// builders: `tmp-ekabuild-<pid>-<n>`, `flock`ed so that no GC deletes it
+/// while in use ([`ekabuild_store::tmpdir`]). Removed (recursively) on drop.
 #[derive(Debug)]
 pub(crate) struct StoreTempDir {
     path: PathBuf,
-    fd: OwnedFd,
+    dir: ekabuild_store::StoreTmpDir,
 }
 
 impl StoreTempDir {
     pub(crate) fn new(real_store_dir: &Path) -> Result<Self, RegisterError> {
-        loop {
-            let name = format!(
-                ".ekabuild-tmp-{}-{}",
-                std::process::id(),
-                TMP_SEQ.fetch_add(1, Ordering::Relaxed)
-            );
-            let path = real_store_dir.join(&name);
-            match mkdirat(rustix::fs::CWD, &path, Mode::from_raw_mode(0o700)) {
-                Ok(()) => {}
-                Err(rustix::io::Errno::EXIST) => continue,
-                Err(e) => {
-                    return Err(RegisterError::sys(
-                        format!("creating directory {}", path.display()),
-                        io::Error::from(e),
-                    ));
-                }
-            }
-            let fd = open_dir(&path)?;
-            return Ok(Self { path, fd });
-        }
+        let dir = ekabuild_store::StoreTmpDir::new(real_store_dir).map_err(|e| {
+            RegisterError::sys(
+                format!(
+                    "creating a temporary directory in {}",
+                    real_store_dir.display()
+                ),
+                e,
+            )
+        })?;
+        Ok(Self {
+            path: dir.path(),
+            dir,
+        })
     }
 
     pub(crate) fn path(&self) -> &Path {
@@ -57,13 +48,7 @@ impl StoreTempDir {
     }
 
     pub(crate) fn fd(&self) -> BorrowedFd<'_> {
-        self.fd.as_fd()
-    }
-}
-
-impl Drop for StoreTempDir {
-    fn drop(&mut self) {
-        let _ = ekabuild_store::remove_tree(&self.path);
+        self.dir.fd()
     }
 }
 

@@ -27,7 +27,8 @@
 mod attrs;
 mod builder;
 mod desugar;
-pub mod json;
+/// nlohmann `json::dump()`, shared with the derivation model.
+pub use ekabuild_core::json;
 mod scratch;
 
 #[cfg(test)]

@@ -10,8 +10,7 @@ publish.workspace = true
 
 [dependencies]
 ekabuild-core.workspace = true
-# `float_roundtrip`: `.attrs.json` re-dumps parsed `__json` floats, so parsing must be correctly rounded (WP2).
-serde_json = { workspace = true, features = ["float_roundtrip"] }
+serde_json.workspace = true
 thiserror.workspace = true
 # register (WP4)
 ekabuild-db.workspace = true

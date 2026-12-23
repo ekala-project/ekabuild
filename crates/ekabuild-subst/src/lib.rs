@@ -39,6 +39,7 @@ pub use narinfo::NarInfo;
 pub use signing::{PublicKey, PublicKeys, SecretKey, TrustPolicy};
 pub use sink::{NarIngest, NarSink, VerifiedNar};
 pub use substituter::{
-    SubstShared, SubstitutablePathInfo, SubstituteOutcome, Substituted, Substituter,
+    RealisationSearch, SubstShared, SubstitutablePathInfo, SubstituteOutcome, Substituted,
+    Substituter,
 };
 pub use transfer::{TransferError, TransferSettings};

@@ -40,6 +40,22 @@ impl PublicKeys {
         Self(keys)
     }
 
+    /// `getDefaultPublicKeys`: `trusted-public-keys` plus the public
+    /// halves of `secret-key-files` (unreadable or malformed files are
+    /// skipped).
+    pub(crate) fn from_settings(s: &ekabuild_config::DaemonSettings) -> Self {
+        let mut entries = s.trusted_public_keys.clone();
+        for f in &s.secret_key_files {
+            if let Ok(t) = std::fs::read_to_string(f)
+                && let Ok(k) = ekabuild_subst::SecretKey::parse(t.trim())
+                && let Ok(p) = k.to_public_key()
+            {
+                entries.push(p.to_string_repr());
+            }
+        }
+        Self::parse(&entries)
+    }
+
     /// `verifyDetached`: the signature's key is trusted and the signature
     /// over `data` is valid.
     pub(crate) fn verify(&self, data: &str, sig: &Signature) -> bool {
@@ -103,30 +119,9 @@ pub(crate) fn path_info_is_trusted(
     info.info.sigs.iter().any(|s| keys.verify(&fp, s))
 }
 
-fn json_string(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
-
-/// `UnkeyedRealisation::fingerprint`: the realisation's JSON without
-/// signatures, keys sorted (nlohmann's default `dump()`).
+/// `UnkeyedRealisation::fingerprint`.
 pub(crate) fn realisation_fingerprint(id: &DrvOutput, r: &UnkeyedRealisation) -> String {
-    format!(
-        "{{\"key\":{{\"drvPath\":{},\"outputName\":{}}},\"value\":{{\"outPath\":{}}}}}",
-        json_string(id.drv_path.base_name()),
-        json_string(&id.output_name),
-        json_string(r.out_path.base_name()),
-    )
+    r.fingerprint(id)
 }
 
 /// `checkSignatures(...) >= 1` for a realisation.

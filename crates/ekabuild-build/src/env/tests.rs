@@ -9,7 +9,7 @@
 //! `exportReferencesGraph` files). `path-info.json` is
 //! `nix path-info --json -r` of the probes' input closure.
 //!
-//! `testdata/nlohmann-floats.txt` is `<f64 bits> <nlohmann dump>` for
+//! `ekabuild-core/testdata/nlohmann-floats.txt` is `<f64 bits> <nlohmann dump>` for
 //! doubles printed by nlohmann/json 3.12 compiled with g++: half are
 //! doubles whose Grisu2 output differs from the shortest round-trip form.
 
@@ -232,7 +232,10 @@ fn probe_ca_structured() {
 /// shortest form, and correctly rounded parsing of its output.
 #[test]
 fn nlohmann_float_vectors() {
-    let text = std::fs::read_to_string(testdata().join("nlohmann-floats.txt")).unwrap();
+    let text = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../ekabuild-core/testdata/nlohmann-floats.txt"),
+    )
+    .unwrap();
     let mut n = 0;
     for line in text.lines() {
         let (bits, want) = line.split_once(' ').unwrap();

@@ -224,7 +224,13 @@ pub fn decide(d: &Detection, cfg: &PolicyConfig) -> Decision {
             conflicts.push(Finding::FenceNotHeld);
         }
         if !locks_known {
-            conflicts.push(Finding::LocksUnknown);
+            // Name the actual gap: unreadable /proc/locks, or no big-lock
+            // to look the holders of up.
+            conflicts.push(if d.locks_known() {
+                Finding::BigLockMissing
+            } else {
+                Finding::LocksUnknown
+            });
         }
         if !foreign_sh.is_empty() {
             conflicts.push(Finding::ForeignBigLockShared(foreign_sh));

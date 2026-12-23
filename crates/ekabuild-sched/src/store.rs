@@ -8,7 +8,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use ekabuild_core::derivation::{BasicDerivation, Derivation};
-use ekabuild_core::{BuildFailureStatus, StorePath};
+use ekabuild_core::{BuildFailureStatus, DrvOutput, StorePath, UnkeyedRealisation};
 use futures::future::BoxFuture;
 
 /// A store error: its message, reported as upstream reports an `Error`
@@ -40,6 +40,30 @@ pub trait StoreView: Send + Sync + 'static {
     ) -> BoxFuture<'static, StoreResult<Option<StorePath>>> {
         let _ = (drv_path, output);
         Box::pin(futures::future::ready(Ok(None)))
+    }
+
+    /// The raw build-trace entry of a derivation output
+    /// (`queryRealisation`): its output path whether or not that path is
+    /// valid. The default asks [`StoreView::realisation`], which only
+    /// knows valid ones.
+    fn trace_entry(
+        &self,
+        drv_path: &StorePath,
+        output: &str,
+    ) -> BoxFuture<'static, StoreResult<Option<StorePath>>> {
+        self.realisation(drv_path, output)
+    }
+
+    /// `registerDrvOutput(…, NoCheckSigs)`: record that `id` is realised
+    /// by the valid `path` (merging with an existing, identical entry).
+    /// The default does nothing.
+    fn register_trace_entry(
+        &self,
+        id: &DrvOutput,
+        path: &StorePath,
+    ) -> BoxFuture<'static, StoreResult<()>> {
+        let _ = (id, path);
+        Box::pin(futures::future::ready(Ok(())))
     }
 
     /// `writeDerivation` of a resolved derivation, before it is built
@@ -84,6 +108,24 @@ pub trait Substitute: Send + Sync + 'static {
         path: &StorePath,
         repair: bool,
     ) -> BoxFuture<'static, Result<SubstOutcome, SubstFailure>>;
+
+    /// Substitute the build-trace entry (realisation) of `id`, without
+    /// the object it names (`BuildTraceEntrySubstitutionGoal` after its
+    /// local lookup): ask the caches in priority order, ignore entries
+    /// lacking a trusted signature (unless the cache is trusted), and
+    /// register the one found locally with signature checks. A
+    /// `NoSubstituters` failure means no cache had it; `TransientFailure`
+    /// that some cache failed to answer.
+    fn substitute_trace_entry(
+        &self,
+        id: &DrvOutput,
+    ) -> BoxFuture<'static, Result<UnkeyedRealisation, SubstFailure>> {
+        let _ = id;
+        Box::pin(futures::future::ready(Err(SubstFailure {
+            status: BuildFailureStatus::NoSubstituters,
+            msg: String::new(),
+        })))
+    }
 }
 
 /// A substituter compared and hashed by its [`Substitute::key`].

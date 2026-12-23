@@ -1,6 +1,9 @@
 //! The only crate allowed `unsafe` (research/README.md Decision 24): adopting
-//! inherited file descriptors (systemd `LISTEN_FDS`, the fence fd store, and
-//! later `SCM_RIGHTS`). Every `unsafe` block carries a `SAFETY` comment.
+//! inherited file descriptors (systemd `LISTEN_FDS`, the fence fd store),
+//! sending fds with `SCM_RIGHTS` ([`notify`], safe through rustix), and, in
+//! [`sandbox`], the sandbox-helper syscalls
+//! (`unshare`, `personality`, seccomp install; Decision 24 as extended for
+//! M3 D2). Every `unsafe` block carries a `SAFETY` comment.
 //!
 //! # Preconditions
 //!
@@ -10,6 +13,8 @@
 //! particular before the tokio runtime is built) and before anything else in
 //! the process has claimed the inherited fds.
 #![allow(unsafe_code)]
+
+pub mod notify;
 
 use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixListener;

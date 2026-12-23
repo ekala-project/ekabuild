@@ -23,7 +23,7 @@
 
 [ca]
 "build" = "pass"
-"build-cache" = { xfail = "M3: build-trace (realisation) substitution of floating CA outputs is not implemented (concern 53 (a))" }
+"build-cache" = "pass"
 "build-delete" = "pass"
 "build-trace-delete" = { skip = "Can't run through the daemon (command 'nix store build-trace delete' can’t be used with the daemon)" }
 "build-with-garbage-path" = "pass"
@@ -34,7 +34,7 @@
 "eval-store" = { skip = "Can't run through the daemon (“--eval-store” doesn't achieve much with the daemon)" }
 "gc" = "pass"
 "import-from-derivation" = "pass"
-"issue-13247" = { xfail = "M3: build-trace (realisation) substitution of floating CA outputs is not implemented (concern 53 (a))" }
+"issue-13247" = "pass"
 "multiple-outputs" = "pass"
 "new-build-cmd" = { xfail = "M3b: sources build.sh, whose `--option sandbox true --no-sandbox-fallback -j2` check needs the namespace sandbox and two concurrent builds (decision-22)" }
 "nix-copy" = "pass"
@@ -44,7 +44,7 @@
 "recursive" = { xfail = "M3c: recursive Nix (the recursive-nix system feature)" }
 "repl" = "pass"
 "selfref-gc" = "pass"
-"signatures" = { xfail = "M3: build-trace (realisation) substitution of floating CA outputs is not implemented (concern 53 (a))" }
+"signatures" = "pass"
 "substitute" = { skip = "Can't run through the daemon (“--no-require-sigs” can’t be used with the daemon)" }
 "why-depends" = "pass"
 

@@ -25,8 +25,8 @@ use std::thread::JoinHandle;
 use ekabuild_config::DaemonSettings;
 use ekabuild_core::derived_path::SingleDerivedPath;
 use ekabuild_core::{
-    BuildFailureStatus, BuildSuccessStatus, DerivedPath, OutputsSpec, StoreDir, StorePath,
-    ValidPathInfo,
+    BuildFailureStatus, BuildSuccessStatus, DerivedPath, DrvOutput, OutputsSpec, Realisation,
+    StoreDir, StorePath, UnkeyedRealisation, ValidPathInfo,
 };
 use ekabuild_store::IngestedNar;
 use ekabuild_subst::{
@@ -290,6 +290,60 @@ impl SubstCx {
         }
     }
 
+    /// `BuildTraceEntrySubstitutionGoal`: the build-trace entry of `id`,
+    /// locally or from the substituters, registered here with signature
+    /// checks. A `NoSubstituters`/`TransientFailure` error carries no
+    /// message (the scheduler words it). Blocking.
+    pub(crate) fn substitute_trace_entry(
+        &self,
+        id: &DrvOutput,
+    ) -> Result<UnkeyedRealisation, (BuildFailureStatus, String)> {
+        let d = &self.daemon;
+        let misc = |m: String| (BuildFailureStatus::MiscFailure, m);
+        if let Some(r) = d
+            .store
+            .db()
+            .realisation(id)
+            .map_err(|e| misc(e.to_string()))?
+        {
+            return Ok(r.realisation.value);
+        }
+        let Some(sub) = &self.sub else {
+            return Err((BuildFailureStatus::NoSubstituters, String::new()));
+        };
+        let search = capture(&self.log, || self.rt.block_on(sub.query_realisation(id)))
+            .map_err(|e| misc(e.inner().to_string()))?;
+        let Some(r) = search.found else {
+            let status = if search.some_failed {
+                BuildFailureStatus::TransientFailure
+            } else {
+                BuildFailureStatus::NoSubstituters
+            };
+            return Err((status, String::new()));
+        };
+        self.roots.add(&r.out_path);
+        crate::session::register_realisation_checked(
+            d,
+            &self.settings,
+            Realisation {
+                id: id.clone(),
+                value: r.clone(),
+            },
+        )
+        .map_err(|e| misc(e.msg))?;
+        Ok(r)
+    }
+
+    /// A substituter's build-trace entry for `id` (`queryRealisation`
+    /// across the substituters), without registering it. Errors count as
+    /// absent. Blocking.
+    fn query_trace_entry(&self, id: &DrvOutput) -> Option<UnkeyedRealisation> {
+        let sub = self.sub.as_ref()?;
+        capture(&self.log, || self.rt.block_on(sub.query_realisation(id)))
+            .ok()
+            .and_then(|s| s.found)
+    }
+
     /// Substitutes every path in `paths` concurrently. Blocking.
     pub(crate) fn substitute_all(&self, paths: &[StorePath]) -> Vec<Realised> {
         let tasks: Vec<_> = paths
@@ -392,10 +446,12 @@ impl SubstCx {
                     }
                     let mut known = true;
                     let mut invalid = BTreeSet::new();
+                    let mut unknown_outputs = Vec::new();
                     for (name, p) in output_map(d, drv)? {
                         let Some(p) = p else {
                             known = false;
-                            break;
+                            unknown_outputs.push(name);
+                            continue;
                         };
                         if outputs.contains(&name) && !d.is_valid(&p)? {
                             invalid.insert(p);
@@ -405,7 +461,30 @@ impl SubstCx {
                         continue;
                     }
                     let parsed = read_drv(d, drv)?;
-                    if known && self.sub.is_some() && self.substitutes_allowed(&parsed) {
+                    let allowed = self.sub.is_some() && self.substitutes_allowed(&parsed);
+                    if !known && allowed {
+                        // Unknown output paths may be known to the
+                        // substituters' build traces (`misc.cc:237-264`).
+                        known = true;
+                        for name in unknown_outputs.into_iter().filter(|n| outputs.contains(n)) {
+                            let id = DrvOutput {
+                                drv_path: drv.clone(),
+                                output_name: name,
+                            };
+                            match self.query_trace_entry(&id) {
+                                Some(r) => {
+                                    if !d.is_valid(&r.out_path)? {
+                                        invalid.insert(r.out_path);
+                                    }
+                                }
+                                None => {
+                                    known = false;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if known && allowed {
                         let infos = self.infos(invalid.iter().cloned())?;
                         if invalid.iter().all(|p| infos.contains_key(p)) {
                             todo.extend(invalid.into_iter().map(DerivedPath::Opaque));

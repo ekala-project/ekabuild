@@ -34,7 +34,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use ekabuild_core::{StoreDir, StorePath, ValidPathInfo};
+use ekabuild_core::{DrvOutput, StoreDir, StorePath, UnkeyedRealisation, ValidPathInfo};
 use futures::future::{BoxFuture, FutureExt as _, Shared, join_all};
 use futures::stream::{self, StreamExt as _};
 use parking_lot::Mutex;
@@ -78,6 +78,15 @@ pub struct Substituted {
     pub info: ValidPathInfo,
     /// What was verified.
     pub verified: VerifiedNar,
+}
+
+/// Result of [`Substituter::query_realisation`] (`SubstituterSearch`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RealisationSearch {
+    /// The entry, from the first cache that had a usable one.
+    pub found: Option<UnkeyedRealisation>,
+    /// Some cache failed to answer (as opposed to not having it).
+    pub some_failed: bool,
 }
 
 /// Result of [`Substituter::substitute`].
@@ -438,6 +447,49 @@ impl Substituter {
         res
     }
 
+    /// The build-trace entry (realisation) of `id` from the first cache,
+    /// by priority, that has one we may use: the search of
+    /// `BuildTraceEntrySubstitutionGoal`
+    /// (`nix:src/libstore/build/build-trace-entry-substitution-goal.cc`,
+    /// `findFromSubstituters`). An entry without a signature by a trusted
+    /// key is ignored with upstream's warning unless its cache is
+    /// `trusted`. Errors are deferred as for narinfos: logged when the next
+    /// cache is asked and, if nobody had the entry, returned unless
+    /// `fallback` is set. Nothing is registered: that is the caller's job.
+    pub async fn query_realisation(&self, id: &DrvOutput) -> Result<RealisationSearch, SubstError> {
+        let inner = &self.inner;
+        let mut res = RealisationSearch::default();
+        let mut last_err = None;
+        for cache in self.active_caches().await {
+            if let Some(e) = last_err.take() {
+                error!("{e}");
+            }
+            let r = match cache.get_realisation(id).await {
+                Ok(Some(r)) => r,
+                Ok(None) => continue,
+                Err(e) => {
+                    res.some_failed = true;
+                    last_err = Some(e);
+                    continue;
+                }
+            };
+            if !cache.is_trusted() && inner.policy.realisation_is_untrusted(id, &r) {
+                warn!(
+                    "ignoring substitute for build trace '{}' -> '{}' from '{}', as it's not \
+                     signed by any of the keys in 'trusted-public-keys'",
+                    id.render(&inner.store_dir),
+                    inner.store_dir.display(&r.out_path),
+                    cache.uri()
+                );
+                continue;
+            }
+            res.found = Some(r);
+            return Ok(res);
+        }
+        self.settle(last_err)?;
+        Ok(res)
+    }
+
     /// Substitute `path` and, first, its missing references, into `sink`.
     ///
     /// Concurrent calls for the same path share one attempt. The
@@ -640,7 +692,11 @@ impl Substituter {
             file_size: ni.file_size,
             nar_hash: ni.nar_hash.clone(),
             nar_size: ni.nar_size,
-            ca: ni.ca.clone(),
+            // A self-referencing path's content address hashes the NAR
+            // with its own hash part masked (`MaskedHashSink`, with the
+            // positions of NixOS/nix#15837); the sink checks that after
+            // the download (`VerifiedNar::ca_verified` stays false).
+            ca: ni.ca.clone().filter(|_| !ni.references.contains(&ni.path)),
         };
         let (tx, rx) = mpsc::channel::<io::Result<Bytes>>(CHANNEL_DEPTH);
         let (s, i) = (sink.clone(), info.clone());

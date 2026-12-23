@@ -379,6 +379,47 @@ impl StoreView for View {
         })
     }
 
+    fn trace_entry(
+        &self,
+        drv_path: &StorePath,
+        output: &str,
+    ) -> BoxFuture<'static, StoreResult<Option<StorePath>>> {
+        let id = ekabuild_core::DrvOutput {
+            drv_path: drv_path.clone(),
+            output_name: output.to_owned(),
+        };
+        blocking(&self.daemon, move |d| {
+            Ok(d.store
+                .db()
+                .realisation(&id)
+                .map_err(|e| e.to_string())?
+                .map(|r| r.realisation.value.out_path))
+        })
+    }
+
+    fn register_trace_entry(
+        &self,
+        id: &ekabuild_core::DrvOutput,
+        path: &StorePath,
+    ) -> BoxFuture<'static, StoreResult<()>> {
+        let r = Realisation {
+            id: id.clone(),
+            value: ekabuild_core::UnkeyedRealisation::new(path.clone()),
+        };
+        blocking(&self.daemon, move |d| {
+            // An entry for another path stays (upstream throws here; the
+            // output being valid is what matters to the caller).
+            match d.store.db().realisation(&r.id).map_err(|e| e.to_string())? {
+                Some(_) => Ok(()),
+                None => d
+                    .store
+                    .db()
+                    .register_realisation(r, BTreeSet::new(), ekabuild_db::Durability::Relaxed)
+                    .map_err(|e| e.to_string()),
+            }
+        })
+    }
+
     fn write_derivation(
         &self,
         drv: &BasicDerivation,
@@ -477,6 +518,23 @@ impl Substitute for DaemonSubst {
                 Ok(_) => Ok(SubstOutcome::Substituted),
                 Err((status, msg)) => Err(SubstFailure { status, msg }),
             }
+        })
+    }
+
+    fn substitute_trace_entry(
+        &self,
+        id: &ekabuild_core::DrvOutput,
+    ) -> BoxFuture<'static, Result<ekabuild_core::UnkeyedRealisation, SubstFailure>> {
+        let cx = self.cx.clone();
+        let id = id.clone();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || cx.substitute_trace_entry(&id))
+                .await
+                .map_err(|e| SubstFailure {
+                    status: BuildFailureStatus::MiscFailure,
+                    msg: format!("internal error: {e}"),
+                })?
+                .map_err(|(status, msg)| SubstFailure { status, msg })
         })
     }
 }

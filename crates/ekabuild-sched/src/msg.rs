@@ -7,7 +7,7 @@
 
 use std::collections::BTreeSet;
 
-use ekabuild_core::{StoreDir, StorePath};
+use ekabuild_core::{DrvOutput, StoreDir, StorePath};
 
 use crate::executor::Rejection;
 
@@ -147,6 +147,51 @@ pub(crate) fn no_substituters(store_dir: &StoreDir, path: &StorePath) -> String 
     format!(
         "path '{}' is required, but there is no substituter that can build it",
         m(store_dir.display(path))
+    )
+}
+
+/// `build-trace-entry-substitution-goal.cc:56-77`, `some_failed`
+/// selecting the transient variant.
+pub(crate) fn trace_entry_missing(
+    store_dir: &StoreDir,
+    id: &DrvOutput,
+    some_failed: bool,
+) -> String {
+    if some_failed {
+        format!(
+            "some substituters failed to provide derivation output '{}' (usually happens due to networking issues)",
+            m(id.render(store_dir))
+        )
+    } else {
+        format!(
+            "derivation output '{}' is required, but there is no substituter that can provide it",
+            m(id.render(store_dir))
+        )
+    }
+}
+
+/// `build-trace-trampoline-goal.cc:78-87`.
+pub(crate) fn no_output_named(store_dir: &StoreDir, drv_path: &StorePath, output: &str) -> String {
+    format!(
+        "derivation '{}' has no output named '{}'",
+        m(store_dir.display(drv_path)),
+        m(output)
+    )
+}
+
+/// `build-trace-trampoline-goal.cc:97-99`.
+pub(crate) fn impure_no_trace(store_dir: &StoreDir, drv_path: &StorePath) -> String {
+    format!(
+        "impure derivation '{}' has no build trace entries",
+        m(store_dir.display(drv_path))
+    )
+}
+
+/// `build-trace-trampoline-goal.cc:118-123`.
+pub(crate) fn cannot_resolve_trace(store_dir: &StoreDir, drv_path: &StorePath) -> String {
+    format!(
+        "cannot resolve '{}' to look up its build trace entry",
+        m(store_dir.display(drv_path))
     )
 }
 

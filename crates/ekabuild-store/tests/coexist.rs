@@ -62,6 +62,22 @@ fn localstore_lock(state: &NixStateDir) -> rustix::io::Result<File> {
     rustix::fs::flock(&f, FlockOperation::NonBlockingLockShared).map(|()| f)
 }
 
+/// [`localstore_lock`] after a fence was dropped. A test thread that is
+/// spawning a child at that moment briefly shares every fd (between `fork`
+/// and `exec`, `O_CLOEXEC` fds are still open), and with it the `flock`,
+/// so retry for a while.
+fn localstore_lock_after_release(state: &NixStateDir) -> rustix::io::Result<File> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match localstore_lock(state) {
+            Err(rustix::io::Errno::WOULDBLOCK) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            r => return r,
+        }
+    }
+}
+
 #[test]
 fn owner_holds_the_fence_and_excludes_a_second_owner() {
     let tmp = tempfile::tempdir().unwrap();
@@ -102,7 +118,7 @@ fn owner_holds_the_fence_and_excludes_a_second_owner() {
 
     // Dropping the Store releases the fence.
     drop(owner);
-    drop(localstore_lock(&state).unwrap());
+    drop(localstore_lock_after_release(&state).unwrap());
     let again = Store::open(&ek2, config(tmp.path(), &state, Requested::Owner)).unwrap();
     assert_eq!(again.mode(), StoreMode::Owner);
 }
@@ -126,7 +142,7 @@ fn owner_adopts_an_inherited_fence_fd() {
     assert_eq!(store.mode(), StoreMode::Owner);
     assert!(localstore_lock(&state).is_err());
     drop(store);
-    assert!(localstore_lock(&state).is_ok());
+    assert!(localstore_lock_after_release(&state).is_ok());
 }
 
 /// Kills the child when dropped (also on a failed assertion).

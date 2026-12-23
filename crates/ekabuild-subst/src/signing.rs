@@ -18,7 +18,10 @@ use std::path::Path;
 
 use ed25519_dalek::{Signer as _, SigningKey, Verifier as _, VerifyingKey};
 use ekabuild_core::signature::base64_decode_lenient;
-use ekabuild_core::{ContentAddressMethod, HashFormat, Signature, StoreDir, ValidPathInfo};
+use ekabuild_core::{
+    ContentAddressMethod, DrvOutput, HashFormat, Signature, StoreDir, UnkeyedRealisation,
+    ValidPathInfo,
+};
 use tracing::{error, warn};
 
 /// `crypto_sign_SEEDBYTES`.
@@ -307,6 +310,26 @@ pub fn check_signatures(store_dir: &StoreDir, info: &ValidPathInfo, keys: &Publi
         .count()
 }
 
+/// `UnkeyedRealisation::checkSignatures`: the number of valid signatures
+/// by trusted keys.
+pub fn check_realisation_signatures(
+    id: &DrvOutput,
+    r: &UnkeyedRealisation,
+    keys: &PublicKeys,
+) -> usize {
+    let fp = r.fingerprint(id);
+    r.signatures
+        .iter()
+        .filter(|s| keys.verify_detached(fp.as_bytes(), s))
+        .count()
+}
+
+/// `UnkeyedRealisation::sign`: add a signature by `key`.
+pub fn sign_realisation(id: &DrvOutput, r: &mut UnkeyedRealisation, key: &SecretKey) {
+    let fp = r.fingerprint(id);
+    r.signatures.insert(key.sign_detached(fp.as_bytes()));
+}
+
 /// `ValidPathInfo::sign`: add a signature by `key`.
 pub fn sign(
     store_dir: &StoreDir,
@@ -331,6 +354,13 @@ impl TrustPolicy {
     /// `pathInfoIsUntrusted`.
     pub fn is_untrusted(&self, store_dir: &StoreDir, info: &ValidPathInfo) -> bool {
         self.require_sigs && check_signatures(store_dir, info, &self.keys) == 0
+    }
+
+    /// `realisationIsUntrusted`: `require-sigs` and no signature by a
+    /// trusted key over the realisation's fingerprint
+    /// (`nix:src/libstore/local-store.cc:1079-1082`).
+    pub fn realisation_is_untrusted(&self, id: &DrvOutput, r: &UnkeyedRealisation) -> bool {
+        self.require_sigs && check_realisation_signatures(id, r, &self.keys) == 0
     }
 }
 

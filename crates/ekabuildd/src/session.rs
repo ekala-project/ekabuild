@@ -102,6 +102,30 @@ pub(crate) fn output_map(
     Ok(out)
 }
 
+/// `LocalStore::registerDrvOutput(info, CheckSigs)`
+/// (`nix:src/libstore/local-store.cc:673-716`): with `require-sigs`, the
+/// realisation needs a signature by a trusted key; a compatible existing
+/// entry gets the new signatures merged in. Shared by `RegisterDrvOutput`
+/// and build-trace substitution, so both agree with `QueryRealisation`.
+pub(crate) fn register_realisation_checked(
+    d: &Daemon,
+    settings: &DaemonSettings,
+    r: Realisation,
+) -> OpResult<()> {
+    if settings.require_sigs
+        && !keys::realisation_is_trusted(&PublicKeys::from_settings(settings), &r.id, &r.value)
+    {
+        return Err(OpError::new(format!(
+            "cannot register realisation '{}' because it lacks a signature by a trusted key",
+            r.value.out_path
+        )));
+    }
+    d.store
+        .db()
+        .register_realisation(r, BTreeSet::new(), Durability::Relaxed)
+        .map_err(op_err)
+}
+
 /// A `Write` that sends chunks to an async receiver (for `NarFromPath`).
 struct ChanWriter(tokio::sync::mpsc::Sender<Vec<u8>>);
 
@@ -140,7 +164,7 @@ impl Session {
     }
 
     fn keys(&self) -> PublicKeys {
-        PublicKeys::parse(&self.settings.trusted_public_keys)
+        PublicKeys::from_settings(&self.settings)
     }
 
     /// The substitution context of this session's settings.
@@ -789,19 +813,9 @@ impl OpHandler for Session {
 
     async fn register_drv_output(&mut self, _: &OpContext, r: Realisation) -> OpResult<()> {
         // Always checked, trusted or not (`daemon.cc:1040-1046`).
-        if self.settings.require_sigs
-            && !keys::realisation_is_trusted(&self.keys(), &r.id, &r.value)
-        {
-            return Err(OpError::new(format!(
-                "cannot register realisation '{}' because it lacks a signature by a trusted key",
-                r.value.out_path
-            )));
-        }
+        let settings = Arc::clone(&self.settings);
         blocking(&self.daemon, move |d| {
-            d.store
-                .db()
-                .register_realisation(r, BTreeSet::new(), Durability::Relaxed)
-                .map_err(op_err)
+            register_realisation_checked(d, &settings, r)
         })
         .await
     }

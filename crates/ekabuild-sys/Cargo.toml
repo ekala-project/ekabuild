@@ -1,6 +1,6 @@
 [package]
 name = "ekabuild-sys"
-description = "The only crate allowed `unsafe` (Decision 24): inheriting file descriptors"
+description = "The only crate allowed `unsafe` (Decision 24): inheriting file descriptors, sandbox-helper syscalls"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -9,7 +9,11 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
-rustix.workspace = true
+# `thread` for `unshare` (sandbox helper).
+rustix = { workspace = true, features = ["thread"] }
+# `personality(2)` and `seccomp(2)`, which rustix does not wrap (Decision 24,
+# extended for M3 D2). Already in the lock file through tokio, tempfile, …
+libc = "0.2"
 thiserror.workspace = true
 
 [dev-dependencies]

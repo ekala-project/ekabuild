@@ -3,6 +3,7 @@
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use rustix::fs::{
     AtFlags, Dir, FileType, Mode, OFlags, ResolveFlags, Timespec, Timestamps, UTIME_OMIT, fchmod,
@@ -43,17 +44,68 @@ pub(crate) fn open_dir(path: &Path) -> io::Result<OwnedFd> {
     )?)
 }
 
+/// Whether `openat2` is unusable here (seccomp filters such as systemd's
+/// `RestrictSUIDSGID=` or container runtimes fail it with `ENOSYS` or
+/// `EPERM`; kernels before 5.6 lack it). Learned on first failure.
+static NO_OPENAT2: AtomicBool = AtomicBool::new(false);
+
 /// Opens directory `rel` beneath `dirfd` without following any symlink.
 /// An empty `rel` opens `dirfd` itself again.
+///
+/// Uses `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS |
+/// RESOLVE_NO_MAGICLINKS)` where available, else [`open_dir_walk`], which
+/// enforces the same rules one component at a time (concern 58).
 pub(crate) fn open_dir_beneath(dirfd: BorrowedFd<'_>, rel: &[u8]) -> io::Result<OwnedFd> {
     let rel: &[u8] = if rel.is_empty() { b"." } else { rel };
-    Ok(openat2(
-        dirfd,
-        rel,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-        RESOLVE_INSIDE,
-    )?)
+    if !NO_OPENAT2.load(Ordering::Relaxed) {
+        match openat2(
+            dirfd,
+            rel,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+            RESOLVE_INSIDE,
+        ) {
+            Ok(fd) => return Ok(fd),
+            Err(rustix::io::Errno::NOSYS | rustix::io::Errno::PERM) => {
+                NO_OPENAT2.store(true, Ordering::Relaxed);
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    open_dir_walk(dirfd, rel)
+}
+
+/// The `openat2`-free equivalent of [`open_dir_beneath`]: refuses an
+/// absolute path or a `..` that would leave `dirfd` (`EXDEV`, as
+/// `RESOLVE_BENEATH`; a `..` back down the walked components is fine), and
+/// opens each component with `O_NOFOLLOW | O_DIRECTORY`, so any symlink
+/// fails (`ELOOP`/`ENOTDIR`, as `RESOLVE_NO_SYMLINKS`). Magic links are
+/// symlinks to `O_NOFOLLOW`, so they fail the same way.
+pub(crate) fn open_dir_walk(dirfd: BorrowedFd<'_>, rel: &[u8]) -> io::Result<OwnedFd> {
+    if rel.first() == Some(&b'/') {
+        return Err(rustix::io::Errno::XDEV.into());
+    }
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    // The directories walked so far: `..` goes back one, and may not leave
+    // `dirfd`.
+    let mut stack = vec![openat(dirfd, ".", flags, Mode::empty())?];
+    for comp in rel.split(|b| *b == b'/') {
+        match comp {
+            b"" | b"." => {}
+            b".." => {
+                if stack.len() == 1 {
+                    return Err(rustix::io::Errno::XDEV.into());
+                }
+                stack.pop();
+            }
+            _ => {
+                let parent = stack.last().ok_or(rustix::io::Errno::XDEV)?;
+                let next = openat(parent, comp, flags, Mode::empty())?;
+                stack.push(next);
+            }
+        }
+    }
+    stack.pop().ok_or_else(|| rustix::io::Errno::XDEV.into())
 }
 
 /// Removes `name` in `dirfd` recursively, never following symlinks, and
@@ -158,5 +210,46 @@ pub fn remove_tree(path: &Path) -> io::Result<()> {
     match remove_tree_at(pfd.as_fd(), std::os::unix::ffi::OsStrExt::as_bytes(name)) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         r => r,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    /// The `openat2`-free walk refuses what `RESOLVE_BENEATH |
+    /// RESOLVE_NO_SYMLINKS` refuses, and opens the same directories.
+    #[test]
+    fn walk_matches_openat2_rules() {
+        let t = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(t.path().join("a/b/c/d")).unwrap();
+        std::os::unix::fs::symlink("b", t.path().join("a/l")).unwrap();
+        std::os::unix::fs::symlink("/proc/self/root", t.path().join("a/magic")).unwrap();
+        let root = open_dir(t.path()).unwrap();
+        let ino = |fd: &OwnedFd| rustix::fs::fstat(fd).unwrap().st_ino;
+        let want = ino(&open_dir(&t.path().join("a/b/c")).unwrap());
+        for rel in [
+            &b"a/b/c"[..],
+            b"a//b/./c/",
+            b"./a/b/c",
+            b"a/../a/b/c",
+            b"a/b/c/d/..",
+        ] {
+            assert_eq!(ino(&open_dir_walk(root.as_fd(), rel).unwrap()), want);
+            assert_eq!(ino(&open_dir_beneath(root.as_fd(), rel).unwrap()), want);
+        }
+        for rel in [
+            &b"a/l/c"[..],
+            b"a/l",
+            b"a/magic",
+            b"..",
+            b"a/../..",
+            b"/tmp",
+        ] {
+            assert!(open_dir_walk(root.as_fd(), rel).is_err(), "{rel:?}");
+            assert!(open_dir_beneath(root.as_fd(), rel).is_err(), "{rel:?}");
+        }
+        assert_eq!(ino(&open_dir_walk(root.as_fd(), b".").unwrap()), ino(&root));
     }
 }
