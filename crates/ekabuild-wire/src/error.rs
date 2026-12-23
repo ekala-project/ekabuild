@@ -29,6 +29,9 @@ pub enum WireError {
     /// A length prefix exceeded the configured limit.
     #[error("string of length {len} exceeds the limit of {max} bytes")]
     StringTooLong { len: u64, max: u64 },
+    /// A value read from the wire exceeded the configured size limit.
+    #[error("value of at least {len} bytes exceeds the limit of {max} bytes")]
+    ValueTooLarge { len: u64, max: u64 },
     /// A string was not UTF-8 where text was expected.
     #[error("string is not valid UTF-8")]
     InvalidUtf8,

@@ -1,0 +1,289 @@
+//! The server side of the worker-protocol handshake.
+//!
+//! Mirrors `processConnection`'s greeting (`nix:src/libstore/daemon.cc:1166-1215`),
+//! `WorkerProto::BasicServerConnection::handshake` and `postHandshake`
+//! (`nix:src/libstore/worker-protocol-connection.cc:170-223`):
+//!
+//! 1. the client sends `WORKER_MAGIC_1` and its version; we answer
+//!    `WORKER_MAGIC_2` and ours;
+//! 2. the negotiated version is the minimum of both; from 1.38 the client
+//!    sends its feature set, we send ours, and the intersection is used;
+//! 3. a negotiated version below 1.18 is refused (`the Nix client version
+//!    is too old`), with no message to the client: upstream has no logger
+//!    yet (`daemon.cc:1182-1183`);
+//! 4. the client sends the obsolete CPU affinity (≥ 1.14; a second number
+//!    if non-zero) and reserve-space (≥ 1.11) fields, read with `readInt`;
+//! 5. we send the daemon Nix version (≥ 1.33) and the trust status
+//!    (≥ 1.35).
+//!
+//! The startup `STDERR_LAST` that follows (`daemon.cc:1209-1215`) is sent by
+//! [`serve_connection`](super::serve_connection), so callers can log startup
+//! messages through [`ServerConnection::logger`] first.
+
+use std::collections::BTreeSet;
+
+use ekabuild_core::StoreDir;
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, BufWriter};
+
+use crate::aio::{self, ReadLimits, shapes};
+use crate::codec::{WireContext, WireEncode};
+use crate::error::WireError;
+use crate::primitives::{DEFAULT_MAX_STRING_LEN, write_strings, write_u64};
+use crate::version::{FEATURES_SINCE, VersionNumber, WorkerVersion};
+use crate::worker::{
+    ClientHandshakeInfo, MINIMUM_PROTOCOL_VERSION, TrustedFlag, WORKER_MAGIC_1, WORKER_MAGIC_2,
+};
+
+use super::logger::{ConnReader, Logger, OpError, Verbosity};
+
+/// Allocation limits for one connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    /// Longest single string in a request.
+    pub max_string: u64,
+    /// Largest request (all arguments of one operation).
+    pub max_request: u64,
+    /// Largest frame of a framed stream (upstream: `u32::MAX`).
+    pub max_frame: u64,
+    /// Largest raw NAR buffered in memory (`AddToStoreNar` < 1.21, which
+    /// upstream also buffers whole, `daemon.cc:1007-1012`).
+    pub max_buffered_nar: u64,
+    /// Largest raw NAR streamed (`AddToStore` < 1.25).
+    pub max_raw_nar: u64,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_string: DEFAULT_MAX_STRING_LEN,
+            max_request: 256 << 20,
+            max_frame: u32::MAX.into(),
+            max_buffered_nar: 1 << 30,
+            max_raw_nar: u64::MAX,
+        }
+    }
+}
+
+impl Limits {
+    pub(crate) fn read_limits(&self) -> ReadLimits {
+        ReadLimits {
+            max_string: self.max_string,
+            max_total: self.max_request,
+        }
+    }
+}
+
+/// How the server greets a client.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerConfig {
+    /// Advertised version and feature set (default
+    /// [`WorkerVersion::latest`]: 1.38 with upstream's three features).
+    pub version: WorkerVersion,
+    /// Sent from 1.33 (`nixVersion`; `nix-daemon --version` prints
+    /// `nix (Nix) 2.37.0`).
+    pub daemon_nix_version: String,
+    /// Whether the client is trusted (decided by the acceptor).
+    pub trusted: bool,
+    /// Trust status reported from 1.35: upstream sends
+    /// `trusted ? store->isTrustedClient() : NotTrusted` (`daemon.cc:1198-1207`).
+    pub remote_trusts_us: Option<TrustedFlag>,
+    pub store_dir: StoreDir,
+    pub limits: Limits,
+    /// Initial log verbosity (upstream's default `lvlInfo`,
+    /// `nix:src/libutil/logging.cc:174`).
+    pub verbosity: Verbosity,
+    /// Whether a successful `SetOptions` sets the logger's verbosity to the
+    /// client's (upstream: yes, except in recursive daemons).
+    pub apply_client_verbosity: bool,
+}
+
+impl ServerConfig {
+    /// Defaults for a client with the given trust.
+    pub fn new(trusted: bool) -> Self {
+        Self {
+            version: WorkerVersion::latest(),
+            daemon_nix_version: "2.37.0".to_owned(),
+            trusted,
+            remote_trusts_us: Some(if trusted {
+                TrustedFlag::Trusted
+            } else {
+                TrustedFlag::NotTrusted
+            }),
+            store_dir: StoreDir::default(),
+            limits: Limits::default(),
+            verbosity: Verbosity::Info,
+            apply_client_verbosity: true,
+        }
+    }
+}
+
+/// Why a session ended abnormally.
+#[derive(Debug, thiserror::Error)]
+pub enum ServeError {
+    /// The client's first word was not `WORKER_MAGIC_1`.
+    #[error("protocol mismatch")]
+    ProtocolMismatch,
+    /// The negotiated version is below 1.18.
+    #[error("the Nix client version is too old (negotiated {0})")]
+    ClientTooOld(VersionNumber),
+    /// Reading or writing the connection failed.
+    #[error(transparent)]
+    Wire(#[from] WireError),
+    /// A fatal error was reported to the client and the connection closed.
+    #[error("{0}")]
+    Fatal(OpError),
+    /// An operation's input stream failed; the error was reported once and
+    /// the connection closed, since the stream is out of sync.
+    #[error("input stream failed: {0}")]
+    InputStream(OpError),
+}
+
+impl From<std::io::Error> for ServeError {
+    fn from(e: std::io::Error) -> Self {
+        Self::Wire(e.into())
+    }
+}
+
+/// A connection past the handshake: negotiated version and features, trust,
+/// and the logger.
+pub struct ServerConnection {
+    pub(crate) reader: ConnReader,
+    pub(crate) logger: Logger,
+    pub(crate) config: ServerConfig,
+    pub(crate) version: WorkerVersion,
+    pub(crate) client_version: VersionNumber,
+    pub(crate) client_features: BTreeSet<String>,
+}
+
+impl std::fmt::Debug for ServerConnection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServerConnection")
+            .field("version", &self.version)
+            .field("client_version", &self.client_version)
+            .field("client_features", &self.client_features)
+            .field("config", &self.config)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Max length of a feature name read during the handshake.
+const MAX_FEATURE_LEN: u64 = 1024;
+/// Max size of the client's feature list.
+const MAX_FEATURES_SIZE: u64 = 1 << 20;
+
+impl ServerConnection {
+    /// Run the server side of the handshake on a fresh connection.
+    pub async fn handshake<R, W>(
+        reader: R,
+        writer: W,
+        config: ServerConfig,
+    ) -> Result<Self, ServeError>
+    where
+        R: AsyncRead + Send + Unpin + 'static,
+        W: AsyncWrite + Send + Unpin + 'static,
+    {
+        let mut r: ConnReader = BufReader::new(Box::new(reader));
+        let mut w = BufWriter::new(Box::new(writer) as Box<dyn AsyncWrite + Send + Unpin>);
+
+        // `readInt`: anything above u32 is a serialisation error.
+        let magic: u64 = aio::read_u32(&mut r).await?.into();
+        if magic != WORKER_MAGIC_1 {
+            return Err(ServeError::ProtocolMismatch);
+        }
+        let mut out = Vec::new();
+        write_u64(&mut out, WORKER_MAGIC_2)?;
+        write_u64(&mut out, config.version.number.to_wire())?;
+        aio::write_all_flush(&mut w, &out).await?;
+
+        let client_version = VersionNumber::from_wire(aio::read_u32(&mut r).await?.into());
+        let number = client_version.min(config.version.number);
+        let mut client_features = BTreeSet::new();
+        if number >= FEATURES_SINCE {
+            let limits = ReadLimits {
+                max_string: MAX_FEATURE_LEN,
+                max_total: MAX_FEATURES_SIZE,
+            };
+            let ctx = WireContext::common();
+            client_features = aio::read_value(&mut r, &ctx, &shapes::STRS, limits).await?;
+            let mut out = Vec::new();
+            write_strings(&mut out, config.version.features.iter().map(String::as_str))?;
+            aio::write_all_flush(&mut w, &out).await?;
+        }
+        let version = WorkerVersion {
+            number,
+            features: client_features
+                .intersection(&config.version.features)
+                .cloned()
+                .collect(),
+        };
+        if number < MINIMUM_PROTOCOL_VERSION {
+            return Err(ServeError::ClientTooOld(number));
+        }
+
+        // Post-handshake (`worker-protocol-connection.cc:213-223`).
+        if version.at_least(1, 14) && aio::read_u32(&mut r).await? != 0 {
+            aio::read_u32(&mut r).await?; // obsolete CPU affinity
+        }
+        if version.at_least(1, 11) {
+            aio::read_u32(&mut r).await?; // obsolete reserveSpace
+        }
+        let ctx = WireContext::worker(version.clone()).with_store_dir(config.store_dir.clone());
+        let info = ClientHandshakeInfo {
+            daemon_nix_version: Some(config.daemon_nix_version.clone()),
+            remote_trusts_us: config.remote_trusts_us,
+        };
+        let mut out = Vec::new();
+        info.encode(&ctx, &mut out)?;
+        w.write_all(&out).await?;
+        w.flush().await?;
+
+        let logger = Logger::new(w, version.clone(), config.verbosity);
+        Ok(Self {
+            reader: r,
+            logger,
+            config,
+            version,
+            client_version,
+            client_features,
+        })
+    }
+
+    /// The negotiated version and features.
+    pub fn version(&self) -> &WorkerVersion {
+        &self.version
+    }
+
+    /// The version the client announced.
+    pub fn client_version(&self) -> VersionNumber {
+        self.client_version
+    }
+
+    /// The features the client announced (empty below 1.38).
+    pub fn client_features(&self) -> &BTreeSet<String> {
+        &self.client_features
+    }
+
+    /// Whether the client is trusted.
+    pub fn trusted(&self) -> bool {
+        self.config.trusted
+    }
+
+    pub fn config(&self) -> &ServerConfig {
+        &self.config
+    }
+
+    /// The logger; messages logged before
+    /// [`serve_connection`](super::serve_connection) starts are sent with
+    /// the startup `STDERR_LAST`.
+    pub fn logger(&self) -> &Logger {
+        &self.logger
+    }
+
+    /// The wire context for the negotiated version and store dir.
+    pub fn wire_context(&self) -> WireContext {
+        let mut ctx =
+            WireContext::worker(self.version.clone()).with_store_dir(self.config.store_dir.clone());
+        ctx.max_string_len = self.config.limits.max_string;
+        ctx
+    }
+}

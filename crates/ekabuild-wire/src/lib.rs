@@ -15,10 +15,18 @@
 //! - [`types`]: encodings of the core domain types (store paths, content
 //!   addresses, derived paths, realisations, build results, path infos).
 //! - [`legacy`]: pre-2.37 hash-modulo realisation encodings.
+//! - [`aio`]: async primitives over tokio, framed streams, raw NARs.
+//! - [`daemon`]: the async server side of the worker protocol: handshake,
+//!   operation loop, stderr logger, error framing, typed requests and
+//!   responses.
 //!
-//! Everything is synchronous over [`std::io::Read`] / [`std::io::Write`].
+//! The codecs are synchronous over [`std::io::Read`] / [`std::io::Write`];
+//! [`aio`] and [`daemon`] reuse them over tokio by reading raw values by
+//! shape and decoding the buffered bytes.
 
+pub mod aio;
 pub mod codec;
+pub mod daemon;
 pub mod error;
 pub mod legacy;
 pub mod primitives;

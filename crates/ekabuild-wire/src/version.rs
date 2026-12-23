@@ -60,6 +60,12 @@ pub const FEATURE_ADD_TO_STORE_SCANNING: &str = "add-to-store-scanning";
 pub const FEATURE_SUBMIT_OUTPUT: &str = "submit-output";
 /// Op 49 `AddTempRoots` may be used.
 pub const FEATURE_ADD_TEMP_ROOTS: &str = "addTempRoots";
+/// Op 50 `QueryPathInfos` may be used (Determinate Nix,
+/// `det:src/libstore/daemon.cc:1007-1035`; not in upstream 2.37).
+pub const FEATURE_QUERY_PATH_INFOS: &str = "queryPathInfos";
+/// Op 48 `QueryActiveBuilds` may be used (Determinate Nix,
+/// `det:src/libstore/daemon.cc:1185-1192`; not in upstream 2.37).
+pub const FEATURE_QUERY_ACTIVE_BUILDS: &str = "queryActiveBuilds";
 
 /// The version at which features are exchanged in the handshake.
 pub const FEATURES_SINCE: VersionNumber = VersionNumber::new(1, 38);
