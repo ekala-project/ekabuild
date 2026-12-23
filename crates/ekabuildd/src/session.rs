@@ -11,12 +11,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use ekabuild_config::{ClientOptions, DaemonSettings, apply_client_options};
-use ekabuild_core::build_result::BuildOutcome;
 use ekabuild_core::content_address::ContentAddressMethod;
 use ekabuild_core::{
-    BuildFailureStatus, BuildResult, BuildSuccessStatus, ContentAddress, DerivedPath, DrvOutput,
-    KeyedBuildResult, Realisation, StorePath, UnkeyedRealisation, UnkeyedValidPathInfo,
-    ValidPathInfo,
+    BuildFailureStatus, BuildResult, ContentAddress, DerivedPath, DrvOutput, KeyedBuildResult,
+    Realisation, StorePath, UnkeyedRealisation, UnkeyedValidPathInfo, ValidPathInfo,
 };
 use ekabuild_db::{Durability, NewPath};
 use ekabuild_wire::aio::ReadLimits;
@@ -27,19 +25,16 @@ use ekabuild_wire::daemon::{
     MissingInfo, NarSink, OpContext, OpError, OpHandler, OpResult, Payload, QueryValidPathsRequest,
     Roots, SubstitutablePathInfo, Verbosity, VerifyStoreRequest,
 };
-use ekabuild_wire::worker::BuildMode;
 use tokio::io::AsyncWriteExt;
 
 use crate::add::{self, Dump};
+use crate::build_ops;
 use crate::drv;
 use crate::gc;
 use crate::keys::{self, PublicKeys};
 use crate::log::{self, Captured};
 use crate::state::{Daemon, op_err};
-use crate::subst::{SubstCx, build_result};
-
-/// The stub failure of every build (M3).
-pub(crate) const BUILD_STUB: &str = "building is not implemented yet (M3)";
+use crate::subst::SubstCx;
 
 /// Session numbers, the `{temp:<n>}` label of a session's temp roots
 /// (upstream labels them with the worker's PID).
@@ -232,53 +227,13 @@ impl Session {
         add::with_stream(nar, move |r| add::add_nar_with_info(&d, &roots, info, r)).await
     }
 
-    /// `BuildPaths`/`BuildPathsWithResults` without building: every target
-    /// is realised (substituted if needed) concurrently.
-    async fn realise_all(
-        &self,
-        op: &OpContext,
-        targets: Vec<DerivedPath>,
-        mode: BuildMode,
-    ) -> OpResult<Vec<(DerivedPath, BuildResult)>> {
-        if mode == BuildMode::Check {
-            return Ok(targets
-                .into_iter()
-                .map(|t| {
-                    (
-                        t,
-                        BuildResult::failure(BuildFailureStatus::MiscFailure, BUILD_STUB),
-                    )
-                })
-                .collect());
-        }
-        let cx = self.subst();
-        let tasks: Vec<_> = targets
-            .into_iter()
-            .map(|t| {
-                let cx = cx.clone();
-                tokio::task::spawn_blocking(move || {
-                    let r = cx.realise(&t)?;
-                    Ok::<_, OpError>((t, build_result(r.0, r.1)))
-                })
-            })
-            .collect();
-        let mut out = Vec::new();
-        let mut err = None;
-        for t in tasks {
-            match t.await {
-                Ok(Ok(r)) => out.push(r),
-                Ok(Err(e)) => {
-                    err.get_or_insert(e);
-                }
-                Err(e) => {
-                    err.get_or_insert(OpError::new(format!("internal error: {e}")));
-                }
-            }
-        }
-        Self::forward_log(op, &cx).await;
-        match err {
-            Some(e) => Err(e),
-            None => Ok(out),
+    /// The context of this session's build requests.
+    fn request_cx(&self) -> build_ops::RequestCx<'_> {
+        build_ops::RequestCx {
+            daemon: &self.daemon,
+            roots: &self.roots,
+            settings: &self.settings,
+            subst: self.subst(),
         }
     }
 }
@@ -412,28 +367,24 @@ impl OpHandler for Session {
     }
 
     async fn build_paths(&mut self, cx: &OpContext, req: BuildPathsRequest) -> OpResult<()> {
-        let results = self.realise_all(cx, req.paths, req.mode).await?;
-        // `Worker::buildPaths`: one failure is reported as itself; with
-        // several, each is logged and the error is "build of … failed".
-        let mut failed = Vec::new();
-        let mut msgs = Vec::new();
-        for (t, r) in &results {
-            if let BuildOutcome::Failure(f) = &r.outcome {
-                failed.push(format!("'{}'", t.render_with(self.daemon.store_dir())));
-                msgs.push(f.msg.clone());
-            }
-        }
-        match failed.len() {
-            0 => Ok(()),
-            1 => Err(OpError::new(msgs.remove(0))),
-            _ => {
-                for m in msgs.iter().skip(1).chain(msgs.first()) {
+        let targets = build_ops::path_targets(&req.paths);
+        let results = build_ops::run(
+            &self.request_cx(),
+            cx,
+            targets.clone(),
+            build_ops::sched_mode(req.mode),
+        )
+        .await?;
+        // `Worker::buildPaths`: one failure is re-thrown as itself; with
+        // several, the others are logged and the error is "build of …
+        // failed".
+        match ekabuild_sched::build_paths_error(self.daemon.store_dir(), &targets, &results) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                for m in &e.logged {
                     cx.logger.log_error_info(Verbosity::Error, m).await;
                 }
-                Err(OpError::new(format!(
-                    "build of {} failed",
-                    failed.join(", ")
-                )))
+                Err(OpError::new(e.msg))
             }
         }
     }
@@ -729,40 +680,27 @@ impl OpHandler for Session {
         cx: &OpContext,
         req: BuildDerivationRequest,
     ) -> OpResult<BuildResult> {
-        // Input-addressed: a path, no hash algorithm.
-        let input_addressed = req
-            .drv
-            .outputs
-            .values()
-            .any(|o| o.hash_algo.is_empty() && !o.path.is_empty())
-            || req.drv.outputs.values().all(|o| o.hash_algo.is_empty());
-        if !cx.trusted && input_addressed {
-            return Err(OpError::new(
-                "you are not privileged to build input-addressed derivations",
-            ));
-        }
-        let fail = BuildResult::failure(BuildFailureStatus::MiscFailure, BUILD_STUB);
-        blocking(&self.daemon, move |d| {
-            if req.mode == BuildMode::Check {
-                return Ok(fail);
-            }
-            let mut built = BTreeMap::new();
-            for (name, o) in &req.drv.outputs {
-                let Ok(p) = d.store_dir().parse_path(&o.path) else {
-                    return Ok(fail);
-                };
-                if !d.is_valid(&p)? {
-                    return Ok(fail);
-                }
-                built.insert(name.clone(), UnkeyedRealisation::new(p));
-            }
-            let mut res = BuildResult::success(BuildSuccessStatus::AlreadyValid);
-            if let BuildOutcome::Success(s) = &mut res.outcome {
-                s.built_outputs = built;
-            }
-            Ok(res)
+        let trusted = cx.trusted;
+        let BuildDerivationRequest {
+            drv_path,
+            drv,
+            mode,
+        } = req;
+        let target = blocking(&self.daemon, move |d| {
+            let drv = build_ops::basic_derivation(d, &drv_path, &drv)?;
+            build_ops::derivation_target(d, trusted, drv_path, drv)
         })
-        .await
+        .await?;
+        let results = build_ops::run(
+            &self.request_cx(),
+            cx,
+            vec![target],
+            build_ops::sched_mode(mode),
+        )
+        .await?;
+        Ok(results.into_iter().next().flatten().unwrap_or_else(|| {
+            BuildResult::failure(BuildFailureStatus::MiscFailure, "the build was cancelled")
+        }))
     }
 
     async fn add_signatures(&mut self, _: &OpContext, req: AddSignaturesRequest) -> OpResult<()> {
@@ -941,16 +879,25 @@ impl OpHandler for Session {
         cx: &OpContext,
         req: BuildPathsRequest,
     ) -> OpResult<Vec<KeyedBuildResult>> {
-        Ok(self
-            .realise_all(cx, req.paths, req.mode)
-            .await?
+        let targets = build_ops::path_targets(&req.paths);
+        let results = build_ops::run(
+            &self.request_cx(),
+            cx,
+            targets,
+            build_ops::sched_mode(req.mode),
+        )
+        .await?;
+        // Cancelled goals are omitted (`entry-points.cc:105-115`).
+        Ok(req
+            .paths
             .into_iter()
-            .map(|(path, result)| KeyedBuildResult { path, result })
+            .zip(results)
+            .filter_map(|(path, r)| r.map(|result| KeyedBuildResult { path, result }))
             .collect())
     }
 
     async fn query_active_builds(&mut self, _: &OpContext) -> OpResult<String> {
-        Ok("[]".to_owned())
+        Ok(build_ops::active_builds_json(&self.daemon))
     }
 
     async fn query_path_infos(

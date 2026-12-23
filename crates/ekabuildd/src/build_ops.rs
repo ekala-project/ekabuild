@@ -1,0 +1,1150 @@
+//! Builds (M3 WP7, `docs/m3-design.md` §3, §6): the daemon-wide
+//! [`Scheduler`] with the [`LocalExecutor`], and the build operations of a
+//! session: `BuildPaths`, `BuildPathsWithResults`, `BuildDerivation`,
+//! `EnsurePath`, `QueryActiveBuilds`.
+//!
+//! Upstream: `Worker::buildPaths`/`buildPathsWithResults`/`buildDerivation`
+//! (`nix:src/libstore/build/entry-points.cc`), the `BuildDerivation` trust
+//! rules of `nix:src/libstore/daemon.cc:636-709`, and the activities a
+//! `Worker` and its goals log (`actRealise`, `actBuilds`, `actCopyPaths`,
+//! `actBuild` with `resBuildLogLine`/`resSetPhase`, `actBuildWaiting`,
+//! `actPostBuildHook`/`resPostBuildLogLine`).
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use ekabuild_build::local::{
+    BuildHost, BuiltinSettings, JobSettings, LocalConfig, LocalExecutor, SandboxMode, SingleUid,
+};
+use ekabuild_build::log::{BuildLogParser, LogFileSettings, LogLine};
+use ekabuild_build::register::Signer;
+use ekabuild_config::DaemonSettings;
+use ekabuild_core::derivation::{
+    BasicDerivation, Derivation, DerivationError, DerivationOutput, ExperimentalFeatures, Masker,
+    StructuredAttrs,
+};
+use ekabuild_core::{
+    BuildFailureStatus, BuildResult, DerivedPath, Realisation, StorePath, ValidPathInfo,
+};
+use ekabuild_sched::{
+    BuildEvent, BuildMode, BuildRequest, JobContext, Priority, RequestEvent, RequestOptions,
+    SchedConfig, Scheduler, StoreResult, StoreView, SubstFailure, SubstOutcome, Substitute,
+    SystemClock, Target, TokenPool,
+};
+use ekabuild_store::Store;
+use ekabuild_subst::SecretKey;
+use ekabuild_wire::daemon::{
+    ActivityId, ActivityType, Field, Logger, OpContext, OpError, ResultType, Verbosity,
+};
+use ekabuild_wire::worker::BuildMode as WireMode;
+use futures::future::BoxFuture;
+
+use crate::add::{self, Dump, Roots};
+use crate::keys;
+use crate::log::{self, Captured};
+use crate::state::{Daemon, op_err};
+use crate::subst::{SubstCx, subst_key};
+
+/// The scheduler and the executor, created once per daemon.
+pub(crate) struct Builds {
+    pub(crate) scheduler: Scheduler,
+    pub(crate) executor: LocalExecutor,
+}
+
+impl std::fmt::Debug for Builds {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Builds").finish_non_exhaustive()
+    }
+}
+
+/// `experimental-features` of `s`, as names.
+pub(crate) fn xp_names(s: &DaemonSettings) -> BTreeSet<String> {
+    s.other
+        .get("experimental-features")
+        .map(|v| v.split_whitespace().map(str::to_owned).collect())
+        .unwrap_or_default()
+}
+
+pub(crate) fn xp_of(s: &DaemonSettings) -> ExperimentalFeatures {
+    let names = xp_names(s);
+    ExperimentalFeatures::from_names(names.iter().map(String::as_str))
+}
+
+fn other<'a>(s: &'a DaemonSettings, name: &str) -> Option<&'a str> {
+    s.other.get(name).map(String::as_str)
+}
+
+fn other_bool(s: &DaemonSettings, name: &str, default: bool) -> bool {
+    match other(s, name).map(str::trim) {
+        Some("true") => true,
+        Some("false") => false,
+        _ => default,
+    }
+}
+
+fn other_list(s: &DaemonSettings, name: &str) -> Option<BTreeSet<String>> {
+    other(s, name).map(|v| v.split_whitespace().map(str::to_owned).collect())
+}
+
+/// `nix-system` of this build of ekabuild (`SYSTEM`).
+pub(crate) fn native_system() -> String {
+    let arch = match std::env::consts::ARCH {
+        "x86" => "i686",
+        a => a,
+    };
+    format!("{arch}-{}", std::env::consts::OS)
+}
+
+/// `Settings::getDefaultSystemFeatures` (Linux): without `uid-range`
+/// (unavailable to an unprivileged daemon, `docs/m3-design.md` §4.5).
+fn default_system_features() -> BTreeSet<String> {
+    let mut f: BTreeSet<String> = ["nixos-test", "benchmark", "big-parallel"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    if rustix::fs::access(
+        "/dev/kvm",
+        rustix::fs::Access::READ_OK | rustix::fs::Access::WRITE_OK,
+    )
+    .is_ok()
+    {
+        f.insert("kvm".to_owned());
+    }
+    f
+}
+
+/// A helper binary: `$<env>`, else next to this executable, else `PATH`.
+fn helper_binary(env: &str, name: &str) -> PathBuf {
+    if let Some(p) = std::env::var_os(env).filter(|v| !v.is_empty()) {
+        return PathBuf::from(p);
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let p = dir.join(name);
+        if p.exists() {
+            return p;
+        }
+        // `cargo test`: the test binary is in `deps/`.
+        if let Some(up) = dir.parent() {
+            let p = up.join(name);
+            if p.exists() {
+                return p;
+            }
+        }
+    }
+    for dir in std::env::var("PATH").unwrap_or_default().split(':') {
+        let p = std::path::Path::new(dir).join(name);
+        if p.exists() {
+            return p;
+        }
+    }
+    PathBuf::from(name)
+}
+
+/// `build-cpus`: default the number of CPUs this process may use.
+fn build_cpus(s: &DaemonSettings) -> u32 {
+    other(s, "build-cpus")
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map(|n| u32::try_from(n.get()).unwrap_or(u32::MAX))
+                .unwrap_or(1)
+        })
+}
+
+/// The daemon's signing keys (`secret-key-files`).
+#[derive(Default)]
+pub(crate) struct KeySigner {
+    keys: Vec<SecretKey>,
+    store_dir: ekabuild_core::StoreDir,
+}
+
+impl KeySigner {
+    pub(crate) fn load(s: &DaemonSettings, store_dir: ekabuild_core::StoreDir) -> Self {
+        let mut keys = Vec::new();
+        for f in &s.secret_key_files {
+            match std::fs::read_to_string(f) {
+                Ok(t) => match SecretKey::parse(t.trim()) {
+                    Ok(k) => keys.push(k),
+                    Err(e) => eprintln!("warning: secret key file '{f}': {e}"),
+                },
+                Err(e) => eprintln!("warning: reading secret key file '{f}': {e}"),
+            }
+        }
+        Self { keys, store_dir }
+    }
+}
+
+impl Signer for KeySigner {
+    fn sign_path(&self, info: &mut ValidPathInfo) {
+        if self.keys.is_empty() {
+            return;
+        }
+        let fp = keys::fingerprint(&self.store_dir, info);
+        for k in &self.keys {
+            info.info.sigs.insert(k.sign_detached(fp.as_bytes()));
+        }
+    }
+
+    fn sign_realisation(&self, r: &mut Realisation) {
+        let fp = keys::realisation_fingerprint(&r.id, &r.value);
+        for k in &self.keys {
+            r.value.signatures.insert(k.sign_detached(fp.as_bytes()));
+        }
+    }
+}
+
+/// The daemon as the executor's host.
+struct Host {
+    daemon: Arc<Daemon>,
+    signer: KeySigner,
+}
+
+impl BuildHost for Host {
+    fn store(&self) -> &Store {
+        &self.daemon.store
+    }
+
+    fn signer(&self) -> &dyn Signer {
+        &self.signer
+    }
+}
+
+/// `NIX_REMOTE` for hooks: this daemon's socket, unless the daemon's own
+/// environment already points clients at a daemon.
+fn hook_env(daemon: &Daemon) -> Vec<(String, String)> {
+    let remote = daemon.paths.nix_remote.clone().unwrap_or_default();
+    let direct = matches!(
+        remote.split('?').next().unwrap_or(""),
+        "" | "auto" | "local"
+    ) || remote.starts_with('/');
+    if direct {
+        vec![(
+            "NIX_REMOTE".to_owned(),
+            format!("unix://{}", daemon.paths.daemon_socket.display()),
+        )]
+    } else {
+        Vec::new()
+    }
+}
+
+/// Create the scheduler and the executor of `daemon`.
+pub(crate) fn init(daemon: &Arc<Daemon>) -> Builds {
+    let s = &daemon.settings;
+    let xp_names = xp_names(s);
+    let xp = xp_of(s);
+    let mut system_features =
+        other_list(s, "system-features").unwrap_or_else(default_system_features);
+    if xp.ca_derivations {
+        system_features.insert("ca-derivations".to_owned());
+    }
+    let system = other(s, "system")
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(native_system);
+    let extra_platforms = other_list(s, "extra-platforms").unwrap_or_else(|| {
+        if native_system() == "x86_64-linux" {
+            BTreeSet::from(["i686-linux".to_owned()])
+        } else {
+            BTreeSet::new()
+        }
+    });
+    let config = LocalConfig {
+        store_dir: daemon.store_dir().clone(),
+        real_store_dir: daemon.store_dir_path.clone(),
+        default_build_dir: daemon.paths.state_dir.join("builds"),
+        log: LogFileSettings {
+            log_dir: daemon.paths.log_dir.clone(),
+            keep_log: s.keep_build_log,
+            compress: s.compress_build_log,
+        },
+        helper: helper_binary("EKABUILD_SANDBOX_HELPER", "ekabuild-sandbox"),
+        builtins: helper_binary("EKABUILD_BUILTINS", "ekabuild-builtins"),
+        system,
+        extra_platforms,
+        system_features,
+        xp,
+        configurable_impure_env: xp_names.contains("configurable-impure-env"),
+        ignored_acls: other_list(s, "ignored-acls")
+            .unwrap_or_else(ekabuild_build::register::default_ignored_acls),
+        hook_env: hook_env(daemon),
+    };
+    // Builds that become ready together are admitted in upstream's goal
+    // order (e.g. the first of several targets with `-j1`).
+    let pool =
+        TokenPool::new(s.max_jobs, build_cpus(s)).with_settle(std::time::Duration::from_millis(50));
+    let host = Arc::new(Host {
+        daemon: Arc::clone(daemon),
+        signer: KeySigner::load(s, daemon.store_dir().clone()),
+    });
+    let executor = LocalExecutor::new(config, host, Arc::new(SingleUid), pool);
+    let mut sc = SchedConfig::new(daemon.store_dir().clone());
+    sc.xp = xp;
+    sc.always_allow_substitutes = other_bool(s, "always-allow-substitutes", false);
+    sc.nix_command = xp_names.contains("nix-command");
+    let view = Arc::new(View {
+        daemon: Arc::clone(daemon),
+    });
+    let scheduler = Scheduler::new(sc, view, Arc::new(executor.clone()), Arc::new(SystemClock));
+    Builds {
+        scheduler,
+        executor,
+    }
+}
+
+// ---------------------------------------------------------------------
+// The store as the scheduler sees it
+
+struct View {
+    daemon: Arc<Daemon>,
+}
+
+fn blocking<T: Send + 'static>(
+    d: &Arc<Daemon>,
+    f: impl FnOnce(&Daemon) -> Result<T, String> + Send + 'static,
+) -> BoxFuture<'static, StoreResult<T>> {
+    let d = Arc::clone(d);
+    Box::pin(async move {
+        tokio::task::spawn_blocking(move || f(&d))
+            .await
+            .map_err(|e| format!("internal error: {e}"))?
+    })
+}
+
+/// `readDerivation` of a valid `.drv`, with every experimental feature
+/// allowed in parsing (the client's are not known here; upstream parses
+/// with the worker's settings, which include a trusted client's).
+pub(crate) fn read_drv(d: &Daemon, drv_path: &StorePath) -> Result<Derivation, String> {
+    ekabuild_build::local::read_derivation(
+        d.store_dir(),
+        &d.store_dir_path,
+        drv_path,
+        ExperimentalFeatures::ALL,
+    )
+}
+
+impl StoreView for View {
+    fn is_valid(&self, path: &StorePath) -> BoxFuture<'static, StoreResult<bool>> {
+        let p = path.clone();
+        blocking(&self.daemon, move |d| d.is_valid(&p).map_err(|e| e.msg))
+    }
+
+    fn contents_good(&self, path: &StorePath) -> BoxFuture<'static, StoreResult<bool>> {
+        let p = path.clone();
+        blocking(&self.daemon, move |d| {
+            let Some(rec) = d.valid_record(&p).map_err(|e| e.msg)? else {
+                return Ok(false);
+            };
+            let fs = d.store_dir_path.join(p.base_name());
+            Ok(match ekabuild_store::dump_digest(&fs) {
+                Ok(got) => got.hash == rec.info.info.nar_hash,
+                Err(_) => false,
+            })
+        })
+    }
+
+    fn read_derivation(&self, drv_path: &StorePath) -> BoxFuture<'static, StoreResult<Derivation>> {
+        let p = drv_path.clone();
+        blocking(&self.daemon, move |d| {
+            if !d.is_valid(&p).map_err(|e| e.msg)? {
+                return Err(format!("path '{}' is not valid", d.print(&p)));
+            }
+            read_drv(d, &p)
+        })
+    }
+
+    fn realisation(
+        &self,
+        drv_path: &StorePath,
+        output: &str,
+    ) -> BoxFuture<'static, StoreResult<Option<StorePath>>> {
+        let id = ekabuild_core::DrvOutput {
+            drv_path: drv_path.clone(),
+            output_name: output.to_owned(),
+        };
+        blocking(&self.daemon, move |d| {
+            let r = d
+                .store
+                .db()
+                .realisation(&id)
+                .map_err(|e| e.to_string())?
+                .map(|r| r.realisation.value.out_path);
+            match r {
+                Some(p) if d.is_valid(&p).map_err(|e| e.msg)? => Ok(Some(p)),
+                Some(_) | None => Ok(None),
+            }
+        })
+    }
+
+    fn write_derivation(
+        &self,
+        drv: &BasicDerivation,
+    ) -> BoxFuture<'static, StoreResult<StorePath>> {
+        let drv = drv.clone();
+        blocking(&self.daemon, move |d| write_derivation(d, &unresolved(drv)))
+    }
+}
+
+/// A resolved derivation as a full one (no input derivations).
+fn unresolved(drv: BasicDerivation) -> Derivation {
+    ekabuild_core::derivation::resolution::unresolve(&drv)
+}
+
+/// `writeDerivation`: add the ATerm as a text path referencing its inputs.
+pub(crate) fn write_derivation(d: &Daemon, drv: &Derivation) -> Result<StorePath, String> {
+    let sd = d.store_dir();
+    let path = drv.store_path(sd).map_err(|e| e.to_string())?;
+    if d.is_valid(&path).map_err(|e| e.msg)? {
+        return Ok(path);
+    }
+    let text = drv.to_aterm(sd).map_err(|e| e.to_string())?;
+    let roots = d.temp_roots.session("write-derivation");
+    let refs = drv.inputs.references();
+    let size = text.len() as u64;
+    let info = add::add_dump(
+        d,
+        &roots,
+        &text[..],
+        Dump::Flat(size),
+        ekabuild_core::content_address::ContentAddressMethod::Text,
+        ekabuild_core::HashAlgo::Sha256,
+        &format!("{}.drv", drv.name),
+        refs,
+    )
+    .map_err(|e| e.msg)?;
+    Ok(info.path)
+}
+
+/// `checkInvariants` of a `.drv` being registered (`LocalStore::registerValidPaths`).
+pub(crate) fn check_drv_invariants(
+    d: &Daemon,
+    path: &StorePath,
+    text: &[u8],
+) -> Result<(), OpError> {
+    let sd = d.store_dir();
+    let name = ekabuild_core::derivation::name_from_path(path).map_err(op_err)?;
+    let drv = Derivation::parse_aterm(sd, text, name, ExperimentalFeatures::ALL)
+        .map_err(|e| OpError::new(format!("error parsing derivation '{}': {e}", d.print(path))))?;
+    let read = |p: &StorePath| -> Result<Derivation, DerivationError> {
+        read_drv(d, p).map_err(DerivationError::Read)
+    };
+    let masker = Masker {
+        store_dir: sd,
+        read: &read,
+        cache: &d.masked_cache,
+        xp: ExperimentalFeatures::ALL,
+    };
+    masker
+        .check_invariants_at(&drv, path)
+        .map(|_| ())
+        .map_err(|e| OpError::new(e.to_string()))
+}
+
+// ---------------------------------------------------------------------
+// Substitution through the session's substituters
+
+struct DaemonSubst {
+    key: String,
+    cx: SubstCx,
+}
+
+impl Substitute for DaemonSubst {
+    fn key(&self) -> &str {
+        &self.key
+    }
+
+    fn substitute(
+        &self,
+        path: &StorePath,
+        _repair: bool,
+    ) -> BoxFuture<'static, Result<SubstOutcome, SubstFailure>> {
+        let cx = self.cx.clone();
+        let p = path.clone();
+        Box::pin(async move {
+            let r = tokio::task::spawn_blocking(move || cx.substitute(&p))
+                .await
+                .map_err(|e| SubstFailure {
+                    status: BuildFailureStatus::MiscFailure,
+                    msg: format!("internal error: {e}"),
+                })?;
+            match r {
+                Ok(ekabuild_core::BuildSuccessStatus::AlreadyValid) => {
+                    Ok(SubstOutcome::AlreadyValid)
+                }
+                Ok(_) => Ok(SubstOutcome::Substituted),
+                Err((status, msg)) => Err(SubstFailure { status, msg }),
+            }
+        })
+    }
+}
+
+// ---------------------------------------------------------------------
+// Requests
+
+/// The settings of a session's build requests.
+pub(crate) struct RequestCx<'a> {
+    pub(crate) daemon: &'a Arc<Daemon>,
+    pub(crate) roots: &'a Roots,
+    pub(crate) settings: &'a Arc<DaemonSettings>,
+    pub(crate) subst: SubstCx,
+}
+
+/// `builders`, with an `@file` resolved: empty when the file is missing
+/// or empty (upstream's default `@/etc/nix/machines` usually is).
+fn effective_builders(s: &str) -> String {
+    let s = s.trim();
+    if let Some(f) = s.strip_prefix('@') {
+        return std::fs::read_to_string(f)
+            .map(|t| {
+                t.lines()
+                    .map(|l| l.split('#').next().unwrap_or("").trim())
+                    .filter(|l| !l.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            })
+            .unwrap_or_default();
+    }
+    s.to_owned()
+}
+
+fn job_settings(cx: &RequestCx<'_>) -> JobSettings {
+    let s = cx.settings.as_ref();
+    let roots = Arc::clone(cx.roots);
+    let sandbox = match s.sandbox.as_str() {
+        "false" => SandboxMode::Disabled,
+        "relaxed" => SandboxMode::Relaxed,
+        _ => SandboxMode::Enabled,
+    };
+    let impure_env = other(s, "impure-env")
+        .map(|v| {
+            v.split_whitespace()
+                .filter_map(|kv| kv.split_once('='))
+                .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let diff_hook = other_bool(s, "run-diff-hook", false)
+        .then(|| other(s, "diff-hook").map(PathBuf::from))
+        .flatten()
+        .filter(|p| !p.as_os_str().is_empty());
+    let num = |name: &str| other(s, name).and_then(|v| v.trim().parse::<u64>().ok());
+    JobSettings {
+        cores: s.cores,
+        keep_failed: s.keep_failed,
+        build_dir: other(s, "build-dir")
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from),
+        sandbox,
+        sandbox_fallback: other_bool(s, "sandbox-fallback", true),
+        post_build_hook: s.post_build_hook.trim().to_owned(),
+        diff_hook,
+        impure_env,
+        filter_syscalls: other_bool(s, "filter-syscalls", true),
+        allow_new_privileges: other_bool(s, "allow-new-privileges", false),
+        nix_config: String::new(),
+        builtins: BuiltinSettings {
+            hashed_mirrors: other_list(s, "hashed-mirrors")
+                .map(|l| l.into_iter().collect())
+                .unwrap_or_default(),
+            netrc_file: Some(
+                other(s, "netrc-file")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| cx.daemon.paths.conf_dir.join("netrc")),
+            ),
+            ssl_cert_file: other(s, "ssl-cert-file")
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .or_else(|| std::env::var_os("NIX_SSL_CERT_FILE").map(PathBuf::from))
+                .or_else(|| std::env::var_os("SSL_CERT_FILE").map(PathBuf::from)),
+            user_agent_suffix: other(s, "user-agent-suffix").unwrap_or("").to_owned(),
+            connect_timeout_secs: s.connect_timeout,
+            stalled_download_timeout_secs: num("stalled-download-timeout").unwrap_or(0),
+            download_attempts: num("download-attempts")
+                .and_then(|n| u32::try_from(n).ok())
+                .unwrap_or(0),
+        },
+        roots: Some(Arc::new(move |paths: &[StorePath]| roots.add_all(paths))),
+        signer: Some(Arc::new(KeySigner::load(s, cx.daemon.store_dir().clone()))),
+    }
+}
+
+fn request(cx: &RequestCx<'_>, targets: Vec<Target>, mode: BuildMode) -> BuildRequest {
+    let s = cx.settings.as_ref();
+    let substituter: Option<Arc<dyn Substitute>> = cx.subst.sub.as_ref().map(|_| {
+        Arc::new(DaemonSubst {
+            key: subst_key(s),
+            cx: cx.subst.clone(),
+        }) as Arc<dyn Substitute>
+    });
+    let options = RequestOptions {
+        keep_going: s.keep_going,
+        fallback: s.fallback,
+        use_substitutes: s.substitute,
+        max_jobs: s.max_jobs,
+        cores: s.cores,
+        max_silent_time: u64::try_from(s.max_silent_time).unwrap_or(0),
+        build_timeout: u64::try_from(s.timeout).unwrap_or(0),
+        max_log_size: s.max_build_log_size,
+        log_lines: usize::try_from(s.log_lines).unwrap_or(usize::MAX),
+        priority: Priority::Interactive,
+        builders: effective_builders(&s.builders),
+        context: Some(JobContext::new(Arc::new(job_settings(cx)))),
+    };
+    BuildRequest {
+        targets,
+        mode,
+        options,
+        substituter,
+    }
+}
+
+pub(crate) fn sched_mode(m: WireMode) -> BuildMode {
+    match m {
+        WireMode::Normal => BuildMode::Normal,
+        WireMode::Repair => BuildMode::Repair,
+        WireMode::Check => BuildMode::Check,
+    }
+}
+
+/// The activities of one build in one request.
+struct BuildAct {
+    id: ActivityId,
+    parser: BuildLogParser,
+    /// Activities a builder (`actFileTransfer` only) or the executor
+    /// started, by their own id.
+    children: HashMap<u64, ActivityId>,
+}
+
+/// The activities of one request (`Worker`'s `act`, `actDerivations`,
+/// `actSubstitutions`, plus one per build).
+struct Activities<'a> {
+    logger: &'a Logger,
+    mode: BuildMode,
+    store_dir: &'a ekabuild_core::StoreDir,
+    top: Vec<ActivityId>,
+    builds_act: ActivityId,
+    builds: BTreeMap<StorePath, BuildAct>,
+    waiting: HashMap<StorePath, ActivityId>,
+    /// `[done, expected, running, failed]` of `actBuilds`.
+    progress: [u64; 4],
+}
+
+impl<'a> Activities<'a> {
+    async fn new(
+        logger: &'a Logger,
+        mode: BuildMode,
+        store_dir: &'a ekabuild_core::StoreDir,
+    ) -> Activities<'a> {
+        let realise = logger
+            .start_activity(Verbosity::Error, ActivityType::REALISE, "", vec![], 0)
+            .await;
+        let builds = logger
+            .start_activity(Verbosity::Error, ActivityType::BUILDS, "", vec![], 0)
+            .await;
+        let copies = logger
+            .start_activity(Verbosity::Error, ActivityType::COPY_PATHS, "", vec![], 0)
+            .await;
+        Self {
+            logger,
+            mode,
+            store_dir,
+            top: vec![copies, builds, realise],
+            builds_act: builds,
+            builds: BTreeMap::new(),
+            waiting: HashMap::new(),
+            progress: [0; 4],
+        }
+    }
+
+    async fn update_progress(&self) {
+        let [done, expected, running, failed] = self.progress;
+        self.logger
+            .result(
+                self.builds_act,
+                ResultType::PROGRESS,
+                vec![
+                    Field::Int(done),
+                    Field::Int(expected + done),
+                    Field::Int(running),
+                    Field::Int(failed),
+                ],
+            )
+            .await;
+    }
+
+    async fn stop_waiting(&mut self, drv: &StorePath) {
+        if let Some(id) = self.waiting.remove(drv) {
+            self.logger.stop_activity(id).await;
+        }
+    }
+
+    async fn event(&mut self, drv: StorePath, ev: BuildEvent) {
+        match ev {
+            BuildEvent::Waiting(reason) => {
+                self.stop_waiting(&drv).await;
+                // Upstream shows only lock waits (`lvlWarn`); slot waits
+                // are not reported.
+                let level = if reason.starts_with("waiting for lock") {
+                    Verbosity::Warn
+                } else {
+                    Verbosity::Vomit
+                };
+                let id = self
+                    .logger
+                    .start_activity(
+                        level,
+                        ActivityType::BUILD_WAITING,
+                        &reason,
+                        vec![Field::String(self.store_dir.display(&drv))],
+                        0,
+                    )
+                    .await;
+                self.waiting.insert(drv, id);
+            }
+            BuildEvent::Started { machine } => {
+                self.stop_waiting(&drv).await;
+                if let Some(old) = self.builds.remove(&drv) {
+                    self.logger.stop_activity(old.id).await;
+                }
+                let shown = self.store_dir.display(&drv);
+                let text = match self.mode {
+                    BuildMode::Repair => format!("repairing outputs of '{shown}'"),
+                    BuildMode::Check => format!("checking outputs of '{shown}'"),
+                    BuildMode::Normal => format!("building '{shown}'"),
+                };
+                let id = self
+                    .logger
+                    .start_activity(
+                        Verbosity::Info,
+                        ActivityType::BUILD,
+                        &text,
+                        vec![
+                            Field::String(shown),
+                            Field::String(machine),
+                            Field::Int(1),
+                            Field::Int(1),
+                        ],
+                        0,
+                    )
+                    .await;
+                self.builds.insert(
+                    drv,
+                    BuildAct {
+                        id,
+                        parser: BuildLogParser::new(),
+                        children: HashMap::new(),
+                    },
+                );
+                self.progress[2] += 1;
+                self.update_progress().await;
+            }
+            BuildEvent::Log(data) => {
+                let Some(b) = self.builds.get_mut(&drv) else {
+                    return;
+                };
+                let mut lines = Vec::new();
+                b.parser.feed(&data, &mut lines);
+                self.lines(&drv, lines).await;
+            }
+            BuildEvent::Phase(p) => {
+                if let Some(b) = self.builds.get(&drv) {
+                    self.logger
+                        .result(b.id, ResultType::SET_PHASE, vec![Field::String(p)])
+                        .await;
+                }
+            }
+            BuildEvent::Json(j) => {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&j) {
+                    let _ = self.json(&drv, &v, true).await;
+                }
+            }
+        }
+    }
+
+    /// A `resBuildLogLine`.
+    async fn text_line(&self, drv: &StorePath, line: &[u8]) {
+        if let Some(b) = self.builds.get(drv)
+            && b.id != 0
+        {
+            self.logger
+                .result(
+                    b.id,
+                    ResultType::BUILD_LOG_LINE,
+                    vec![Field::String(String::from_utf8_lossy(line).into_owned())],
+                )
+                .await;
+        }
+    }
+
+    async fn lines(&mut self, drv: &StorePath, lines: Vec<LogLine>) {
+        for l in lines {
+            match l {
+                LogLine::Text(t) => self.text_line(drv, &t).await,
+                LogLine::Json { value, line } => {
+                    if self.json(drv, &value, false).await.is_err() {
+                        self.text_line(drv, &line).await;
+                    }
+                }
+                LogLine::BadJson { line, error } => {
+                    self.logger
+                        .log(
+                            Verbosity::Error,
+                            &format!("bad JSON log message from the derivation builder: {error}"),
+                        )
+                        .await;
+                    self.text_line(drv, &line).await;
+                }
+            }
+        }
+    }
+
+    /// `handleJSONLogMessage` (`nix:src/libutil/logging.cc:452-519`):
+    /// untrusted messages (from the builder) may only start
+    /// `actFileTransfer` activities. A message that cannot be handled is
+    /// warned about and returned as `Err`, and the line then counts as a
+    /// plain log line, as upstream.
+    async fn json(
+        &mut self,
+        drv: &StorePath,
+        v: &serde_json::Value,
+        trusted: bool,
+    ) -> Result<(), ()> {
+        match self.json_inner(drv, v, trusted).await {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                let source = if trusted {
+                    "the executor"
+                } else {
+                    "the derivation builder"
+                };
+                self.logger
+                    .warn(&format!(
+                        "unable to handle a JSON message from {source}: {e}"
+                    ))
+                    .await;
+                Err(())
+            }
+        }
+    }
+
+    async fn json_inner(
+        &mut self,
+        drv: &StorePath,
+        v: &serde_json::Value,
+        trusted: bool,
+    ) -> Result<(), String> {
+        use serde_json::Value;
+        fn type_name(v: &Value) -> &'static str {
+            match v {
+                Value::Null => "null",
+                Value::Bool(_) => "boolean",
+                Value::Number(_) => "number",
+                Value::String(_) => "string",
+                Value::Array(_) => "array",
+                Value::Object(_) => "object",
+            }
+        }
+        let wrong = |want: &str, got: &Value| {
+            format!(
+                "Expected JSON value to be of type '{want}' but it is of type '{}': {got}",
+                type_name(got)
+            )
+        };
+        let obj = v.as_object().ok_or_else(|| wrong("object", v))?;
+        let at = |k: &str| {
+            obj.get(k).ok_or_else(|| {
+                format!("Expected JSON object to contain key '{k}' but it doesn't: {v}")
+            })
+        };
+        let get_u = |k: &str| -> Result<u64, String> {
+            let x = at(k)?;
+            x.as_u64().ok_or_else(|| wrong("number", x))
+        };
+        let get_s = |k: &str| -> Result<&str, String> {
+            let x = at(k)?;
+            x.as_str().ok_or_else(|| wrong("string", x))
+        };
+        let fields = || -> Result<Vec<Field>, String> {
+            let Some(f) = obj.get("fields") else {
+                return Ok(Vec::new());
+            };
+            let a = f.as_array().ok_or_else(|| wrong("array", f))?;
+            a.iter()
+                .map(|f| match f {
+                    Value::Number(n) => n
+                        .as_u64()
+                        .map(Field::Int)
+                        .ok_or_else(|| "Unsupported type of field".to_owned()),
+                    Value::String(s) => Ok(Field::String(s.clone())),
+                    _ => Err("Unsupported type of field".to_owned()),
+                })
+                .collect()
+        };
+        let parent = self.builds.get(drv).map_or(0, |b| b.id);
+        match get_s("action")? {
+            "start" => {
+                let ty = get_u("type")?;
+                if ty != 0 && !(100..=113).contains(&ty) {
+                    return Err(format!("unknown activity type {ty}"));
+                }
+                if !(trusted || ty == ActivityType::FILE_TRANSFER.0) {
+                    return Ok(());
+                }
+                let level = Verbosity::from_u64_clamped(get_u("level")?);
+                let id = get_u("id")?;
+                let fields = fields()?;
+                let text = get_s("text")?.to_owned();
+                let aid = self
+                    .logger
+                    .start_activity(level, ActivityType(ty), &text, fields, parent)
+                    .await;
+                self.builds
+                    .entry(drv.clone())
+                    .or_insert_with(|| BuildAct {
+                        // An executor activity outside a running build (the
+                        // post-build hook runs after the builder ended).
+                        id: 0,
+                        parser: BuildLogParser::new(),
+                        children: HashMap::new(),
+                    })
+                    .children
+                    .insert(id, aid);
+            }
+            "stop" => {
+                let id = get_u("id")?;
+                if let Some(aid) = self
+                    .builds
+                    .get_mut(drv)
+                    .and_then(|b| b.children.remove(&id))
+                {
+                    self.logger.stop_activity(aid).await;
+                }
+            }
+            "result" => {
+                let id = get_u("id")?;
+                let ty = get_u("type")?;
+                if !(100..=109).contains(&ty) {
+                    return Err(format!("unknown result type {ty}"));
+                }
+                let fields = fields()?;
+                if let Some(aid) = self.builds.get(drv).and_then(|b| b.children.get(&id)) {
+                    self.logger.result(*aid, ResultType(ty), fields).await;
+                }
+            }
+            "setPhase" => {
+                let p = get_s("phase")?.to_owned();
+                if let Some(b) = self.builds.get(drv) {
+                    self.logger
+                        .result(b.id, ResultType::SET_PHASE, vec![Field::String(p)])
+                        .await;
+                }
+            }
+            "msg" => {
+                let level = Verbosity::from_u64_clamped(get_u("level")?);
+                let m = get_s("msg")?.to_owned();
+                self.logger.log(level, &m).await;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Flush every build's last line and stop all activities.
+    async fn finish(mut self, results: Option<&[Option<BuildResult>]>) {
+        let drvs: Vec<StorePath> = self.builds.keys().cloned().collect();
+        for drv in drvs {
+            let mut lines = Vec::new();
+            if let Some(b) = self.builds.get_mut(&drv) {
+                b.parser.finish(&mut lines);
+            }
+            self.lines(&drv, lines).await;
+        }
+        let waiting: Vec<ActivityId> = self.waiting.drain().map(|(_, id)| id).collect();
+        for id in waiting {
+            self.logger.stop_activity(id).await;
+        }
+        let started = self.builds.values().filter(|b| b.id != 0).count() as u64;
+        let failed = results.map_or(0, |r| {
+            r.iter()
+                .flatten()
+                .filter(|r| matches!(r.outcome, ekabuild_core::BuildOutcome::Failure(_)))
+                .count() as u64
+        });
+        for b in std::mem::take(&mut self.builds).into_values() {
+            for (_, c) in b.children {
+                self.logger.stop_activity(c).await;
+            }
+            if b.id != 0 {
+                self.logger.stop_activity(b.id).await;
+            }
+        }
+        if started > 0 {
+            self.progress = [
+                started.saturating_sub(failed.min(started)),
+                0,
+                0,
+                failed.min(started),
+            ];
+            self.update_progress().await;
+        }
+        for id in self.top {
+            self.logger.stop_activity(id).await;
+        }
+    }
+}
+
+/// Run a request, reporting its events to the client. Returns the results
+/// (`None` for cancelled goals) or the operation's error.
+pub(crate) async fn run(
+    cx: &RequestCx<'_>,
+    op: &OpContext,
+    targets: Vec<Target>,
+    mode: BuildMode,
+) -> Result<Vec<Option<BuildResult>>, OpError> {
+    let builds = cx.daemon.builds();
+    let req = request(cx, targets, mode);
+    let mut handle = builds.scheduler.submit(req);
+    let mut acts = Activities::new(&op.logger, mode, cx.daemon.store_dir()).await;
+    let mut result = Err("internal error: the request ended without a result".to_owned());
+    while let Some(ev) = handle.next_event().await {
+        match ev {
+            RequestEvent::Build { drv_path, event } => acts.event(drv_path, event).await,
+            RequestEvent::Warning(w) => op.logger.warn(&w).await,
+            RequestEvent::Error(e) => op.logger.log_error_info(Verbosity::Error, &e).await,
+            RequestEvent::Finished(r) => {
+                result = r;
+                break;
+            }
+        }
+    }
+    acts.finish(result.as_ref().ok().map(Vec::as_slice)).await;
+    forward_captured(op, &cx.subst.log).await;
+    let results = result.map_err(OpError::new)?;
+    // Keep what the client asked for alive until it is done with it.
+    let mut keep: Vec<StorePath> = Vec::new();
+    for r in results.iter().flatten() {
+        if let ekabuild_core::BuildOutcome::Success(s) = &r.outcome {
+            keep.extend(s.built_outputs.values().map(|o| o.out_path.clone()));
+        }
+    }
+    if !keep.is_empty() {
+        let roots = Arc::clone(cx.roots);
+        let _ = tokio::task::spawn_blocking(move || roots.add_all(&keep)).await;
+    }
+    Ok(results)
+}
+
+async fn forward_captured(op: &OpContext, c: &Captured) {
+    for (level, msg) in log::drain(c) {
+        if level == tracing::Level::ERROR {
+            op.logger.log_error_info(Verbosity::Error, &msg).await;
+        } else {
+            op.logger.warn(&msg).await;
+        }
+    }
+}
+
+/// The targets of `BuildPaths`.
+pub(crate) fn path_targets(paths: &[DerivedPath]) -> Vec<Target> {
+    paths.iter().cloned().map(Target::Path).collect()
+}
+
+/// A wire `BasicDerivation` as a core one (`derivation::read`).
+pub(crate) fn basic_derivation(
+    d: &Daemon,
+    drv_path: &StorePath,
+    w: &ekabuild_wire::daemon::BasicDerivation,
+) -> Result<BasicDerivation, OpError> {
+    let sd = d.store_dir();
+    let name = ekabuild_core::derivation::name_from_path(drv_path)
+        .map_err(op_err)?
+        .to_owned();
+    let xp = ExperimentalFeatures::ALL;
+    let mut outputs = BTreeMap::new();
+    for (oname, o) in &w.outputs {
+        let out = DerivationOutput::from_raw(sd, &name, oname, &o.path, &o.hash_algo, &o.hash, xp)
+            .map_err(op_err)?;
+        outputs.insert(oname.clone(), out);
+    }
+    let mut env = BTreeMap::new();
+    let mut structured_attrs = None;
+    for (k, v) in &w.env {
+        if k == "__json" {
+            structured_attrs = Some(StructuredAttrs::parse(v.as_bytes()).map_err(op_err)?);
+        } else {
+            env.insert(k.as_bytes().into(), v.as_bytes().into());
+        }
+    }
+    Ok(BasicDerivation {
+        name,
+        outputs,
+        inputs: w.input_srcs.clone(),
+        platform: w.platform.as_bytes().into(),
+        builder: w.builder.as_bytes().into(),
+        args: w.args.iter().map(|a| a.as_bytes().into()).collect(),
+        env,
+        structured_attrs,
+    })
+}
+
+/// `QueryActiveBuilds` (op 48): Determinate's `ActiveBuildInfo` array,
+/// for the builds running now.
+pub(crate) fn active_builds_json(d: &Arc<Daemon>) -> String {
+    let b = d.builds();
+    let uid = rustix::process::geteuid().as_raw();
+    let list: Vec<serde_json::Value> = b
+        .executor
+        .active_builds()
+        .into_iter()
+        .map(|a| {
+            serde_json::json!({
+                "type": "build",
+                "nixPid": std::process::id(),
+                "clientPid": serde_json::Value::Null,
+                "clientUid": serde_json::Value::Null,
+                "mainPid": a.pid,
+                "mainUser": {"uid": uid},
+                "mainUidCount": 1,
+                "cgroup": serde_json::Value::Null,
+                "startTime": a.start_time,
+                "derivation": d.print(&a.drv_path),
+                "utime": serde_json::Value::Null,
+                "stime": serde_json::Value::Null,
+                "rss": serde_json::Value::Null,
+                "processes": [],
+            })
+        })
+        .collect();
+    serde_json::Value::Array(list).to_string()
+}
+
+/// The `BuildDerivation` target: trust rules of `daemon.cc:652-703`.
+pub(crate) fn derivation_target(
+    d: &Daemon,
+    trusted: bool,
+    drv_path: StorePath,
+    drv: BasicDerivation,
+) -> Result<Target, OpError> {
+    let ty = drv.drv_type().map_err(op_err)?;
+    if !(ty.is_ca() || trusted) {
+        return Err(OpError::new(
+            "you are not privileged to build input-addressed derivations",
+        ));
+    }
+    // Recompute the derivation path when the client is not trusted, so a
+    // build is keyed by what it really is.
+    let drv_path = if trusted {
+        drv_path
+    } else {
+        write_derivation(d, &unresolved(drv.clone())).map_err(OpError::new)?
+    };
+    Ok(Target::Derivation {
+        drv_path,
+        drv: Arc::new(drv),
+    })
+}

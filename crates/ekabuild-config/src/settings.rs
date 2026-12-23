@@ -223,6 +223,9 @@ pub static KNOWN_SETTINGS: &[SettingInfo] = &[
     o("bash-prompt", &[], false),
     o("bash-prompt-prefix", &[], false),
     o("bash-prompt-suffix", &[], false),
+    // ekabuild's own (docs/m3-design.md §3.2): CPU tokens of the
+    // daemon-wide build pool; default: the CPUs this process may use.
+    s("build-cpus", &[], false),
 ];
 
 /// Look up a setting by canonical name or alias (exact match, no `extra-`).

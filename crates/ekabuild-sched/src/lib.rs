@@ -76,8 +76,8 @@ use parking_lot::Mutex;
 use tokio::sync::{Semaphore, mpsc};
 
 pub use executor::{
-    BuildEvent, BuildJob, BuiltOutputs, EventSink, Executor, ExecutorId, JobShape, LogJson,
-    Rejection, RunFailure, RunOutcome,
+    BuildEvent, BuildJob, BuiltOutputs, EventSink, Executor, ExecutorId, JobContext, JobShape,
+    LogJson, Rejection, RunFailure, RunOutcome,
 };
 pub use pool::{Grant, Priority, Ticket, TokenPool};
 pub use store::{
@@ -121,6 +121,8 @@ pub struct RequestOptions {
     pub priority: Priority,
     /// The `builders` setting. Unsupported until M5: a warning if set.
     pub builders: String,
+    /// Executor settings of this request's client (see [`JobContext`]).
+    pub context: Option<JobContext>,
 }
 
 impl Default for RequestOptions {
@@ -137,6 +139,7 @@ impl Default for RequestOptions {
             log_lines: 25,
             priority: Priority::Interactive,
             builders: String::new(),
+            context: None,
         }
     }
 }
@@ -191,6 +194,10 @@ pub enum RequestEvent {
         event: BuildEvent,
     },
     Warning(String),
+    /// An error upstream logs with `logError` while the operation goes on:
+    /// the failure of a goal that is not one of the request's targets
+    /// (`Goal::finish`, `nix:src/libstore/build/goal.cc:70-80`).
+    Error(String),
     /// The last event.
     Finished(RequestResult),
 }

@@ -20,37 +20,59 @@ use crate::graph::{NodeCx, Policy};
 use crate::pool::Grant;
 use crate::{BuildJob, Inner};
 
-/// `BuildLog`'s tail: the last `n` complete lines, `\r` resetting the
-/// current one.
+/// `BuildLog`'s tail: the last `n` complete lines. As upstream
+/// (`nix:src/libstore/build/build-log.cc`), a `\r` resets the column unless
+/// it ends a `\r\n`, and structured `@nix` lines are not part of the tail
+/// (lines starting with `@nix {` are taken to be valid JSON here).
 #[derive(Debug, Default)]
 pub(crate) struct Tail {
     lines: VecDeque<String>,
     current: Vec<u8>,
+    pos: usize,
+    pending_cr: bool,
 }
 
 impl Tail {
     fn push(&mut self, data: &[u8], max: usize) {
         for &b in data {
-            match b {
-                b'\n' => {
-                    let line = String::from_utf8_lossy(&self.current).into_owned();
-                    self.current.clear();
-                    self.lines.push_back(line);
-                    while self.lines.len() > max {
-                        self.lines.pop_front();
-                    }
+            if self.pending_cr {
+                self.pending_cr = false;
+                if b != b'\n' {
+                    self.pos = 0;
                 }
-                b'\r' => self.current.clear(),
-                _ => self.current.push(b),
             }
+            match b {
+                b'\n' => self.flush_line(max),
+                b'\r' => self.pending_cr = true,
+                _ => {
+                    if self.pos >= self.current.len() {
+                        self.current.resize(self.pos + 1, 0);
+                    }
+                    self.current[self.pos] = b;
+                    self.pos += 1;
+                }
+            }
+        }
+    }
+
+    fn flush_line(&mut self, max: usize) {
+        self.current.truncate(self.pos);
+        self.pos = 0;
+        let line = std::mem::take(&mut self.current);
+        if line.starts_with(b"@nix {") {
+            return;
+        }
+        self.lines
+            .push_back(String::from_utf8_lossy(&line).into_owned());
+        while self.lines.len() > max {
+            self.lines.pop_front();
         }
     }
 
     /// The tail, with an unterminated last line (as upstream's `flush`).
     pub(crate) fn lines(mut self, max: usize) -> Vec<String> {
         if !self.current.is_empty() {
-            let line = String::from_utf8_lossy(&self.current).into_owned();
-            self.lines.push_back(line);
+            self.flush_line(max);
         }
         while self.lines.len() > max {
             self.lines.pop_front();
@@ -168,5 +190,9 @@ mod tests {
         let mut t = Tail::default();
         t.push(b"a\nb\nc\r\nd\npartial\rover", 2);
         assert_eq!(t.lines(2), vec!["d".to_owned(), "over".to_owned()]);
+        let mut t = Tail::default();
+        t.push(b"x\r\n@nix {}\ny\r", 5);
+        t.push(b"\n", 5);
+        assert_eq!(t.lines(5), vec!["x".to_owned(), "y".to_owned()]);
     }
 }

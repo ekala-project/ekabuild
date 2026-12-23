@@ -1044,6 +1044,7 @@ async fn build_node(
     }
 
     let ticket = pool.ticket();
+    pool.set_rank(ticket, cx.rank.clone());
     let mut lost = 0;
     loop {
         // Admission; re-evaluated when the interested requests change.
@@ -1070,6 +1071,7 @@ async fn build_node(
             options: Arc::clone(&options),
             mode,
             outputs: outputs.clone(),
+            context: policy.borrow().context.clone(),
         };
         let mut tail = Tail::default();
         let res = monitor::run(&inner, &cx, &mut policy, job, grant, &mut tail).await;

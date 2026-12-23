@@ -311,6 +311,7 @@ pub fn nar_req(info: ValidPathInfo) -> Request {
 pub fn set_options(overrides: &[(&str, &str)]) -> Request {
     Request::SetOptions(ClientSettings {
         use_substitutes: true,
+        max_build_jobs: 1,
         verbosity: ekabuild_wire::daemon::Verbosity::Info,
         overrides: overrides
             .iter()

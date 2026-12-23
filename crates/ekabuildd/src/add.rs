@@ -256,6 +256,48 @@ pub(crate) fn content_hash(
     }
 }
 
+/// [`content_hash`] for `nar`, `flat` and `text` with every occurrence of
+/// `modulus` masked (`MaskedHashSink`).
+fn masked_content_hash(
+    store: &Store,
+    node: &Node,
+    method: ContentAddressMethod,
+    algo: HashAlgo,
+    modulus: &str,
+    shown: &str,
+) -> Result<Hash, OpError> {
+    use ekabuild_build::register::rewrite::MaskedHashSink;
+    use ekabuild_nar::NarTap;
+    struct Tap(MaskedHashSink);
+    impl io::Write for Tap {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.tap(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let sink = MaskedHashSink::new(algo, modulus.as_bytes());
+    match method {
+        ContentAddressMethod::NixArchive => {
+            let w = store.write_nar_node(node, Tap(sink)).map_err(op_err)?;
+            Ok(w.0.finish().0)
+        }
+        _ => match node {
+            Node::File { digest, .. } => {
+                let mut t = Tap(sink);
+                let mut r = store.objects().read_file(*digest).map_err(op_err)?;
+                io::copy(&mut r, &mut t).map_err(op_err)?;
+                Ok(t.0.finish().0)
+            }
+            _ => Err(OpError::new(format!(
+                "file '{shown}' is not a regular file"
+            ))),
+        },
+    }
+}
+
 /// Reads byte chunks sent from an async task (a payload) or from a
 /// substitution's [`NarIngest`](ekabuild_subst::NarIngest) on a blocking
 /// thread. A sent error fails the read; a closed channel is EOF.
@@ -396,14 +438,28 @@ pub(crate) fn check_ca(
     ca: &ContentAddress,
 ) -> Result<(), OpError> {
     let p = daemon.print(&info.path);
-    let actual = content_hash(
-        &daemon.store,
-        ing.root(),
-        &ing.nar().hash,
-        ca.method,
-        ca.hash.algo(),
-        &p,
-    )?;
+    // A self-referencing path is hashed with its own hash part masked
+    // (upstream's `HashModuloSink`, with the #15837 positions).
+    let actual =
+        if info.info.references.contains(&info.path) && ca.method != ContentAddressMethod::Git {
+            masked_content_hash(
+                &daemon.store,
+                ing.root(),
+                ca.method,
+                ca.hash.algo(),
+                info.path.hash_part(),
+                &p,
+            )?
+        } else {
+            content_hash(
+                &daemon.store,
+                ing.root(),
+                &ing.nar().hash,
+                ca.method,
+                ca.hash.algo(),
+                &p,
+            )?
+        };
     if actual != ca.hash {
         return Err(OpError::new(format!(
             "ca hash mismatch importing path '{p}';\n  specified: {}\n  got:       {}",
@@ -599,6 +655,7 @@ fn drv_outputs(
         .map_err(op_err)?
         .read_to_end(&mut text)
         .map_err(op_err)?;
+    crate::build_ops::check_drv_invariants(daemon, path, &text)?;
     let text = String::from_utf8(text)
         .map_err(|_| OpError::new(format!("derivation '{p}' is not valid UTF-8")))?;
     let d = drv::parse(daemon.store_dir(), &text)

@@ -68,6 +68,9 @@ struct PoolState {
     queue: Vec<Waiter>,
     next_seq: u64,
     aging: Duration,
+    /// Admission order within a class, by ticket (`set_rank`).
+    ranks: std::collections::HashMap<u64, Vec<u64>>,
+    settle: Duration,
 }
 
 /// A pool of build slots and CPU tokens. Cloning shares the pool.
@@ -126,13 +129,15 @@ fn dispatch(pool: &Arc<Mutex<PoolState>>, st: &mut PoolState) {
             .enumerate()
             .min_by_key(|(_, w)| {
                 let waited = now.saturating_duration_since(w.since).as_secs() / aging;
-                (w.class.promoted(waited), w.seq)
+                let rank = st.ranks.get(&w.seq).map_or(&[u64::MAX][..], Vec::as_slice);
+                (w.class.promoted(waited), rank, w.seq)
             })
             .map(|(i, _)| i)
         else {
             return;
         };
         let w = st.queue.remove(best);
+        st.ranks.remove(&w.seq);
         let free = st.cpus.saturating_sub(st.used_cpus);
         let waiting = u32::try_from(st.queue.len()).unwrap_or(u32::MAX);
         let want = if w.cores == 0 { st.cpus } else { w.cores };
@@ -162,7 +167,9 @@ struct WaitGuard<'a> {
 
 impl Drop for WaitGuard<'_> {
     fn drop(&mut self) {
-        self.pool.state.lock().queue.retain(|w| w.seq != self.seq);
+        let mut st = self.pool.state.lock();
+        st.queue.retain(|w| w.seq != self.seq);
+        st.ranks.remove(&self.seq);
     }
 }
 
@@ -179,6 +186,8 @@ impl TokenPool {
                 queue: Vec::new(),
                 next_seq: 0,
                 aging: DEFAULT_AGING,
+                ranks: std::collections::HashMap::new(),
+                settle: Duration::ZERO,
             })),
         }
     }
@@ -187,6 +196,21 @@ impl TokenPool {
     pub fn with_aging(self, aging: Duration) -> Self {
         self.state.lock().aging = aging;
         self
+    }
+
+    /// Wait this long before admitting a build into a free slot, so that
+    /// builds that become ready together are admitted in rank order rather
+    /// than in the order their tasks happened to run (default: none).
+    pub fn with_settle(self, settle: Duration) -> Self {
+        self.state.lock().settle = settle;
+        self
+    }
+
+    /// Order `ticket` by `rank` (lexicographic, lower first) within its
+    /// priority class, before tickets without a rank. Forgotten at
+    /// admission.
+    pub fn set_rank(&self, ticket: Ticket, rank: Vec<u64>) {
+        self.state.lock().ranks.insert(ticket.seq, rank);
     }
 
     /// Change the limits (a settings reload). Running builds keep their
@@ -241,7 +265,7 @@ impl TokenPool {
     /// Wait for admission. `cores` is the build's effective `cores`
     /// setting (0 = all). Cancel-safe: dropping the future leaves the queue.
     pub async fn acquire(&self, ticket: Ticket, class: Priority, cores: u32) -> Grant {
-        let rx = {
+        let (rx, settle) = {
             let mut st = self.state.lock();
             let (tx, rx) = oneshot::channel();
             st.queue.push(Waiter {
@@ -251,14 +275,27 @@ impl TokenPool {
                 cores,
                 tx,
             });
-            dispatch(&self.state, &mut st);
-            rx
+            let settle = st.settle;
+            if settle.is_zero() {
+                dispatch(&self.state, &mut st);
+            }
+            (rx, settle)
         };
         let _guard = WaitGuard {
             pool: self,
             seq: ticket.seq,
         };
-        match rx.await {
+        let mut rx = rx;
+        if !settle.is_zero() {
+            tokio::select! {
+                g = &mut rx => if let Ok(g) = g { return g },
+                () = tokio::time::sleep(settle) => {
+                    let mut st = self.state.lock();
+                    dispatch(&self.state, &mut st);
+                }
+            }
+        }
+        match (&mut rx).await {
             Ok(g) => g,
             // Only reachable if the waiter was removed without a grant,
             // which nothing does while this future is alive.

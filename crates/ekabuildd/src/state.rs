@@ -31,6 +31,10 @@ pub(crate) struct Daemon {
     pub(crate) gc_layout: GcLayout,
     /// Substituters, per client configuration.
     pub(crate) subst: SubstPool,
+    /// Memoised masked hashes for `.drv` invariant checks.
+    pub(crate) masked_cache: ekabuild_core::derivation::MaskedHashCache,
+    /// The scheduler and executor (set once at startup, [`Daemon::builds`]).
+    pub(crate) builds: std::sync::OnceLock<crate::build_ops::Builds>,
     path_locks: Arc<PathLocks>,
     spool_seq: AtomicU64,
 }
@@ -95,9 +99,17 @@ impl Daemon {
             temp_roots: TempRootRegistry::new(),
             gc_layout,
             subst,
+            masked_cache: ekabuild_core::derivation::MaskedHashCache::default(),
+            builds: std::sync::OnceLock::new(),
             path_locks: Arc::default(),
             spool_seq: AtomicU64::new(0),
         }
+    }
+
+    /// The scheduler and executor. Initialised by [`crate::build_ops::init`]
+    /// right after the daemon is created.
+    pub(crate) fn builds(self: &Arc<Self>) -> &crate::build_ops::Builds {
+        self.builds.get_or_init(|| crate::build_ops::init(self))
     }
 
     pub(crate) fn store_dir(&self) -> &StoreDir {

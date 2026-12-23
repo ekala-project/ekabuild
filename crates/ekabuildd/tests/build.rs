@@ -1,0 +1,438 @@
+//! Builds through the daemon socket (M3 WP7): tiny derivations whose
+//! builder is the host's `sh` (reachable unsandboxed), on a temporary store.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod common;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read;
+use std::path::PathBuf;
+
+use common::*;
+use ekabuild_core::derivation::{
+    Derivation, DerivationError, DerivationInputs, DerivationOutput, ExperimentalFeatures,
+    InputNode, MaskedHashCache, Masker,
+};
+use ekabuild_core::{
+    BuildFailureStatus, BuildOutcome, BuildSuccessStatus, DerivedPath, OutputsSpec, StoreDir,
+    StorePath,
+};
+use ekabuild_wire::daemon::{
+    AddTextToStoreRequest, BuildPathsRequest, Request, Response, StderrMessage,
+};
+use ekabuild_wire::worker::BuildMode;
+
+/// An absolute `sh` from `PATH` (the dev shell's bash or the host's).
+fn sh() -> String {
+    for dir in std::env::var("PATH").unwrap_or_default().split(':') {
+        let p = std::path::Path::new(dir).join("sh");
+        if p.exists() {
+            return p.canonicalize().unwrap().to_string_lossy().into_owned();
+        }
+    }
+    "/bin/sh".to_owned()
+}
+
+/// Builds derivations with a builder script and registers them.
+struct Drvs {
+    store_dir: StoreDir,
+    known: BTreeMap<StorePath, Derivation>,
+    cache: MaskedHashCache,
+}
+
+impl Drvs {
+    fn new(store_dir: StoreDir) -> Self {
+        Self {
+            store_dir,
+            known: BTreeMap::new(),
+            cache: MaskedHashCache::default(),
+        }
+    }
+
+    /// An input-addressed derivation running `script` with `sh -c`,
+    /// with `deps` as input derivations (their `out`), exported as `$dep0`, ….
+    fn make(
+        &mut self,
+        name: &str,
+        outputs: &[&str],
+        script: &str,
+        deps: &[&StorePath],
+    ) -> Derivation {
+        let mut env: BTreeMap<_, _> = [
+            ("builder", sh()),
+            ("name", name.to_owned()),
+            ("system", "x86_64-linux".to_owned()),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.as_bytes().into(), v.as_bytes().into()))
+        .collect();
+        let mut drvs = BTreeMap::new();
+        for (i, d) in deps.iter().enumerate() {
+            let dep = &self.known[*d];
+            let DerivationOutput::InputAddressed { path } = &dep.outputs["out"] else {
+                panic!()
+            };
+            env.insert(
+                format!("dep{i}").as_bytes().into(),
+                self.store_dir.display(path).as_bytes().into(),
+            );
+            drvs.insert((*d).clone(), InputNode::outputs(["out"]));
+        }
+        for o in outputs {
+            env.insert(o.as_bytes().into(), b"".as_slice().into());
+        }
+        let mut drv = Derivation {
+            name: name.to_owned(),
+            outputs: outputs
+                .iter()
+                .map(|o| ((*o).to_owned(), DerivationOutput::Deferred))
+                .collect(),
+            inputs: DerivationInputs {
+                srcs: BTreeSet::new(),
+                drvs,
+            },
+            platform: b"x86_64-linux".as_slice().into(),
+            builder: sh().as_bytes().into(),
+            args: vec![b"-c".as_slice().into(), script.as_bytes().into()],
+            env,
+            structured_attrs: None,
+        };
+        let known = self.known.clone();
+        let read = move |p: &StorePath| -> Result<Derivation, DerivationError> {
+            known
+                .get(p)
+                .cloned()
+                .ok_or_else(|| DerivationError::Read(p.to_string()))
+        };
+        let m = Masker {
+            store_dir: &self.store_dir,
+            read: &read,
+            cache: &self.cache,
+            xp: ExperimentalFeatures::default(),
+        };
+        m.fill_in_output_paths(&mut drv).unwrap();
+        drv
+    }
+
+    async fn add(&mut self, c: &mut Client, drv: Derivation) -> StorePath {
+        let text = String::from_utf8(drv.to_aterm(&self.store_dir).unwrap()).unwrap();
+        let Response::Path(p) = c
+            .call(&Request::AddTextToStore(AddTextToStoreRequest {
+                name: format!("{}.drv", drv.name),
+                text,
+                references: drv.inputs.references(),
+            }))
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(p, drv.store_path(&self.store_dir).unwrap());
+        self.known.insert(p.clone(), drv);
+        p
+    }
+
+    fn out(&self, drv: &StorePath, name: &str) -> StorePath {
+        let DerivationOutput::InputAddressed { path } = &self.known[drv].outputs[name] else {
+            panic!()
+        };
+        path.clone()
+    }
+}
+
+fn all(drv: &StorePath) -> DerivedPath {
+    DerivedPath::built(drv.clone(), OutputsSpec::All)
+}
+
+/// `BuildPathsWithResults`, returning the results and the build log lines.
+async fn build(
+    c: &mut Client,
+    paths: Vec<DerivedPath>,
+    mode: BuildMode,
+) -> (
+    Vec<ekabuild_core::KeyedBuildResult>,
+    Vec<String>,
+    Vec<String>,
+) {
+    let req = Request::BuildPathsWithResults(BuildPathsRequest { paths, mode });
+    c.send(&req).await;
+    let (msgs, err) = c.messages().await;
+    assert!(err.is_none(), "{err:?}");
+    let mut lines = Vec::new();
+    let mut texts = Vec::new();
+    for m in msgs {
+        match m {
+            StderrMessage::Result { fields, .. } => {
+                for f in fields {
+                    if let ekabuild_wire::daemon::Field::String(s) = f {
+                        lines.push(s);
+                    }
+                }
+            }
+            StderrMessage::StartActivity { text, .. } if !text.is_empty() => texts.push(text),
+            StderrMessage::Next(s) => texts.push(s),
+            _ => {}
+        }
+    }
+    let Response::KeyedBuildResults(r) = Response::read(
+        req.op(),
+        &c.ctx,
+        &mut c.r,
+        ekabuild_wire::aio::ReadLimits::default(),
+    )
+    .await
+    .unwrap() else {
+        panic!()
+    };
+    (r, lines, texts)
+}
+
+fn read_file(d: &Daemon, p: &StorePath) -> String {
+    std::fs::read_to_string(PathBuf::from(d.store_dir.display(p))).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn builds_a_chain_and_logs() {
+    let d = Daemon::start(&["--force-trusted"], "sandbox = false\nmax-jobs = 2\n");
+    let mut c = d.connect().await;
+    let mut drvs = Drvs::new(d.store_dir.clone());
+
+    let dep = drvs.make("dep", &["out"], "echo hello from dep; echo dep > $out", &[]);
+    let dep = drvs.add(&mut c, dep).await;
+    let top = drvs.make(
+        "top",
+        &["out", "dev"],
+        "echo building top; read x < $dep0; echo $x-top > $out; echo $out > $dev",
+        &[&dep],
+    );
+    let top = drvs.add(&mut c, top).await;
+
+    // QueryMissing: both will be built.
+    let Response::Missing(m) = c
+        .call(&Request::QueryMissing(vec![all(&top)]))
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(m.will_build, BTreeSet::from([dep.clone(), top.clone()]));
+
+    let (r, lines, texts) = build(&mut c, vec![all(&top)], BuildMode::Normal).await;
+    assert_eq!(r.len(), 1);
+    let BuildOutcome::Success(s) = &r[0].result.outcome else {
+        panic!("{:?}", r[0].result)
+    };
+    assert_eq!(s.status, BuildSuccessStatus::Built);
+    let out = drvs.out(&top, "out");
+    let dev = drvs.out(&top, "dev");
+    assert_eq!(s.built_outputs["out"].out_path, out);
+    assert_eq!(s.built_outputs["dev"].out_path, dev);
+    assert!(c.is_valid(&out).await);
+    assert_eq!(read_file(&d, &out), "dep-top\n");
+    assert_eq!(
+        read_file(&d, &dev),
+        format!("{}\n", d.store_dir.display(&out))
+    );
+    assert!(lines.contains(&"hello from dep".to_owned()), "{lines:?}");
+    assert!(lines.contains(&"building top".to_owned()), "{lines:?}");
+    assert!(
+        texts.contains(&format!("building '{}'", d.store_dir.display(&top))),
+        "{texts:?}"
+    );
+
+    // References: `dev` refers to `out`, `out` to nothing.
+    let Response::PathInfo(Some(info)) =
+        c.call(&Request::QueryPathInfo(dev.clone())).await.unwrap()
+    else {
+        panic!()
+    };
+    assert!(info.references.contains(&out));
+
+    // The log file, in upstream's layout.
+    let base = top.base_name();
+    let log = d
+        .root()
+        .join("var/log/nix/drvs")
+        .join(&base[..2])
+        .join(format!("{}.bz2", &base[2..]));
+    let mut text = String::new();
+    bzip2::read::BzDecoder::new(std::fs::File::open(&log).unwrap())
+        .read_to_string(&mut text)
+        .unwrap();
+    assert_eq!(text, "building top\n");
+
+    // Already valid now.
+    let (r, _, _) = build(&mut c, vec![all(&top)], BuildMode::Normal).await;
+    let BuildOutcome::Success(s) = &r[0].result.outcome else {
+        panic!()
+    };
+    assert_eq!(s.status, BuildSuccessStatus::AlreadyValid);
+
+    // `--check` rebuilds and compares: deterministic.
+    let (r, _, texts) = build(&mut c, vec![all(&dep)], BuildMode::Check).await;
+    assert!(
+        matches!(r[0].result.outcome, BuildOutcome::Success(_)),
+        "{:?}",
+        r[0].result
+    );
+    assert!(
+        texts.contains(&format!(
+            "checking outputs of '{}'",
+            d.store_dir.display(&dep)
+        )),
+        "{texts:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn failures_report_the_log_tail() {
+    let d = Daemon::start(&["--force-trusted"], "sandbox = false\n");
+    let mut c = d.connect().await;
+    let mut drvs = Drvs::new(d.store_dir.clone());
+    let bad = drvs.make("bad", &["out"], "echo one; echo two; exit 3", &[]);
+    let bad = drvs.add(&mut c, bad).await;
+
+    let (r, _, _) = build(&mut c, vec![all(&bad)], BuildMode::Normal).await;
+    let BuildOutcome::Failure(f) = &r[0].result.outcome else {
+        panic!()
+    };
+    // Unsandboxed builds fail transiently (`isSandboxed` of an IA drv is
+    // true, so this is permanent).
+    assert_eq!(f.status, BuildFailureStatus::PermanentFailure);
+    assert!(f.msg.contains("failed with exit code 3"), "{}", f.msg);
+    assert!(
+        f.msg.contains("one\n") && f.msg.contains("two"),
+        "{}",
+        f.msg
+    );
+
+    // `BuildPaths` re-throws the failure as the operation's error.
+    let e = c
+        .call(&Request::BuildPaths(BuildPathsRequest {
+            paths: vec![all(&bad)],
+            mode: BuildMode::Normal,
+        }))
+        .await
+        .unwrap_err();
+    assert!(e.msg.contains("failed with exit code 3"), "{}", e.msg);
+
+    // keep-failed keeps the build directory and says so.
+    c.call(&Request::SetOptions(
+        ekabuild_wire::daemon::ClientSettings {
+            keep_failed: true,
+            max_build_jobs: 1,
+            verbosity: ekabuild_wire::daemon::Verbosity::Info,
+            ..ekabuild_wire::daemon::ClientSettings::default()
+        },
+    ))
+    .await
+    .unwrap();
+    let (r, _, texts) = build(&mut c, vec![all(&bad)], BuildMode::Normal).await;
+    assert!(
+        matches!(r[0].result.outcome, BuildOutcome::Failure(_)),
+        "{:?}",
+        r[0].result
+    );
+    let note = texts
+        .iter()
+        .find(|t| t.contains("keeping build directory"))
+        .unwrap_or_else(|| panic!("{texts:?}"));
+    let kept = note.split('"').nth(1).unwrap();
+    assert!(std::path::Path::new(kept).is_dir(), "{kept}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn post_build_hook_runs() {
+    let d = Daemon::start(&["--force-trusted"], "sandbox = false\n");
+    let hook = d.root().join("hook.sh");
+    let dest = d.root().join("hook-out");
+    std::fs::write(
+        &hook,
+        format!(
+            "#!{}\necho \"$DRV_PATH $OUT_PATHS\" > {}\necho hook says hi\n",
+            sh(),
+            dest.display()
+        ),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut c = d.connect().await;
+    c.call(&set_options(&[("post-build-hook", hook.to_str().unwrap())]))
+        .await
+        .unwrap();
+    let mut drvs = Drvs::new(d.store_dir.clone());
+    let x = drvs.make("x", &["out"], "echo x > $out", &[]);
+    let x = drvs.add(&mut c, x).await;
+    let (r, lines, _) = build(&mut c, vec![all(&x)], BuildMode::Normal).await;
+    assert!(
+        matches!(r[0].result.outcome, BuildOutcome::Success(_)),
+        "{:?}",
+        r[0].result
+    );
+    assert!(lines.contains(&"hook says hi".to_owned()), "{lines:?}");
+    assert_eq!(
+        std::fs::read_to_string(&dest).unwrap(),
+        format!(
+            "{} {}\n",
+            d.store_dir.display(&x),
+            d.store_dir.display(&drvs.out(&x, "out"))
+        )
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn untrusted_build_derivation_needs_content_addressing() {
+    let d = Daemon::start(&["--force-untrusted"], "sandbox = false\n");
+    let mut c = d.connect().await;
+    let mut drvs = Drvs::new(d.store_dir.clone());
+    let x = drvs.make("x", &["out"], "echo x > $out", &[]);
+    let path = x.store_path(&d.store_dir).unwrap();
+    let raw = x
+        .outputs
+        .iter()
+        .map(|(n, o)| {
+            let r = o.to_raw(&d.store_dir, &x.name, n).unwrap();
+            (
+                n.clone(),
+                ekabuild_wire::daemon::DerivationOutputRaw {
+                    path: r.path,
+                    hash_algo: r.hash_algo,
+                    hash: r.hash,
+                },
+            )
+        })
+        .collect();
+    let wire = ekabuild_wire::daemon::BasicDerivation {
+        outputs: raw,
+        input_srcs: BTreeSet::new(),
+        platform: "x86_64-linux".into(),
+        builder: sh(),
+        args: vec!["-c".into(), "echo x > $out".into()],
+        env: x
+            .env
+            .iter()
+            .map(|(k, v)| {
+                (
+                    String::from_utf8(k.to_vec()).unwrap(),
+                    String::from_utf8(v.to_vec()).unwrap(),
+                )
+            })
+            .collect(),
+    };
+    let e = c
+        .call(&Request::BuildDerivation(
+            ekabuild_wire::daemon::BuildDerivationRequest {
+                drv_path: path,
+                drv: wire,
+                mode: BuildMode::Normal,
+            },
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        e.msg,
+        "you are not privileged to build input-addressed derivations"
+    );
+}

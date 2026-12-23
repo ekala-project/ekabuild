@@ -55,6 +55,39 @@ pub struct Rejection {
     pub missing_features: Option<(BTreeSet<String>, BTreeSet<String>)>,
 }
 
+/// Opaque per-request settings for the executor (the client's
+/// `keep-failed`, `post-build-hook`, `build-dir`, …), set by the daemon in
+/// [`RequestOptions::context`](crate::RequestOptions::context). A build
+/// shared by several requests gets the context of the oldest one.
+/// Compared by identity.
+#[derive(Clone)]
+pub struct JobContext(pub Arc<dyn std::any::Any + Send + Sync>);
+
+impl JobContext {
+    pub fn new<T: std::any::Any + Send + Sync>(value: T) -> Self {
+        Self(Arc::new(value))
+    }
+
+    /// The context as `T`, if it is one.
+    pub fn get<T: std::any::Any>(&self) -> Option<&T> {
+        self.0.downcast_ref()
+    }
+}
+
+impl PartialEq for JobContext {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for JobContext {}
+
+impl std::fmt::Debug for JobContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("JobContext(..)")
+    }
+}
+
 /// One build to run.
 #[derive(Debug, Clone)]
 pub struct BuildJob {
@@ -66,6 +99,8 @@ pub struct BuildJob {
     /// Each output's path, where known before the build
     /// (`initialOutputs`).
     pub outputs: BTreeMap<String, Option<StorePath>>,
+    /// The requesting client's executor settings, if any.
+    pub context: Option<JobContext>,
 }
 
 /// A structured `@nix` log line or activity (`LogJson` in the design);

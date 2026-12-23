@@ -87,9 +87,10 @@ fn open_daemon(args: &Args, paths: NixPaths) -> Result<Daemon, BoxError> {
 
 async fn open_daemon_async(args: &Args, paths: NixPaths) -> Result<Arc<Daemon>, BoxError> {
     let args = args.clone();
-    Ok(Arc::new(
-        tokio::task::spawn_blocking(move || open_daemon(&args, paths)).await??,
-    ))
+    let daemon = Arc::new(tokio::task::spawn_blocking(move || open_daemon(&args, paths)).await??);
+    // The scheduler and executor, from the daemon's settings.
+    let _ = daemon.builds();
+    Ok(daemon)
 }
 
 // ---------------------------------------------------------------------------

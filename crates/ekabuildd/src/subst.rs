@@ -23,11 +23,10 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 use ekabuild_config::DaemonSettings;
-use ekabuild_core::build_result::BuildOutcome;
 use ekabuild_core::derived_path::SingleDerivedPath;
 use ekabuild_core::{
-    BuildFailureStatus, BuildResult, BuildSuccessStatus, DerivedPath, OutputsSpec, StoreDir,
-    StorePath, UnkeyedRealisation, ValidPathInfo,
+    BuildFailureStatus, BuildSuccessStatus, DerivedPath, OutputsSpec, StoreDir, StorePath,
+    ValidPathInfo,
 };
 use ekabuild_store::IngestedNar;
 use ekabuild_subst::{
@@ -41,7 +40,7 @@ use tokio::sync::mpsc;
 use crate::add::{self, ChanReader, Prepared, Roots};
 use crate::drv;
 use crate::log::{Captured, capture};
-use crate::session::{BUILD_STUB, output_map};
+use crate::session::output_map;
 use crate::state::{Daemon, PathGuard, lock};
 
 /// The key of a substituter: everything of a session's settings that
@@ -106,6 +105,21 @@ impl SubstPool {
         subs.insert(key, s.clone());
         Some(s)
     }
+}
+
+/// The identity of the substituters of a session with `settings` (see
+/// [`ekabuild_sched::Substitute::key`]).
+pub(crate) fn subst_key(settings: &DaemonSettings) -> String {
+    format!(
+        "{:?}",
+        Key {
+            substituters: settings.substituters.clone(),
+            trusted_public_keys: settings.trusted_public_keys.clone(),
+            secret_key_files: settings.secret_key_files.clone(),
+            require_sigs: settings.require_sigs,
+            fallback: settings.fallback,
+        }
+    )
 }
 
 fn sink_err(e: OpError) -> SinkError {
@@ -333,68 +347,6 @@ impl SubstCx {
                 .is_some_and(|v| v.trim() == "true")
     }
 
-    /// Realises one `BuildPaths` target without building: valid already,
-    /// or substituted. Anything that would need a build fails with the M3
-    /// stub. Blocking.
-    pub(crate) fn realise(
-        &self,
-        target: &DerivedPath,
-    ) -> Result<(Realised, BTreeMap<String, UnkeyedRealisation>), OpError> {
-        let d = &self.daemon;
-        let stub = || Err((BuildFailureStatus::MiscFailure, BUILD_STUB.to_owned()));
-        match target {
-            DerivedPath::Opaque(p) => Ok((self.substitute(p), BTreeMap::new())),
-            DerivedPath::Built { drv_path, outputs } => {
-                let SingleDerivedPath::Opaque(drv_path) = drv_path else {
-                    return Ok((stub(), BTreeMap::new()));
-                };
-                if !d.is_valid(drv_path)? && self.substitute(drv_path).is_err() {
-                    return Ok((stub(), BTreeMap::new()));
-                }
-                let map = output_map(d, drv_path)?;
-                let wanted: Vec<&String> = match outputs {
-                    OutputsSpec::All => map.keys().collect(),
-                    OutputsSpec::Names(names) => {
-                        if let Some(bad) = names.iter().find(|n| !map.contains_key(*n)) {
-                            return Err(OpError::new(format!(
-                                "derivation '{}' does not have wanted outputs '{bad}'",
-                                d.print(drv_path)
-                            )));
-                        }
-                        names.iter().collect()
-                    }
-                };
-                let mut built = BTreeMap::new();
-                let mut missing = Vec::new();
-                for name in wanted {
-                    match map.get(name).cloned().flatten() {
-                        Some(p) if d.is_valid(&p)? => {
-                            built.insert(name.clone(), UnkeyedRealisation::new(p));
-                        }
-                        Some(p) => missing.push((name.clone(), p)),
-                        None => return Ok((stub(), BTreeMap::new())),
-                    }
-                }
-                if missing.is_empty() {
-                    return Ok((Ok(BuildSuccessStatus::AlreadyValid), built));
-                }
-                if self.sub.is_none() || !self.substitutes_allowed(&read_drv(d, drv_path)?) {
-                    return Ok((stub(), BTreeMap::new()));
-                }
-                let paths: Vec<StorePath> = missing.iter().map(|(_, p)| p.clone()).collect();
-                let results = self.substitute_all(&paths);
-                if results.iter().any(Result::is_err) {
-                    // The outputs would have to be built.
-                    return Ok((stub(), BTreeMap::new()));
-                }
-                for (name, p) in missing {
-                    built.insert(name, UnkeyedRealisation::new(p));
-                }
-                Ok((Ok(BuildSuccessStatus::Substituted), built))
-            }
-        }
-    }
-
     /// `queryMissing`: what must be built, what can be substituted (with
     /// download and NAR sizes), and what is unknown. Blocking.
     pub(crate) fn query_missing(&self, targets: Vec<DerivedPath>) -> Result<MissingInfo, OpError> {
@@ -483,21 +435,4 @@ fn read_drv(d: &Daemon, drv: &StorePath) -> Result<drv::Derivation, OpError> {
         .map_err(|e| OpError::new(format!("reading '{}': {e}", file.display())))?;
     drv::parse(d.store_dir(), &text)
         .map_err(|e| OpError::new(format!("error parsing derivation '{}': {e}", d.print(drv))))
-}
-
-/// A `BuildResult` from a realisation.
-pub(crate) fn build_result(
-    r: Realised,
-    built: BTreeMap<String, UnkeyedRealisation>,
-) -> BuildResult {
-    match r {
-        Ok(status) => {
-            let mut res = BuildResult::success(status);
-            if let BuildOutcome::Success(s) = &mut res.outcome {
-                s.built_outputs = built;
-            }
-            res
-        }
-        Err((status, msg)) => BuildResult::failure(status, msg),
-    }
 }

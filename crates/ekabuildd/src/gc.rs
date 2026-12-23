@@ -169,6 +169,15 @@ impl GcStore for GcView<'_> {
     }
 }
 
+/// The scheduler's temp roots as a session of the registry, held while
+/// the guard lives (`{temp:builds}`).
+fn scheduler_roots(d: &Daemon) -> Option<ekabuild_gc::TempRootSession> {
+    let b = d.builds.get()?;
+    let s = d.temp_roots.session("builds");
+    s.add_all(&b.scheduler.temp_roots());
+    Some(s)
+}
+
 /// The GC settings of a session.
 fn gc_settings(d: &Daemon, s: &ekabuild_config::DaemonSettings) -> Option<GcSettings> {
     let interop = d.gc_interop()?;
@@ -193,6 +202,7 @@ pub(crate) fn find_roots(
 ) -> Result<wire::Roots, OpError> {
     // Finding roots takes no lock; a guest reads them too.
     let settings = gc_settings(d, s).unwrap_or_default();
+    let _builds = scheduler_roots(d);
     let view = GcView(d);
     let gc = GarbageCollector::new(&view, &d.gc_layout, &d.temp_roots, settings);
     let roots: Roots = gc.find_roots(censor).map_err(gc_err)?;
@@ -231,6 +241,9 @@ pub(crate) fn collect_garbage(
             delete_referrers,
         },
     };
+    // What running builds need (their inputs, derivations and known
+    // outputs) is rooted for the whole run.
+    let _builds = scheduler_roots(d);
     let view = GcView(d);
     let gc = GarbageCollector::new(&view, &d.gc_layout, &d.temp_roots, settings);
     let r: GcResults = gc

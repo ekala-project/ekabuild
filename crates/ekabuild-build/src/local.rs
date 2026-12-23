@@ -1,0 +1,1322 @@
+//! The local executor (WP6, `docs/m3-design.md` §3.3, §4.2, §5, §6):
+//! [`LocalExecutor`] runs a [`BuildJob`] on this machine through the
+//! `ekabuild-sandbox` helper and registers its outputs.
+//!
+//! Per build, mirroring upstream's `DerivationBuildingGoal::buildLocally`
+//! and `UnixDerivationBuilderImpl` (`nix:src/libstore/build/derivation-building-goal.cc:1033-1330`,
+//! `nix:src/libstore/unix/build/unix-derivation-builder.cc:240-400,960-1000`):
+//!
+//! 1. the initial outputs: valid, present-but-invalid (deleted, as
+//!    upstream's "removing invalid path"), or absent;
+//! 2. the input closure, the build directory (`build-dir`, `nix-<pid>-<n>`),
+//!    the scratch outputs and `inputRewrites` ([`ScratchOutputs`]), the
+//!    desugared environment ([`DesugaredEnv`]) and the builder environment
+//!    ([`BuilderEnv`]); the extra files are written into the build dir;
+//! 3. the helper is spawned with a [`SandboxSpec`] on stdin (kept open as
+//!    the lifeline: dropping the run future closes it, and the helper kills
+//!    the whole tree) and a PTY as stderr. The setup protocol (`"\2\n"`,
+//!    `"\1"` + error) is consumed; the rest of the stream is the build log,
+//!    written raw to the [`LogFile`] and sent as [`BuildEvent::Log`]. The
+//!    scheduler parses lines, enforces the limits and keeps the tail;
+//! 4. when the builder exits the [`Grant`] is dropped (the slot is free
+//!    while outputs are registered); a failure keeps the build dir with
+//!    `keep-failed` (not for builtins);
+//! 5. [`register_outputs`], then the `post-build-hook` (§7).
+//!
+//! Messages for the client that do not come from the builder (the
+//! `keep-failed` note, registration errors logged by upstream, the
+//! post-build hook activity) are sent as [`BuildEvent::Json`] in upstream's
+//! `@nix` JSON-log shape, without the prefix: `msg`, and `start`/`result`/
+//! `stop` with executor-local ids. They are *trusted*: the daemon honours
+//! every action, unlike `@nix` lines in the builder's own log.
+//!
+//! **Sandbox.** M3a runs every build without namespaces
+//! ([`Isolation::None`]), as upstream does with `sandbox = false`, still
+//! applying the [`Hardening`]. With `sandbox = true` (or `relaxed` for
+//! sandboxable derivations) the build falls back to that, with a warning,
+//! when `sandbox-fallback` is set, and fails otherwise; the namespace
+//! sandbox is M3b.
+//!
+//! **Build uids** come from a [`UidBroker`] (Decision 26). The only one is
+//! [`SingleUid`]: every build runs as the daemon's own uid.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+use ekabuild_core::derivation::{
+    BasicDerivation, ByteString, Derivation, DerivationOptions, DerivationOutput, DerivationType,
+    ExperimentalFeatures,
+};
+use ekabuild_core::path_info::UnkeyedValidPathInfo;
+use ekabuild_core::store_path::{StoreDir, StorePath};
+use ekabuild_core::{BuildFailure, BuildFailureStatus, BuildTimings, UnkeyedRealisation};
+use ekabuild_db::PathState;
+use ekabuild_sandbox::{Hardening, Isolation, Personality, Report, SPEC_VERSION, SandboxSpec};
+use ekabuild_sched::{
+    BuildEvent, BuildJob, BuildMode as SchedMode, BuiltOutputs, EventSink, Executor, ExecutorId,
+    Grant, JobShape, Rejection, RunFailure, RunOutcome, TokenPool,
+};
+use ekabuild_store::Store;
+use futures::future::BoxFuture;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::mpsc;
+
+use crate::builddir::BuildDir;
+use crate::env::{
+    BuildDirLayout, BuilderEnv, DesugaredEnv, EnvError, EnvParams, EnvStore, KnownOutput,
+    PathStatus, ScratchOutputs,
+};
+use crate::hooks::{PostBuildHook, ProcStatus, run_post_build_hook, status_to_string};
+use crate::log::{LogFile, LogFileSettings};
+use crate::register::{
+    BuildMode as RegMode, CanonOptions, InitialOutput, RegisterError, RegisterRequest, Signer,
+    magenta, path_fmt, register_outputs,
+};
+
+/// The context file of a builtin builder, in its build directory.
+pub const BUILTIN_CONTEXT_FILE: &str = ".ekabuild-builtin-context.json";
+
+/// `lvlError`, `lvlWarn`, `lvlInfo`, `lvlTalkative` (`nix:src/libutil/include/nix/util/logging.hh`).
+pub const LVL_ERROR: u64 = 0;
+pub const LVL_WARN: u64 = 1;
+pub const LVL_INFO: u64 = 3;
+pub const LVL_TALKATIVE: u64 = 4;
+/// `actPostBuildHook`, `resPostBuildLogLine`.
+pub const ACT_POST_BUILD_HOOK: u64 = 110;
+pub const RES_POST_BUILD_LOG_LINE: u64 = 107;
+
+/// The uid and gid a build runs as on the host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BuildUid {
+    pub uid: u32,
+    pub gid: u32,
+}
+
+/// Where build uids come from (Decision 26). Later: `NewUidMap` (per-build
+/// subuids) and `PrivHelper`.
+pub trait UidBroker: Send + Sync + std::fmt::Debug + 'static {
+    /// A uid for one build; released when dropped.
+    fn acquire(&self) -> Result<BuildUid, String>;
+    /// `canonicalisePathMetaData`'s uid range for outputs: `None` accepts
+    /// any owner (upstream without build users).
+    fn uid_range(&self, uid: BuildUid) -> Option<(u32, u32)> {
+        let _ = uid;
+        None
+    }
+}
+
+/// Every build runs as the daemon's own uid (upstream single-user mode).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SingleUid;
+
+impl UidBroker for SingleUid {
+    fn acquire(&self) -> Result<BuildUid, String> {
+        Ok(BuildUid {
+            uid: rustix::process::geteuid().as_raw(),
+            gid: rustix::process::getegid().as_raw(),
+        })
+    }
+}
+
+/// `sandbox`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SandboxMode {
+    #[default]
+    Enabled,
+    Relaxed,
+    Disabled,
+}
+
+/// What a builtin builder takes from the settings (its `Context`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BuiltinSettings {
+    pub hashed_mirrors: Vec<String>,
+    /// `netrc-file`.
+    pub netrc_file: Option<PathBuf>,
+    /// `ssl-cert-file`.
+    pub ssl_cert_file: Option<PathBuf>,
+    pub user_agent_suffix: String,
+    pub connect_timeout_secs: u64,
+    pub stalled_download_timeout_secs: u64,
+    pub download_attempts: u32,
+}
+
+/// Temp-roots paths in the requesting client's session (blocking).
+pub type RootsFn = Arc<dyn Fn(&[StorePath]) + Send + Sync>;
+
+/// The requesting client's settings for a build, passed through
+/// [`ekabuild_sched::RequestOptions::context`] as an `Arc<JobSettings>`.
+#[derive(Clone, Default)]
+pub struct JobSettings {
+    /// The client's effective `cores` (0 = unset). An explicit value is the
+    /// builder's `NIX_BUILD_CORES`, as upstream; otherwise the share the
+    /// pool granted (Decision 27, D4 (b)).
+    pub cores: u32,
+    pub keep_failed: bool,
+    /// `build-dir`; default `<state-dir>/builds`.
+    pub build_dir: Option<PathBuf>,
+    pub sandbox: SandboxMode,
+    pub sandbox_fallback: bool,
+    /// `post-build-hook`; empty for none.
+    pub post_build_hook: String,
+    /// `diff-hook`, if `run-diff-hook` is set.
+    pub diff_hook: Option<PathBuf>,
+    /// `impure-env`.
+    pub impure_env: BTreeMap<String, String>,
+    pub filter_syscalls: bool,
+    pub allow_new_privileges: bool,
+    /// `NIX_CONFIG` for the post-build hook.
+    pub nix_config: String,
+    pub builtins: BuiltinSettings,
+    /// Temp-roots outputs and inputs in the client's session.
+    pub roots: Option<RootsFn>,
+    /// Signs outputs with the client's `secret-key-files` (a trusted
+    /// client may set them); `None`: the daemon's.
+    pub signer: Option<Arc<dyn Signer + Send + Sync>>,
+}
+
+impl std::fmt::Debug for JobSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JobSettings")
+            .field("keep_failed", &self.keep_failed)
+            .field("build_dir", &self.build_dir)
+            .field("sandbox", &self.sandbox)
+            .field("post_build_hook", &self.post_build_hook)
+            .finish_non_exhaustive()
+    }
+}
+
+impl JobSettings {
+    /// Upstream's defaults.
+    pub fn upstream() -> Self {
+        Self {
+            sandbox_fallback: true,
+            filter_syscalls: true,
+            ..Self::default()
+        }
+    }
+}
+
+/// The daemon side the executor needs.
+pub trait BuildHost: Send + Sync + 'static {
+    fn store(&self) -> &Store;
+    /// Signs with `secret-key-files`.
+    fn signer(&self) -> &dyn Signer;
+}
+
+/// Daemon-wide executor configuration.
+#[derive(Debug, Clone)]
+pub struct LocalConfig {
+    pub store_dir: StoreDir,
+    /// Where store paths live on disk (`realStoreDir`).
+    pub real_store_dir: PathBuf,
+    /// The default `build-dir`: `<state-dir>/builds`.
+    pub default_build_dir: PathBuf,
+    pub log: LogFileSettings,
+    /// The `ekabuild-sandbox` helper binary.
+    pub helper: PathBuf,
+    /// The `ekabuild-builtins` binary.
+    pub builtins: PathBuf,
+    /// `system`.
+    pub system: String,
+    /// `extra-platforms`.
+    pub extra_platforms: BTreeSet<String>,
+    /// `system-features` (with `ca-derivations` etc. added for enabled
+    /// experimental features, as upstream's store config).
+    pub system_features: BTreeSet<String>,
+    pub xp: ExperimentalFeatures,
+    /// `configurable-impure-env` is enabled.
+    pub configurable_impure_env: bool,
+    /// `ignored-acls`.
+    pub ignored_acls: BTreeSet<String>,
+    /// Extra environment of the post-build hook. The daemon sets
+    /// `NIX_REMOTE` to its own socket when its environment would make a
+    /// `nix` in the hook open the store directly: ekabuild's store is not
+    /// the C++ local store, so such a hook would not see its outputs.
+    pub hook_env: Vec<(String, String)>,
+}
+
+/// The local machine as an [`Executor`].
+#[derive(Clone)]
+pub struct LocalExecutor {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    config: LocalConfig,
+    host: Arc<dyn BuildHost>,
+    uids: Arc<dyn UidBroker>,
+    pool: TokenPool,
+    warned_sandbox: AtomicBool,
+    active: parking_lot::Mutex<BTreeMap<u64, ActiveBuild>>,
+}
+
+/// A build running now (`QueryActiveBuilds`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveBuild {
+    pub drv_path: StorePath,
+    /// Seconds since the epoch.
+    pub start_time: i64,
+    /// The sandbox helper's pid.
+    pub pid: Option<u32>,
+}
+
+/// Removes an [`ActiveBuild`] entry on drop.
+struct ActiveGuard {
+    inner: Arc<Inner>,
+    id: u64,
+}
+
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        self.inner.active.lock().remove(&self.id);
+    }
+}
+
+impl std::fmt::Debug for LocalExecutor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LocalExecutor")
+            .field("config", &self.inner.config)
+            .finish_non_exhaustive()
+    }
+}
+
+impl LocalExecutor {
+    pub fn new(
+        config: LocalConfig,
+        host: Arc<dyn BuildHost>,
+        uids: Arc<dyn UidBroker>,
+        pool: TokenPool,
+    ) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                config,
+                host,
+                uids,
+                pool,
+                warned_sandbox: AtomicBool::new(false),
+                active: parking_lot::Mutex::new(BTreeMap::new()),
+            }),
+        }
+    }
+
+    pub fn config(&self) -> &LocalConfig {
+        &self.inner.config
+    }
+
+    /// The builds running now.
+    pub fn active_builds(&self) -> Vec<ActiveBuild> {
+        self.inner.active.lock().values().cloned().collect()
+    }
+}
+
+impl Executor for LocalExecutor {
+    fn id(&self) -> ExecutorId {
+        ExecutorId("local".to_owned())
+    }
+
+    /// `canBuildLocally` (`derivation-building-goal.cc:590-620`): the
+    /// platform is `system` or one of `extra-platforms` (any for
+    /// builtins), and every required feature is in `system-features`.
+    fn eligible(&self, job: &JobShape) -> Result<(), Rejection> {
+        let c = &self.inner.config;
+        let mut r = Rejection::default();
+        if !job.is_builtin && job.system != c.system && !c.extra_platforms.contains(&job.system) {
+            r.bad_platform = Some((job.system.clone(), c.system.clone()));
+        }
+        if !job.required_features.is_subset(&c.system_features) {
+            r.missing_features = Some((job.required_features.clone(), c.system_features.clone()));
+        }
+        if r == Rejection::default() {
+            Ok(())
+        } else {
+            Err(r)
+        }
+    }
+
+    fn pool(&self) -> &TokenPool {
+        &self.inner.pool
+    }
+
+    fn run(
+        &self,
+        job: BuildJob,
+        grant: Grant,
+        events: EventSink,
+    ) -> BoxFuture<'static, RunOutcome> {
+        let inner = Arc::clone(&self.inner);
+        Box::pin(async move { run(inner, job, grant, events).await })
+    }
+}
+
+fn now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
+/// Executor-local activity ids for [`BuildEvent::Json`].
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+/// A `msg` for the client.
+pub fn json_msg(level: u64, msg: &str) -> String {
+    serde_json::json!({"action": "msg", "level": level, "msg": msg}).to_string()
+}
+
+fn send_msg(events: &EventSink, level: u64, msg: &str) {
+    events.send(BuildEvent::Json(json_msg(level, msg)));
+}
+
+fn misc(msg: impl Into<String>) -> RunFailure {
+    RunFailure::Other(BuildFailure {
+        status: BuildFailureStatus::MiscFailure,
+        msg: msg.into(),
+        is_non_deterministic: false,
+    })
+}
+
+fn timings(start: i64) -> BuildTimings {
+    BuildTimings {
+        times_built: 1,
+        start_time: start,
+        stop_time: now(),
+        cpu_user: None,
+        cpu_system: None,
+    }
+}
+
+/// The store as `DesugaredEnv` needs it.
+struct HostEnvStore<'a> {
+    store: &'a Store,
+    store_dir: &'a StoreDir,
+    real: &'a Path,
+    xp: ExperimentalFeatures,
+}
+
+impl EnvStore for HostEnvStore<'_> {
+    fn store_dir(&self) -> &StoreDir {
+        self.store_dir
+    }
+
+    fn query_path_info(&self, path: &StorePath) -> Result<UnkeyedValidPathInfo, EnvError> {
+        match self.store.path_record(path) {
+            Ok(Some(r)) if r.state == PathState::Materialised => Ok(r.info.info),
+            Ok(_) => Err(EnvError::Store(format!(
+                "path '{}' is not valid",
+                self.store_dir.display(path)
+            ))),
+            Err(e) => Err(EnvError::Store(e.to_string())),
+        }
+    }
+
+    fn read_derivation(&self, drv_path: &StorePath) -> Result<Derivation, EnvError> {
+        read_derivation(self.store_dir, self.real, drv_path, self.xp).map_err(EnvError::Store)
+    }
+}
+
+/// `readDerivation` from the store dir.
+pub fn read_derivation(
+    store_dir: &StoreDir,
+    real: &Path,
+    drv_path: &StorePath,
+    xp: ExperimentalFeatures,
+) -> Result<Derivation, String> {
+    let file = real.join(drv_path.base_name());
+    let bytes = std::fs::read(&file).map_err(|e| format!("reading \"{}\": {e}", file.display()))?;
+    let name = ekabuild_core::derivation::name_from_path(drv_path).map_err(|e| e.to_string())?;
+    Derivation::parse_aterm(store_dir, &bytes, name, xp).map_err(|e| {
+        format!(
+            "error parsing derivation '{}': {e}",
+            store_dir.display(drv_path)
+        )
+    })
+}
+
+fn is_valid(store: &Store, p: &StorePath) -> Result<bool, String> {
+    Ok(store
+        .path_record(p)
+        .map_err(|e| e.to_string())?
+        .is_some_and(|r| r.state == PathState::Materialised))
+}
+
+/// The closure of `paths` over references (`computeFSClosure`).
+fn closure(
+    store: &Store,
+    paths: &BTreeSet<StorePath>,
+    sd: &StoreDir,
+) -> Result<BTreeSet<StorePath>, String> {
+    let mut out = BTreeSet::new();
+    let mut todo: Vec<StorePath> = paths.iter().cloned().collect();
+    while let Some(p) = todo.pop() {
+        if !out.insert(p.clone()) {
+            continue;
+        }
+        match store.path_record(&p).map_err(|e| e.to_string())? {
+            Some(r) if r.state == PathState::Materialised => {
+                todo.extend(
+                    r.info
+                        .info
+                        .references
+                        .into_iter()
+                        .filter(|r| !out.contains(r)),
+                );
+            }
+            _ => return Err(format!("path '{}' is not valid", sd.display(&p))),
+        }
+    }
+    Ok(out)
+}
+
+fn bytes_to_string(b: &[u8]) -> String {
+    String::from_utf8_lossy(b).into_owned()
+}
+
+/// Upstream's output lock files, `<output>.lock` in the store dir: the
+/// scheduler locks outputs in memory, but builders and tests look for the
+/// files (`gc-concurrent`). Removed on drop, as upstream deletes them once
+/// the outputs are valid.
+struct LockFiles(Vec<PathBuf>);
+
+impl Drop for LockFiles {
+    fn drop(&mut self) {
+        for p in &self.0 {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+/// Everything prepared before the builder starts.
+struct Prepared {
+    locks: LockFiles,
+    build_dir: BuildDir,
+    layout: BuildDirLayout,
+    scratch: ScratchOutputs,
+    initial: BTreeMap<String, InitialOutput>,
+    input_paths: BTreeSet<StorePath>,
+    spec: SandboxSpec,
+    log: LogFile,
+    drv_type: DerivationType,
+    uid: BuildUid,
+}
+
+/// Steps 1–2 (blocking).
+fn prepare(
+    inner: &Inner,
+    job: &BuildJob,
+    settings: &JobSettings,
+    cores: u32,
+    events: &EventSink,
+) -> Result<Prepared, RunFailure> {
+    let c = &inner.config;
+    let sd = &c.store_dir;
+    let store = inner.host.store();
+    let drv: &BasicDerivation = &job.drv;
+    let options: &DerivationOptions<StorePath> = &job.options;
+    let drv_type = drv.drv_type().map_err(|e| misc(e.to_string()))?;
+    let pdrv = sd.display(&job.drv_path);
+
+    // Sandboxing (`DerivationBuilderImpl` constructor, BE §3.1).
+    let no_chroot = options.no_chroot;
+    let use_chroot = match settings.sandbox {
+        SandboxMode::Enabled => {
+            if no_chroot {
+                return Err(misc(format!(
+                    "derivation {} has '__noChroot' set, but that's not allowed when 'sandbox' is 'true'",
+                    magenta(format!("'{pdrv}'"))
+                )));
+            }
+            true
+        }
+        SandboxMode::Relaxed => drv_type.is_sandboxed() && !no_chroot,
+        SandboxMode::Disabled => false,
+    };
+    if use_chroot {
+        if !settings.sandbox_fallback {
+            return Err(misc(
+                "this system does not support the kind of sandboxing that is required \
+                 (ekabuild: the namespace sandbox is not available until M3b; \
+                 set 'sandbox = false' or 'sandbox-fallback = true')",
+            ));
+        }
+        if !inner.warned_sandbox.swap(true, Ordering::Relaxed) {
+            send_msg(
+                events,
+                LVL_WARN,
+                &format!(
+                    "{}building without a sandbox: ekabuild's namespace sandbox is not available yet (M3b)",
+                    "\x1b[35;1mwarning:\x1b[0m "
+                ),
+            );
+        }
+    }
+
+    let uid = inner.uids.acquire().map_err(misc)?;
+
+    // Initial outputs; delete present-but-invalid ones.
+    let mut known: BTreeMap<String, Option<KnownOutput>> = BTreeMap::new();
+    let mut initial: BTreeMap<String, InitialOutput> = BTreeMap::new();
+    for (name, p) in &job.outputs {
+        let Some(p) = p else {
+            known.insert(name.clone(), None);
+            initial.insert(name.clone(), InitialOutput { known: None });
+            continue;
+        };
+        let valid = is_valid(store, p).map_err(misc)?;
+        let real = c.real_store_dir.join(p.base_name());
+        let present = std::fs::symlink_metadata(&real).is_ok();
+        let mut status = if valid {
+            PathStatus::Valid
+        } else if present {
+            PathStatus::Corrupt
+        } else {
+            PathStatus::Absent
+        };
+        if status == PathStatus::Corrupt {
+            tracing::debug!("removing invalid path '{}'", sd.display(p));
+            store
+                .remove_invalid_path(&c.real_store_dir, p)
+                .map_err(|e| misc(e.to_string()))?;
+            status = PathStatus::Absent;
+        }
+        known.insert(
+            name.clone(),
+            Some(KnownOutput {
+                path: p.clone(),
+                status,
+            }),
+        );
+        initial.insert(
+            name.clone(),
+            InitialOutput {
+                known: Some((p.clone(), valid)),
+            },
+        );
+    }
+
+    let mut locks = LockFiles(Vec::new());
+    for p in job.outputs.values().flatten() {
+        let lock = c.real_store_dir.join(format!("{}.lock", p.base_name()));
+        if std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(&lock)
+            .is_ok()
+        {
+            locks.0.push(lock);
+        }
+    }
+
+    // The input closure.
+    let input_paths = closure(store, &drv.inputs, sd).map_err(misc)?;
+    if let Some(roots) = &settings.roots {
+        let mut v: Vec<StorePath> = input_paths.iter().cloned().collect();
+        v.push(job.drv_path.clone());
+        v.extend(job.outputs.values().flatten().cloned());
+        roots(&v);
+    }
+
+    let build_root = settings
+        .build_dir
+        .clone()
+        .unwrap_or_else(|| c.default_build_dir.clone());
+    let build_dir = BuildDir::create(&build_root).map_err(|e| misc(e.to_string()))?;
+    let layout = BuildDirLayout::unsandboxed(build_dir.top().to_owned());
+
+    let scratch = ScratchOutputs::new(
+        sd,
+        &job.drv_path,
+        &drv.name,
+        &known,
+        layout.needs_hash_rewrite(),
+        job.mode == SchedMode::Repair,
+    )
+    .map_err(|e| misc(e.to_string()))?;
+    // Ensure redirected scratch paths are ours to use.
+    for s in scratch.redirected.values() {
+        if !is_valid(store, s).map_err(misc)? {
+            store
+                .remove_invalid_path(&c.real_store_dir, s)
+                .map_err(|e| misc(e.to_string()))?;
+        }
+    }
+
+    let env_store = HostEnvStore {
+        store,
+        store_dir: sd,
+        real: &c.real_store_dir,
+        xp: c.xp,
+    };
+    let desugared =
+        DesugaredEnv::create(&env_store, drv, options, &input_paths).map_err(env_failure)?;
+    let host_env = |k: &str| std::env::var(k).ok();
+    let params = EnvParams {
+        store_dir: sd,
+        layout: &layout,
+        drv_type,
+        build_cores: u64::from(if settings.cores != 0 {
+            settings.cores
+        } else {
+            cores.max(1)
+        }),
+        impure_env_vars: &options.impure_env_vars,
+        impure_env: &settings.impure_env,
+        configurable_impure_env: c.configurable_impure_env,
+        host_env: &host_env,
+        recursive_nix: false,
+    };
+    let benv = BuilderEnv::new(
+        &drv.builder,
+        &drv.args,
+        &desugared,
+        &scratch.input_rewrites,
+        &params,
+    )
+    .map_err(env_failure)?;
+    for (name, contents) in &benv.extra_files {
+        BuildDir::write_file(&layout.tmp_dir, name, contents).map_err(|e| misc(e.to_string()))?;
+    }
+
+    if layout.needs_hash_rewrite() && Path::new(crate::env::HOME_DIR).exists() {
+        return Err(misc(format!(
+            "home directory {} exists; please remove it to assure purity of builds without sandboxing",
+            magenta(path_fmt(crate::env::HOME_DIR))
+        )));
+    }
+
+    // The program.
+    let (builder, args) = if drv.is_builtin() {
+        let name = bytes_to_string(&drv.builder["builtin:".len()..]);
+        let ctx = builtin_context(drv, &settings.builtins)?;
+        BuildDir::write_file(&layout.tmp_dir, BUILTIN_CONTEXT_FILE, ctx.as_bytes())
+            .map_err(|e| misc(e.to_string()))?;
+        (
+            c.builtins.clone(),
+            vec![
+                name,
+                "--context".to_owned(),
+                layout
+                    .in_sandbox(Path::new(BUILTIN_CONTEXT_FILE))
+                    .to_string_lossy()
+                    .into_owned(),
+            ],
+        )
+    } else {
+        (
+            // `execve` resolves a relative builder against the working
+            // directory, the build dir.
+            layout
+                .tmp_dir_in_sandbox
+                .join(bytes_to_string(&benv.program)),
+            benv.argv
+                .iter()
+                .skip(1)
+                .map(|a| bytes_to_string(a))
+                .collect(),
+        )
+    };
+    let mut env = BTreeMap::new();
+    for kv in &benv.envp {
+        let kv = bytes_to_string(kv);
+        if let Some((k, v)) = kv.split_once('=') {
+            env.entry(k.to_owned()).or_insert_with(|| v.to_owned());
+        }
+    }
+    let system = bytes_to_string(&drv.platform);
+    let spec = SandboxSpec {
+        version: SPEC_VERSION,
+        builder,
+        args,
+        env,
+        cwd: layout.tmp_dir_in_sandbox.clone(),
+        isolation: Isolation::None,
+        hardening: Hardening {
+            no_new_privs: !settings.allow_new_privileges,
+            filter_syscalls: settings.filter_syscalls
+                && ekabuild_sandbox::seccomp::Arch::native().is_some(),
+            landlock: false,
+            personality: Personality::for_system_on_this_host(&system),
+        },
+        timeout_secs: None,
+        lifeline: true,
+    };
+
+    let log = LogFile::create(&c.log, &job.drv_path).map_err(|e| misc(e.to_string()))?;
+    Ok(Prepared {
+        locks,
+        build_dir,
+        layout,
+        scratch,
+        initial,
+        input_paths,
+        spec,
+        log,
+        drv_type,
+        uid,
+    })
+}
+
+fn env_failure(e: EnvError) -> RunFailure {
+    match e {
+        EnvError::InputRejected(m) => RunFailure::Other(BuildFailure {
+            status: BuildFailureStatus::InputRejected,
+            msg: m,
+            is_non_deterministic: false,
+        }),
+        other => misc(other.to_string()),
+    }
+}
+
+/// The builtin's `Context` JSON (see `ekabuild-builtins`).
+fn builtin_context(drv: &BasicDerivation, s: &BuiltinSettings) -> Result<String, RunFailure> {
+    use ekabuild_core::content_address::ContentAddressMethod;
+    use ekabuild_core::hash::HashFormat;
+    let mut fixed = serde_json::Value::Null;
+    let mut impure = false;
+    if let Some(out) = drv.outputs.get("out") {
+        match out {
+            DerivationOutput::CaFixed { ca } => {
+                fixed = serde_json::json!({
+                    "flat": matches!(ca.method, ContentAddressMethod::Flat | ContentAddressMethod::Text),
+                    "algo": ca.hash.algo().to_string(),
+                    "base16": ca.hash.to_string_as(HashFormat::Base16, false),
+                });
+            }
+            DerivationOutput::Impure { .. } => impure = true,
+            _ => {}
+        }
+    }
+    let read = |p: &Option<PathBuf>| p.as_ref().and_then(|p| std::fs::read_to_string(p).ok());
+    Ok(serde_json::json!({
+        "version": 1,
+        "fixed_output": fixed,
+        "impure": impure,
+        "hashed_mirrors": s.hashed_mirrors,
+        "netrc": read(&s.netrc_file),
+        "ca_file": read(&s.ssl_cert_file),
+        "user_agent_suffix": s.user_agent_suffix,
+        "connect_timeout_secs": s.connect_timeout_secs,
+        "stalled_download_timeout_secs": s.stalled_download_timeout_secs,
+        "download_attempts": s.download_attempts,
+    })
+    .to_string())
+}
+
+/// What the PTY reader sends.
+enum Chunk {
+    /// The builder is about to be exec'd (`"\2\n"`).
+    Started,
+    /// Builder output.
+    Data(Vec<u8>),
+    /// `"\1"` + message: setup failed.
+    SetupError(String),
+}
+
+/// Reads the helper's stderr (the PTY master): the setup protocol, then
+/// the log, which is also written to the log file. Ends at EOF/`EIO`.
+fn read_log(mut master: std::fs::File, mut log: LogFile, tx: mpsc::UnboundedSender<Chunk>) {
+    let mut buf = vec![0u8; 16 * 1024];
+    let mut started = false;
+    let mut pending: Vec<u8> = Vec::new();
+    loop {
+        let n = match master.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            // EIO: every slave fd is closed.
+            Err(_) => break,
+        };
+        let mut data = buf[..n].to_vec();
+        if !started {
+            pending.extend_from_slice(&data);
+            data = Vec::new();
+            while let Some(i) = memchr::memchr(b'\n', &pending) {
+                let line: Vec<u8> = pending.drain(..=i).collect();
+                let line = &line[..line.len() - 1];
+                if line.first() == Some(&2) {
+                    started = true;
+                    let _ = tx.send(Chunk::Started);
+                    data = std::mem::take(&mut pending);
+                    break;
+                } else if line.first() == Some(&1) {
+                    let _ = tx.send(Chunk::SetupError(bytes_to_string(&line[1..])));
+                } else {
+                    tracing::debug!("sandbox setup: {}", bytes_to_string(line));
+                }
+            }
+            if !started {
+                continue;
+            }
+        }
+        if data.is_empty() {
+            continue;
+        }
+        if let Err(e) = log.write(&data) {
+            tracing::warn!("writing build log '{}': {e}", log.path().display());
+        }
+        if tx.send(Chunk::Data(data)).is_err() {
+            // Nobody listens any more (the build was cancelled); keep
+            // draining so the builder does not block.
+        }
+    }
+    if !started && !pending.is_empty() {
+        tracing::debug!("sandbox setup: {}", bytes_to_string(&pending));
+    }
+    if let Err(e) = log.finish() {
+        tracing::warn!("finishing a build log: {e}");
+    }
+}
+
+/// A PTY in raw mode: `(master, slave)`.
+fn open_pty() -> std::io::Result<(std::fs::File, std::os::fd::OwnedFd)> {
+    use rustix::fs::{Mode, OFlags};
+    use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
+    let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC)?;
+    grantpt(&master)?;
+    unlockpt(&master)?;
+    let name = ptsname(&master, Vec::new())?;
+    let slave = rustix::fs::open(
+        name.as_c_str(),
+        OFlags::RDWR | OFlags::NOCTTY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    // Raw mode: no `\n` → `\r\n` translation (upstream `cfmakeraw`).
+    let mut t = rustix::termios::tcgetattr(&slave)?;
+    t.make_raw();
+    rustix::termios::tcsetattr(&slave, rustix::termios::OptionalActions::Now, &t)?;
+    Ok((std::fs::File::from(master), slave))
+}
+
+/// The running helper. Dropping it (a cancelled build) closes the lifeline,
+/// so the helper kills the whole tree; a background task then reaps it and
+/// deletes the build directory.
+struct Running {
+    child: Option<tokio::process::Child>,
+    lifeline: Option<tokio::process::ChildStdin>,
+    build_dir: Option<BuildDir>,
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.lifeline = None;
+        let child = self.child.take();
+        let dir = self.build_dir.take();
+        if child.is_none() && dir.is_none() {
+            return;
+        }
+        if let Ok(h) = tokio::runtime::Handle::try_current() {
+            h.spawn(async move {
+                if let Some(mut c) = child {
+                    let _ = c.wait().await;
+                }
+                if let Some(d) = dir {
+                    let _ = tokio::task::spawn_blocking(move || d.cleanup()).await;
+                }
+            });
+        }
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+async fn run(inner: Arc<Inner>, job: BuildJob, grant: Grant, events: EventSink) -> RunOutcome {
+    let start = now();
+    let settings: Arc<JobSettings> = job
+        .context
+        .as_ref()
+        .and_then(|c| c.get::<Arc<JobSettings>>().cloned())
+        .unwrap_or_else(|| Arc::new(JobSettings::upstream()));
+    let cores = grant.cores();
+    let job = Arc::new(job);
+    let active_id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    inner.active.lock().insert(
+        active_id,
+        ActiveBuild {
+            drv_path: job.drv_path.clone(),
+            start_time: start,
+            pid: None,
+        },
+    );
+    let _active = ActiveGuard {
+        inner: Arc::clone(&inner),
+        id: active_id,
+    };
+
+    let prep = {
+        let (inner, job, settings, events) = (
+            Arc::clone(&inner),
+            Arc::clone(&job),
+            Arc::clone(&settings),
+            events.clone(),
+        );
+        tokio::task::spawn_blocking(move || prepare(&inner, &job, &settings, cores, &events)).await
+    };
+    let prep = match prep {
+        Ok(Ok(p)) => p,
+        Ok(Err(f)) => return RunOutcome::Failed(f, timings(start)),
+        Err(e) => return RunOutcome::Failed(misc(format!("internal error: {e}")), timings(start)),
+    };
+    let Prepared {
+        locks: _locks,
+        build_dir,
+        layout,
+        scratch,
+        initial,
+        input_paths,
+        spec,
+        log,
+        drv_type,
+        uid,
+    } = prep;
+
+    // Spawn the helper.
+    let (master, slave) = match open_pty() {
+        Ok(p) => p,
+        Err(e) => {
+            return RunOutcome::Failed(
+                misc(format!("opening a pseudoterminal: {e}")),
+                timings(start),
+            );
+        }
+    };
+    let mut cmd = tokio::process::Command::new(&inner.config.helper);
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::from(slave))
+        .env_clear()
+        .kill_on_drop(false);
+    let spawned = cmd.spawn();
+    // Drop the parent's copy of the slave: EIO on the master then means
+    // that the build (and every process it left) is gone.
+    drop(cmd);
+    let mut child = match spawned {
+        Ok(c) => c,
+        Err(e) => {
+            return RunOutcome::Failed(
+                misc(format!(
+                    "executing the sandbox helper '{}': {e}",
+                    inner.config.helper.display()
+                )),
+                timings(start),
+            );
+        }
+    };
+    if let Some(a) = inner.active.lock().get_mut(&active_id) {
+        a.pid = child.id();
+    }
+    let lifeline = child.stdin.take();
+    let mut stdout = child.stdout.take();
+    let mut running = Running {
+        child: Some(child),
+        lifeline,
+        build_dir: Some(build_dir),
+    };
+    if let Some(l) = running.lifeline.as_mut()
+        && let Err(e) = l.write_all(&spec.to_line()).await
+    {
+        return RunOutcome::Failed(
+            misc(format!("sending the sandbox spec: {e}")),
+            timings(start),
+        );
+    }
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let reader = std::thread::Builder::new()
+        .name("build-log".into())
+        .spawn(move || read_log(master, log, tx));
+    if let Err(e) = reader {
+        return RunOutcome::Failed(misc(format!("spawning a thread: {e}")), timings(start));
+    }
+
+    let mut setup_error: Option<String> = None;
+    let mut report_bytes = Vec::new();
+    let read_report = async {
+        if let Some(s) = stdout.as_mut() {
+            let _ = s.read_to_end(&mut report_bytes).await;
+        }
+    };
+    let pump = async {
+        while let Some(c) = rx.recv().await {
+            match c {
+                Chunk::Started => events.send(BuildEvent::Started {
+                    machine: String::new(),
+                }),
+                Chunk::Data(d) => events.log(d),
+                Chunk::SetupError(m) => setup_error = Some(m),
+            }
+        }
+    };
+    tokio::join!(read_report, pump);
+    let exit = match running.child.as_mut() {
+        Some(c) => c.wait().await.ok(),
+        None => None,
+    };
+    running.child = None;
+    running.lifeline = None;
+    // The builder is gone: free the slot before registration.
+    drop(grant);
+
+    let report = Report::parse(&report_bytes).ok();
+    let status = match (&report, exit) {
+        (Some(r), _) => r.status.map(|s| match s {
+            ekabuild_sandbox::BuilderStatus::Exited { code } => ProcStatus::Exited(code),
+            ekabuild_sandbox::BuilderStatus::Signaled { signal, .. } => {
+                ProcStatus::Signaled(signal)
+            }
+        }),
+        (None, Some(e)) => Some(ProcStatus::from(e)),
+        (None, None) => None,
+    };
+    let setup_error = setup_error.or_else(|| report.as_ref().and_then(|r| r.setup_error.clone()));
+
+    let build_dir = running.build_dir.take();
+    let c = &inner.config;
+    let is_builtin = job.drv.is_builtin();
+
+    let failed = |dir: Option<BuildDir>, f: RunFailure| {
+        let keep = settings.keep_failed && !is_builtin;
+        let tmp = layout.tmp_dir.clone();
+        let events = events.clone();
+        let store_paths: Vec<StorePath> = scratch.scratch.values().cloned().collect();
+        let real = c.real_store_dir.clone();
+        let host = Arc::clone(&inner.host);
+        async move {
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Some(d) = dir {
+                    if keep {
+                        let kept = d.keep(&tmp);
+                        send_msg(
+                            &events,
+                            LVL_ERROR,
+                            &format!(
+                                "note: keeping build directory {}",
+                                magenta(path_fmt(kept.display()))
+                            ),
+                        );
+                    } else {
+                        let _ = d.cleanup();
+                    }
+                }
+                // Partial outputs of a failed build are not kept.
+                for p in store_paths {
+                    if matches!(is_valid(host.store(), &p), Ok(false)) {
+                        let _ = host.store().remove_invalid_path(&real, &p);
+                    }
+                }
+            })
+            .await;
+            RunOutcome::Failed(f, timings(start))
+        }
+    };
+
+    if let Some(m) = setup_error {
+        return failed(
+            build_dir,
+            misc(format!("{m}\nwhile setting up the build environment")),
+        )
+        .await;
+    }
+    let Some(status) = status else {
+        return failed(
+            build_dir,
+            misc(format!(
+                "the sandbox helper for '{}' ended without a status",
+                c.store_dir.display(&job.drv_path)
+            )),
+        )
+        .await;
+    };
+    if !status.success() {
+        let st = if drv_type.is_sandboxed() {
+            BuildFailureStatus::PermanentFailure
+        } else {
+            BuildFailureStatus::TransientFailure
+        };
+        return failed(
+            build_dir,
+            RunFailure::Builder {
+                status: st,
+                builder_status: status_to_string(status),
+                extra_msg_after: String::new(),
+            },
+        )
+        .await;
+    }
+
+    // Register the outputs.
+    let reg = {
+        let inner = Arc::clone(&inner);
+        let job = Arc::clone(&job);
+        let settings = Arc::clone(&settings);
+        let events = events.clone();
+        let tmp = layout.top_tmp_dir.clone();
+        let scratch_outputs = scratch.scratch.clone();
+        let initial = initial.clone();
+        tokio::task::spawn_blocking(move || {
+            let c = &inner.config;
+            let mode = match job.mode {
+                SchedMode::Normal => RegMode::Normal,
+                SchedMode::Repair => RegMode::Repair,
+                SchedMode::Check => RegMode::Check,
+            };
+            let log_error = |m: &str| send_msg(&events, LVL_ERROR, m);
+            let req = RegisterRequest {
+                store: inner.host.store(),
+                store_dir: &c.store_dir,
+                real_store_dir: &c.real_store_dir,
+                drv_path: &job.drv_path,
+                drv: &job.drv,
+                options: &job.options,
+                mode,
+                scratch_outputs: &scratch_outputs,
+                initial_outputs: &initial,
+                input_paths: &input_paths,
+                added_paths: &BTreeSet::new(),
+                output_locations: &BTreeMap::new(),
+                canon: CanonOptions {
+                    uid_range: inner.uids.uid_range(uid),
+                    ignored_acls: c.ignored_acls.clone(),
+                },
+                register_realisations: c.xp.ca_derivations && !drv_type.is_impure(),
+                keep_failed: settings.keep_failed,
+                diff_hook: settings.diff_hook.as_deref(),
+                tmp_dir: &tmp,
+                signer: match &settings.signer {
+                    Some(s) => s.as_ref(),
+                    None => inner.host.signer(),
+                },
+                log_error: &log_error,
+            };
+            let r = register_outputs(&req);
+            if let (Ok(r), Some(roots)) = (&r, &settings.roots) {
+                let v: Vec<StorePath> = r
+                    .built_outputs
+                    .values()
+                    .map(|r| r.value.out_path.clone())
+                    .collect();
+                roots(&v);
+            }
+            r
+        })
+        .await
+    };
+    let registered = match reg {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => {
+            let f = match e {
+                RegisterError::Build(b) => RunFailure::Other(BuildFailure {
+                    status: b.status,
+                    msg: b.msg,
+                    is_non_deterministic: b.is_non_deterministic,
+                }),
+                other => misc(other.to_string()),
+            };
+            // `--check` failures keep the build dir with `keep-failed`, as
+            // upstream (`cleanupBuild(false)` on any registration error).
+            return failed(build_dir, f).await;
+        }
+        Err(e) => return failed(build_dir, misc(format!("internal error: {e}"))).await,
+    };
+    // `cleanupBuild(true)`: the build dir and unused redirected outputs.
+    {
+        let host = Arc::clone(&inner.host);
+        let real = c.real_store_dir.clone();
+        let redirected: Vec<StorePath> = scratch.redirected.values().cloned().collect();
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Some(d) = build_dir {
+                let _ = d.cleanup();
+            }
+            for p in redirected {
+                if matches!(is_valid(host.store(), &p), Ok(false)) {
+                    let _ = host.store().remove_invalid_path(&real, &p);
+                }
+            }
+        })
+        .await;
+    }
+
+    let built: BuiltOutputs = registered
+        .built_outputs
+        .iter()
+        .map(|(n, r)| (n.clone(), r.value.clone()))
+        .collect();
+
+    // The post-build hook, also in check mode (with the existing outputs).
+    if !settings.post_build_hook.is_empty() {
+        let out_paths: Vec<String> = if job.mode == SchedMode::Check {
+            initial
+                .values()
+                .filter_map(|i| i.known.as_ref())
+                .filter(|(_, valid)| *valid)
+                .map(|(p, _)| c.store_dir.display(p))
+                .collect()
+        } else {
+            built
+                .values()
+                .map(|r: &UnkeyedRealisation| c.store_dir.display(&r.out_path))
+                .collect()
+        };
+        let hook = settings.post_build_hook.clone();
+        let drv_shown = c.store_dir.display(&job.drv_path);
+        let nix_config = settings.nix_config.clone();
+        let hook_env = c.hook_env.clone();
+        let events2 = events.clone();
+        let r = tokio::task::spawn_blocking(move || {
+            let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            events2.send(BuildEvent::Json(
+                serde_json::json!({
+                    "action": "start",
+                    "id": id,
+                    "level": LVL_TALKATIVE,
+                    "type": ACT_POST_BUILD_HOOK,
+                    "text": crate::hooks::post_build_hook_text(&hook),
+                    "fields": [drv_shown.clone()],
+                    "parent": 0,
+                })
+                .to_string(),
+            ));
+            let h = PostBuildHook {
+                hook: &hook,
+                drv_path: &drv_shown,
+                out_paths,
+                nix_config: &nix_config,
+                extra_env: &hook_env,
+            };
+            let r = run_post_build_hook(&h, &mut |line| {
+                events2.send(BuildEvent::Json(
+                    serde_json::json!({
+                        "action": "result",
+                        "id": id,
+                        "type": RES_POST_BUILD_LOG_LINE,
+                        "fields": [line],
+                    })
+                    .to_string(),
+                ));
+            });
+            events2.send(BuildEvent::Json(
+                serde_json::json!({"action": "stop", "id": id}).to_string(),
+            ));
+            r
+        })
+        .await;
+        match r {
+            Ok(Ok(())) => {}
+            Ok(Err(m)) => return RunOutcome::Failed(misc(m), timings(start)),
+            Err(e) => {
+                return RunOutcome::Failed(misc(format!("internal error: {e}")), timings(start));
+            }
+        }
+    }
+
+    RunOutcome::Registered(built, timings(start))
+}
+
+/// The bytes of a [`ByteString`] as a lossy string (for messages).
+pub fn lossy(b: &ByteString) -> String {
+    bytes_to_string(b)
+}

@@ -112,6 +112,8 @@ pub(crate) struct Policy {
     pub(crate) priority: Priority,
     /// 0 = all.
     pub(crate) cores: u32,
+    /// The executor context of the oldest interested request.
+    pub(crate) context: Option<crate::JobContext>,
 }
 
 /// Most permissive of two limits where 0 is "unlimited".
@@ -131,6 +133,7 @@ impl Policy {
                 log_lines: o.log_lines,
                 priority: o.priority,
                 cores: o.cores,
+                context: o.context.clone(),
             };
             p = Some(match p {
                 None => q,
@@ -146,6 +149,7 @@ impl Policy {
                     } else {
                         p.cores.max(q.cores)
                     },
+                    context: p.context.or(q.context),
                 },
             });
         }
@@ -157,6 +161,7 @@ impl Policy {
             log_lines: 0,
             priority: Priority::Batch,
             cores: 0,
+            context: None,
         })
     }
 }
@@ -174,6 +179,14 @@ struct Entry {
     policy: Option<watch::Sender<Policy>>,
     /// For events: the derivation a build node builds.
     drv_path: Option<StorePath>,
+    /// Requests for which this node is a top-level goal (edge count).
+    top: HashMap<RequestId, u32>,
+    /// Position in a depth-first walk from the request that created the
+    /// node: upstream's worker starts goals in this order, so admission
+    /// follows it ([`crate::TokenPool::set_rank`]).
+    rank: Vec<u64>,
+    /// Children created so far (the next child's last rank component).
+    nchild: u64,
 }
 
 #[derive(Debug)]
@@ -181,6 +194,8 @@ pub(crate) struct ReqInfo {
     pub(crate) opts: RequestOptions,
     pub(crate) events: mpsc::UnboundedSender<RequestEvent>,
     seen: Vec<NodeId>,
+    /// Top-level goals created so far.
+    ntop: u64,
 }
 
 impl ReqInfo {
@@ -189,6 +204,7 @@ impl ReqInfo {
             opts,
             events,
             seen: Vec::new(),
+            ntop: 0,
         }
     }
 }
@@ -286,7 +302,12 @@ impl GraphState {
 
     fn link(&mut self, parent: Parent, child: NodeId) {
         match parent {
-            Parent::Request(r) => self.add_req(child, r),
+            Parent::Request(r) => {
+                if let Some(e) = self.entries.get_mut(&child) {
+                    *e.top.entry(r).or_insert(0) += 1;
+                }
+                self.add_req(child, r);
+            }
             Parent::Node(p) => {
                 let Some(e) = self.entries.get_mut(&p) else {
                     return;
@@ -301,7 +322,17 @@ impl GraphState {
 
     fn unlink(&mut self, parent: Parent, child: NodeId) {
         match parent {
-            Parent::Request(r) => self.del_req(child, r),
+            Parent::Request(r) => {
+                if let Some(e) = self.entries.get_mut(&child)
+                    && let Some(n) = e.top.get_mut(&r)
+                {
+                    *n -= 1;
+                    if *n == 0 {
+                        e.top.remove(&r);
+                    }
+                }
+                self.del_req(child, r);
+            }
             Parent::Node(p) => {
                 let Some(e) = self.entries.get_mut(&p) else {
                     return;
@@ -338,9 +369,11 @@ impl GraphState {
             let Some(tx) = &e.policy else {
                 continue;
             };
+            // Oldest request first, so the executor context is stable.
+            let mut ids: Vec<RequestId> = e.reqs.keys().copied().collect();
+            ids.sort_unstable();
             let p = Policy::aggregate(
-                e.reqs
-                    .keys()
+                ids.iter()
                     .filter_map(|r| self.requests.get(r).map(|i| &i.opts)),
             );
             tx.send_if_modified(|old| {
@@ -359,6 +392,26 @@ impl GraphState {
             return;
         };
         e.finished = true;
+        // `Goal::finish`: a failed goal that is not a top-level goal of a
+        // request logs its error there (not for a mere lack of
+        // substituters). Only goals whose failure upstream does not
+        // preserve for a parent: trampolines and substitutions.
+        if let Ok(r) = out.as_ref()
+            && let ekabuild_core::BuildOutcome::Failure(f) = &r.outcome
+            && f.status != ekabuild_core::BuildFailureStatus::NoSubstituters
+            && matches!(
+                e.key,
+                NodeKey::Goal { .. } | NodeKey::Inline { .. } | NodeKey::Path { .. }
+            )
+        {
+            for r in e.reqs.keys() {
+                if !e.top.contains_key(r)
+                    && let Some(info) = self.requests.get(r)
+                {
+                    let _ = info.events.send(RequestEvent::Error(f.msg.clone()));
+                }
+            }
+        }
         e.tx.send_replace(Some(out));
         e.seen = e.reqs.keys().copied().collect();
         let seen: Vec<RequestId> = e.seen.iter().copied().collect();
@@ -443,6 +496,8 @@ pub(crate) struct NodeCx {
     pub(crate) id: NodeId,
     pub(crate) graph: Arc<Graph>,
     pub(crate) policy: Option<watch::Receiver<Policy>>,
+    /// See `Entry::rank`.
+    pub(crate) rank: Vec<u64>,
 }
 
 impl std::fmt::Debug for NodeCx {
@@ -554,6 +609,24 @@ pub(crate) fn depend(
         }
         st.next_id += 1;
         let id = st.next_id;
+        let rank = match parent {
+            Parent::Request(r) => {
+                let n = st.requests.get_mut(&r).map_or(0, |i| {
+                    i.ntop += 1;
+                    i.ntop
+                });
+                vec![r, n]
+            }
+            Parent::Node(p) => match st.entries.get_mut(&p) {
+                Some(pe) => {
+                    pe.nchild += 1;
+                    let mut v = pe.rank.clone();
+                    v.push(pe.nchild);
+                    v
+                }
+                None => vec![u64::MAX],
+            },
+        };
         let (tx, rx) = watch::channel(None);
         let (policy_tx, policy_rx) = match build_drv {
             Some(_) => {
@@ -574,6 +647,9 @@ pub(crate) fn depend(
                 seen: BTreeSet::new(),
                 policy: policy_tx,
                 drv_path: build_drv,
+                top: HashMap::new(),
+                rank: rank.clone(),
+                nchild: 0,
             },
         );
         st.by_key.insert(key, id);
@@ -600,6 +676,7 @@ pub(crate) fn depend(
             id,
             graph: Arc::clone(graph),
             policy: policy_rx,
+            rank,
         };
         let g = Arc::clone(graph);
         let fut = make(cx);

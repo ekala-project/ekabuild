@@ -168,7 +168,7 @@ async fn errors_are_framed_like_upstream() {
     let e = c.call_framed(&nar_req(info), &nar).await.unwrap_err();
     assert!(e.msg.contains("is not valid"), "{e:?}");
 
-    // Builds are stubs until M3.
+    // A derivation that is not in the store cannot be built.
     let e = c
         .call(&Request::BuildPaths(BuildPathsRequest {
             paths: vec![DerivedPath::built(
@@ -179,7 +179,7 @@ async fn errors_are_framed_like_upstream() {
         }))
         .await
         .unwrap_err();
-    assert_eq!(e.msg, "building is not implemented yet (M3)");
+    assert!(e.msg.contains("x.drv"), "{e:?}");
     // ... but an already valid path "builds".
     let req = Request::AddToStore(AddToStoreRequest {
         name: "src".into(),

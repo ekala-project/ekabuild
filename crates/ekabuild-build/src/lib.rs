@@ -5,5 +5,9 @@
 //! - `register`: output registration (WP4)
 //! - `local`, `log`, `builddir`, `hooks`: local executor and logs (WP6)
 
+pub mod builddir;
 pub mod env;
+pub mod hooks;
+pub mod local;
+pub mod log;
 pub mod register;
