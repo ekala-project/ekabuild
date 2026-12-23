@@ -180,6 +180,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ekabuild-config"
+version = "0.0.0"
+dependencies = [
+ "ekabuild-core",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
 name = "ekabuild-core"
 version = "0.0.0"
 dependencies = [
@@ -260,6 +269,14 @@ dependencies = [
 [[package]]
 name = "ekabuild-subst"
 version = "0.0.0"
+
+[[package]]
+name = "ekabuild-sys"
+version = "0.0.0"
+dependencies = [
+ "rustix",
+ "thiserror",
+]
 
 [[package]]
 name = "ekabuild-wire"

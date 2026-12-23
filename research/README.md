@@ -274,6 +274,9 @@ Context for these decisions is in [orchestrator.md](orchestrator.md) §7.
     - `cores` handed to a builder comes from the daemon's allocation (jobserver tokens), not from the client value.
     - Concurrent substitutions (`max-substitution-jobs`) are likewise daemon-wide.
 
+23. **Privilege model: unprivileged daemon for now.** `ekabuildd` runs as an unprivileged user that owns its store and state, with no root helper yet (model C first). The root helper (model B) is revisited in M2b/M3, when multi-user build isolation needs it ([privilege-model.md](privilege-model.md)).
+24. **`unsafe` policy:** forbidden by workspace lint, except a minimal, audited exception for **fd inheritance** (systemd socket activation, the fence fd store, and later `SCM_RIGHTS`). It is confined to one small module with `SAFETY` comments.
+
 Written: [substitution-protocol.md](substitution-protocol.md) (chunk-aware substitution + signing), [rust-stack.md](rust-stack.md), [privilege-model.md](privilege-model.md), [coexistence.md](coexistence.md), [conformance-testing.md](conformance-testing.md), [eval-store-load.md](eval-store-load.md). Also written: [iets-inspiration.md](iets-inspiration.md), [architecture-roadmap.md](architecture-roadmap.md). All research items above are complete. Measuring a real channel bump waits on approval for network use.
 
 ## Housekeeping notes

@@ -20,6 +20,8 @@ ekabuild-nar = { path = "crates/ekabuild-nar" }
 ekabuild-db = { path = "crates/ekabuild-db" }
 ekabuild-coexist = { path = "crates/ekabuild-coexist" }
 ekabuild-store = { path = "crates/ekabuild-store" }
+ekabuild-sys = { path = "crates/ekabuild-sys" }
+ekabuild-config = { path = "crates/ekabuild-config" }
 
 # external
 blake3 = "1.8"
@@ -27,6 +29,7 @@ data-encoding = "2.11"
 # FastCDC cut points are part of the stored format: pin exactly and keep the
 # golden cut-point test in ekacas green when changing this.
 fastcdc = "=3.2.1"
+futures = "0.3"
 md-5 = "0.11"
 memchr = "2.8"
 parking_lot = "0.12"
@@ -38,6 +41,11 @@ serde_json = "1"
 sha1 = "0.11"
 sha2 = "0.11"
 thiserror = "2"
+tokio = { version = "1.54", features = ["full"] }
+tokio-util = { version = "0.7", features = ["io", "codec"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+clap = { version = "4.6", features = ["derive"] }
 zstd = "0.14"
 
 # dev
