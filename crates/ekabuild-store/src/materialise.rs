@@ -248,7 +248,7 @@ impl Store {
         Ok(report)
     }
 
-    fn stage_and_publish(
+    pub(crate) fn stage_and_publish(
         &self,
         todo: &[(StorePath, Node)],
         staging_fd: BorrowedFd<'_>,

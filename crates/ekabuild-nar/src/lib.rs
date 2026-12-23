@@ -58,11 +58,16 @@
 //! - [`NarHasher`]: a read/write tee yielding narHash and narSize.
 //! - [`dump_path`]: serialise a Linux filesystem object like `nix-store --dump`.
 //! - [`copy_nar`]: validate a NAR while re-emitting it.
+//! - [`tap`]: [`DumpReader`] (a dirfd-walk dump as a stream), [`NarTap`],
+//!   [`AnyHasher`].
+//! - [`git`]: Git object hashing of filesystem trees.
 
 mod dump;
 mod error;
+pub mod git;
 mod hasher;
 mod reader;
+pub mod tap;
 mod wire;
 mod writer;
 
@@ -70,6 +75,7 @@ pub use dump::dump_path;
 pub use error::{InvalidName, Lossy, NarError};
 pub use hasher::NarHasher;
 pub use reader::{Contents, Event, NarReader};
+pub use tap::{AnyHasher, DumpOptions, DumpReader, NarTap, TapReader};
 pub use writer::NarWriter;
 
 /// The NAR magic, `narVersionMagic1`.

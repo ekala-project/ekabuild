@@ -7,14 +7,18 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use ekabuild_core::StorePath;
-use ekabuild_db::{Db, DbOptions, Durability, PathRecord, RootNode};
+use ekabuild_db::{Db, DbOptions, Durability, PathRecord, PathState, RootNode};
 use ekacas::{BlobDigest, DirectoryDigest, Node, SymlinkTarget};
-use rustix::fs::{FlockOperation, Mode, OFlags, flock, open};
+use rustix::fs::{
+    AtFlags, FileType, FlockOperation, Mode, OFlags, RenameFlags, chmodat, flock, open,
+    renameat_with, statat,
+};
 
 use crate::coexist::{CoexistState, Coexistence, StoreMode};
-use crate::error::StoreError;
+use crate::error::{NarDigest, StoreError};
 use crate::fsutil;
 use crate::index_db::{self, IngestFailureRecord, STORE_MIGRATIONS, SqliteIndex};
+use crate::materialise::MaterialiseReport;
 use crate::objects::{ObjectStore, PACK_TARGET_SIZE, StoreOptions};
 use crate::pipeline::IngestPool;
 use crate::powerloss::WAL_SYNC_LOG;
@@ -343,6 +347,180 @@ impl Store {
     /// Every object row of the index.
     pub fn indexed_objects(&self) -> Result<Vec<crate::objects::ObjectEntry>, StoreError> {
         Ok(self.db.read(|r| index_db::all_objects(r.conn()))?)
+    }
+}
+
+/// The result of [`Store::repair_from_cas`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CasRepair {
+    /// The tree was rewritten from verified CAS content and is valid.
+    Repaired,
+    /// The path has no content in the CAS: rebuild or substitute it.
+    NoContent,
+    /// The CAS content does not verify (missing or corrupt objects, or a
+    /// narHash mismatch): rebuild or substitute it.
+    Corrupt(String),
+}
+
+impl Store {
+    /// Present-but-invalid recovery: deletes whatever is at
+    /// `<store_dir>/<path>` unless the path is valid (materialised), as
+    /// upstream deletes an invalid output path before building it
+    /// (`derivation-building-goal.cc`). Returns whether something was
+    /// deleted. Fails for a valid path. A cas-only registration is kept
+    /// (the next registration overwrites it).
+    pub fn remove_invalid_path(
+        &self,
+        store_dir: &Path,
+        path: &StorePath,
+    ) -> Result<bool, StoreError> {
+        self.check_writable_store_dir(store_dir)?;
+        if let Some(rec) = self.path_record(path)?
+            && rec.state == PathState::Materialised
+        {
+            return Err(StoreError::Other(format!(
+                "refusing to delete '{path}': it is valid"
+            )));
+        }
+        let sfd = fsutil::open_dir(store_dir).map_err(StoreError::io("open", store_dir))?;
+        match fsutil::remove_tree_at(sfd.as_fd(), path.base_name().as_bytes()) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(StoreError::io("remove", store_dir.join(path.base_name()))(
+                e,
+            )),
+        }
+    }
+
+    /// CAS-first repair (`--repair`): if the path's content in the CAS
+    /// verifies (every object, and the rendered NAR against the registered
+    /// narHash), rewrites its tree under `store_dir` from the CAS, without
+    /// rebuilding or substituting. Upstream cannot do this; it always
+    /// rebuilds or re-substitutes (`replaceValidPath`).
+    ///
+    /// The path is marked cas-only (durably) before its old tree is moved
+    /// into staging, and materialised again only after the new tree is
+    /// published and synced, so it is never valid without a tree. A crash
+    /// in between leaves it cas-only; staging is cleaned on open.
+    pub fn repair_from_cas(
+        &self,
+        store_dir: &Path,
+        path: &StorePath,
+    ) -> Result<CasRepair, StoreError> {
+        self.check_writable_store_dir(store_dir)?;
+        let rec = self
+            .path_record(path)?
+            .ok_or_else(|| StoreError::NotRegistered(path.to_string()))?;
+        let Some(root) = &rec.root else {
+            return Ok(CasRepair::NoContent);
+        };
+        let want = NarDigest {
+            hash: rec.info.info.nar_hash.clone(),
+            size: rec.info.info.nar_size,
+        };
+        match self.nar_digest(path) {
+            Ok(got) if got == want => {}
+            Ok(got) => {
+                return Ok(CasRepair::Corrupt(format!(
+                    "CAS content of '{path}' has {got}, registered {want}"
+                )));
+            }
+            Err(e) => return Ok(CasRepair::Corrupt(e.to_string())),
+        }
+        let node = node_from_root(root)?;
+        let was_valid = rec.state == PathState::Materialised;
+
+        let store_fd = fsutil::open_dir(store_dir).map_err(StoreError::io("open", store_dir))?;
+        let staging_fd =
+            fsutil::open_dir(&self.staging).map_err(StoreError::io("open", &self.staging))?;
+        let name = path.base_name();
+        if was_valid {
+            let p = path.clone();
+            self.db.write(Durability::Durable, move |t| {
+                t.set_state(&p, PathState::CasOnly)
+            })?;
+        }
+        // Move the old tree (if any) aside, into staging.
+        let old = format!("repair-old-{}-{}", std::process::id(), self.next_batch_id());
+        let had_old = match statat(&store_fd, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(st) => {
+                if FileType::from_raw_mode(st.st_mode) == FileType::Directory {
+                    // Renaming a directory to a new parent needs write
+                    // permission on it (for `..`).
+                    chmodat(
+                        &store_fd,
+                        name,
+                        Mode::from_raw_mode(0o700),
+                        AtFlags::empty(),
+                    )
+                    .map_err(|e| StoreError::io("chmod", store_dir.join(name))(e.into()))?;
+                }
+                renameat_with(
+                    &store_fd,
+                    name,
+                    &staging_fd,
+                    old.as_str(),
+                    RenameFlags::NOREPLACE,
+                )
+                .map_err(|e| StoreError::io("rename", store_dir.join(name))(e.into()))?;
+                true
+            }
+            Err(rustix::io::Errno::NOENT) => false,
+            Err(e) => return Err(StoreError::io("stat", store_dir.join(name))(e.into())),
+        };
+        let mut report = MaterialiseReport::default();
+        let published = self.stage_and_publish(
+            &[(path.clone(), node)],
+            staging_fd.as_fd(),
+            store_fd.as_fd(),
+            &mut report,
+        );
+        let ok = matches!(&published, Ok(p) if !p.is_empty());
+        if !ok {
+            // Put the old tree back, as it was.
+            if had_old {
+                let _ = renameat_with(
+                    &staging_fd,
+                    old.as_str(),
+                    &store_fd,
+                    name,
+                    RenameFlags::NOREPLACE,
+                );
+                // It was a canonical (0555) directory before the move.
+                if let Ok(st) = statat(&store_fd, name, AtFlags::SYMLINK_NOFOLLOW)
+                    && FileType::from_raw_mode(st.st_mode) == FileType::Directory
+                {
+                    let _ = chmodat(
+                        &store_fd,
+                        name,
+                        Mode::from_raw_mode(0o555),
+                        AtFlags::empty(),
+                    );
+                }
+                let _ = fsutil::remove_tree_at(staging_fd.as_fd(), old.as_bytes());
+                if was_valid {
+                    let p = path.clone();
+                    self.db.write(Durability::Durable, move |t| {
+                        t.set_state(&p, PathState::Materialised)
+                    })?;
+                }
+            }
+            published?;
+            let reason = report
+                .failed
+                .first()
+                .map_or_else(|| "not published".to_owned(), |f| f.reason.clone());
+            return Err(StoreError::Other(format!("repairing '{path}': {reason}")));
+        }
+        if had_old {
+            fsutil::remove_tree_at(staging_fd.as_fd(), old.as_bytes())
+                .map_err(StoreError::io("remove", self.staging.join(&old)))?;
+        }
+        let p = path.clone();
+        self.db.write(Durability::Durable, move |t| {
+            t.set_state(&p, PathState::Materialised)
+        })?;
+        Ok(CasRepair::Repaired)
     }
 }
 

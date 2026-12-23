@@ -1,0 +1,466 @@
+//! Build-output registration on the store: `ingest_in_place` +
+//! `commit_outputs` (valid ⇒ materialised without a copy), present-but-
+//! invalid recovery, CAS-first repair, and a SIGKILL + power-loss loop over
+//! in-place commits.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use ekabuild_core::{
+    DrvOutput, Realisation, StorePath, UnkeyedRealisation, UnkeyedValidPathInfo, ValidPathInfo,
+    nix32,
+};
+use ekabuild_db::PathState;
+use ekabuild_store::check::check_invariants;
+use ekabuild_store::powerloss::simulate_power_loss;
+use ekabuild_store::{
+    CasRepair, OutputCommit, Store, StoreConfig, dump_digest, make_tree_writable,
+};
+use rustix::fs::{AtFlags, Timespec, Timestamps, UTIME_OMIT, utimensat};
+
+fn sp(n: u64, name: &str) -> StorePath {
+    let mut h = [0u8; 20];
+    h[..8].copy_from_slice(&n.to_be_bytes());
+    h[19] = 0x5a;
+    StorePath::from_base_name(&format!("{}-{name}", nix32::encode(&h))).unwrap()
+}
+
+fn pseudo(len: usize, seed: u64) -> Vec<u8> {
+    let mut out = vec![0u8; len];
+    let mut h = blake3::Hasher::new();
+    h.update(&seed.to_le_bytes());
+    h.finalize_xof().fill(&mut out);
+    out
+}
+
+/// Gives a tree canonical store metadata, as registration's canonicaliser
+/// does (mode 0444/0555, mtime 1), children first.
+fn canonicalise(p: &Path) {
+    let md = fs::symlink_metadata(p).unwrap();
+    if md.is_dir() {
+        for e in fs::read_dir(p).unwrap() {
+            canonicalise(&e.unwrap().path());
+        }
+    }
+    if !md.file_type().is_symlink() {
+        let mode = if md.is_dir() || md.mode() & 0o100 != 0 {
+            0o555
+        } else {
+            0o444
+        };
+        fs::set_permissions(p, std::os::unix::fs::PermissionsExt::from_mode(mode)).unwrap();
+    }
+    let t = Timestamps {
+        last_access: Timespec {
+            tv_sec: 0,
+            tv_nsec: UTIME_OMIT,
+        },
+        last_modification: Timespec {
+            tv_sec: 1,
+            tv_nsec: 0,
+        },
+    };
+    utimensat(rustix::fs::CWD, p, &t, AtFlags::SYMLINK_NOFOLLOW).unwrap();
+}
+
+/// A build-output-like tree at `<store>/<p>`, referring to `refs` by path.
+fn make_output(store: &Path, p: &StorePath, n: u64, refs: &[&StorePath]) {
+    let root = store.join(p.base_name());
+    fs::create_dir_all(root.join("lib")).unwrap();
+    let mut text = String::new();
+    for r in refs {
+        text.push_str(&format!("/nix/store/{r}\n"));
+    }
+    fs::write(root.join("refs"), text).unwrap();
+    fs::write(
+        root.join("lib/data"),
+        pseudo(30_000 + n as usize % 7 * 10_000, n),
+    )
+    .unwrap();
+    fs::write(root.join("shared"), pseudo(20_000, 7)).unwrap();
+    std::os::unix::fs::symlink("lib/data", root.join("link")).unwrap();
+    canonicalise(&root);
+}
+
+fn info(p: &StorePath, refs: &[&StorePath]) -> ValidPathInfo {
+    let mut i = UnkeyedValidPathInfo::new(UnkeyedValidPathInfo::dummy_hash());
+    i.references = refs.iter().map(|r| (*r).clone()).collect();
+    i.ultimate = true;
+    ValidPathInfo {
+        path: p.clone(),
+        info: i,
+    }
+}
+
+fn open(dir: &Path) -> Store {
+    Store::open(dir.join("state"), StoreConfig::isolated()).unwrap()
+}
+
+#[test]
+fn ingest_in_place_and_commit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sd = tmp.path().join("store");
+    fs::create_dir(&sd).unwrap();
+    let store = open(tmp.path());
+    let (a, b) = (sp(1, "a"), sp(2, "a-dev"));
+    make_output(&sd, &a, 1, &[&a, &b]);
+    make_output(&sd, &b, 2, &[]);
+    let ino = fs::metadata(sd.join(a.base_name()).join("lib/data"))
+        .unwrap()
+        .ino();
+
+    // The tap sees exactly the NAR.
+    let mut seen = Vec::new();
+    let ia = store
+        .ingest_in_place(&sd, &a, Some(&mut seen as &mut dyn ekabuild_nar::NarTap))
+        .unwrap();
+    assert_eq!(
+        seen,
+        ekabuild_nar::dump_path(&sd.join(a.base_name()), Vec::new()).unwrap()
+    );
+    assert_eq!(*ia.nar(), dump_digest(&sd.join(a.base_name())).unwrap());
+    let ib = store.ingest_in_place(&sd, &b, None).unwrap();
+    // Nothing is registered before the commit.
+    assert!(store.path_record(&a).unwrap().is_none());
+
+    let real = Realisation {
+        id: DrvOutput {
+            drv_path: sp(9, "a.drv"),
+            output_name: "out".into(),
+        },
+        value: UnkeyedRealisation::new(a.clone()),
+    };
+    store
+        .commit_outputs(
+            &sd,
+            vec![
+                OutputCommit {
+                    info: info(&a, &[&a, &b]),
+                    content: Some(ia),
+                },
+                OutputCommit {
+                    info: info(&b, &[]),
+                    content: Some(ib),
+                },
+            ],
+            vec![real.clone()],
+        )
+        .unwrap();
+    for p in [&a, &b] {
+        let r = store.path_record(p).unwrap().unwrap();
+        assert_eq!(r.state, PathState::Materialised);
+        assert!(r.root.is_some());
+    }
+    assert_eq!(
+        store.db().references(&a).unwrap(),
+        [a.clone(), b.clone()].into_iter().collect::<BTreeSet<_>>()
+    );
+    assert!(store.db().realisation(&real.id).unwrap().is_some());
+    // In place: same inode, no copy.
+    assert_eq!(
+        fs::metadata(sd.join(a.base_name()).join("lib/data"))
+            .unwrap()
+            .ino(),
+        ino
+    );
+    let c = check_invariants(&store, Some(&sd)).unwrap();
+    assert!(c.is_clean(), "{:?}", c.problems);
+
+    // Metadata-only update of a valid path.
+    let mut i = info(&b, &[]);
+    i.info.nar_hash = store.path_record(&b).unwrap().unwrap().info.info.nar_hash;
+    i.info.nar_size = store.path_record(&b).unwrap().unwrap().info.info.nar_size;
+    i.info.ultimate = false;
+    store
+        .commit_outputs(
+            &sd,
+            vec![OutputCommit {
+                info: i,
+                content: None,
+            }],
+            vec![],
+        )
+        .unwrap();
+    assert!(!store.path_record(&b).unwrap().unwrap().info.info.ultimate);
+
+    // ... but not of an invalid one.
+    let c3 = sp(3, "c");
+    assert!(
+        store
+            .commit_outputs(
+                &sd,
+                vec![OutputCommit {
+                    info: info(&c3, &[]),
+                    content: None
+                }],
+                vec![]
+            )
+            .is_err()
+    );
+    drop(store);
+    make_tree_writable(tmp.path()).unwrap();
+}
+
+#[test]
+fn non_canonical_tree_is_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sd = tmp.path().join("store");
+    fs::create_dir(&sd).unwrap();
+    let store = open(tmp.path());
+    let p = sp(4, "raw");
+    fs::write(sd.join(p.base_name()), b"x").unwrap();
+    let e = store.ingest_in_place(&sd, &p, None).unwrap_err();
+    assert!(e.to_string().contains("canonical"), "{e}");
+}
+
+#[test]
+fn cas_only_row_is_overwritten_and_invalid_paths_removed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sd = tmp.path().join("store");
+    fs::create_dir(&sd).unwrap();
+    let store = open(tmp.path());
+    let p = sp(5, "p");
+    // A cas-only registration from an earlier, failed attempt.
+    make_output(&sd, &p, 5, &[]);
+    let nar = ekabuild_nar::dump_path(&sd.join(p.base_name()), Vec::new()).unwrap();
+    let mut old = UnkeyedValidPathInfo::new(UnkeyedValidPathInfo::dummy_hash());
+    old.deriver = Some(sp(99, "old.drv"));
+    store
+        .add_nar(
+            &nar[..],
+            &ekabuild_store::AddNar {
+                path: p.clone(),
+                expected: None,
+                info: Some(old),
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        store.path_record(&p).unwrap().unwrap().state,
+        PathState::CasOnly
+    );
+
+    // Present-but-invalid recovery deletes the tree, keeps the row.
+    assert!(store.remove_invalid_path(&sd, &p).unwrap());
+    assert!(!sd.join(p.base_name()).exists());
+    assert!(!store.remove_invalid_path(&sd, &p).unwrap());
+
+    make_output(&sd, &p, 6, &[]);
+    let ing = store.ingest_in_place(&sd, &p, None).unwrap();
+    let mut i = info(&p, &[]);
+    i.info.deriver = Some(sp(98, "new.drv"));
+    store
+        .commit_outputs(
+            &sd,
+            vec![OutputCommit {
+                info: i,
+                content: Some(ing),
+            }],
+            vec![],
+        )
+        .unwrap();
+    let r = store.path_record(&p).unwrap().unwrap();
+    assert_eq!(r.state, PathState::Materialised);
+    assert_eq!(r.info.info.deriver, Some(sp(98, "new.drv")));
+    let c = check_invariants(&store, Some(&sd)).unwrap();
+    assert!(c.is_clean(), "{:?}", c.problems);
+    // A valid path is never deleted.
+    assert!(store.remove_invalid_path(&sd, &p).is_err());
+    drop(store);
+    make_tree_writable(tmp.path()).unwrap();
+}
+
+#[test]
+fn repair_from_cas() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sd = tmp.path().join("store");
+    fs::create_dir(&sd).unwrap();
+    let store = open(tmp.path());
+    let p = sp(7, "r");
+    make_output(&sd, &p, 7, &[]);
+    let ing = store.ingest_in_place(&sd, &p, None).unwrap();
+    store
+        .commit_outputs(
+            &sd,
+            vec![OutputCommit {
+                info: info(&p, &[]),
+                content: Some(ing),
+            }],
+            vec![],
+        )
+        .unwrap();
+    // Corrupt the tree on disk.
+    let f = sd.join(p.base_name()).join("lib/data");
+    make_tree_writable(&sd.join(p.base_name())).unwrap();
+    fs::set_permissions(&f, std::os::unix::fs::PermissionsExt::from_mode(0o644)).unwrap();
+    fs::write(&f, b"garbage").unwrap();
+    fs::remove_file(sd.join(p.base_name()).join("shared")).unwrap();
+    canonicalise(&sd.join(p.base_name()));
+    assert!(!check_invariants(&store, Some(&sd)).unwrap().is_clean());
+
+    assert_eq!(store.repair_from_cas(&sd, &p).unwrap(), CasRepair::Repaired);
+    assert_eq!(
+        store.path_record(&p).unwrap().unwrap().state,
+        PathState::Materialised
+    );
+    let c = check_invariants(&store, Some(&sd)).unwrap();
+    assert!(c.is_clean(), "{:?}", c.problems);
+    assert_eq!(fs::read(&f).unwrap(), pseudo(30_000, 7));
+    assert_eq!(fs::metadata(&f).unwrap().mode() & 0o7777, 0o444);
+    // Also when the tree is gone entirely.
+    make_tree_writable(&sd).unwrap();
+    ekabuild_store::remove_tree(&sd.join(p.base_name())).unwrap();
+    assert_eq!(store.repair_from_cas(&sd, &p).unwrap(), CasRepair::Repaired);
+    assert!(check_invariants(&store, Some(&sd)).unwrap().is_clean());
+
+    // A path without CAS content cannot be repaired this way.
+    let q = sp(8, "q");
+    store
+        .db()
+        .register_valid_paths(
+            vec![ekabuild_db::NewPath::new(info(&q, &[]), PathState::CasOnly)],
+            ekabuild_db::Durability::Durable,
+        )
+        .unwrap();
+    assert_eq!(
+        store.repair_from_cas(&sd, &q).unwrap(),
+        CasRepair::NoContent
+    );
+    drop(store);
+    make_tree_writable(tmp.path()).unwrap();
+}
+
+// --- crash and power loss ---------------------------------------------------
+
+const CHILD_ENV: &str = "EKABUILD_STORE_INPLACE_CHILD";
+const SEED_ENV: &str = "EKABUILD_STORE_INPLACE_SEED";
+
+fn config(dir: &Path) -> StoreConfig {
+    StoreConfig::isolated()
+        .with_pack_target_size(1 << 20)
+        .with_sync_log(dir.join("state/sync-log"))
+        .with_parallel_ingest_min(40_000)
+        .with_ingest_threads(2)
+}
+
+fn progress_file(dir: &Path, seed: u64) -> PathBuf {
+    dir.join(format!("progress-{seed}"))
+}
+
+/// The child: builds pairs of outputs in the store dir (the second refers
+/// to the first), ingests them in place and commits each pair, reporting
+/// progress, until killed.
+fn child_main(dir: &Path, seed: u64) {
+    let store = Store::open(dir.join("state"), config(dir)).unwrap();
+    let sd = dir.join("store");
+    let mut n = seed * 1_000_000;
+    let mut done = 0u64;
+    loop {
+        n += 2;
+        let (a, b) = (sp(n, "out"), sp(n + 1, "out-dev"));
+        for p in [&a, &b] {
+            // A leftover from a killed predecessor: present-but-invalid.
+            store.remove_invalid_path(&sd, p).unwrap();
+        }
+        make_output(&sd, &a, n, &[&a]);
+        make_output(&sd, &b, n + 1, &[&a]);
+        let ia = store.ingest_in_place(&sd, &a, None).unwrap();
+        let ib = store.ingest_in_place(&sd, &b, None).unwrap();
+        store
+            .commit_outputs(
+                &sd,
+                vec![
+                    OutputCommit {
+                        info: info(&a, &[&a]),
+                        content: Some(ia),
+                    },
+                    OutputCommit {
+                        info: info(&b, &[&a]),
+                        content: Some(ib),
+                    },
+                ],
+                vec![],
+            )
+            .unwrap();
+        done += 1;
+        fs::write(progress_file(dir, seed), done.to_string()).unwrap();
+    }
+}
+
+#[test]
+fn inplace_powerloss_child() {
+    let Ok(dir) = std::env::var(CHILD_ENV) else {
+        return; // Only runs when spawned by `inplace_power_loss_loop`.
+    };
+    let seed = std::env::var(SEED_ENV).unwrap().parse().unwrap();
+    child_main(Path::new(&dir), seed);
+}
+
+/// SIGKILL the child at random points of in-place commits, cut packs and
+/// the WAL back to random lengths at or above their durable extents, and
+/// check that every path the DB calls valid has its tree, with its
+/// narHash, on disk (valid ⇒ materialised), and that the CAS renders it.
+#[test]
+fn inplace_power_loss_loop() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_path_buf();
+    fs::create_dir_all(dir.join("store")).unwrap();
+    let exe = std::env::current_exe().unwrap();
+    let mut x: u64 = 0x1234_5678;
+    let mut rng = move || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x
+    };
+    let mut max_valid = 0;
+    for iter in 0..8u64 {
+        let seed = iter + 1;
+        let min = 1 + rng() % 4;
+        let mut child = Command::new(&exe)
+            .args([
+                "inplace_powerloss_child",
+                "--exact",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD_ENV, &dir)
+            .env(SEED_ENV, seed.to_string())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap();
+        let t0 = Instant::now();
+        loop {
+            let p: u64 = fs::read_to_string(progress_file(&dir, seed))
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            if p >= min {
+                break;
+            }
+            if let Some(st) = child.try_wait().unwrap() {
+                panic!("child exited ({st})");
+            }
+            assert!(t0.elapsed() < Duration::from_secs(300), "child too slow");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(rng() % 40));
+        child.kill().unwrap();
+        child.wait().unwrap();
+
+        simulate_power_loss(&dir.join("state"), &dir.join("state/sync-log"), &mut rng).unwrap();
+        let store = Store::open(dir.join("state"), config(&dir)).unwrap();
+        let c = check_invariants(&store, Some(&dir.join("store"))).unwrap();
+        assert!(c.is_clean(), "iteration {iter}: {:?}", c.problems);
+        max_valid = max_valid.max(c.materialised_checked);
+    }
+    assert!(max_valid > 0, "nothing was ever committed");
+    let _ = make_tree_writable(&dir);
+}

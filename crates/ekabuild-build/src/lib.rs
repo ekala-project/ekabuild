@@ -4,3 +4,6 @@
 //! - `env`: builder environment and options (WP2)
 //! - `register`: output registration (WP4)
 //! - `local`, `log`, `builddir`, `hooks`: local executor and logs (WP6)
+
+pub mod env;
+pub mod register;

@@ -12,6 +12,10 @@ publish.workspace = true
 ekabuild-core.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
+md-5.workspace = true
+sha1.workspace = true
+blake3.workspace = true
+rustix.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -1,15 +1,19 @@
 //! NAR ingest: [`Store::add_nar`], or in two steps [`Store::ingest_nar`]
-//! then [`Store::register_ingested`].
+//! then [`Store::register_ingested`]; build outputs:
+//! [`Store::ingest_in_place`] then [`Store::commit_outputs`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read};
+use std::os::fd::AsFd;
+use std::path::Path;
 
-use ekabuild_core::{StorePath, UnkeyedValidPathInfo, ValidPathInfo};
+use ekabuild_core::{Realisation, StorePath, UnkeyedValidPathInfo, ValidPathInfo};
 use ekabuild_db::{Durability, NewPath, PathState};
-use ekabuild_nar::{Event, NarHasher, NarReader};
+use ekabuild_nar::{DumpOptions, DumpReader, Event, NarHasher, NarReader, NarTap, TapReader};
 use ekacas::{Directory, Name, Node, SymlinkTarget};
 
 use crate::error::{NarDigest, StoreError};
+use crate::fsutil;
 use crate::index_db::{clear_failure, insert_object_rows};
 use crate::objects::CommitSet;
 use crate::pipeline::{HashTee, ParSink, SeqSink, SinkStats, TreeSink};
@@ -140,6 +144,21 @@ impl Registration {
             drv_outputs: BTreeMap::new(),
         }
     }
+}
+
+/// One output for [`Store::commit_outputs`].
+#[derive(Debug)]
+pub struct OutputCommit {
+    /// Its metadata. `nar_hash`/`nar_size` are replaced by the ingested
+    /// NAR's when there is `content`.
+    pub info: ValidPathInfo,
+    /// Its content, from [`Store::ingest_in_place`] on the tree now at
+    /// `<store_dir>/<info.path>`. `None` if the path is already valid (a
+    /// content-addressed output someone else produced, or a `--check`
+    /// that only updates metadata): then only the metadata (narHash,
+    /// narSize, ultimate, signatures, CA) is updated, as upstream's
+    /// `registerValidPaths` does for a valid path.
+    pub content: Option<IngestedNar>,
 }
 
 /// What the registration write found.
@@ -364,6 +383,135 @@ impl Store {
                 new_bytes: stats.new_bytes,
             },
         })
+    }
+
+    /// Ingests the tree already at `<store_dir>/<path>` into the CAS, in
+    /// place: no copy, nothing registered (the first half of registering a
+    /// build output; then [`commit_outputs`](Self::commit_outputs)).
+    ///
+    /// The tree is serialised by a dirfd walk ([`DumpReader`], never
+    /// following a symlink) that must find it in canonical store form
+    /// (modes 0444/0555, mtime 1): the caller canonicalises first. One read
+    /// of each file computes narHash/narSize, the BLAKE3 digests and the
+    /// chunks; `tap` sees the same NAR stream (a reference scanner, a
+    /// masked hash), so a build output needs no separate pass for those.
+    ///
+    /// The objects are written to packs but stay pending until the commit;
+    /// dropping the result leaves only unreferenced pack bytes.
+    pub fn ingest_in_place(
+        &self,
+        store_dir: &Path,
+        path: &StorePath,
+        tap: Option<&mut dyn NarTap>,
+    ) -> Result<IngestedNar, StoreError> {
+        self.check_writable_store_dir(store_dir)?;
+        let sfd = fsutil::open_dir(store_dir).map_err(StoreError::io("open", store_dir))?;
+        let reader = DumpReader::new(
+            sfd.as_fd(),
+            path.base_name().as_bytes(),
+            DumpOptions {
+                require_canonical: true,
+            },
+        )
+        .map_err(StoreError::io("open", store_dir.join(path.base_name())))?;
+        match tap {
+            Some(t) => self.ingest_nar_with(TapReader::new(reader, t), None, true),
+            None => self.ingest_nar_with(reader, None, true),
+        }
+    }
+
+    /// Registers the outputs of a build as valid, in **one** durable DB
+    /// transaction, together with `realisations`.
+    ///
+    /// "Valid ⇒ materialised" holds because every output with `content`
+    /// is already in place under `store_dir` (it was ingested there by
+    /// [`ingest_in_place`](Self::ingest_in_place)): the order is
+    ///
+    /// 1. the packs holding the outputs' new objects are fsynced;
+    /// 2. `syncfs` on the store dir's filesystem makes the trees (written
+    ///    by the builder, then canonicalised) durable;
+    /// 3. one durable write batch inserts the object rows, registers every
+    ///    output in state materialised with its root node, references
+    ///    (which may point within the batch; a cycle fails the whole
+    ///    batch), deriver, signatures and CA, and the realisations.
+    ///
+    /// A crash before step 3 leaves present-but-invalid trees, which the
+    /// next build of the path deletes ([`remove_invalid_path`]) and the
+    /// garbage collector removes. An output previously registered cas-only
+    /// (e.g. a failed materialisation) is overwritten with this metadata.
+    /// An output without `content` must already be valid.
+    ///
+    /// [`remove_invalid_path`]: Self::remove_invalid_path
+    pub fn commit_outputs(
+        &self,
+        store_dir: &Path,
+        outs: Vec<OutputCommit>,
+        realisations: Vec<Realisation>,
+    ) -> Result<(), StoreError> {
+        self.check_writable_store_dir(store_dir)?;
+        // Paths without content must already be valid.
+        for o in outs.iter().filter(|o| o.content.is_none()) {
+            match self.path_record(&o.info.path)? {
+                Some(rec) if rec.state == PathState::Materialised => {}
+                _ => {
+                    return Err(StoreError::Other(format!(
+                        "cannot register '{}' without content: it is not valid",
+                        o.info.path
+                    )));
+                }
+            }
+        }
+        let mut entries = Vec::new();
+        let mut rows = Vec::with_capacity(outs.len());
+        for o in outs {
+            let OutputCommit { mut info, content } = o;
+            let mut np_root = None;
+            if let Some(ing) = content {
+                info.info.nar_hash = ing.nar.hash.clone();
+                info.info.nar_size = ing.nar.size;
+                // Step 1 of the ordering contract.
+                entries.extend(self.objects().prepare_commit_set(&ing.set)?);
+                np_root = Some(root_from_node(&ing.root));
+            }
+            let mut np = NewPath::new(info, PathState::Materialised);
+            np.root = np_root;
+            rows.push(np);
+        }
+        // Step 2: the in-place trees.
+        let sfd = fsutil::open_dir(store_dir).map_err(StoreError::io("open", store_dir))?;
+        rustix::fs::syncfs(&sfd).map_err(|e| StoreError::io("syncfs", store_dir)(e.into()))?;
+        // Step 3.
+        let entries = self.db().write(Durability::Durable, move |t| {
+            insert_object_rows(t.conn(), &entries)?;
+            let mut replace = Vec::new();
+            for np in &rows {
+                match t.path_info(&np.info.path)? {
+                    Some(rec) if rec.state != PathState::Materialised && np.root.is_some() => {
+                        replace.push(np);
+                    }
+                    _ => {}
+                }
+            }
+            // Inserts new rows and updates existing ones' metadata (and root);
+            // references may point within the batch.
+            t.register_valid_paths(&rows)?;
+            // Rows that were not valid take this build's metadata entirely.
+            for np in replace {
+                t.replace_path(np)?;
+            }
+            for np in &rows {
+                if np.root.is_some() {
+                    t.set_state(&np.info.path, PathState::Materialised)?;
+                }
+                clear_failure(t.conn(), np.info.path.base_name())?;
+            }
+            for r in &realisations {
+                t.register_realisation(r, &BTreeSet::new())?;
+            }
+            Ok(entries)
+        })?;
+        self.objects().mark_committed(&entries);
+        Ok(())
     }
 
     /// Rolls back the registration of a path that never became valid
