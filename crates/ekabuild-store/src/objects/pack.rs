@@ -80,6 +80,21 @@ pub(crate) struct Writer {
     /// Set after a failed fsync; nothing written since can be trusted to be
     /// durable, so every later write and sync fails.
     failed: Option<String>,
+    /// Power-loss test hook ([`StoreOptions::sync_log`](super::StoreOptions)).
+    sync_log: Option<PathBuf>,
+}
+
+/// The durable-extent note of pack `id` in `log_dir`.
+pub fn pack_sync_note(log_dir: &Path, id: u32) -> PathBuf {
+    log_dir.join(format!("pack-{id:010}.durable"))
+}
+
+/// Notes (before syncing) that pack `id` may be durable up to `len`.
+fn note_sync(log: Option<&Path>, id: u32, len: u64) {
+    if let Some(dir) = log {
+        // Only weakens the simulation if it fails.
+        let _ = ekabuild_db::sync_note::write_note(&pack_sync_note(dir, id), len);
+    }
 }
 
 impl Writer {
@@ -140,6 +155,7 @@ impl Writer {
             && a.len.saturating_add(rec_len) > self.target_size
         {
             if a.len > a.synced_len {
+                note_sync(self.sync_log.as_deref(), a.id, a.len);
                 let r = a.file.sync_data().map_err(io_err("syncing pack", &a.path));
                 if let Err(e) = r {
                     return Err(self.fail(e));
@@ -186,12 +202,20 @@ pub(crate) struct Packs {
     /// behind one fdatasync) without blocking appends.
     sync_lock: Mutex<()>,
     readers: RwLock<HashMap<u32, Arc<File>>>,
+    sync_log: Option<PathBuf>,
 }
 
 impl Packs {
     /// Opens (creating if needed) the pack directory. No pack is created
     /// until the first write, and it is always a fresh one.
-    pub(crate) fn open(dir: &Path, target_size: u64) -> Result<Self, ObjectError> {
+    pub(crate) fn open(
+        dir: &Path,
+        target_size: u64,
+        sync_log: Option<PathBuf>,
+    ) -> Result<Self, ObjectError> {
+        if let Some(d) = &sync_log {
+            fs::create_dir_all(d).map_err(io_err("creating sync log directory", d))?;
+        }
         fs::create_dir_all(dir).map_err(io_err("creating pack directory", dir))?;
         let next_id = list_packs(dir)?
             .last()
@@ -207,7 +231,9 @@ impl Packs {
                 dir_dirty: false,
                 created: 0,
                 failed: None,
+                sync_log: sync_log.clone(),
             }),
+            sync_log,
             sync_lock: Mutex::new(()),
             readers: RwLock::new(HashMap::new()),
         })
@@ -245,6 +271,22 @@ impl Packs {
                 w.created,
             )
         };
+        let log = self.sync_log.as_deref();
+        if log.is_some() {
+            for (path, file) in &unsynced {
+                if let (Some(id), Ok(m)) = (
+                    path.file_name()
+                        .and_then(|n| n.to_str())
+                        .and_then(parse_pack_file_name),
+                    file.metadata(),
+                ) {
+                    note_sync(log, id, m.len());
+                }
+            }
+            if let Some((id, _, _, len)) = &active {
+                note_sync(log, *id, *len);
+            }
+        }
         let mut res = Ok(());
         for (path, file) in &unsynced {
             if let Err(e) = file.sync_data() {

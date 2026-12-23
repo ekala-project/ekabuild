@@ -179,8 +179,196 @@ ekabuild-store-check crash-loop 25 --state e4-state --store-dir e4-store --paths
 
 - **Cache.** RAM (46 GiB) holds much of the data, and E2/E3 ran with a warm source cache. Throughputs are CPU-bound numbers, not cold-disk numbers.
 - **Source of truth for E2.** The expected values are Nix's DB values. A path that is modified on disk *and* re-registered would not be caught here, but `nix-store --verify` wouldn't catch it either.
-- **Large single paths.** Their files are ingested by one thread each (no intra-path parallelism yet), which sets the tail of big imports.
+- **Large single paths.** Their files were ingested by one thread each. Resolved by intra-path parallel ingest, see [M1 follow-ups](#m1-follow-ups).
 - **Rejected ingests.** Objects written by a rejected ingest (narHash mismatch) stay pending in memory for the process lifetime and are committed with no referrer only if another path depends on them. Otherwise they become unindexed pack bytes; both kinds are left for compaction and GC (post-M1).
-- **Crash loop scope.** It exercises SIGKILL only. Power-loss simulation (truncating packs to their synced extent) remains covered only by phase 1's object-layer crash test.
+- **Crash loop scope.** E4 exercised SIGKILL only. `crash-loop --power-loss` now also simulates power loss, see [M1 follow-ups](#m1-follow-ups).
 - **Durability of the last DB commit.** The materialiser's DB commit is `Durable`. Ingest commits are `Relaxed` (WAL `synchronous=NORMAL`), which is crash-consistent; on power loss the last ingest commits can be lost, leaving only orphaned pack bytes.
 - **Adoption.** A tree published just before a crash, with its DB state still cas-only, is adopted after re-hashing on the next materialisation. Anything else in the way is a conflict and is never replaced.
+
+## M1 follow-ups
+
+*Run 2026-12-22 on the same machine, with state and output in `/tmp/ekabuild-m1b/`. `/nix/store` was only read; Nix's DB was only opened through `nixdb`; no lock was taken on the real `/nix/var/nix`. "Before" is the release binary built from commit `1a93468`, "after" the same tool with the changes below.*
+
+### 1. Intra-path parallel ingest
+
+**Choice: (b) plus (a), an ordered pipeline inside `add_nar` that works at chunk granularity** (`crates/ekabuild-store/src/pipeline.rs`). It helps every large path, whatever its shape: many files (ghc-lib-parser), one huge file (the disk image), or both.
+
+- **(c) was rejected.** Ingesting the tree directly and computing the narHash in a separate `dump_path` pass reads every byte twice. Worse, it has a TOCTOU gap: a file that changes between the two reads would be stored with content that does not match the narHash that was verified. It would also only help `import_from_nix`, not NARs from substituters or clients.
+- **(a) alone** (inside `put_file`) does not help paths made of many medium-sized files.
+
+**How it works:**
+
+| Thread | Work (order) |
+|---|---|
+| narHash thread | SHA-256 of the raw stream. `HashTee` hands over 1 MiB copies of the bytes the parser consumed. |
+| parser (the `add_nar` caller) | NAR parse, FastCDC cut (`chunk_file`, the same window and cut rule as `ekacas::blob::chunk_reader`, checked against it), whole-file BLAKE3 (needed for the directory entry), `directory.v1` encoding. Objects are queued as jobs in batches of up to 1 MiB or 512 objects. |
+| workers (`ingest_threads`, default one per CPU; plain threads on a FIFO queue) | Chunk BLAKE3, the dedup *precheck* (pending set, then index), and for absent objects zstd plus record encoding (`prepare_record`, a pure function shared with the sequential path). |
+| applier (one per ingest) | Applies batches **in submission order**: it redoes the dedup check exactly as sequential `put_raw` would at that point (pending, then index; the index lookup is skipped if no commit happened since the precheck, tracked by a commit generation), appends the record, tracks the `CommitSet`, and writes each chunked file's `blob.v1` after its chunks. |
+
+Applying in order is what makes the result identical to the sequential path:
+
+- same objects and record bytes;
+- same `CommitSet` order;
+- without concurrent ingests, the same pack bytes at the same offsets.
+
+**Backpressure.** Raw bytes queued but not yet applied are capped per ingest and store-wide (`ingest_inflight_cap`, 256 MiB). A parser over the cap waits for its own applier. Nothing waits on another ingest's batches, so concurrent ingests cannot deadlock.
+
+**When it is used.** NARs of at least `parallel_ingest_min` (64 MiB) are parallelised, but only while at most half the cores are taken by ingests. Inside `import_from_nix`, only once fewer paths are waiting than half the jobs (`ImportOptions::intra_path` overrides this). A batch is also prepared on the parser itself when every worker is busy.
+
+This load rule came from measurement. An early version parallelised every path of at least 4 MiB. With 24 paths in flight, that cost about 25% more CPU for the same work (12 physical cores, SMT) and made the warm-cache subset import about 30% slower (31 s vs 24 s). With the rule, multi-path imports run as before, and the pipeline takes over when the paths alone cannot fill the cores: a single large path, or the tail of an import.
+
+Smaller changes made along the way:
+
+- For a parallelised import path, the dump pipe is enlarged to 1 MiB with `F_SETPIPE_SZ`, after which the pipe stopped limiting ingest speed.
+- `AddOutcome::new_bytes` now counts directory records too; it undercounted before.
+- `StoreConfig::readers` defaults to `2 × CPUs + 4`.
+
+**Correctness evidence:**
+
+- **`tests/parallel.rs`** ingests the same NARs into a sequential store and a parallel store with 6 workers and a 1 MiB in-flight cap, so backpressure is constant. The NARs cover:
+  - chunked files and files at 64 KiB and 64 KiB + 1;
+  - the same file twice, the same directory twice, and repeated chunks inside one file (3 MiB of zeros);
+  - 700 small files, so batches also close by object count;
+  - a third path sharing most content with the first;
+  - a rejected ingest first, whose pending objects the accepted one must find.
+
+  The test asserts identical `AddOutcome`s (root, narHash, object and byte counts), identical index rows (same pack and offset), and **byte-identical pack files** across pack rotation. Every path re-renders to its NAR and the invariant check is clean. A second test truncates streams mid-file and at the end, and checks that nothing is registered and that the full stream ingests afterwards.
+- **A `pipeline.rs` unit test** checks that `chunk_file` yields exactly `chunk_reader`'s chunks and whole-file digest, with odd-sized short reads, at sizes around the window and `CHUNK_MAX`.
+- **E2-style checks on a subset.** The subset is gens.txt plus the 20 largest paths of sample3000.txt: 1836 paths, 24.69 GiB of NAR. It includes clang-20.1.8-debug (2.56 GiB, the largest of either list), the 0.85 GiB ekaos-disk-image, ghc-lib-parser and linux-firmware.
+  - It was imported once with the before binary (sequential) and once with the after binary forcing every path through the pipeline (`--jobs 8 --parallel-min-mib 0 --intra-path always`).
+  - The new `content-digest` command hashes the sorted object keys and raw lengths, and the sorted root nodes. Both stores gave **identical results: 1 318 963 objects `e34debb1…`, 1835 roots `4804bc91…`**.
+  - On the parallel store, `render-verify` found **1835/1835 byte-identical** (24.69 GiB, 10.0 s) and `check` found 0 problems: integrity ok, all 1 318 963 objects read back verified.
+  - The 1836th path is the known modified `system-units`, rejected as in E2.
+
+**Throughput.** Single path, fresh state, warm cache; content phase as reported by `import`, two runs each:
+
+| Path | NAR | Before | After | Speed-up |
+|---|---|---|---|---|
+| clang-20.1.8-debug | 2.56 GiB | 351 / 304 MiB/s (7.5 / 8.6 s) | 876 / 978 MiB/s (3.0 / 2.7 s) | 2.8× |
+| ekaos-disk-image (one 871 MiB qcow2) | 0.85 GiB | 277 / 306 MiB/s | 987 / 863 MiB/s | 3.2× |
+| ghc-lib-parser | 0.82 GiB | 262 / 334 MiB/s | 812 / 918 MiB/s | 2.9× |
+| linux-firmware (zstd files) | 0.76 GiB | 282 / 367 MiB/s | 719 / 830 MiB/s | 2.4× |
+
+In-process, from a NAR file without the dump pipe, clang-debug ingests at 337 MiB/s sequential and 1028 MiB/s parallel.
+
+The remaining single-path limit is the parser thread: FastCDC, whole-file BLAKE3 and copies, about 1.3 GiB/s.
+
+**Multi-path import.** For the warm-cache subset (24 jobs), the runs were ABBA with a 40 s cool-down between them, because this laptop drifts by ±15% when runs are back to back:
+
+| Run | Content phase | CPU user + sys | Max RSS |
+|---|---|---|---|
+| after | 22.8 s (1110 MiB/s) | 208 + 61 s | 0.98 GB |
+| before | 21.9 s (1153 MiB/s) | 215 + 59 s | 1.07 GB |
+| before | 23.4 s (1080 MiB/s) | 212 + 61 s | 1.01 GB |
+| after | 22.2 s (1139 MiB/s) | 201 + 57 s | 0.90 GB |
+
+Multi-path imports are unchanged within noise, as intended: the paths themselves already keep the cores busy.
+
+**Full E2** (gens.txt + sample3000.txt; 4022 paths, 38.18 GiB, 24 jobs), ABBA with cool-downs:
+
+| Run | Content phase | CPU user + sys |
+|---|---|---|
+| after | 43.6 s (897 MiB/s) | 273 + 93 s |
+| before | 41.9 s (933 MiB/s) | 275 + 90 s |
+| before | 42.7 s (916 MiB/s) | 277 + 90 s |
+| after | 43.0 s (908 MiB/s) | 293 + 94 s |
+
+The two are equal within noise. This import is now disk-read bound: 38 GiB of sources plus 14 GiB of packs no longer fit the 46 GiB page cache, and each run read about 34 GiB from NVMe according to `/proc/diskstats`. Earlier, back-to-back runs without cool-downs ranged from 42 to 62 s for either binary.
+
+The last "after" state passed the E2 checks:
+
+- `render-verify`: **4022/4022 byte-identical** (38.18 GiB, 20.3 s).
+- `check`: integrity ok, 2 050 532 objects read back verified, 0 problems.
+- `content-digest`: 2 050 532 objects `bcc0e96d…`, 4022 roots `fda44881…`.
+
+### 2. End-to-end power-loss simulation
+
+**Durable-extent notes** (`ekabuild_db::sync_note`; enabled by `StoreConfig::sync_log`, off by default). A note is a small file holding an **upper bound** on how much of a file may be on stable storage, replaced atomically (write + rename):
+
+- **Packs:** `Packs` notes a pack's length before every fdatasync, on sync and on rotation.
+- **WAL:** the DB writer notes the WAL length after each `synchronous=FULL` commit, before any ticket resolves. SQLite's automatic checkpoint runs inside `COMMIT`, where it cannot be noted first, so with the hook the writer sets `wal_autocheckpoint=0` and runs the same `PASSIVE` checkpoint itself after each commit once the WAL has grown by 1000 pages, noting the length first. A relaxed commit that restarts the WAL (the header's checkpoint sequence number changes) lowers the note to the 32-byte header: a restart requires a complete, synced checkpoint, so the older frames are already in the DB file.
+
+**`crash-loop --power-loss`** (`ekabuild_store::powerloss::simulate_power_loss`). After each SIGKILL:
+
+1. Every pack is truncated to a random length in `[note, len]`. A pack without a note can be truncated anywhere in `[0, len]`.
+2. The WAL is truncated the same way. SQLite recovery then replays the longest valid prefix of frames.
+3. `-shm` is deleted.
+4. The store is reopened and checked.
+
+The lower bound is hit a quarter of the time and the upper bound a quarter of the time.
+
+Because every note is an upper bound on what was synced, a truncation never removes really durable bytes. Recovery must therefore never find an index row past the end of a pack. The loop treats any such repair as a violation of the ordering contract.
+
+**Recovery on open** (`ekabuild_store::recovery`). One aggregate query compares each pack's furthest indexed record end with the file length, without reading any pack. Rows that do not fit are dropped. Every path whose tree needs a dropped object is then reset to "registered, no content": root cleared, state cas-only (a materialised path is demoted), and an `ingest_failures` row added. Such paths are re-ingestable: import or `add_nar` fill them again, and the next materialisation adopts the tree already on disk.
+
+This handles synced data lost anyway (a lying disk, a DB restored without its packs). On the 2.05M-object E2 state it takes 1.2 s per open: one aggregate scan of the `objects` table, which could become an index on `(pack, offset)` if that matters. `tests/powerloss.rs` checks it by halving the newest pack: it asserts the paths are reset, the checker is clean, re-ingest plus adoption restores everything, and the next open finds nothing to repair.
+
+**What is not simulated:**
+
+- reordering of unsynced writes other than as a lost suffix;
+- torn sectors inside a synced prefix;
+- lost directory entries of packs that were never synced (packs with a note had their directory fsynced in the same `sync`);
+- loss of unsynced renames in the store dir. The materialiser `syncfs`es before its durable commit, so a lost rename can only leave a cas-only path, which is re-created or adopted.
+
+Unsynced WAL frames in a restarted WAL that lie below the previous note are kept, not cut. That is a valid but less adversarial outcome.
+
+**SQLite guarantees relied on:**
+
+- WAL frames carry cumulative checksums and salts, so recovery replays exactly a prefix of commits.
+- A checkpoint syncs the WAL before writing the DB, and syncs the DB before it may restart the WAL.
+- `synchronous=FULL` syncs the WAL at commit.
+
+**Results:**
+
+- `tests/powerloss.rs` `power_loss_loop`: 12 SIGKILL plus power-loss iterations of a child that ingests (sequential and parallel) and materialises every third path. All invariant checks are clean, and there are no repairs.
+- **`crash-loop 25 --power-loss`** on the E4 workload (300 paths, chunks of 40, kills at 0–8 s, seed 20261222): **37 runs: 25 kills (each followed by simulated power loss) and 12 completions, all 37 checks clean, 160.6 s.**
+
+- Packs were cut after 11 kills, 467 MB in total. In several of those kills every unsynced byte was lost, up to 141.9 of 143.5 MB.
+- The WAL was cut after 12 kills, 264 MB in total, five times all the way down to its 32-byte header.
+- Recovery never had to drop a row.
+- 3 staging leftovers were cleaned on reopen.
+- After a kill, between 0 and 276 paths had content. Every surviving path rendered its narHash, and every materialised path matched on disk.
+
+### 3. Coexistence and the fence on open
+
+`StoreConfig::coexist` (`ekabuild_store::coexist`) is either `Coexistence::Isolated` (no Nix state dir, as before) or `Coexistence::Nix(NixCoexist { state, mode: Auto|Guest|Owner, store_dir, detect, fence_fd })`.
+
+`Store::open` runs `detect` and `decide` **before creating anything**:
+
+| Decision | Effect |
+|---|---|
+| Refuse | `StoreError::Refused` with the conflicts and the full detection report as evidence. Nothing is created. |
+| Guest | No fence. `materialise` into the shared store dir, the same inode or anything under it including through symlinks, fails with `ReadOnlyStoreDir`. |
+| Owner | The `Fence` is held for the Store's lifetime (`Store::fence()` exposes it for fd-store handover). A provided fd is adopted instead (`with_fence_fd`); `Auto` with an adopted fd is Owner. |
+
+**Owner without an fd** first runs the Owner policy *as if* the fence were held. Any conflict (a daemon listener, active daemon units, a C++ LocalStore holding `big-lock`, another exclusive holder) refuses **without opening `big-lock`**. Only then does it try `LOCK_EX|LOCK_NB`, never blocking. Contention becomes Refuse with fresh evidence.
+
+**Defaults.** `StoreConfig::default()` is Auto against `/nix/var/nix` and `/nix/store`. Auto never takes the fence, so on this machine, where a nix-daemon is running, the result is Guest:
+
+```
+$ ekabuild-store-check check --state guest-state --nix-state /nix/var/nix
+store mode: guest
+```
+
+An isolated Store also refuses to materialise into `/nix/store`. Tests and the check tool use `StoreConfig::isolated()`.
+
+`ekabuild-store-check` takes `--nix-state DIR`, `--mode auto|guest|owner` and `--no-systemd`. It stays isolated by default. Adopting an inherited fd from the CLI is not offered: it would need `unsafe` `OwnedFd::from_raw_fd`.
+
+**Tests** (`tests/coexist.rs`, fake state dirs in temp dirs, no systemd query):
+
+- Owner holds the fence: a C++-style `LOCK_SH` gets `EWOULDBLOCK`. A second Owner Store with another ekabuild state dir is Refused with evidence and creates nothing. After the first Store is dropped, Owner succeeds again.
+- Adopting a handed-over fence fd under Auto gives Owner.
+- A **foreign process** holding `LOCK_SH` (the test binary re-executed) forces Refuse in Owner mode (on the evidence, naming its pid, before any lock attempt) and in Auto mode. The holder's lock is never disturbed.
+- Guest with a listener on the fake daemon socket: no fence, and `materialise` is refused for the shared store dir, `dir/.`, `nix/./store` and a symlink alias, while a private dir works. Without a daemon, Auto refuses ("no C++ nix-daemon") and explicit Guest proceeds with a warning.
+- An isolated Store refuses `/nix/store`.
+- The defaults against the real system give Guest or Refuse, never Owner (passive detection only).
+
+### Tests and check
+
+The `CLAUDE.md` check (`cargo fmt`, `clippy -D warnings`, `cargo test`) passes for the whole workspace: 235 passed, 1 ignored (previously 222). New in ekabuild-store: `tests/parallel.rs` (2), `tests/powerloss.rs` (3), `tests/coexist.rs` (7) and the `chunk_file` unit test.
+
+### Still open
+
+- **Power-loss coverage of SQLite** is limited to dropping a suffix beyond the last sync point. A VFS-level simulation (dropping individual unsynced writes) would need a custom VFS, which is `unsafe` through `libsqlite3-sys`.
+- **The parser thread caps a single path** at about 1 GiB/s. Going beyond needs splitting FastCDC and the whole-file BLAKE3 of one huge file, for example a BLAKE3 subtree hash per window.
+- **Multi-path imports are I/O-bound** once the sources no longer fit in the page cache, and are unchanged by this work.

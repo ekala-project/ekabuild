@@ -13,12 +13,14 @@ ekabuild-core.workspace = true
 ekacas.workspace = true
 ekabuild-nar.workspace = true
 ekabuild-db.workspace = true
+ekabuild-coexist.workspace = true
 blake3.workspace = true
+fastcdc.workspace = true
 zstd.workspace = true
 thiserror.workspace = true
 parking_lot.workspace = true
 rayon.workspace = true
-rustix.workspace = true
+rustix = { workspace = true, features = ["pipe"] }
 rusqlite.workspace = true
 
 [dev-dependencies]

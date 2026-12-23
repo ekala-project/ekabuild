@@ -240,10 +240,12 @@ name = "ekabuild-store"
 version = "0.0.0"
 dependencies = [
  "blake3",
+ "ekabuild-coexist",
  "ekabuild-core",
  "ekabuild-db",
  "ekabuild-nar",
  "ekacas",
+ "fastcdc",
  "parking_lot",
  "proptest",
  "rayon",

@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::io::{BufReader, BufWriter};
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use ekabuild_core::StorePath;
@@ -43,6 +43,11 @@ pub struct ImportOptions {
     pub import_metadata: bool,
     /// Optional live counters.
     pub progress: Option<Arc<ImportProgress>>,
+    /// Intra-path parallelism: `None` (default) once fewer paths are
+    /// waiting than half the jobs; `Some(true)` for every path (still
+    /// subject to [`StoreConfig`](crate::StoreConfig)'s size and load
+    /// limits); `Some(false)` never.
+    pub intra_path: Option<bool>,
 }
 
 impl Default for ImportOptions {
@@ -51,6 +56,7 @@ impl Default for ImportOptions {
             jobs: std::thread::available_parallelism().map_or(8, |n| n.get()),
             import_metadata: true,
             progress: None,
+            intra_path: None,
         }
     }
 }
@@ -105,7 +111,10 @@ impl Store {
     ///    [`dump_path`] on `<store_dir>/<base name>` into a pipe, and the
     ///    calling thread ingests the other end with [`Store::add_nar`],
     ///    with the narHash/narSize from Nix's DB as the expected value. No
-    ///    temporary NAR files.
+    ///    temporary NAR files. Paths are ingested with intra-path
+    ///    parallelism (`pipeline.rs`) only once fewer paths are waiting than
+    ///    half of `opts.jobs`: before that, the paths themselves keep the
+    ///    cores busy and the hand-offs would only cost CPU.
     /// 3. A path whose tree does not match its narHash (modified on disk),
     ///    or that cannot be read, is recorded in the `ingest_failures`
     ///    table and in the report, stays without content, and does not
@@ -164,6 +173,8 @@ impl Store {
             .build()
             .map_err(|e| StoreError::Other(format!("thread pool: {e}")))?;
         let acc = Mutex::new((report, failed));
+        let started = AtomicUsize::new(0);
+        let jobs = opts.jobs.max(1);
         let fatal: Mutex<Option<StoreError>> = Mutex::new(None);
         pool.install(|| {
             // One path per rayon job: with the default adaptive splitting the
@@ -172,7 +183,13 @@ impl Store {
                 if fatal.lock().is_some() {
                     return;
                 }
-                let res = self.import_one(store_dir, path, exp);
+                // Intra-path parallelism only once fewer paths are waiting
+                // than half the jobs, i.e. when the import alone can no
+                // longer keep the cores busy (a single large path, or the
+                // tail of the work list).
+                let waiting = work.len() - started.fetch_add(1, Ordering::Relaxed) - 1;
+                let parallel = opts.intra_path.unwrap_or(waiting < jobs.div_ceil(2));
+                let res = self.import_one(store_dir, path, exp, parallel);
                 if let Some(p) = &opts.progress {
                     p.done.fetch_add(1, Ordering::Relaxed);
                 }
@@ -247,6 +264,7 @@ impl Store {
         store_dir: &Path,
         path: &StorePath,
         expected: &NarDigest,
+        may_parallelise: bool,
     ) -> Result<AddOutcome, Outcome> {
         if let Some(root) = self.root_node(path).map_err(Outcome::Fatal)? {
             return Ok(AddOutcome::AlreadyPresent { root });
@@ -261,6 +279,15 @@ impl Store {
             })
         };
         let (rx, tx) = std::io::pipe().map_err(|e| failed(format!("pipe: {e}"), None))?;
+        if may_parallelise
+            && self.ingest_pool().is_some()
+            && expected.size >= self.config().parallel_ingest_min
+        {
+            // A large path is ingested in parallel and the pipe becomes the
+            // limit: fewer, larger transfers (the default is 64 KiB). Best
+            // effort, as the size is capped by /proc/sys/fs/pipe-max-size.
+            let _ = rustix::pipe::fcntl_setpipe_size(&tx, PIPE_BUF);
+        }
         let req = AddNar {
             path: path.clone(),
             expected: Some(expected.clone()),
@@ -277,7 +304,11 @@ impl Store {
             });
             // `rx` is dropped when `add_nar` returns, so a dumper blocked on
             // a full pipe gets EPIPE if ingest stops early.
-            let ingest = self.add_nar(BufReader::with_capacity(PIPE_BUF, rx), &req);
+            let ingest = self.add_nar_with(
+                BufReader::with_capacity(PIPE_BUF, rx),
+                &req,
+                may_parallelise,
+            );
             let dump = dumper
                 .join()
                 .unwrap_or(Err(ekabuild_nar::NarError::WriterState("dumper panicked")));

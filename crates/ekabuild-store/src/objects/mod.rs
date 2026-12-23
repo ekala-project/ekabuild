@@ -89,15 +89,17 @@ use std::path::PathBuf;
 use ekacas::Digest;
 
 pub use codec::ZSTD_LEVEL;
+pub(crate) use format::EncodedRecord;
 pub use format::{
     CHECK_LEN, PACK_HEADER_LEN, PACK_MAGIC, RECORD_HEADER_LEN, RECORD_MAGIC, RecordError,
 };
 pub use index::{IndexError, MemoryIndex, ObjectIndex};
 pub use pack::{
     PACK_TARGET_SIZE, PackScan, RebuildReport, ScanIssue, list_packs, pack_file_name,
-    rebuild_index, scan_pack,
+    pack_sync_note, rebuild_index, scan_pack,
 };
 pub use store::{CommitSet, FileReader, ObjectStore, StoreOptions, StoredFile};
+pub(crate) use store::{Precheck, prepare_record};
 
 /// The kind of a stored object (the record's `kind` byte).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]

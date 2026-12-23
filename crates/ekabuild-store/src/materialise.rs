@@ -148,6 +148,7 @@ impl Store {
         paths: &[StorePath],
         store_dir: &Path,
     ) -> Result<MaterialiseReport, StoreError> {
+        self.check_writable_store_dir(store_dir)?;
         let mut report = MaterialiseReport::default();
         let store_fd = fsutil::open_dir(store_dir).map_err(StoreError::io("open", store_dir))?;
         let staging_fd = fsutil::open_dir(self.staging_dir())

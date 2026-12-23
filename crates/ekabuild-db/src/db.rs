@@ -34,6 +34,23 @@ pub struct DbOptions {
     pub max_group: usize,
     /// Capacity of the writer's queue; submitters block when it is full.
     pub queue_capacity: usize,
+    /// Test hook for power-loss simulation: maintain a [`sync_note`] at
+    /// this path bounding how much of the WAL may be durable.
+    ///
+    /// SQLite's automatic checkpoints run inside `COMMIT`, where the
+    /// writer cannot note them first, so with the hook the writer turns
+    /// `wal_autocheckpoint` off and runs the same `PASSIVE` checkpoint
+    /// itself whenever the WAL file has grown by 1000 pages (SQLite's
+    /// default) since the last one, noting the WAL length before it. A
+    /// `synchronous=FULL` commit is noted right after it commits, before
+    /// any ticket resolves. Every point at which SQLite syncs the WAL is
+    /// thus covered by a note. When a (relaxed) commit restarts the WAL
+    /// (its header's checkpoint sequence number changes), the note drops
+    /// to the 32-byte header: the restart required a complete checkpoint,
+    /// so the older frames are already in the synced database file.
+    ///
+    /// [`sync_note`]: crate::sync_note
+    pub sync_log: Option<PathBuf>,
 }
 
 impl Default for DbOptions {
@@ -44,6 +61,7 @@ impl Default for DbOptions {
             busy_timeout: Duration::from_secs(60),
             max_group: 256,
             queue_capacity: 1024,
+            sync_log: None,
         }
     }
 }
@@ -331,6 +349,22 @@ impl Db {
         sets.extend(opts.migrations.iter().copied());
         apply_migrations(&mut wconn, &sets)?;
 
+        let hook = match &opts.sync_log {
+            None => None,
+            Some(note) => {
+                wconn.pragma_update(None, "wal_autocheckpoint", 0)?;
+                let page_size: i64 = wconn.query_row("pragma page_size", [], |r| r.get(0))?;
+                let mut wal = path.as_os_str().to_owned();
+                wal.push("-wal");
+                Some(SyncHook {
+                    note: note.clone(),
+                    wal: PathBuf::from(wal),
+                    checkpoint_every: 1000 * (page_size.max(512) as u64 + 24),
+                    last_checkpoint_len: 0,
+                    last_seq: None,
+                })
+            }
+        };
         let mut conns = Vec::with_capacity(opts.readers.max(1));
         for _ in 0..opts.readers.max(1) {
             conns.push(open_reader(&path, opts.busy_timeout)?);
@@ -342,7 +376,7 @@ impl Db {
         let max_group = opts.max_group.max(1);
         let writer = std::thread::Builder::new()
             .name("ekabuild-db-writer".into())
-            .spawn(move || writer_loop(wconn, rx, max_group, &c2))
+            .spawn(move || writer_loop(wconn, rx, max_group, &c2, hook))
             .map_err(|e| DbError::Io {
                 path: path.clone(),
                 source: e,
@@ -559,11 +593,77 @@ where
     res
 }
 
+/// The writer side of [`DbOptions::sync_log`].
+#[derive(Debug)]
+struct SyncHook {
+    note: PathBuf,
+    wal: PathBuf,
+    checkpoint_every: u64,
+    last_checkpoint_len: u64,
+    /// The WAL header's checkpoint sequence number when last seen.
+    last_seq: Option<u32>,
+}
+
+impl SyncHook {
+    /// The WAL header's checkpoint sequence number (big-endian `u32` at
+    /// offset 12), which SQLite bumps whenever it restarts the WAL.
+    fn wal_seq(&self) -> Option<u32> {
+        use std::os::unix::fs::FileExt;
+        let f = std::fs::File::open(&self.wal).ok()?;
+        let mut b = [0u8; 4];
+        f.read_exact_at(&mut b, 12).ok()?;
+        Some(u32::from_be_bytes(b))
+    }
+
+    fn wal_len(&self) -> u64 {
+        std::fs::metadata(&self.wal).map_or(0, |m| m.len())
+    }
+
+    fn note(&self, len: u64) {
+        // A failed note only weakens the simulation; never fail the commit.
+        let _ = crate::sync_note::write_note(&self.note, len);
+    }
+
+    /// After a committed group: note a FULL commit, then checkpoint like
+    /// `wal_autocheckpoint` would, noting first.
+    fn after_commit(&mut self, conn: &Connection, durable: bool) {
+        let len = self.wal_len();
+        let seq = self.wal_seq();
+        if durable {
+            self.note(len);
+        } else if seq != self.last_seq && self.last_seq.is_some() {
+            // This commit restarted the WAL: it rewrote the header (synced)
+            // and wrote new, unsynced frames from the start. A restart needs
+            // a complete checkpoint, so every older frame is already in the
+            // synced DB file: only the 32-byte header must survive.
+            self.note(32);
+        }
+        self.last_seq = seq;
+        if len < self.last_checkpoint_len {
+            // The WAL was truncated (restart with journal_size_limit).
+            self.last_checkpoint_len = len;
+        }
+        if len >= self.last_checkpoint_len + self.checkpoint_every {
+            // A failed passive checkpoint is retried after a later commit,
+            // as with wal_autocheckpoint.
+            let _ = self.checkpoint(conn, "passive");
+        }
+    }
+
+    fn checkpoint(&mut self, conn: &Connection, mode: &str) -> rusqlite::Result<()> {
+        let len = self.wal_len();
+        self.note(len);
+        self.last_checkpoint_len = len;
+        conn.query_row(&format!("pragma wal_checkpoint({mode})"), [], |_| Ok(()))
+    }
+}
+
 fn writer_loop(
     mut conn: Connection,
     rx: mpsc::Receiver<Request>,
     max_group: usize,
     counters: &Counters,
+    mut hook: Option<SyncHook>,
 ) {
     let mut carry: Option<Request> = None;
     loop {
@@ -577,9 +677,11 @@ fn writer_loop(
         let mut group: Vec<(Durability, Job)> = Vec::new();
         match first {
             Request::Checkpoint(reply) => {
-                let r = conn
-                    .query_row("pragma wal_checkpoint(truncate)", [], |_| Ok(()))
-                    .map_err(DbError::from);
+                let r = match &mut hook {
+                    Some(h) => h.checkpoint(&conn, "truncate"),
+                    None => conn.query_row("pragma wal_checkpoint(truncate)", [], |_| Ok(())),
+                }
+                .map_err(DbError::from);
                 let _ = reply.send(r);
                 continue;
             }
@@ -595,11 +697,23 @@ fn writer_loop(
                 Err(_) => break,
             }
         }
-        commit_group(&mut conn, group, counters);
+        let durable = group.iter().any(|(d, _)| *d == Durability::Durable);
+        commit_group(&mut conn, group, counters, &mut |c| {
+            if let Some(h) = &mut hook {
+                h.after_commit(c, durable);
+            }
+        });
     }
 }
 
-fn commit_group(conn: &mut Connection, group: Vec<(Durability, Job)>, counters: &Counters) {
+/// Runs and commits one group; `after_commit` runs after a successful
+/// commit and before any ticket resolves.
+fn commit_group(
+    conn: &mut Connection,
+    group: Vec<(Durability, Job)>,
+    counters: &Counters,
+    after_commit: &mut dyn FnMut(&Connection),
+) {
     let durable = group.iter().any(|(d, _)| *d == Durability::Durable);
     let n = group.len() as u64;
     let mut completions: Vec<Completion> = Vec::with_capacity(group.len());
@@ -632,6 +746,7 @@ fn commit_group(conn: &mut Connection, group: Vec<(Durability, Job)>, counters: 
     }
     counters.batches.fetch_add(n, Ordering::Relaxed);
     if outcome.is_ok() {
+        after_commit(conn);
         counters.commits.fetch_add(1, Ordering::Relaxed);
         if durable {
             counters.durable_commits.fetch_add(1, Ordering::Relaxed);

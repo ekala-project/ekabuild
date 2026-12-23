@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::io::{self, Read};
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 use ekacas::blob::{BlobChunk, ChunkReaderError, chunk_reader};
 use ekacas::chunking::CHUNK_MAX;
@@ -14,7 +15,7 @@ use ekacas::{
 use parking_lot::RwLock;
 
 use super::codec;
-use super::format::encode_record;
+use super::format::{EncodedRecord, encode_record};
 use super::pack::{PACK_TARGET_SIZE, Packs};
 use super::{ObjectEntry, ObjectError, ObjectIndex, ObjectKey, ObjectKind, ObjectLocation};
 
@@ -46,18 +47,23 @@ impl StoredFile {
 }
 
 /// Tunables for [`ObjectStore::open_with`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct StoreOptions {
     /// Pack rotation size; default [`PACK_TARGET_SIZE`] (256 MiB). Smaller
     /// values are for tests.
     pub pack_target_size: u64,
+    /// Power-loss test hook: keep a durable-extent note per pack
+    /// (`pack-<id>.durable`) in this directory, updated before every
+    /// fdatasync (see [`ekabuild_db::sync_note`]).
+    pub sync_log: Option<std::path::PathBuf>,
 }
 
 impl Default for StoreOptions {
     fn default() -> Self {
         Self {
             pack_target_size: PACK_TARGET_SIZE,
+            sync_log: None,
         }
     }
 }
@@ -66,6 +72,12 @@ impl StoreOptions {
     /// Sets the pack rotation size.
     pub fn with_pack_target_size(mut self, size: u64) -> Self {
         self.pack_target_size = size;
+        self
+    }
+
+    /// Sets (or clears) the power-loss test hook directory.
+    pub fn with_sync_log(mut self, dir: Option<std::path::PathBuf>) -> Self {
+        self.sync_log = dir;
         self
     }
 }
@@ -82,6 +94,9 @@ pub struct ObjectStore {
     index: Arc<dyn ObjectIndex>,
     /// Written but not yet committed to the index.
     pending: RwLock<HashMap<ObjectKey, ObjectLocation>>,
+    /// Bumped by every [`mark_committed`](Self::mark_committed), i.e. every
+    /// time objects may have entered the index.
+    generation: AtomicU64,
 }
 
 impl ObjectStore {
@@ -98,9 +113,14 @@ impl ObjectStore {
         options: StoreOptions,
     ) -> Result<Self, ObjectError> {
         Ok(Self {
-            packs: Packs::open(&cas_dir.join("packs"), options.pack_target_size)?,
+            packs: Packs::open(
+                &cas_dir.join("packs"),
+                options.pack_target_size,
+                options.sync_log,
+            )?,
             index,
             pending: RwLock::new(HashMap::new()),
+            generation: AtomicU64::new(0),
         })
     }
 
@@ -138,26 +158,95 @@ impl ObjectStore {
         track: Option<&mut CommitSet>,
     ) -> Result<Option<u64>, ObjectError> {
         let key = ObjectKey { kind, digest };
+        match self.precheck(&key)? {
+            Precheck::Pending => {
+                if let Some(t) = track {
+                    t.keys.push(key);
+                }
+                Ok(None)
+            }
+            Precheck::Committed => Ok(None),
+            Precheck::Absent { .. } => {
+                let rec = prepare_record(kind, digest, raw)?;
+                self.append_new(key, &rec, track)
+            }
+        }
+    }
+
+    /// The dedup check that precedes writing an object: pending, committed,
+    /// or absent (as of [`generation`](Self::generation) `generation`).
+    pub(crate) fn precheck(&self, key: &ObjectKey) -> Result<Precheck, ObjectError> {
+        let generation = self.generation.load(AtomicOrdering::Acquire);
+        if self.pending.read().contains_key(key) {
+            return Ok(Precheck::Pending);
+        }
+        if self.index.lookup(key)?.is_some() {
+            return Ok(Precheck::Committed);
+        }
+        Ok(Precheck::Absent { generation })
+    }
+
+    /// Finishes a write whose [`precheck`](Self::precheck) said
+    /// `Absent { generation }` and whose record was prepared elsewhere (the
+    /// parallel ingest pipeline): redoes the dedup check *now*, exactly as
+    /// [`put_raw`](Self::put_raw) would at this point, and appends `rec` if
+    /// the object is still absent. The index is only consulted again if a
+    /// commit happened since the precheck (objects enter the index only
+    /// through [`mark_committed`](Self::mark_committed)'s callers, which
+    /// bump the generation).
+    pub(crate) fn apply_prepared(
+        &self,
+        key: ObjectKey,
+        generation: u64,
+        rec: &EncodedRecord,
+        track: Option<&mut CommitSet>,
+    ) -> Result<Option<u64>, ObjectError> {
         if self.pending.read().contains_key(&key) {
             if let Some(t) = track {
                 t.keys.push(key);
             }
             return Ok(None);
         }
-        if self.index.lookup(&key)?.is_some() {
+        if self.generation.load(AtomicOrdering::Acquire) != generation
+            && self.index.lookup(&key)?.is_some()
+        {
             return Ok(None);
         }
-        let too_large = || ObjectError::TooLarge {
-            kind,
-            len: raw.len() as u64,
-        };
-        let raw_len = u32::try_from(raw.len()).map_err(|_| too_large())?;
-        let (codec, compressed) = codec::compress(raw).map_err(ObjectError::Compress)?;
-        let stored = compressed.as_deref().unwrap_or(raw);
-        let check = (kind == ObjectKind::BlobIndex).then(|| Digest::of(raw));
-        let rec =
-            encode_record(kind, digest, codec, raw_len, stored, check).ok_or_else(too_large)?;
+        self.append_new(key, rec, track)
+    }
 
+    /// Finishes a write whose [`precheck`](Self::precheck) found the object
+    /// already stored (or that repeats an earlier write of the same
+    /// pipeline): like [`put_raw`](Self::put_raw) at this point, tracks the
+    /// key if it is still pending. (An object leaves the pending set only by
+    /// being committed, so if it is not pending now it is in the index.)
+    pub(crate) fn apply_existing(&self, key: ObjectKey, track: Option<&mut CommitSet>) {
+        if let Some(t) = track
+            && self.pending.read().contains_key(&key)
+        {
+            t.keys.push(key);
+        }
+    }
+
+    /// [`put_raw`](Self::put_raw), tracked.
+    pub(crate) fn put_raw_tracked(
+        &self,
+        kind: ObjectKind,
+        digest: Digest,
+        raw: &[u8],
+        track: &mut CommitSet,
+    ) -> Result<Option<u64>, ObjectError> {
+        self.put_raw(kind, digest, raw, Some(track))
+    }
+
+    /// Appends a prepared record for `key` (checked absent by the caller),
+    /// unless a concurrent writer appended it meanwhile.
+    fn append_new(
+        &self,
+        key: ObjectKey,
+        rec: &EncodedRecord,
+        track: Option<&mut CommitSet>,
+    ) -> Result<Option<u64>, ObjectError> {
         let mut writer = self.packs.writer();
         if let Some(t) = track {
             t.keys.push(key);
@@ -167,7 +256,7 @@ impl ObjectStore {
         if self.pending.read().contains_key(&key) {
             return Ok(None);
         }
-        let loc = writer.append(&rec)?;
+        let loc = writer.append(rec)?;
         self.pending.write().insert(key, loc);
         Ok(Some(rec.bytes.len() as u64))
     }
@@ -202,6 +291,19 @@ impl ObjectStore {
         set: &mut CommitSet,
     ) -> Result<(DirectoryDigest, bool), ObjectError> {
         self.put_directory_impl(dir, Some(set))
+    }
+
+    /// [`put_directory_tracked`](Self::put_directory_tracked), returning the
+    /// record bytes written (`None` if it already existed).
+    pub(crate) fn put_directory_counted(
+        &self,
+        dir: &Directory,
+        set: &mut CommitSet,
+    ) -> Result<(DirectoryDigest, Option<u64>), ObjectError> {
+        let bytes = dir.encode();
+        let digest = DirectoryDigest::new(Digest::of(&bytes));
+        let n = self.put_raw(ObjectKind::Directory, digest.digest(), &bytes, Some(set))?;
+        Ok((digest, n))
     }
 
     fn put_directory_impl(
@@ -457,6 +559,7 @@ impl ObjectStore {
     /// committed to the index.
     pub fn mark_committed(&self, entries: &[ObjectEntry]) {
         let mut pending = self.pending.write();
+        self.generation.fetch_add(1, AtomicOrdering::AcqRel);
         for e in entries {
             if pending.get(&e.key()) == Some(&e.location) {
                 pending.remove(&e.key());
@@ -475,6 +578,38 @@ impl ObjectStore {
         self.mark_committed(&entries);
         Ok(entries.len())
     }
+}
+
+/// Compresses `raw` and encodes its pack record. Pure: the same inputs
+/// always give the same bytes, on any thread.
+pub(crate) fn prepare_record(
+    kind: ObjectKind,
+    digest: Digest,
+    raw: &[u8],
+) -> Result<EncodedRecord, ObjectError> {
+    let too_large = || ObjectError::TooLarge {
+        kind,
+        len: raw.len() as u64,
+    };
+    let raw_len = u32::try_from(raw.len()).map_err(|_| too_large())?;
+    let (codec, compressed) = codec::compress(raw).map_err(ObjectError::Compress)?;
+    let stored = compressed.as_deref().unwrap_or(raw);
+    let check = (kind == ObjectKind::BlobIndex).then(|| Digest::of(raw));
+    encode_record(kind, digest, codec, raw_len, stored, check).ok_or_else(too_large)
+}
+
+/// The outcome of [`ObjectStore::precheck`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Precheck {
+    /// Written but not committed (by this or a concurrent ingest).
+    Pending,
+    /// In the index.
+    Committed,
+    /// Neither, as of commit generation `generation`.
+    Absent {
+        /// [`ObjectStore`]'s commit generation before the check.
+        generation: u64,
+    },
 }
 
 /// The uncommitted objects one ingest wrote or depends on

@@ -101,7 +101,11 @@ fn new_info() -> Option<UnkeyedValidPathInfo> {
 
 fn open(state: &Path) -> Store {
     // Small packs, so rotation happens in tests too.
-    Store::open(state, StoreConfig::default().with_pack_target_size(1 << 20)).unwrap()
+    Store::open(
+        state,
+        StoreConfig::isolated().with_pack_target_size(1 << 20),
+    )
+    .unwrap()
 }
 
 fn add(store: &Store, path: &StorePath, nar: &[u8], expected: bool) -> AddOutcome {
@@ -536,7 +540,7 @@ fn staging_is_cleaned_on_open_and_state_is_locked() {
     let state = tmp.path().join("state");
     let store = open(&state);
     assert!(matches!(
-        Store::open(&state, StoreConfig::default()),
+        Store::open(&state, StoreConfig::isolated()),
         Err(StoreError::Locked(_))
     ));
     // Simulate a crash mid-materialisation: a read-only half-built tree

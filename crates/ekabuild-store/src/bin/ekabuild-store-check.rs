@@ -7,12 +7,26 @@
 //! ekabuild-store-check materialise --state DIR --store-dir DIR --paths FILE... [--limit N]
 //! ekabuild-store-check check --state DIR [--store-dir DIR]
 //! ekabuild-store-check stats --state DIR
-//! ekabuild-store-check crash-loop N --state DIR --store-dir DIR --paths FILE... [--max-delay-ms MS]
+//! ekabuild-store-check crash-loop N --state DIR --store-dir DIR --paths FILE... [--max-delay-ms MS] [--power-loss]
 //! ```
 //!
 //! Common options: `--nix-db PATH` (default `/nix/var/nix/db/db.sqlite`,
 //! always opened read-only), `--nix-store DIR` (default `/nix/store`, only
-//! ever read). Paths files hold one store path (or base name) per line.
+//! ever read), `--ingest-threads N` (intra-path parallel ingest workers; 0
+//! is sequential; default: one per CPU). Paths files hold one store path
+//! (or base name) per line.
+//!
+//! Coexistence: by default the store is **isolated** (no Nix state dir is
+//! consulted, no lock taken). `--nix-state DIR` opens it under the
+//! coexistence policy against that Nix state dir, with `--mode
+//! auto|guest|owner` (default auto) and `--no-systemd` to skip the
+//! systemd query; `--nix-store` is then the shared store dir that guest
+//! mode never writes.
+//!
+//! `crash-loop --power-loss`: after each SIGKILL, packs and the WAL are
+//! also truncated to random lengths at or above their last durable extent
+//! (see `ekabuild_store::powerloss`) before the store is reopened and
+//! checked.
 //!
 //! Safety: the tool never writes under `/nix`; `--state` and `--store-dir`
 //! are refused there.
@@ -25,12 +39,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use ekabuild_coexist::{DetectOptions, NixStateDir, Requested};
 use ekabuild_core::{StoreDir, StorePath};
 use ekabuild_db::nixdb::{NixDb, NixDbOptions};
 use ekabuild_store::check::check_invariants;
 use ekabuild_store::objects::list_packs;
+use ekabuild_store::powerloss::simulate_power_loss;
 use ekabuild_store::{
-    ImportOptions, ImportProgress, NarDigest, Store, StoreConfig, dump_digest, remove_tree,
+    Coexistence, ImportOptions, ImportProgress, NarDigest, NixCoexist, Store, StoreConfig,
+    dump_digest, remove_tree,
 };
 use parking_lot::Mutex;
 use rayon::prelude::*;
@@ -53,6 +70,14 @@ struct Args {
     max_delay_ms: u64,
     chunk: usize,
     seed: Option<u64>,
+    ingest_threads: Option<usize>,
+    parallel_min_mib: Option<u64>,
+    intra_path: Option<bool>,
+    power_loss: bool,
+    sync_log: bool,
+    nix_state: Option<PathBuf>,
+    mode: Option<String>,
+    no_systemd: bool,
 }
 
 fn parse_args(mut it: impl Iterator<Item = String>) -> Res<Args> {
@@ -79,6 +104,21 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Res<Args> {
             "--max-delay-ms" => a.max_delay_ms = num(&val()?)? as u64,
             "--chunk" => a.chunk = num(&val()?)?,
             "--seed" => a.seed = Some(num(&val()?)? as u64),
+            "--ingest-threads" => a.ingest_threads = Some(num(&val()?)?),
+            "--parallel-min-mib" => a.parallel_min_mib = Some(num(&val()?)? as u64),
+            "--intra-path" => {
+                a.intra_path = match val()?.as_str() {
+                    "auto" => None,
+                    "always" => Some(true),
+                    "never" => Some(false),
+                    v => return Err(format!("--intra-path {v}: expected auto, always or never")),
+                }
+            }
+            "--power-loss" => a.power_loss = true,
+            "--sync-log" => a.sync_log = true,
+            "--nix-state" => a.nix_state = Some(val()?.into()),
+            "--mode" => a.mode = Some(val()?),
+            "--no-systemd" => a.no_systemd = true,
             s if s.starts_with("--") => return Err(format!("unknown option {s}")),
             _ => a.positional.push(arg),
         }
@@ -178,10 +218,68 @@ fn gib(b: u64) -> f64 {
     b as f64 / (1u64 << 30) as f64
 }
 
+fn store_config(a: &Args, state: &Path) -> Res<StoreConfig> {
+    let mut cfg = StoreConfig::isolated();
+    if let Some(n) = a.ingest_threads {
+        cfg = cfg.with_ingest_threads(n);
+    }
+    if let Some(m) = a.parallel_min_mib {
+        cfg = cfg.with_parallel_ingest_min(m << 20);
+    }
+    if a.sync_log {
+        cfg = cfg.with_sync_log(state.join(SYNC_LOG_DIR));
+    }
+    if let Some(ns) = &a.nix_state {
+        let mode = match a.mode.as_deref().unwrap_or("auto") {
+            "auto" => Requested::Auto,
+            "guest" => Requested::Guest,
+            "owner" => Requested::Owner,
+            m => return Err(format!("--mode {m}: expected auto, guest or owner")),
+        };
+        let detect = DetectOptions {
+            systemd: !a.no_systemd,
+            ..DetectOptions::default()
+        };
+        cfg = cfg.with_coexist(Coexistence::Nix(
+            NixCoexist::new(NixStateDir::new(ns), mode)
+                .with_store_dir(&a.nix_store)
+                .with_detect(detect),
+        ));
+    } else if a.mode.is_some() {
+        return Err("--mode needs --nix-state".into());
+    }
+    Ok(cfg)
+}
+
+/// Where `--sync-log` keeps the durable-extent notes, inside the state dir.
+const SYNC_LOG_DIR: &str = "sync-log";
+
 fn open_store(a: &Args) -> Res<Store> {
     let state = a.state.as_ref().ok_or("--state is required")?;
     let state = safe_dir(state, "state dir")?;
-    Store::open(&state, StoreConfig::default()).map_err(|e| e.to_string())
+    let store = Store::open(&state, store_config(a, &state)?).map_err(|e| e.to_string())?;
+    if a.nix_state.is_some() {
+        eprintln!("store mode: {}", store.mode());
+        for w in store.coexist_warnings() {
+            eprintln!("  warning: {w}");
+        }
+    }
+    let r = store.recovery_on_open();
+    eprintln!(
+        "open: index checked against {} packs in {:.2} s",
+        r.packs,
+        r.elapsed.as_secs_f64()
+    );
+    if r.repaired() {
+        eprintln!(
+            "recovery on open: dropped {} index rows past the end of packs {:?}; \
+             {} paths reset to no content",
+            r.rows_dropped,
+            r.short_packs,
+            r.paths_reset.len()
+        );
+    }
+    Ok(store)
 }
 
 fn pool(a: &Args) -> Res<()> {
@@ -372,6 +470,7 @@ fn cmd_import(a: &Args) -> Res<bool> {
     if let Some(j) = a.jobs {
         opts.jobs = j;
     }
+    opts.intra_path = a.intra_path;
     opts.progress = Some(progress);
     let r = store
         .import_from_nix(&nix, &a.nix_store, &paths, &opts)
@@ -588,6 +687,41 @@ fn cmd_check(a: &Args) -> Res<bool> {
     Ok(r.is_clean())
 }
 
+/// A layout-independent digest of the store's content: the sorted object
+/// keys (with raw lengths) and the sorted root nodes, for comparing two
+/// stores built from the same input in different ways.
+fn cmd_content_digest(a: &Args) -> Res<bool> {
+    let store = open_store(a)?;
+    let mut objects: Vec<(u8, [u8; 32], u32)> = store
+        .indexed_objects()
+        .map_err(|e| e.to_string())?
+        .iter()
+        .map(|o| (o.kind as u8, *o.digest.as_bytes(), o.location.raw_len))
+        .collect();
+    objects.sort_unstable();
+    let mut h = blake3::Hasher::new();
+    for (k, d, l) in &objects {
+        h.update(&[*k]);
+        h.update(d);
+        h.update(&l.to_le_bytes());
+    }
+    let objects_digest = h.finalize();
+    let paths = store.paths_with_content().map_err(|e| e.to_string())?;
+    let mut h = blake3::Hasher::new();
+    for p in &paths {
+        let root = store.root_node(p).map_err(|e| e.to_string())?;
+        h.update(format!("{p} {root:?}\n").as_bytes());
+    }
+    println!(
+        "content-digest: {} objects {}, {} paths with content {}",
+        objects.len(),
+        objects_digest.to_hex(),
+        paths.len(),
+        h.finalize().to_hex()
+    );
+    Ok(true)
+}
+
 /// The crash-loop child: import and materialise the paths chunk by chunk.
 fn cmd_crash_child(a: &Args) -> Res<bool> {
     let nix = open_nix(a)?;
@@ -657,6 +791,8 @@ fn cmd_crash_loop(a: &Args) -> Res<bool> {
     let mut completions = 0usize;
     let mut iteration = 0usize;
     let mut leftovers_seen = 0usize;
+    let (mut pl_pack_bytes, mut pl_wal_bytes, mut pl_pack_cuts, mut pl_wal_cuts) =
+        (0u64, 0u64, 0usize, 0usize);
     while kills < kills_wanted {
         iteration += 1;
         let mut cmd = Command::new(&exe);
@@ -671,6 +807,12 @@ fn cmd_crash_loop(a: &Args) -> Res<bool> {
             .arg(&a.nix_store)
             .arg("--chunk")
             .arg(a.chunk.to_string());
+        if a.power_loss {
+            cmd.arg("--sync-log");
+        }
+        if let Some(n) = a.ingest_threads {
+            cmd.arg("--ingest-threads").arg(n.to_string());
+        }
         for p in &a.paths {
             cmd.arg("--paths").arg(p);
         }
@@ -707,12 +849,60 @@ fn cmd_crash_loop(a: &Args) -> Res<bool> {
         };
         let leftovers = std::fs::read_dir(state.join("cas/staging")).map_or(0, |d| d.count());
         leftovers_seen += leftovers;
+        let mut loss = String::new();
+        if a.power_loss && exited.is_none() {
+            let r = simulate_power_loss(&state, &state.join(SYNC_LOG_DIR), &mut || rng.next())
+                .map_err(|e| format!("power-loss simulation: {e}"))?;
+            let cut: Vec<&_> = r.packs.iter().filter(|t| t.lost() > 0).collect();
+            let pack_lost: u64 = cut.iter().map(|t| t.lost()).sum();
+            let unsynced: u64 = r
+                .packs
+                .iter()
+                .map(|t| t.len - t.durable.unwrap_or(0).min(t.len))
+                .sum();
+            pl_pack_bytes += pack_lost;
+            let wal = r.wal.as_ref().map_or("no WAL".to_owned(), |w| {
+                pl_wal_bytes += w.lost();
+                if w.lost() > 0 {
+                    pl_wal_cuts += 1;
+                }
+                format!(
+                    "WAL {} -> {} (durable {})",
+                    w.len,
+                    w.new_len,
+                    w.durable.map_or("-".into(), |d| d.to_string())
+                )
+            });
+            if !cut.is_empty() {
+                pl_pack_cuts += 1;
+            }
+            loss = format!(
+                "; power loss: {}/{} packs cut, {pack_lost} of {unsynced} unsynced pack bytes lost, {wal}",
+                cut.len(),
+                r.packs.len()
+            );
+        }
         let cstart = Instant::now();
-        let store = Store::open(&state, StoreConfig::default()).map_err(|e| e.to_string())?;
-        let r = check_invariants(&store, Some(&target)).map_err(|e| e.to_string())?;
+        let mut cfg = StoreConfig::isolated();
+        if a.power_loss {
+            // Note this process's syncs too, for the next simulation.
+            cfg = cfg.with_sync_log(state.join(SYNC_LOG_DIR));
+        }
+        let store = Store::open(&state, cfg).map_err(|e| e.to_string())?;
+        let mut r = check_invariants(&store, Some(&target)).map_err(|e| e.to_string())?;
+        let rec = store.recovery_on_open();
+        if rec.repaired() {
+            // Truncation never goes below a durable extent, so rows past
+            // the end of a pack mean the ordering contract was violated.
+            r.problems.push(format!(
+                "recovery dropped {} index rows ({} paths reset): pack bytes were indexed before being synced",
+                rec.rows_dropped,
+                rec.paths_reset.len()
+            ));
+        }
         let with_content = r.paths_rendered;
         println!(
-            "[{iteration}] {event}; staging leftovers {leftovers} (cleaned {}); \
+            "[{iteration}] {event}{loss}; staging leftovers {leftovers} (cleaned {}); \
              integrity {:?}; {with_content} paths rendered OK, {} objects OK, \
              {} materialised OK; {} problems ({:.1} s)",
             store.staging_cleaned_on_open(),
@@ -736,6 +926,12 @@ fn cmd_crash_loop(a: &Args) -> Res<bool> {
             std::fs::create_dir_all(&target).map_err(|e| e.to_string())?;
             std::fs::create_dir_all(&state).map_err(|e| e.to_string())?;
         }
+    }
+    if a.power_loss {
+        println!(
+            "power loss: packs cut after {pl_pack_cuts} kills ({pl_pack_bytes} bytes), \
+             WAL cut after {pl_wal_cuts} kills ({pl_wal_bytes} bytes)"
+        );
     }
     println!(
         "crash-loop: {iteration} runs, {kills} kills, {completions} completions, \
@@ -768,6 +964,7 @@ fn main() -> ExitCode {
         "stats" => open_store(&args)
             .and_then(|s| print_stats(&s))
             .map(|()| true),
+        "content-digest" => cmd_content_digest(&args),
         "crash-loop" => cmd_crash_loop(&args),
         "crash-child" => cmd_crash_child(&args),
         other => Err(format!("unknown command {other}")),

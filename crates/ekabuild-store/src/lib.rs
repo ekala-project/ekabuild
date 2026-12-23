@@ -14,6 +14,7 @@
 //! See `docs/m1-design.md`.
 
 pub mod check;
+pub mod coexist;
 mod error;
 mod fsutil;
 mod import;
@@ -21,10 +22,14 @@ mod index_db;
 mod ingest;
 mod materialise;
 pub mod objects;
+mod pipeline;
+pub mod powerloss;
+pub mod recovery;
 mod render;
 mod store;
 mod verify;
 
+pub use coexist::{Coexistence, NixCoexist, StoreMode};
 pub use error::{NarDigest, StoreError};
 pub use fsutil::{make_tree_writable, remove_tree};
 pub use import::{ImportFailure, ImportOptions, ImportProgress, ImportReport};

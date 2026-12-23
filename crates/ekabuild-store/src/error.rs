@@ -79,6 +79,31 @@ pub enum StoreError {
         /// Why it does not match.
         reason: String,
     },
+    /// The coexistence policy decided Refuse ([`crate::coexist`]).
+    #[error(
+        "refusing to open the store (requested mode {requested}): {}\n--- evidence ---\n{evidence}",
+        conflicts.join("; ")
+    )]
+    Refused {
+        /// The requested mode.
+        requested: String,
+        /// The blocking findings.
+        conflicts: Vec<String>,
+        /// The detection report the decision rests on.
+        evidence: String,
+    },
+    /// The fence could not be acquired or adopted.
+    #[error("fence: {0}")]
+    Coexist(#[from] ekabuild_coexist::Error),
+    /// A write into a store dir this Store must not write (Guest mode, or
+    /// the system store dir of an isolated Store).
+    #[error("refusing to write {} in {mode} mode: it is the Nix-owned store dir", path.display())]
+    ReadOnlyStoreDir {
+        /// The target.
+        path: PathBuf,
+        /// The Store's mode.
+        mode: crate::coexist::StoreMode,
+    },
     /// Anything else (configuration, inconsistent state).
     #[error("{0}")]
     Other(String),

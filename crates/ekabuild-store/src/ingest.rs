@@ -10,6 +10,7 @@ use ekacas::{Directory, Name, Node, SymlinkTarget};
 use crate::error::{NarDigest, StoreError};
 use crate::index_db::{clear_failure, insert_object_rows};
 use crate::objects::CommitSet;
+use crate::pipeline::{HashTee, ParSink, SeqSink, SinkStats, TreeSink};
 use crate::store::{Store, node_from_root, root_from_node};
 
 /// What to ingest a NAR as ([`Store::add_nar`]).
@@ -100,6 +101,17 @@ impl Store {
     /// If the path already has a root node, the stream is only parsed and
     /// checked; nothing is written.
     pub fn add_nar<R: Read>(&self, reader: R, req: &AddNar) -> Result<AddOutcome, StoreError> {
+        self.add_nar_with(reader, req, true)
+    }
+
+    /// [`add_nar`](Self::add_nar); `may_parallelise: false` forces the
+    /// sequential path (the caller already keeps the cores busy).
+    pub(crate) fn add_nar_with<R: Read>(
+        &self,
+        reader: R,
+        req: &AddNar,
+        may_parallelise: bool,
+    ) -> Result<AddOutcome, StoreError> {
         let existing = self.db().path_info(&req.path)?;
         if let Some(rec) = &existing
             && let Some(root) = &rec.root
@@ -122,10 +134,40 @@ impl Store {
             (None, None) => return Err(StoreError::NotRegistered(req.path.to_string())),
         };
 
-        let mut hasher = NarHasher::new(reader);
         let mut set = CommitSet::new();
-        let (root, stats) = self.ingest_tree(&mut hasher, &mut set)?;
-        let (_, hash, size) = hasher.finish();
+        // Small NARs are not worth the hand-off, and while many NARs are
+        // ingested at once the cores are busy anyway.
+        let min = self.config().parallel_ingest_min;
+        let active = self.ingest_pool().map(|p| p.enter());
+        let parallel = self.ingest_pool().filter(|p| {
+            may_parallelise
+                && req.expected.as_ref().is_none_or(|e| e.size >= min)
+                && active.as_ref().is_some_and(|(_, n)| p.has_room(*n))
+        });
+        let (root, stats, hash, size) = match parallel {
+            Some(pool) => {
+                let mut tee = HashTee::new(reader)?;
+                let objects = self.objects_arc();
+                let (root, stats) = std::thread::scope(|s| {
+                    let sink = ParSink::new(s, objects, pool, &mut set)?;
+                    self.ingest_tree(&mut tee, sink)
+                })?;
+                let (hash, size) = tee.finish()?;
+                (root, stats, hash, size)
+            }
+            None => {
+                let mut hasher = NarHasher::new(reader);
+                let sink = SeqSink {
+                    objects: self.objects(),
+                    set: &mut set,
+                    stats: SinkStats::default(),
+                };
+                let (root, stats) = self.ingest_tree(&mut hasher, sink)?;
+                let (_, hash, size) = hasher.finish();
+                (root, stats, hash, size)
+            }
+        };
+        drop(active);
         let actual = NarDigest { hash, size };
         if let Some(exp) = &req.expected {
             check(&req.path, exp, &actual)?;
@@ -172,12 +214,12 @@ impl Store {
         })
     }
 
-    /// Parses one NAR from `reader`, storing its objects; returns the root
-    /// node. Objects are left pending.
-    fn ingest_tree<R: Read>(
+    /// Parses one NAR from `reader`, storing its objects through `sink`;
+    /// returns the root node. Objects are left pending.
+    fn ingest_tree<R: Read, S: TreeSink>(
         &self,
         reader: R,
-        set: &mut CommitSet,
+        mut sink: S,
     ) -> Result<(Node, TreeStats), StoreError> {
         let mut nar = NarReader::new(reader);
         let mut stats = TreeStats::default();
@@ -197,11 +239,16 @@ impl Store {
                     continue;
                 }
                 Event::File { executable, size } => {
-                    let f = self.objects().put_file_tracked(nar.contents(), size, set)?;
+                    let digest = sink.file(nar.contents(), size)?;
                     stats.files += 1;
-                    stats.new_objects += f.new_objects as u64;
-                    stats.new_bytes += f.new_bytes;
-                    (entry.take(), f.node(executable))
+                    (
+                        entry.take(),
+                        Node::File {
+                            digest,
+                            size,
+                            executable,
+                        },
+                    )
                 }
                 Event::Symlink { target } => {
                     let target = SymlinkTarget::new(target)
@@ -212,10 +259,7 @@ impl Store {
                     let (name, dir) = stack
                         .pop()
                         .ok_or_else(|| StoreError::Other("NAR: unbalanced directory".into()))?;
-                    let (digest, new) = self.objects().put_directory_tracked(&dir, set)?;
-                    if new {
-                        stats.new_objects += 1;
-                    }
+                    let digest = sink.directory(&dir)?;
                     (
                         name,
                         Node::Directory {
@@ -236,6 +280,9 @@ impl Store {
             }
         }
         let root = root.ok_or_else(|| StoreError::Other("NAR: no root node".into()))?;
+        let s = sink.finish()?;
+        stats.new_objects = s.new_objects;
+        stats.new_bytes = s.new_bytes;
         Ok((root, stats))
     }
 }

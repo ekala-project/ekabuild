@@ -56,6 +56,7 @@ mod ops;
 
 pub mod nixdb;
 pub mod schema;
+pub mod sync_note;
 
 pub use db::{Db, DbOptions, ReadTx, WriteTicket, WriteTx, WriterStats};
 pub use error::DbError;

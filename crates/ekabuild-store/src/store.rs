@@ -11,10 +11,14 @@ use ekabuild_db::{Db, DbOptions, Durability, PathRecord, RootNode};
 use ekacas::{BlobDigest, DirectoryDigest, Node, SymlinkTarget};
 use rustix::fs::{FlockOperation, Mode, OFlags, flock, open};
 
+use crate::coexist::{CoexistState, Coexistence, StoreMode};
 use crate::error::StoreError;
 use crate::fsutil;
 use crate::index_db::{self, IngestFailureRecord, STORE_MIGRATIONS, SqliteIndex};
 use crate::objects::{ObjectStore, PACK_TARGET_SIZE, StoreOptions};
+use crate::pipeline::IngestPool;
+use crate::powerloss::WAL_SYNC_LOG;
+use crate::recovery::RecoveryReport;
 
 /// Tunables for [`Store::open`].
 #[derive(Debug, Clone)]
@@ -30,6 +34,23 @@ pub struct StoreConfig {
     pub readers: usize,
     /// Pack rotation size (tests use small values).
     pub pack_target_size: u64,
+    /// Worker threads for intra-path parallel ingest (zstd and record
+    /// encoding, see `pipeline.rs`); 0 ingests every path sequentially on
+    /// the calling thread. The stored result is identical either way.
+    pub ingest_threads: usize,
+    /// NARs smaller than this (by their expected size) are ingested
+    /// sequentially.
+    pub parallel_ingest_min: u64,
+    /// Store-wide cap on raw bytes handed to ingest workers and not yet
+    /// appended.
+    pub ingest_inflight_cap: usize,
+    /// Test hook for power-loss simulation: if set, the packs and the DB
+    /// record, in files in this directory, how much of each pack and of the
+    /// WAL may be durable (see [`crate::powerloss`]).
+    pub sync_log: Option<PathBuf>,
+    /// Coexistence with C++ Nix; the default is `Auto` against the system
+    /// state dir (see [`crate::coexist`]).
+    pub coexist: Coexistence,
 }
 
 impl Default for StoreConfig {
@@ -37,8 +58,14 @@ impl Default for StoreConfig {
         let cpus = std::thread::available_parallelism().map_or(8, |n| n.get());
         Self {
             ingest_durability: Durability::Relaxed,
-            readers: cpus + 4,
+            // Ingest threads and pipeline prechecks both look objects up.
+            readers: 2 * cpus + 4,
             pack_target_size: PACK_TARGET_SIZE,
+            ingest_threads: cpus,
+            parallel_ingest_min: 64 << 20,
+            ingest_inflight_cap: 256 << 20,
+            sync_log: None,
+            coexist: Coexistence::default(),
         }
     }
 }
@@ -47,6 +74,41 @@ impl StoreConfig {
     /// Sets the pack rotation size.
     pub fn with_pack_target_size(mut self, size: u64) -> Self {
         self.pack_target_size = size;
+        self
+    }
+
+    /// A private store: [`Coexistence::Isolated`] (tests, tools).
+    pub fn isolated() -> Self {
+        Self::default().with_coexist(Coexistence::Isolated)
+    }
+
+    /// Sets the coexistence configuration.
+    pub fn with_coexist(mut self, c: Coexistence) -> Self {
+        self.coexist = c;
+        self
+    }
+
+    /// Sets the number of parallel ingest workers (0: sequential).
+    pub fn with_ingest_threads(mut self, n: usize) -> Self {
+        self.ingest_threads = n;
+        self
+    }
+
+    /// Sets the store-wide cap on raw bytes queued for ingest workers.
+    pub fn with_ingest_inflight_cap(mut self, bytes: usize) -> Self {
+        self.ingest_inflight_cap = bytes;
+        self
+    }
+
+    /// Sets the size from which NARs are ingested in parallel.
+    pub fn with_parallel_ingest_min(mut self, size: u64) -> Self {
+        self.parallel_ingest_min = size;
+        self
+    }
+
+    /// Enables the power-loss test hook ([`StoreConfig::sync_log`]).
+    pub fn with_sync_log(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.sync_log = Some(dir.into());
         self
     }
 
@@ -74,18 +136,28 @@ impl StoreConfig {
 pub struct Store {
     state_dir: PathBuf,
     db: Arc<Db>,
-    objects: ObjectStore,
+    objects: Arc<ObjectStore>,
     config: StoreConfig,
     staging: PathBuf,
     staging_cleaned: usize,
     batch_seq: AtomicU64,
+    ingest_pool: Option<IngestPool>,
+    recovery: RecoveryReport,
+    coexist: CoexistState,
     _lock: OwnedFd,
 }
 
 impl Store {
     /// Opens (creating if needed) the store state in `state_dir`.
+    ///
+    /// First the coexistence policy runs ([`crate::coexist`]): on Refuse
+    /// this fails with [`StoreError::Refused`] before anything is created;
+    /// in Owner mode the fence is held until the Store is dropped. Then the
+    /// state dir is locked, staging is cleaned, and the object index is
+    /// checked against the packs ([`Store::recovery_on_open`]).
     pub fn open(state_dir: impl AsRef<Path>, config: StoreConfig) -> Result<Self, StoreError> {
         let state_dir = state_dir.as_ref().to_path_buf();
+        let coexist = crate::coexist::negotiate(&config.coexist)?;
         for d in ["db", "cas/packs", "cas/staging"] {
             let p = state_dir.join(d);
             std::fs::create_dir_all(&p).map_err(StoreError::io("create", &p))?;
@@ -113,15 +185,23 @@ impl Store {
             DbOptions {
                 migrations: vec![STORE_MIGRATIONS],
                 readers: config.readers.max(1),
+                sync_log: config.sync_log.as_ref().map(|d| d.join(WAL_SYNC_LOG)),
                 ..DbOptions::default()
             },
         )?);
         let index = Arc::new(SqliteIndex::new(Arc::clone(&db), config.ingest_durability));
-        let objects = ObjectStore::open_with(
+        let objects = Arc::new(ObjectStore::open_with(
             &state_dir.join("cas"),
             index,
-            StoreOptions::default().with_pack_target_size(config.pack_target_size),
-        )?;
+            StoreOptions::default()
+                .with_pack_target_size(config.pack_target_size)
+                .with_sync_log(config.sync_log.clone()),
+        )?);
+        let recovery = crate::recovery::recover_on_open(&db, &objects)?;
+        let ingest_pool = match config.ingest_threads {
+            0 => None,
+            n => Some(IngestPool::new(n, config.ingest_inflight_cap)?),
+        };
         Ok(Self {
             state_dir,
             db,
@@ -130,6 +210,9 @@ impl Store {
             staging,
             staging_cleaned,
             batch_seq: AtomicU64::new(0),
+            ingest_pool,
+            recovery,
+            coexist,
             _lock: lock,
         })
     }
@@ -162,6 +245,49 @@ impl Store {
     /// How many leftover staging entries [`open`](Self::open) removed.
     pub fn staging_cleaned_on_open(&self) -> usize {
         self.staging_cleaned
+    }
+
+    /// What the open-time consistency check found and repaired.
+    pub fn recovery_on_open(&self) -> &RecoveryReport {
+        &self.recovery
+    }
+
+    /// The coexistence mode the store was opened in.
+    pub fn mode(&self) -> StoreMode {
+        self.coexist.mode
+    }
+
+    /// Non-blocking coexistence findings of the open-time decision.
+    pub fn coexist_warnings(&self) -> &[ekabuild_coexist::Finding] {
+        &self.coexist.warnings
+    }
+
+    /// The fence, in Owner mode (e.g. to hand its fd to systemd's fd store).
+    pub fn fence(&self) -> Option<&ekabuild_coexist::Fence> {
+        self.coexist.fence.as_ref()
+    }
+
+    /// Fails unless this Store may write into `store_dir`: in Guest mode
+    /// the shared store dir, and for an isolated Store `/nix/store`, are
+    /// never written.
+    pub fn check_writable_store_dir(&self, store_dir: &Path) -> Result<(), StoreError> {
+        if let Some(p) = &self.coexist.protected_store_dir
+            && crate::coexist::is_within(store_dir, p)
+        {
+            return Err(StoreError::ReadOnlyStoreDir {
+                path: store_dir.to_path_buf(),
+                mode: self.coexist.mode,
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn objects_arc(&self) -> &Arc<ObjectStore> {
+        &self.objects
+    }
+
+    pub(crate) fn ingest_pool(&self) -> Option<&IngestPool> {
+        self.ingest_pool.as_ref()
     }
 
     pub(crate) fn next_batch_id(&self) -> u64 {
