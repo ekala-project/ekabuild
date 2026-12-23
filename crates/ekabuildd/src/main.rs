@@ -13,12 +13,15 @@
 mod add;
 mod cli;
 mod drv;
+mod gc;
 mod keys;
+mod log;
 mod peer;
 mod roots;
 mod server;
 mod session;
 mod state;
+mod subst;
 
 use std::process::ExitCode;
 
@@ -40,12 +43,19 @@ fn main() -> ExitCode {
             print!("{}", cli::USAGE);
             ExitCode::SUCCESS
         }
-        cli::Action::Run => match server::run(args) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                eprintln!("error: {e}");
-                ExitCode::FAILURE
-            }
-        },
+        cli::Action::Run => {
+            log::init();
+            run(args)
+        }
+    }
+}
+
+fn run(args: cli::Args) -> ExitCode {
+    match server::run(args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::FAILURE
+        }
     }
 }

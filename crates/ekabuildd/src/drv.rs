@@ -4,7 +4,7 @@
 //! Upstream: `nix:src/libstore/derivations.cc` (`parseDerivation`), which
 //! accepts `Derive(...)` and `DrvWithVersion("<version>", ...)`. Building
 //! (M3) will need the full model in `ekabuild-core`; this reader only
-//! extracts what M2a's ops use.
+//! extracts what the store ops use (and `allowSubstitutes`).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -18,13 +18,16 @@ pub(crate) struct DrvOutputInfo {
 }
 
 /// The parts of a derivation M2a needs.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Derivation {
     pub(crate) outputs: BTreeMap<String, DrvOutputInfo>,
     /// Input derivations with the output names used from each (for
     /// dynamic derivations, only the top-level names).
     pub(crate) input_drvs: BTreeMap<StorePath, BTreeSet<String>>,
     pub(crate) input_srcs: BTreeSet<StorePath>,
+    /// `allowSubstitutes` (default true), from the environment or from
+    /// `__json` with structured attributes (upstream `substitutesAllowed`).
+    pub(crate) allow_substitutes: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -180,7 +183,12 @@ pub(crate) fn parse(store_dir: &StoreDir, text: &str) -> Result<Derivation, Stri
             .parse_path(s)
             .map_err(|e| format!("bad store path '{s}': {e}"))
     };
-    let mut drv = Derivation::default();
+    let mut drv = Derivation {
+        outputs: BTreeMap::new(),
+        input_drvs: BTreeMap::new(),
+        input_srcs: BTreeSet::new(),
+        allow_substitutes: true,
+    };
     for o in as_list(&args[0])? {
         let o = as_tuple(o, 4)?;
         let name = as_str(&o[0])?.to_owned();
@@ -208,6 +216,23 @@ pub(crate) fn parse(store_dir: &StoreDir, text: &str) -> Result<Derivation, Stri
     for s in as_list(&args[2])? {
         drv.input_srcs.insert(path(as_str(s)?)?);
     }
+    // Then platform, builder, args and the environment.
+    if let Some(env) = args.get(6) {
+        for kv in as_list(env)? {
+            let kv = as_tuple(kv, 2)?;
+            match as_str(&kv[0])? {
+                "allowSubstitutes" => drv.allow_substitutes = as_str(&kv[1])? == "1",
+                "__json" => {
+                    let json: serde_json::Value = serde_json::from_str(as_str(&kv[1])?)
+                        .map_err(|e| format!("bad structured attributes: {e}"))?;
+                    if let Some(b) = json.get("allowSubstitutes").and_then(|v| v.as_bool()) {
+                        drv.allow_substitutes = b;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
     Ok(drv)
 }
 
@@ -226,6 +251,24 @@ mod tests {
         assert_eq!(d.outputs["dev"].path.as_ref().unwrap().name(), "x-dev");
         assert_eq!(d.input_drvs.len(), 1);
         assert_eq!(d.input_srcs.len(), 1);
+        assert!(d.allow_substitutes);
+    }
+
+    #[test]
+    fn reads_allow_substitutes() {
+        let dir = StoreDir::new("/nix/store");
+        let drv = |env: &str| {
+            parse(
+                &dir,
+                &format!(r#"Derive([("out","","r:sha256","")],[],[],"x","b",[],[{env}])"#),
+            )
+            .unwrap()
+            .allow_substitutes
+        };
+        assert!(!drv(r#"("allowSubstitutes","")"#));
+        assert!(drv(r#"("allowSubstitutes","1")"#));
+        assert!(!drv(r#"("__json","{\"allowSubstitutes\":false}")"#));
+        assert!(drv(r#"("__json","{}")"#));
     }
 
     #[test]

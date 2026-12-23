@@ -1,16 +1,19 @@
 //! [`Daemon`]: state shared by every connection.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashSet};
 use std::fmt::Display;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 use ekabuild_config::{DaemonSettings, NixPaths};
 use ekabuild_core::{StoreDir, StorePath, ValidPathInfo};
 use ekabuild_db::{PathRecord, PathState};
-use ekabuild_store::Store;
+use ekabuild_gc::{CppInterop, GcLayout, TempRootRegistry};
+use ekabuild_store::{Store, StoreMode};
 use ekabuild_wire::daemon::OpError;
+
+use crate::subst::SubstPool;
 
 /// The open store and the daemon-wide configuration.
 #[derive(Debug)]
@@ -20,12 +23,15 @@ pub(crate) struct Daemon {
     pub(crate) settings: DaemonSettings,
     /// `paths.store_dir` as a filesystem path.
     pub(crate) store_dir_path: PathBuf,
-    /// Spool files for incoming dumps (`<ekabuild state>/tmp`).
+    /// Spool files for flat dumps of unknown size (`<ekabuild state>/tmp`).
     pub(crate) tmp_dir: PathBuf,
-    path_locks: Mutex<HashMap<StorePath, Arc<Mutex<()>>>>,
-    /// Temp roots per session (in memory until M2b's GC interop).
-    temp_roots: Mutex<BTreeMap<u64, BTreeSet<StorePath>>>,
-    next_session: AtomicU64,
+    /// Temp roots of every session, and the GC epoch.
+    pub(crate) temp_roots: Arc<TempRootRegistry>,
+    /// Where the GC finds roots, `gc.lock` and `gc-socket`.
+    pub(crate) gc_layout: GcLayout,
+    /// Substituters, per client configuration.
+    pub(crate) subst: SubstPool,
+    path_locks: Arc<PathLocks>,
     spool_seq: AtomicU64,
 }
 
@@ -40,29 +46,33 @@ pub(crate) fn op_err(e: impl Display) -> OpError {
     OpError::new(e.to_string())
 }
 
-/// Holds the per-path lock while adding a path (upstream `PathLocks` on
-/// the output path).
-pub(crate) struct PathGuard<'a> {
-    daemon: &'a Daemon,
-    path: StorePath,
-    lock: Arc<Mutex<()>>,
+/// Per-path locks (upstream `PathLocks` on the output path): held while a
+/// path is added or substituted.
+#[derive(Debug, Default)]
+struct PathLocks {
+    held: Mutex<HashSet<StorePath>>,
+    released: Condvar,
 }
 
-impl PathGuard<'_> {
+/// A held path lock; released on drop. `Send`, so a substitution can hold
+/// it from `begin` to `commit`.
+#[derive(Debug)]
+pub(crate) struct PathGuard {
+    locks: Arc<PathLocks>,
+    path: StorePath,
+}
+
+impl PathGuard {
     /// Runs `f` while holding the lock.
     pub(crate) fn with<R>(&self, f: impl FnOnce() -> R) -> R {
-        let _g = lock(&self.lock);
         f()
     }
 }
 
-impl Drop for PathGuard<'_> {
+impl Drop for PathGuard {
     fn drop(&mut self) {
-        let mut locks = lock(&self.daemon.path_locks);
-        // Two references: the map's and ours.
-        if Arc::strong_count(&self.lock) <= 2 {
-            locks.remove(&self.path);
-        }
+        lock(&self.locks.held).remove(&self.path);
+        self.locks.released.notify_all();
     }
 }
 
@@ -72,17 +82,20 @@ impl Daemon {
         paths: NixPaths,
         settings: DaemonSettings,
         tmp_dir: PathBuf,
+        subst: SubstPool,
     ) -> Self {
         let store_dir_path = PathBuf::from(paths.store_dir.as_str());
+        let gc_layout = GcLayout::new(paths.store_dir.clone(), &paths.state_dir);
         Self {
             store,
             paths,
             settings,
             store_dir_path,
             tmp_dir,
-            path_locks: Mutex::new(HashMap::new()),
-            temp_roots: Mutex::new(BTreeMap::new()),
-            next_session: AtomicU64::new(1),
+            temp_roots: TempRootRegistry::new(),
+            gc_layout,
+            subst,
+            path_locks: Arc::default(),
             spool_seq: AtomicU64::new(0),
         }
     }
@@ -96,40 +109,33 @@ impl Daemon {
         self.store_dir().display(p)
     }
 
-    pub(crate) fn new_session_id(&self) -> u64 {
-        self.next_session.fetch_add(1, Ordering::Relaxed)
-    }
-
     pub(crate) fn next_spool_id(&self) -> u64 {
         self.spool_seq.fetch_add(1, Ordering::Relaxed)
     }
 
-    /// The lock for `path`.
-    pub(crate) fn path_lock(&self, path: &StorePath) -> PathGuard<'_> {
-        let lock = lock(&self.path_locks)
-            .entry(path.clone())
-            .or_default()
-            .clone();
+    /// Takes the lock for `path`, blocking while someone else holds it.
+    /// Call from a blocking context.
+    pub(crate) fn path_lock(&self, path: &StorePath) -> PathGuard {
+        let locks = &self.path_locks;
+        let mut held = lock(&locks.held);
+        while held.contains(path) {
+            held = locks.released.wait(held).unwrap_or_else(|e| e.into_inner());
+        }
+        held.insert(path.clone());
         PathGuard {
-            daemon: self,
+            locks: Arc::clone(locks),
             path: path.clone(),
-            lock,
         }
     }
 
-    pub(crate) fn add_temp_roots(&self, session: u64, paths: impl IntoIterator<Item = StorePath>) {
-        lock(&self.temp_roots)
-            .entry(session)
-            .or_default()
-            .extend(paths);
-    }
-
-    pub(crate) fn end_session(&self, session: u64) {
-        lock(&self.temp_roots).remove(&session);
-    }
-
-    pub(crate) fn temp_roots(&self) -> BTreeMap<u64, BTreeSet<StorePath>> {
-        lock(&self.temp_roots).clone()
+    /// Which C++ GC interoperability this daemon provides, or `None` if it
+    /// may not collect garbage at all: a guest's store dir and state dir
+    /// belong to the C++ daemon, which runs the GC (and serves `gc-socket`).
+    pub(crate) fn gc_interop(&self) -> Option<CppInterop> {
+        match self.store.mode() {
+            StoreMode::Guest => None,
+            StoreMode::Owner | StoreMode::Isolated => Some(CppInterop::default()),
+        }
     }
 
     /// The record of `p` if it is valid (materialised).

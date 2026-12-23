@@ -22,6 +22,8 @@ ekabuild-coexist = { path = "crates/ekabuild-coexist" }
 ekabuild-store = { path = "crates/ekabuild-store" }
 ekabuild-sys = { path = "crates/ekabuild-sys" }
 ekabuild-config = { path = "crates/ekabuild-config" }
+ekabuild-gc = { path = "crates/ekabuild-gc" }
+ekabuild-subst = { path = "crates/ekabuild-subst" }
 
 # external
 blake3 = "1.8"

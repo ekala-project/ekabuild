@@ -1,17 +1,15 @@
-//! GC roots: `AddIndirectRoot`, `AddPermRoot` and `FindRoots`.
+//! GC roots: `AddIndirectRoot` and `AddPermRoot` (`FindRoots` is in
+//! [`crate::gc`]).
 //!
-//! Upstream: `nix:src/libstore/gc.cc` (`addIndirectRoot`, `findRoots`,
-//! `findRootsNoTemp`, `findTempRoots`) and
-//! `nix:src/libstore/indirect-root-store.cc` (`addPermRoot`). Runtime roots
-//! (the `/proc` scan) and the temproots files come with the GC in M2b; temp
-//! roots are the in-memory per-session sets.
+//! Upstream: `nix:src/libstore/gc.cc` (`addIndirectRoot`) and
+//! `nix:src/libstore/indirect-root-store.cc` (`addPermRoot`).
 
 use std::path::{Component, Path, PathBuf};
 
-use ekabuild_core::{HashAlgo, HashFormat, StorePath};
-use ekabuild_wire::daemon::{OpError, Roots};
+use ekabuild_core::StorePath;
+use ekabuild_gc::paths::is_in_store;
+use ekabuild_wire::daemon::OpError;
 
-use crate::add::Hasher;
 use crate::state::{Daemon, op_err};
 
 /// `canonPath` without symlink resolution, after `absPath` (relative paths
@@ -68,40 +66,20 @@ fn rand_suffix() -> u64 {
 }
 
 impl Daemon {
-    fn gcroots_dir(&self) -> PathBuf {
-        self.paths.state_dir.join("gcroots")
-    }
-
-    fn is_in_store(&self, p: &str) -> bool {
-        p.strip_prefix(self.store_dir().as_str())
-            .is_some_and(|rest| rest.starts_with('/') && rest.len() > 1)
-    }
-
-    /// `toStorePath`: the store path a path inside the store belongs to.
-    fn to_store_path(&self, p: &str) -> Option<StorePath> {
-        let rest = p
-            .strip_prefix(self.store_dir().as_str())?
-            .strip_prefix('/')?;
-        let base = rest.split('/').next()?;
-        StorePath::from_base_name(base).ok()
-    }
-
-    /// `addIndirectRoot`: `<state>/gcroots/auto/<nix32 sha1(path)> -> path`.
+    /// `addIndirectRoot` (op 12): `<state>/gcroots/auto/<nix32 sha1(path)>
+    /// -> path`, through [`ekabuild_gc::GcLayout::add_indirect_root`].
     pub(crate) fn add_indirect_root(&self, path: &str) -> Result<(), OpError> {
         let path = canon_path(path)?;
-        let s = path.to_string_lossy();
-        let mut h = Hasher::new(HashAlgo::Sha1);
-        h.update(s.as_bytes());
-        let name = h.finish().to_string_as(HashFormat::Nix32, false);
-        make_symlink(&self.gcroots_dir().join("auto").join(name), &s)
+        self.gc_layout.add_indirect_root(&path).map_err(op_err)?;
+        Ok(())
     }
 
     /// `addPermRoot`: `gc_root -> store path`, registered as an indirect
-    /// root. Returns the canonical root.
+    /// root. Returns the canonical root. The caller temp-roots the path.
     pub(crate) fn add_perm_root(&self, path: &StorePath, gc_root: &str) -> Result<String, OpError> {
         let root = canon_path(gc_root)?;
         let root_s = root.to_string_lossy().into_owned();
-        if self.is_in_store(&root_s) {
+        if is_in_store(self.store_dir(), &root_s) {
             return Err(OpError::new(format!(
                 "creating a garbage collector root ({root_s}) in the Nix store is forbidden \
                  (are you running nix-build inside the store?)"
@@ -109,7 +87,8 @@ impl Daemon {
         }
         if let Ok(md) = std::fs::symlink_metadata(&root) {
             let ok = md.file_type().is_symlink()
-                && std::fs::read_link(&root).is_ok_and(|t| self.is_in_store(&t.to_string_lossy()));
+                && std::fs::read_link(&root)
+                    .is_ok_and(|t| is_in_store(self.store_dir(), &t.to_string_lossy()));
             if !ok {
                 return Err(OpError::new(format!(
                     "cannot create symlink '{root_s}'; already exists"
@@ -119,104 +98,6 @@ impl Daemon {
         make_symlink(&root, &self.print(path))?;
         self.add_indirect_root(&root_s)?;
         Ok(root_s)
-    }
-
-    /// `findRoots(censor)`: the gcroots and profiles trees, then temp roots.
-    pub(crate) fn find_roots(&self, censor: bool) -> Result<Roots, OpError> {
-        let mut roots = Roots::new();
-        let auto = self.gcroots_dir().join("auto");
-        self.scan_roots(&self.gcroots_dir(), &auto, &mut roots, 0)?;
-        self.scan_roots(&self.paths.state_dir.join("profiles"), &auto, &mut roots, 0)?;
-        for (session, paths) in self.temp_roots() {
-            for p in paths {
-                let label = if censor {
-                    "{censored}".to_owned()
-                } else {
-                    format!("{{temp:{session}}}")
-                };
-                roots.entry(p).or_default().insert(label);
-            }
-        }
-        Ok(roots)
-    }
-
-    fn found_root(&self, link: &Path, target: &str, roots: &mut Roots) -> Result<(), OpError> {
-        if let Some(sp) = self.to_store_path(target) {
-            if self.is_valid(&sp)? {
-                roots
-                    .entry(sp)
-                    .or_default()
-                    .insert(link.to_string_lossy().into_owned());
-            } else {
-                eprintln!(
-                    "skipping invalid root from '{}' to '{target}'",
-                    link.display()
-                );
-            }
-        }
-        Ok(())
-    }
-
-    fn scan_roots(
-        &self,
-        path: &Path,
-        auto: &Path,
-        roots: &mut Roots,
-        depth: usize,
-    ) -> Result<(), OpError> {
-        if depth > 64 {
-            return Ok(());
-        }
-        let Ok(md) = std::fs::symlink_metadata(path) else {
-            return Ok(());
-        };
-        let ft = md.file_type();
-        if ft.is_dir() {
-            let Ok(entries) = std::fs::read_dir(path) else {
-                return Ok(());
-            };
-            for e in entries.flatten() {
-                self.scan_roots(&e.path(), auto, roots, depth + 1)?;
-            }
-        } else if ft.is_symlink() {
-            let Ok(target) = std::fs::read_link(path) else {
-                return Ok(());
-            };
-            let ts = target.to_string_lossy().into_owned();
-            if self.is_in_store(&ts) {
-                self.found_root(path, &ts, roots)?;
-            } else {
-                let target = match path.parent() {
-                    Some(parent) if target.is_relative() => parent.join(&target),
-                    _ => target,
-                };
-                if std::fs::symlink_metadata(&target).is_err() {
-                    if path.starts_with(auto) {
-                        eprintln!(
-                            "removing stale link from '{}' to '{}'",
-                            path.display(),
-                            target.display()
-                        );
-                        let _ = std::fs::remove_file(path);
-                    }
-                } else if let Ok(t2) = std::fs::read_link(&target) {
-                    let t2 = t2.to_string_lossy().into_owned();
-                    if self.is_in_store(&t2) {
-                        self.found_root(&target, &t2, roots)?;
-                    }
-                }
-            }
-        } else if ft.is_file()
-            && let Some(name) = path.file_name()
-            && let Ok(sp) = StorePath::from_base_name(&name.to_string_lossy())
-            && self.is_valid(&sp)?
-        {
-            roots
-                .entry(sp)
-                .or_default()
-                .insert(path.to_string_lossy().into_owned());
-        }
-        Ok(())
     }
 }
 

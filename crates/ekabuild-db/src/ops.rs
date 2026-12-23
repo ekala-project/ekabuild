@@ -567,6 +567,59 @@ fn edges(paths: &[NewPath], index: &HashMap<&StorePath, usize>, i: usize) -> Vec
         .collect()
 }
 
+/// Overwrite every column of an existing row with `np` (metadata, root
+/// node, state, registration time), and replace its references and
+/// derivation outputs. For a row that never became valid (cas-only) being
+/// registered again with different metadata. Fails with `InvalidPath` if
+/// the row does not exist.
+pub(crate) fn replace_path(conn: &Connection, np: &NewPath) -> Result<(), DbError> {
+    let info = &np.info.info;
+    let base = np.info.path.base_name();
+    if info.nar_hash.algo() != HashAlgo::Sha256 {
+        return Err(DbError::NarHashNotSha256 {
+            path: np.info.path.to_string(),
+            algo: info.nar_hash.algo().to_string(),
+        });
+    }
+    let id = require_id(conn, &np.info.path)?;
+    let (kind, digest, size, exec, target) = root_columns(np.root.as_ref());
+    let nar_size = i64::try_from(info.nar_size)
+        .map_err(|_| corrupt("paths", base, "nar_size out of range"))?;
+    let time = if info.registration_time == 0 {
+        now_secs()
+    } else {
+        info.registration_time
+    };
+    conn.prepare_cached(
+        "update paths set nar_hash = ?2, nar_size = ?3, root_kind = ?4, root_digest = ?5, \
+         root_size = ?6, root_executable = ?7, root_target = ?8, deriver = ?9, ca = ?10, \
+         sigs = ?11, ultimate = ?12, registration_time = ?13, state = ?14 where id = ?1",
+    )?
+    .execute(params![
+        id,
+        info.nar_hash.digest(),
+        nar_size,
+        kind,
+        digest,
+        size,
+        exec,
+        target,
+        info.deriver.as_ref().map(|d| d.base_name()),
+        info.ca.as_ref().map(|c| c.to_string()),
+        sigs_to_text(&info.sigs),
+        i64::from(info.ultimate),
+        time,
+        np.state.as_i64(),
+    ])?;
+    conn.prepare_cached("delete from refs where referrer = ?1")?
+        .execute([id])?;
+    conn.prepare_cached("delete from derivation_outputs where drv = ?1")?
+        .execute([id])?;
+    insert_drv_outputs(conn, id, np)?;
+    let ids = HashMap::from([(base, id)]);
+    insert_refs(conn, &[(np, id)], &ids)
+}
+
 /// Insert paths copied from another DB, keeping existing rows untouched.
 /// Returns the number of rows inserted. References of skipped rows are not
 /// touched.

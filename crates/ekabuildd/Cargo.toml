@@ -27,6 +27,12 @@ thiserror.workspace = true
 tokio.workspace = true
 bzip2.workspace = true
 ed25519-dalek.workspace = true
+ekabuild-gc.workspace = true
+ekabuild-subst.workspace = true
+ekacas.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

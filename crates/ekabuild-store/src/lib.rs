@@ -6,7 +6,8 @@
 //! - [`SqliteIndex`]: the object index on ekabuild-db's connection, with its
 //!   migration ([`STORE_MIGRATIONS`]).
 //! - [`Store`]: a state directory (DB + CAS + staging) with NAR ingest
-//!   ([`Store::add_nar`]), NAR rendering ([`Store::write_nar`]),
+//!   ([`Store::add_nar`], or [`Store::ingest_nar`] then
+//!   [`Store::register_ingested`]), NAR rendering ([`Store::write_nar`]),
 //!   materialisation ([`Store::materialise`]) and import from an existing
 //!   Nix store ([`Store::import_from_nix`]).
 //! - [`check`]: the invariant checker used by the crash loop.
@@ -34,7 +35,7 @@ pub use error::{NarDigest, StoreError};
 pub use fsutil::{make_tree_writable, remove_tree};
 pub use import::{ImportFailure, ImportOptions, ImportProgress, ImportReport};
 pub use index_db::{IngestFailureRecord, STORE_DOMAIN, STORE_MIGRATIONS, SqliteIndex};
-pub use ingest::{AddNar, AddOutcome};
+pub use ingest::{AddNar, AddOutcome, IngestedNar, Registration};
 pub use materialise::{MaterialiseFailure, MaterialiseReport};
 pub use store::{Store, StoreConfig};
 pub use verify::dump_digest;

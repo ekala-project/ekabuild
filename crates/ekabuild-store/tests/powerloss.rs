@@ -9,7 +9,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ekabuild_core::{Hash, HashAlgo, StorePath, UnkeyedValidPathInfo, nix32};
 use ekabuild_db::{Durability, PathState};
@@ -21,6 +21,7 @@ use sha2::Digest as _;
 
 const CHILD_ENV: &str = "EKABUILD_STORE_POWERLOSS_CHILD";
 const SEED_ENV: &str = "EKABUILD_STORE_POWERLOSS_SEED";
+const PARK_ENV: &str = "EKABUILD_STORE_POWERLOSS_PARK";
 
 struct Rng(u64);
 
@@ -76,12 +77,27 @@ fn config(dir: &Path) -> StoreConfig {
         .with_ingest_threads(2)
 }
 
-/// The child: ingest paths forever, materialising every third.
-fn child_main(dir: &Path, seed: u64) {
+/// Where the child reports how many paths it has committed.
+fn progress_file(dir: &Path, seed: u64) -> PathBuf {
+    dir.join(format!("progress-{seed}"))
+}
+
+/// Where the child says it is parked with unsynced pack bytes.
+fn parked_file(dir: &Path, seed: u64) -> PathBuf {
+    dir.join(format!("parked-{seed}"))
+}
+
+/// The child: ingest paths, materialising every third, and report progress
+/// after each one. With `park_after = Some(n)`, after `n` paths it appends
+/// an object without syncing (so the newest pack certainly has bytes past
+/// its durable extent), says so, and waits to be killed; otherwise it runs
+/// until killed.
+fn child_main(dir: &Path, seed: u64, park_after: Option<u64>) {
     let store = Store::open(dir.join("state"), config(dir)).unwrap();
     let target = dir.join("store");
     let src = dir.join(format!("src-{seed}"));
     let mut n = seed * 1_000_000;
+    let mut done = 0u64;
     loop {
         n += 1;
         let root = src.join(n.to_string());
@@ -102,7 +118,42 @@ fn child_main(dir: &Path, seed: u64) {
             let r = store.materialise(&[p], &target).unwrap();
             assert!(r.failed.is_empty(), "{:?}", r.failed);
         }
+        done += 1;
+        fs::write(progress_file(dir, seed), done.to_string()).unwrap();
+        if park_after.is_some_and(|k| done >= k) {
+            store
+                .objects()
+                .put_chunk(&pseudo(50_000, n + 7_000_000))
+                .unwrap();
+            fs::write(parked_file(dir, seed), b"").unwrap();
+            loop {
+                std::thread::sleep(Duration::from_secs(60));
+            }
+        }
     }
+}
+
+/// Polls until `f` holds, failing after a generous timeout (the child may
+/// be slow under load; nothing here depends on its speed).
+fn wait_for(what: &str, child: &mut std::process::Child, mut f: impl FnMut() -> bool) {
+    let t0 = Instant::now();
+    while !f() {
+        if let Some(st) = child.try_wait().unwrap() {
+            panic!("child exited ({st}) while waiting for {what}");
+        }
+        assert!(
+            t0.elapsed() < Duration::from_secs(300),
+            "timed out waiting for {what}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn read_progress(dir: &Path, seed: u64) -> u64 {
+    fs::read_to_string(progress_file(dir, seed))
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0)
 }
 
 #[test]
@@ -111,7 +162,8 @@ fn powerloss_child() {
         return; // Only runs when spawned by `power_loss_loop`.
     };
     let seed = std::env::var(SEED_ENV).unwrap().parse().unwrap();
-    child_main(Path::new(&dir), seed);
+    let park = std::env::var(PARK_ENV).ok().and_then(|v| v.parse().ok());
+    child_main(Path::new(&dir), seed, park);
 }
 
 #[test]
@@ -123,25 +175,47 @@ fn power_loss_loop() {
     let mut rng = Rng(0xfeed);
     let (mut cut_packs, mut cut_wal, mut max_paths) = (0, 0, 0);
     for iter in 0..12u64 {
-        let mut child = Command::new(&exe)
-            .args([
-                "powerloss_child",
-                "--exact",
-                "--nocapture",
-                "--test-threads=1",
-            ])
-            .env(CHILD_ENV, &dir)
-            .env(SEED_ENV, (iter + 1).to_string())
-            .stdout(Stdio::null())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .unwrap();
-        std::thread::sleep(Duration::from_millis(300 + rng.next() % 900));
+        // Kill points are chosen by progress, not wall-clock time, so the
+        // loop does the same under load: even iterations are killed at a
+        // random moment after the child committed a random number of
+        // paths (mid-ingest, mid-materialisation, ...); odd ones once it is
+        // parked with unsynced pack bytes, so some pack is always cut.
+        let seed = iter + 1;
+        let min_paths = 1 + rng.next() % 6;
+        let park = iter % 2 == 1;
+        let mut cmd = Command::new(&exe);
+        cmd.args([
+            "powerloss_child",
+            "--exact",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(CHILD_ENV, &dir)
+        .env(SEED_ENV, seed.to_string())
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit());
+        if park {
+            cmd.env(PARK_ENV, min_paths.to_string());
+        }
+        let mut child = cmd.spawn().unwrap();
+        if park {
+            wait_for("the child to park", &mut child, || {
+                parked_file(&dir, seed).exists()
+            });
+        } else {
+            wait_for("the child's progress", &mut child, || {
+                read_progress(&dir, seed) >= min_paths
+            });
+            std::thread::sleep(Duration::from_millis(rng.next() % 150));
+        }
         child.kill().unwrap();
         assert!(!child.wait().unwrap().success(), "child exited early");
 
+        // A parked child never keeps its unsynced tail whole (the "nothing
+        // lost" quarter of `pick` is skipped), so its pack is cut.
         let r = simulate_power_loss(&dir.join("state"), &dir.join("state/sync-log"), &mut || {
-            rng.next()
+            let v = rng.next();
+            if park && v % 4 == 1 { v + 1 } else { v }
         })
         .unwrap();
         cut_packs += usize::from(r.packs.iter().any(|t| t.lost() > 0));

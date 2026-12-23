@@ -496,7 +496,10 @@ proptest! {
     }
 
     /// Flipping any byte outside file contents, names and symlink targets
-    /// (i.e. in a length, keyword or padding) is always an error.
+    /// (i.e. in a length, keyword or padding) is an error. The one
+    /// exception: a file's contents length may move within its padding
+    /// when the bytes changing role are zeros (e.g. 33 zero bytes read as
+    /// 35); the result is then another canonical NAR.
     #[test]
     fn structural_corruption_is_always_an_error(
         t in tree(),
@@ -504,24 +507,32 @@ proptest! {
         xor in 1u8..=255,
     ) {
         let nar = to_nar(&t);
-        let structural = structural_positions(&nar);
+        let (structural, contents_lengths) = structural_positions(&nar);
         let i = structural[pos.index(structural.len())];
         let mut bad = nar.clone();
         bad[i] ^= xor;
-        prop_assert!(parse_all(&bad).is_err(), "flip at {} accepted", i);
+        if parse_all(&bad).is_ok() {
+            prop_assert!(contents_lengths.contains(&i), "flip at {} accepted", i);
+            prop_assert_eq!(copy_nar(&bad[..], Vec::new()).unwrap(), bad);
+        }
     }
 }
 
-/// Byte offsets of a canonical NAR that are lengths, keywords or padding.
-fn structural_positions(nar: &[u8]) -> Vec<usize> {
+/// Byte offsets of a canonical NAR that are lengths, keywords or padding,
+/// and the subset that are the length words of file contents.
+fn structural_positions(nar: &[u8]) -> (Vec<usize>, Vec<usize>) {
     // Walk the token stream; a string following `name`, `target` or
     // `contents` is a payload whose bytes (not length/padding) are excluded.
     let mut out = Vec::new();
+    let mut contents_lengths = Vec::new();
     let mut i = 0;
     let mut prev: &[u8] = b"";
     while i < nar.len() {
         let len = u64::from_le_bytes(nar[i..i + 8].try_into().unwrap()) as usize;
         let payload = matches!(prev, b"name" | b"target" | b"contents");
+        if prev == b"contents" {
+            contents_lengths.extend(i..i + 8);
+        }
         out.extend(i..i + 8);
         let body = i + 8..i + 8 + len;
         if !payload {
@@ -535,5 +546,5 @@ fn structural_positions(nar: &[u8]) -> Vec<usize> {
         }
         i += 8 + padded;
     }
-    out
+    (out, contents_lengths)
 }

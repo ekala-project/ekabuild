@@ -42,6 +42,14 @@ impl OutputsSpec {
         Self::Names(names.into_iter().map(Into::into).collect())
     }
 
+    /// Whether output `name` is wanted (`OutputsSpec::contains`).
+    pub fn contains(&self, name: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::Names(names) => names.contains(name),
+        }
+    }
+
     /// `OutputsSpec::parse`: `*`, or comma-separated names each of which
     /// must be a valid store path name.
     pub fn parse(s: &str) -> Result<Self, DerivedPathError> {

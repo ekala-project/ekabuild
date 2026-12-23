@@ -1,24 +1,38 @@
-//! Adding paths: spooling dumps, verifying the claimed path against the
-//! content, ingesting into the CAS and materialising before the reply.
+//! Adding paths: streaming the payload into the CAS, verifying the claimed
+//! path against the content, registering and materialising before the
+//! reply.
+//!
+//! Every add is two-phase ([`Store::ingest_nar`], then
+//! [`Store::register_ingested`]): the NAR is ingested while it arrives,
+//! every check runs on the result (narHash, narSize, content address,
+//! derivation outputs), and only then is the path registered and
+//! materialised. A path is temp-rooted in its session before it is
+//! registered, and a registration whose materialisation fails is rolled
+//! back. Only flat dumps of unknown size (`AddToStore` with a flat method,
+//! and protocol < 1.25 flat dumps wrapped in a NAR) are spooled first: the
+//! NAR of a file starts with its size.
 //!
 //! Upstream: `LocalStore::addToStore` (NAR with metadata) and
 //! `LocalStore::addToStoreFromDump` (content-addressed dumps),
 //! `nix:src/libstore/local-store.cc`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{self, BufReader, Cursor, Read, Seek, SeekFrom};
 use std::path::Path;
+use std::sync::Arc;
 
 use ekabuild_core::content_address::ContentAddressMethod;
 use ekabuild_core::{
     ContentAddress, Hash, HashAlgo, HashFormat, StorePath, UnkeyedValidPathInfo, ValidPathInfo,
 };
-use ekabuild_db::{Durability, NewPath, PathState};
+use ekabuild_gc::TempRootSession;
 use ekabuild_nar::{Event, NarReader};
-use ekabuild_store::{AddNar, NarDigest, StoreError};
-use ekabuild_wire::daemon::OpError;
+use ekabuild_store::{IngestedNar, Registration, Store, StoreError};
+use ekabuild_wire::daemon::{OpError, OpResult};
+use ekacas::Node;
 use tokio::io::{AsyncRead, AsyncWriteExt, BufReader as AsyncBufReader};
+use tokio::sync::mpsc;
 
 use crate::drv;
 use crate::state::{Daemon, op_err};
@@ -68,61 +82,6 @@ impl Hasher {
         };
         Hash::from_digest(algo, &digest).unwrap_or_else(|| Hash::compute(algo, b""))
     }
-}
-
-/// Hashes everything `r` yields with each of `algos`; returns the hashes
-/// and the length.
-fn hash_reader<R: Read>(mut r: R, algos: &[HashAlgo]) -> io::Result<(Vec<Hash>, u64)> {
-    let mut hashers: Vec<Hasher> = algos.iter().map(|a| Hasher::new(*a)).collect();
-    let mut buf = vec![0u8; 256 * 1024];
-    let mut n = 0u64;
-    loop {
-        let k = match r.read(&mut buf) {
-            Ok(0) => break,
-            Ok(k) => k,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        };
-        for h in &mut hashers {
-            h.update(&buf[..k]);
-        }
-        n += k as u64;
-    }
-    Ok((hashers.into_iter().map(Hasher::finish).collect(), n))
-}
-
-/// Copies an operation's payload into an anonymous file under `dir`
-/// (created, then unlinked at once) and rewinds it.
-pub(crate) async fn spool<R: AsyncRead + Unpin + ?Sized>(
-    r: &mut R,
-    dir: &Path,
-    id: u64,
-) -> io::Result<(File, u64)> {
-    let file = anon_file(dir, id)?;
-    let mut writer = tokio::fs::File::from_std(file.try_clone()?);
-    let mut reader = AsyncBufReader::with_capacity(256 * 1024, r);
-    let n = tokio::io::copy_buf(&mut reader, &mut writer).await?;
-    writer.flush().await?;
-    drop(writer);
-    let mut file = file;
-    file.seek(SeekFrom::Start(0))?;
-    Ok((file, n))
-}
-
-/// A read-write file under `dir` that is already unlinked.
-pub(crate) fn anon_file(dir: &Path, id: u64) -> io::Result<File> {
-    let name = dir.join(format!("spool-{}-{id}", std::process::id()));
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .open(&name)?;
-    std::fs::remove_file(&name)?;
-    Ok(file)
-}
-
-fn rewind(f: &mut File) -> Result<(), OpError> {
-    f.seek(SeekFrom::Start(0)).map(|_| ()).map_err(op_err)
 }
 
 /// Writes a NAR string: length, bytes, zero padding to 8.
@@ -175,350 +134,544 @@ fn with_flat_contents<R: Read, T>(
 /// A Git tree being hashed: name (`/`-suffixed for trees) to mode and hash.
 type GitTree = BTreeMap<Vec<u8>, (&'static str, Hash)>;
 
-/// The Git object hash of the tree in a NAR (`git::dumpHash`,
+/// The Git object hash of a tree in the CAS (`git::dumpHash`,
 /// `nix:src/libutil/git.cc`): blobs for files and symlinks, trees with
 /// entries ordered as `std::map` orders names (directories with a
 /// trailing `/`).
-pub(crate) fn git_hash<R: Read>(nar: R, algo: HashAlgo) -> Result<Hash, OpError> {
+pub(crate) fn git_hash(store: &Store, node: &Node, algo: HashAlgo) -> Result<Hash, OpError> {
     const DIR: &str = "40000";
-    let blob = |size: u64, body: &mut dyn FnMut(&mut Hasher) -> io::Result<()>| {
+    let blob_header = |size: u64| {
         let mut h = Hasher::new(algo);
         h.update(format!("blob {size}\0").as_bytes());
-        body(&mut h)?;
-        Ok::<_, io::Error>(h.finish())
+        h
     };
-    let tree = |entries: &GitTree| {
-        let mut v = Vec::new();
-        for (name, (mode, hash)) in entries {
-            let name = if *mode == DIR {
-                &name[..name.len() - 1]
-            } else {
-                &name[..]
-            };
-            v.extend_from_slice(mode.as_bytes());
-            v.push(b' ');
-            v.extend_from_slice(name);
-            v.push(0);
-            v.extend_from_slice(hash.digest());
+    Ok(match node {
+        Node::File { digest, size, .. } => {
+            let mut h = blob_header(*size);
+            let r = store.objects().read_file(*digest).map_err(op_err)?;
+            feed(&mut h, r).map_err(op_err)?;
+            h.finish()
         }
-        let mut h = Hasher::new(algo);
-        h.update(format!("tree {}\0", v.len()).as_bytes());
-        h.update(&v);
-        h.finish()
-    };
-    let mut r = NarReader::new(nar);
-    let mut stack: Vec<(Option<Vec<u8>>, GitTree)> = Vec::new();
-    let mut name: Option<Vec<u8>> = None;
-    while let Some(ev) = r.next_event().map_err(op_err)? {
-        let (entry_name, mode, hash) = match ev {
-            Event::Directory => {
-                stack.push((name.take(), BTreeMap::new()));
-                continue;
-            }
-            Event::Entry { name: n } => {
-                name = Some(n);
-                continue;
-            }
-            Event::File { executable, size } => {
-                let mut contents = r.contents();
-                let h = blob(size, &mut |h| {
-                    let mut buf = vec![0u8; 64 * 1024];
-                    loop {
-                        let k = contents.read(&mut buf)?;
-                        if k == 0 {
-                            return Ok(());
-                        }
-                        h.update(&buf[..k]);
+        Node::Symlink { target } => {
+            let t = target.as_bytes();
+            let mut h = blob_header(t.len() as u64);
+            h.update(t);
+            h.finish()
+        }
+        Node::Directory { digest, .. } => {
+            let dir = store.objects().get_directory(*digest).map_err(op_err)?;
+            let mut entries = GitTree::new();
+            for (name, child) in dir.iter() {
+                let mut n = name.as_bytes().to_vec();
+                let mode = match child {
+                    Node::Directory { .. } => {
+                        n.push(b'/');
+                        DIR
                     }
-                })
-                .map_err(op_err)?;
-                (name.take(), if executable { "100755" } else { "100644" }, h)
+                    Node::File {
+                        executable: true, ..
+                    } => "100755",
+                    Node::File { .. } => "100644",
+                    Node::Symlink { .. } => "120000",
+                };
+                entries.insert(n, (mode, git_hash(store, child, algo)?));
             }
-            Event::Symlink { target } => {
-                let h = blob(target.len() as u64, &mut |h| {
-                    h.update(&target);
-                    Ok(())
-                })
-                .map_err(op_err)?;
-                (name.take(), "120000", h)
+            let mut v = Vec::new();
+            for (name, (mode, hash)) in &entries {
+                let name = if *mode == DIR {
+                    &name[..name.len() - 1]
+                } else {
+                    &name[..]
+                };
+                v.extend_from_slice(mode.as_bytes());
+                v.push(b' ');
+                v.extend_from_slice(name);
+                v.push(0);
+                v.extend_from_slice(hash.digest());
             }
-            Event::EndDirectory => {
-                let (n, entries) = stack
-                    .pop()
-                    .ok_or_else(|| OpError::new("NAR: unbalanced directory"))?;
-                (n, DIR, tree(&entries))
-            }
-        };
-        match stack.last_mut() {
-            None => return Ok(hash),
-            Some((_, entries)) => {
-                let mut n = entry_name.ok_or_else(|| OpError::new("NAR: entry without name"))?;
-                if mode == DIR {
-                    n.push(b'/');
-                }
-                entries.insert(n, (mode, hash));
-            }
+            let mut h = Hasher::new(algo);
+            h.update(format!("tree {}\0", v.len()).as_bytes());
+            h.update(&v);
+            h.finish()
+        }
+    })
+}
+
+fn feed<R: Read>(h: &mut Hasher, mut r: R) -> io::Result<()> {
+    let mut buf = vec![0u8; 256 * 1024];
+    loop {
+        match r.read(&mut buf) {
+            Ok(0) => return Ok(()),
+            Ok(k) => h.update(&buf[..k]),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
         }
     }
-    Err(OpError::new("NAR: no root node"))
 }
 
-/// The content of a path to add.
-pub(crate) enum Content {
-    /// A NAR.
-    Nar(File),
-    /// A flat file's bytes (stored as a single-file NAR).
-    Flat { file: File, size: u64 },
-}
+/// A `Write` that hashes.
+struct HashWriter(Hasher);
 
-impl Content {
-    fn reader(&mut self) -> Result<Box<dyn Read + '_>, OpError> {
-        Ok(match self {
-            Self::Nar(f) => {
-                rewind(f)?;
-                Box::new(BufReader::with_capacity(256 * 1024, &mut *f))
-            }
-            Self::Flat { file, size } => {
-                rewind(file)?;
-                Box::new(flat_nar(
-                    BufReader::with_capacity(256 * 1024, &mut *file),
-                    *size,
-                ))
-            }
-        })
+impl io::Write for HashWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.update(buf);
+        Ok(buf.len())
     }
 
-    /// The text of a derivation being added.
-    fn read_text(&mut self, path: &str) -> Result<String, OpError> {
-        let mut out = Vec::new();
-        match self {
-            Self::Nar(f) => {
-                rewind(f)?;
-                with_flat_contents(BufReader::new(&mut *f), path, |r| r.read_to_end(&mut out))?;
-            }
-            Self::Flat { file, .. } => {
-                rewind(file)?;
-                file.read_to_end(&mut out).map_err(op_err)?;
-            }
-        }
-        String::from_utf8(out)
-            .map_err(|_| OpError::new(format!("derivation '{path}' is not valid UTF-8")))
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
     }
 }
 
-/// The content address of a dump (`addToStoreFromDump`): its hash under
-/// `method`/`algo`, and its content for ingest.
-pub(crate) fn hash_dump(
-    file: File,
-    size: u64,
-    dump_is_nar: bool,
+/// The hash of ingested content under a content-addressing method, read
+/// back from the CAS. `nar` is the NAR's SHA-256, reused for `nar:sha256`.
+pub(crate) fn content_hash(
+    store: &Store,
+    node: &Node,
+    nar: &Hash,
     method: ContentAddressMethod,
     algo: HashAlgo,
-    name: &str,
-    daemon: &Daemon,
-) -> Result<(Hash, Content), OpError> {
-    let mut file = file;
+    shown: &str,
+) -> Result<Hash, OpError> {
     match method {
-        ContentAddressMethod::Git => {
-            if !dump_is_nar {
-                return Err(OpError::new("a Git-hashed dump must be a NAR"));
-            }
-            let h = git_hash(BufReader::new(&mut file), algo)?;
-            Ok((h, Content::Nar(file)))
-        }
+        ContentAddressMethod::NixArchive if algo == HashAlgo::Sha256 => Ok(nar.clone()),
         ContentAddressMethod::NixArchive => {
-            if !dump_is_nar {
-                return Err(OpError::new("a NAR-hashed dump must be a NAR"));
-            }
-            let (h, _) = hash_reader(BufReader::new(&mut file), &[algo]).map_err(op_err)?;
-            Ok((first(h)?, Content::Nar(file)))
+            let w = store
+                .write_nar_node(node, HashWriter(Hasher::new(algo)))
+                .map_err(op_err)?;
+            Ok(w.0.finish())
         }
-        ContentAddressMethod::Flat | ContentAddressMethod::Text => {
-            if dump_is_nar {
-                // Protocol < 1.25 sends flat content wrapped in a NAR.
-                let mut out = anon_file(&daemon.tmp_dir, daemon.next_spool_id()).map_err(op_err)?;
-                let n =
-                    with_flat_contents(BufReader::new(&mut file), name, |r| io::copy(r, &mut out))?;
-                rewind(&mut out)?;
-                return hash_dump(out, n, false, method, algo, name, daemon);
+        ContentAddressMethod::Flat | ContentAddressMethod::Text => match node {
+            Node::File { digest, .. } => {
+                let mut h = Hasher::new(algo);
+                let r = store.objects().read_file(*digest).map_err(op_err)?;
+                feed(&mut h, r).map_err(op_err)?;
+                Ok(h.finish())
             }
-            let (h, n) = hash_reader(BufReader::new(&mut file), &[algo]).map_err(op_err)?;
-            debug_assert_eq!(n, size);
-            Ok((first(h)?, Content::Flat { file, size: n }))
+            _ => Err(OpError::new(format!(
+                "file '{shown}' is not a regular file"
+            ))),
+        },
+        ContentAddressMethod::Git => git_hash(store, node, algo),
+    }
+}
+
+/// Reads byte chunks sent from an async task (a payload) or from a
+/// substitution's [`NarIngest`](ekabuild_subst::NarIngest) on a blocking
+/// thread. A sent error fails the read; a closed channel is EOF.
+pub(crate) struct ChanReader {
+    rx: mpsc::Receiver<io::Result<Vec<u8>>>,
+    buf: Vec<u8>,
+    pos: usize,
+}
+
+impl ChanReader {
+    pub(crate) fn new(rx: mpsc::Receiver<io::Result<Vec<u8>>>) -> Self {
+        Self {
+            rx,
+            buf: Vec::new(),
+            pos: 0,
         }
     }
 }
 
-fn first(h: Vec<Hash>) -> Result<Hash, OpError> {
-    h.into_iter()
-        .next()
-        .ok_or_else(|| OpError::new("internal error: no hash"))
+impl Read for ChanReader {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        while self.pos == self.buf.len() {
+            match self.rx.blocking_recv() {
+                None => return Ok(0),
+                Some(Err(e)) => return Err(e),
+                Some(Ok(b)) => {
+                    self.buf = b;
+                    self.pos = 0;
+                }
+            }
+        }
+        let n = out.len().min(self.buf.len() - self.pos);
+        out[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
+        self.pos += n;
+        Ok(n)
+    }
 }
 
-/// Checks a spooled NAR against its claimed narHash, narSize and content
-/// address, in upstream's order and with its messages (`addToStore`).
-fn check_nar(daemon: &Daemon, file: &mut File, info: &ValidPathInfo) -> Result<(), OpError> {
+/// Runs `f` on a blocking thread with a reader over `src`, which is pumped
+/// from this task meanwhile. `f` may stop reading early (an error, or a
+/// path already valid): whatever it leaves is skipped by the session.
+pub(crate) async fn with_stream<R, T, F>(src: &mut R, f: F) -> OpResult<T>
+where
+    R: AsyncRead + Unpin + ?Sized,
+    T: Send + 'static,
+    F: FnOnce(ChanReader) -> OpResult<T> + Send + 'static,
+{
+    let (tx, rx) = mpsc::channel::<io::Result<Vec<u8>>>(8);
+    let task = tokio::task::spawn_blocking(move || f(ChanReader::new(rx)));
+    let pump = async move {
+        use tokio::io::AsyncReadExt as _;
+        let mut buf = vec![0u8; 256 * 1024];
+        loop {
+            match src.read(&mut buf).await {
+                Ok(0) => break,
+                Ok(n) => {
+                    if tx.send(Ok(buf[..n].to_vec())).await.is_err() {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(Err(e)).await;
+                    break;
+                }
+            }
+        }
+    };
+    let ((), r) = tokio::join!(pump, task);
+    r.map_err(|e| OpError::new(format!("internal error: {e}")))?
+}
+
+/// Copies an operation's payload into an anonymous file under `dir`
+/// (created, then unlinked at once) and rewinds it.
+pub(crate) async fn spool<R: AsyncRead + Unpin + ?Sized>(
+    r: &mut R,
+    dir: &Path,
+    id: u64,
+) -> io::Result<(File, u64)> {
+    let file = anon_file(dir, id)?;
+    let mut writer = tokio::fs::File::from_std(file.try_clone()?);
+    let mut reader = AsyncBufReader::with_capacity(256 * 1024, r);
+    let n = tokio::io::copy_buf(&mut reader, &mut writer).await?;
+    writer.flush().await?;
+    drop(writer);
+    let mut file = file;
+    file.seek(SeekFrom::Start(0))?;
+    Ok((file, n))
+}
+
+/// A read-write file under `dir` that is already unlinked.
+pub(crate) fn anon_file(dir: &Path, id: u64) -> io::Result<File> {
+    let name = dir.join(format!("spool-{}-{id}", std::process::id()));
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&name)?;
+    std::fs::remove_file(&name)?;
+    Ok(file)
+}
+
+/// Checks ingested content against its claimed narHash, narSize and
+/// content address, in upstream's order and with its messages
+/// (`addToStore`).
+pub(crate) fn check_ingested(
+    daemon: &Daemon,
+    ing: &IngestedNar,
+    info: &ValidPathInfo,
+) -> Result<(), OpError> {
     let p = daemon.print(&info.path);
     let i = &info.info;
-    let mut algos = vec![HashAlgo::Sha256];
-    let ca_nar_algo = match &i.ca {
-        Some(ca) if ca.method == ContentAddressMethod::NixArchive => Some(ca.hash.algo()),
-        _ => None,
-    };
-    algos.extend(ca_nar_algo);
-    rewind(file)?;
-    let (hashes, size) = hash_reader(BufReader::new(&mut *file), &algos).map_err(op_err)?;
-    let nar_hash = &hashes[0];
-    if *nar_hash != i.nar_hash {
+    let nar = ing.nar();
+    if nar.hash != i.nar_hash {
         return Err(OpError::new(format!(
             "hash mismatch importing path '{p}';\n  specified: {}\n  got:       {}",
             i.nar_hash.to_string_as(HashFormat::Sri, true),
-            nar_hash.to_string_as(HashFormat::Sri, true)
+            nar.hash.to_string_as(HashFormat::Sri, true)
         )));
     }
-    if size != i.nar_size {
+    if nar.size != i.nar_size {
         return Err(OpError::new(format!(
-            "size mismatch importing path '{p}';\n  specified: {}\n  got:       {size}",
-            i.nar_size
+            "size mismatch importing path '{p}';\n  specified: {}\n  got:       {}",
+            i.nar_size, nar.size
         )));
     }
     if let Some(ca) = &i.ca {
-        let actual = match ca.method {
-            ContentAddressMethod::NixArchive => hashes[1].clone(),
-            ContentAddressMethod::Flat | ContentAddressMethod::Text => {
-                rewind(file)?;
-                let algo = ca.hash.algo();
-                let (h, _) = with_flat_contents(BufReader::new(&mut *file), &p, |r| {
-                    hash_reader(r, &[algo])
-                })?;
-                first(h)?
-            }
-            ContentAddressMethod::Git => {
-                rewind(file)?;
-                git_hash(BufReader::new(&mut *file), ca.hash.algo())?
-            }
-        };
-        if actual != ca.hash {
-            return Err(OpError::new(format!(
-                "ca hash mismatch importing path '{p}';\n  specified: {}\n  got:       {}",
-                ca.hash.to_string_as(HashFormat::Nix32, true),
-                actual.to_string_as(HashFormat::Nix32, true)
-            )));
-        }
-        // Stricter than upstream, which only warns from checkSignatures:
-        // the path must be the one its content address names.
-        if !crate::keys::is_content_addressed(daemon.store_dir(), info) {
-            return Err(OpError::new(format!(
-                "path '{p}' claims to be content-addressed but isn't"
-            )));
+        check_ca(daemon, ing, info, ca)?;
+    }
+    Ok(())
+}
+
+/// The content address `ca` of `info` matches the ingested content, and
+/// names `info.path`.
+pub(crate) fn check_ca(
+    daemon: &Daemon,
+    ing: &IngestedNar,
+    info: &ValidPathInfo,
+    ca: &ContentAddress,
+) -> Result<(), OpError> {
+    let p = daemon.print(&info.path);
+    let actual = content_hash(
+        &daemon.store,
+        ing.root(),
+        &ing.nar().hash,
+        ca.method,
+        ca.hash.algo(),
+        &p,
+    )?;
+    if actual != ca.hash {
+        return Err(OpError::new(format!(
+            "ca hash mismatch importing path '{p}';\n  specified: {}\n  got:       {}",
+            ca.hash.to_string_as(HashFormat::Nix32, true),
+            actual.to_string_as(HashFormat::Nix32, true)
+        )));
+    }
+    // Stricter than upstream, which only warns from checkSignatures:
+    // the path must be the one its content address names.
+    if !crate::keys::is_content_addressed(daemon.store_dir(), info) {
+        return Err(OpError::new(format!(
+            "path '{p}' claims to be content-addressed but isn't"
+        )));
+    }
+    Ok(())
+}
+
+/// What an add of a path with known metadata found.
+pub(crate) enum Prepared {
+    /// Already valid: nothing to read.
+    Valid,
+    /// Locked, temp-rooted and with valid references: ingest, then
+    /// [`finish_add`].
+    Go(crate::state::PathGuard),
+}
+
+/// The steps before ingesting a path with known metadata: temp-root it
+/// (before anything else, as upstream's `addTempRoot`), lock it, and check
+/// validity and references. Blocking.
+pub(crate) fn prepare_add(
+    daemon: &Daemon,
+    roots: &TempRootSession,
+    info: &ValidPathInfo,
+) -> Result<Prepared, OpError> {
+    roots.add(&info.path);
+    let guard = daemon.path_lock(&info.path);
+    if daemon.is_valid(&info.path)? {
+        return Ok(Prepared::Valid);
+    }
+    check_references(daemon, info)?;
+    Ok(Prepared::Go(guard))
+}
+
+/// References must be valid (upstream: `queryValidPathId` throws).
+fn check_references(daemon: &Daemon, info: &ValidPathInfo) -> Result<(), OpError> {
+    for r in &info.info.references {
+        if *r != info.path && !daemon.is_valid(r)? {
+            return Err(daemon.invalid_path(r));
         }
     }
     Ok(())
 }
 
-/// `addToStore(info, nar)`: verifies a NAR against its claimed metadata
-/// (narHash, narSize, CA) and adds it. A valid path is left alone.
+/// `addToStore(info, nar)`: ingests a NAR from `reader`, verifies it
+/// against its claimed metadata (narHash, narSize, CA) and adds it. A
+/// valid path is left alone (and its NAR not read). Blocking.
 pub(crate) fn add_nar_with_info(
     daemon: &Daemon,
+    roots: &TempRootSession,
     info: ValidPathInfo,
-    mut nar: File,
+    reader: impl Read,
 ) -> Result<(), OpError> {
-    let guard = daemon.path_lock(&info.path);
-    guard.with(|| {
-        if daemon.is_valid(&info.path)? {
-            return Ok(());
-        }
-        check_nar(daemon, &mut nar, &info)?;
-        register(daemon, info, Content::Nar(nar))?;
-        Ok(())
-    })
+    let Prepared::Go(guard) = prepare_add(daemon, roots, &info)? else {
+        return Ok(());
+    };
+    let ing = daemon
+        .store
+        .ingest_nar(
+            BufReader::with_capacity(256 * 1024, reader),
+            Some(info.info.nar_size),
+        )
+        .map_err(|e| store_err(daemon, &info.path, e))?;
+    check_ingested(daemon, &ing, &info)?;
+    finish_add(daemon, &info, ing)?;
+    drop(guard);
+    Ok(())
 }
 
-/// `addToStoreFromDump`: adds `content` as the path `info` computed from
-/// it; returns the registered info (or the existing one if valid).
-pub(crate) fn add_content_addressed(
-    daemon: &Daemon,
-    info: ValidPathInfo,
-    content: Content,
-) -> Result<ValidPathInfo, OpError> {
-    let guard = daemon.path_lock(&info.path);
-    guard.with(|| {
-        if let Some(rec) = daemon.valid_record(&info.path)? {
-            return Ok(rec.info);
-        }
-        register(daemon, info, content)
-    })
+/// The content of a content-addressed add.
+pub(crate) enum Dump {
+    /// A NAR (methods `nar` and `git`), streamed.
+    Nar,
+    /// A flat file of known size (methods `flat` and `text`).
+    Flat(u64),
 }
 
-/// Ingests `content` as `info.path`, registers it and materialises it.
-/// The caller holds the path lock and has verified the content.
-fn register(
+/// `addToStoreFromDump`: ingests the dump from `reader`, computes its
+/// content address and path, and adds it; returns the registered info (or
+/// the existing one if valid). Blocking.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn add_dump(
     daemon: &Daemon,
-    info: ValidPathInfo,
-    mut content: Content,
+    roots: &TempRootSession,
+    reader: impl Read,
+    dump: Dump,
+    method: ContentAddressMethod,
+    algo: HashAlgo,
+    name: &str,
+    references: BTreeSet<StorePath>,
 ) -> Result<ValidPathInfo, OpError> {
-    let path = info.path.clone();
-    let p = daemon.print(&path);
-    // References must be valid (upstream: `queryValidPathId` throws).
-    for r in &info.info.references {
-        if *r != path && !daemon.is_valid(r)? {
-            return Err(daemon.invalid_path(r));
+    let mut reader = BufReader::with_capacity(256 * 1024, reader);
+    let (ing, streamed) = match (dump, method) {
+        (Dump::Nar, ContentAddressMethod::NixArchive | ContentAddressMethod::Git) => (
+            daemon.store.ingest_nar(&mut reader, None).map_err(op_err)?,
+            None,
+        ),
+        (Dump::Flat(size), ContentAddressMethod::Flat | ContentAddressMethod::Text) => {
+            // Hash the file while it is ingested.
+            let mut tee = HashingReader {
+                inner: &mut reader,
+                hasher: Some(Hasher::new(algo)),
+            };
+            let ing = daemon
+                .store
+                .ingest_nar(flat_nar(&mut tee, size), None)
+                .map_err(op_err)?;
+            (ing, tee.hasher.take().map(Hasher::finish))
         }
+        (Dump::Nar, _) => return Err(OpError::new("a flat dump must not be a NAR")),
+        (Dump::Flat(_), _) => return Err(OpError::new("a NAR-hashed dump must be a NAR")),
+    };
+    let hash = match streamed {
+        Some(h) => h,
+        None => content_hash(
+            &daemon.store,
+            ing.root(),
+            &ing.nar().hash,
+            method,
+            algo,
+            name,
+        )?,
+    };
+    let mut info = ca_info(daemon, name, method, hash, references)?;
+    roots.add(&info.path);
+    let _guard = daemon.path_lock(&info.path);
+    if let Some(rec) = daemon.valid_record(&info.path)? {
+        return Ok(rec.info);
     }
-    let drv_outputs = if path.is_derivation() {
-        let text = content.read_text(&p)?;
-        let d = drv::parse(daemon.store_dir(), &text)
-            .map_err(|e| OpError::new(format!("error parsing derivation '{p}': {e}")))?;
-        d.outputs
-            .into_iter()
-            .filter_map(|(name, o)| o.path.map(|op| (name, op)))
-            .collect::<BTreeMap<_, _>>()
-    } else {
-        BTreeMap::new()
-    };
+    check_references(daemon, &info)?;
+    info.info.nar_hash = ing.nar().hash.clone();
+    info.info.nar_size = ing.nar().size;
+    finish_add(daemon, &info, ing)
+}
 
-    let expected = NarDigest {
-        hash: info.info.nar_hash.clone(),
-        size: info.info.nar_size,
+/// Hashes what passes through.
+struct HashingReader<R> {
+    inner: R,
+    hasher: Option<Hasher>,
+}
+
+impl<R: Read> Read for HashingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if let Some(h) = &mut self.hasher {
+            h.update(&buf[..n]);
+        }
+        Ok(n)
+    }
+}
+
+/// The flat contents of a NAR holding a single regular file (protocol
+/// < 1.25 sends flat dumps that way), into an anonymous spool file.
+pub(crate) fn unwrap_flat_nar<R: Read>(
+    daemon: &Daemon,
+    nar: R,
+    name: &str,
+) -> Result<(File, u64), OpError> {
+    let mut out = anon_file(&daemon.tmp_dir, daemon.next_spool_id()).map_err(op_err)?;
+    let n = with_flat_contents(BufReader::new(nar), name, |r| io::copy(r, &mut out))?;
+    out.seek(SeekFrom::Start(0)).map_err(op_err)?;
+    Ok((out, n))
+}
+
+/// The derivation outputs to register with a `.drv`, read back from the
+/// CAS.
+fn drv_outputs(
+    daemon: &Daemon,
+    path: &StorePath,
+    root: &Node,
+) -> Result<BTreeMap<String, StorePath>, OpError> {
+    if !path.is_derivation() {
+        return Ok(BTreeMap::new());
+    }
+    let p = daemon.print(path);
+    let Node::File { digest, .. } = root else {
+        return Err(OpError::new(format!("file '{p}' is not a regular file")));
     };
-    let req = AddNar {
-        path: path.clone(),
-        expected: (info.info.nar_size != 0).then_some(expected),
-        info: Some(info.info.clone()),
-    };
-    let reader = content.reader()?;
+    let mut text = Vec::new();
     daemon
         .store
-        .add_nar(reader, &req)
-        .map_err(|e| store_err(daemon, &path, e))?;
-    if !drv_outputs.is_empty() {
-        let mut np = NewPath::new(info.clone(), PathState::CasOnly);
-        np.drv_outputs = drv_outputs;
-        // Re-registering updates nothing but the output mapping (and
-        // metadata, which is the same).
-        let rec = daemon
-            .store
-            .path_record(&path)
-            .map_err(op_err)?
-            .ok_or_else(|| daemon.invalid_path(&path))?;
-        np.info = rec.info;
+        .objects()
+        .read_file(*digest)
+        .map_err(op_err)?
+        .read_to_end(&mut text)
+        .map_err(op_err)?;
+    let text = String::from_utf8(text)
+        .map_err(|_| OpError::new(format!("derivation '{p}' is not valid UTF-8")))?;
+    let d = drv::parse(daemon.store_dir(), &text)
+        .map_err(|e| OpError::new(format!("error parsing derivation '{p}': {e}")))?;
+    Ok(d.outputs
+        .into_iter()
+        .filter_map(|(name, o)| o.path.map(|op| (name, op)))
+        .collect())
+}
+
+/// Registers verified, ingested content as `info.path` (with its
+/// derivation outputs, in the same write) and materialises it. The caller
+/// holds the path lock, has temp-rooted the path, checked its references
+/// and verified the content. A failed materialisation rolls the
+/// registration back. Blocking.
+pub(crate) fn finish_add(
+    daemon: &Daemon,
+    info: &ValidPathInfo,
+    ing: IngestedNar,
+) -> Result<ValidPathInfo, OpError> {
+    let path = &info.path;
+    let p = daemon.print(path);
+    let reg = Registration {
+        path: path.clone(),
+        info: Some(info.info.clone()),
+        drv_outputs: drv_outputs(daemon, path, ing.root())?,
+    };
+    daemon
+        .store
+        .register_ingested(ing, &reg)
+        .map_err(|e| store_err(daemon, path, e))?;
+    if let Err(e) = materialise(daemon, path) {
+        if let Err(r) = daemon.store.unregister_cas_only(path) {
+            eprintln!("warning: rolling back the registration of '{p}': {r}");
+        }
+        return Err(e);
+    }
+    daemon.query_path_info(path)
+}
+
+/// Materialises a registered path. Something already in the store dir
+/// under its name that is not this content is invalid (we hold the path
+/// lock): as upstream's `addToStore`, it is deleted and the path written
+/// again.
+fn materialise(daemon: &Daemon, path: &StorePath) -> Result<(), OpError> {
+    let p = daemon.print(path);
+    let run = || {
         daemon
             .store
-            .db()
-            .register_valid_paths(vec![np], Durability::Relaxed)
-            .map_err(op_err)?;
-    }
-    let report = daemon
-        .store
-        .materialise(std::slice::from_ref(&path), &daemon.store_dir_path)
-        .map_err(|e| store_err(daemon, &path, e))?;
-    if let Some(f) = report.failed.first() {
+            .materialise(std::slice::from_ref(path), &daemon.store_dir_path)
+            .map_err(|e| store_err(daemon, path, e))
+    };
+    let report = run()?;
+    let Some(f) = report.failed.first() else {
+        return Ok(());
+    };
+    let real = daemon.store_dir_path.join(path.base_name());
+    if std::fs::symlink_metadata(&real).is_err() {
         return Err(OpError::new(format!(
             "cannot materialise '{p}': {}",
             f.reason
         )));
     }
-    daemon.query_path_info(&path)
+    ekabuild_gc::fsutil::delete_path(&real)
+        .map_err(|e| OpError::new(format!("deleting invalid '{p}': {e}")))?;
+    let report = run()?;
+    match report.failed.first() {
+        None => Ok(()),
+        Some(f) => Err(OpError::new(format!(
+            "cannot materialise '{p}': {}",
+            f.reason
+        ))),
+    }
 }
 
 fn store_err(daemon: &Daemon, path: &StorePath, e: StoreError) -> OpError {
@@ -541,18 +694,20 @@ pub(crate) fn ca_info(
     name: &str,
     method: ContentAddressMethod,
     hash: Hash,
-    references: std::collections::BTreeSet<StorePath>,
+    references: BTreeSet<StorePath>,
 ) -> Result<ValidPathInfo, OpError> {
     let path = daemon
         .store_dir()
         .make_fixed_output_path(name, method, &hash, &references, false)
         .map_err(op_err)?;
-    // The NAR hash is computed at ingest (`nar_size == 0`: nothing expected).
     let mut info = UnkeyedValidPathInfo::new(UnkeyedValidPathInfo::dummy_hash());
     info.references = references;
     info.ca = Some(ContentAddress { method, hash });
     Ok(ValidPathInfo { path, info })
 }
+
+/// The session's temp roots, shared with its substitutions.
+pub(crate) type Roots = Arc<TempRootSession>;
 
 #[cfg(test)]
 mod tests {
@@ -577,54 +732,77 @@ mod tests {
         }
     }
 
+    /// The Git hash of `nar`'s root, after ingesting it into a fresh store.
+    fn git_of(nar: &[u8]) -> Hash {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), ekabuild_store::StoreConfig::isolated()).unwrap();
+        let ing = store.ingest_nar(nar, None).unwrap();
+        git_hash(&store, ing.root(), HashAlgo::Sha1).unwrap()
+    }
+
     #[test]
     fn git_hashes_match_git() {
+        let hello = |w: &mut NarWriter<Vec<u8>>, exec: bool| {
+            w.file(exec, 13).unwrap();
+            w.write_all(b"Hello World!\n").unwrap();
+        };
         // `printf 'Hello World!\n' | git hash-object --stdin`
         let nar = {
             let mut w = NarWriter::new(Vec::new()).unwrap();
-            w.file(false, 13).unwrap();
-            w.write_all(b"Hello World!\n").unwrap();
+            hello(&mut w, false);
             w.finish().unwrap()
         };
-        let h = git_hash(&nar[..], HashAlgo::Sha1).unwrap();
         assert_eq!(
-            h.to_string_as(HashFormat::Base16, false),
+            git_of(&nar).to_string_as(HashFormat::Base16, false),
             "980a0d5f19a64b4b30a87d4206aade58726b60e3"
         );
-        // A tree with that blob as `a`.
+        // A tree with that blob as `a`:
+        // `git mktree <<< "100644 blob 980a…\ta"`.
         let nar = {
             let mut w = NarWriter::new(Vec::new()).unwrap();
             w.directory().unwrap();
             w.entry(b"a").unwrap();
-            w.file(false, 13).unwrap();
-            w.write_all(b"Hello World!\n").unwrap();
+            hello(&mut w, false);
             w.end_directory().unwrap();
             w.finish().unwrap()
         };
-        let h = git_hash(&nar[..], HashAlgo::Sha1).unwrap();
-        // `git mktree <<< "100644 blob 980a0d5f19a64b4b30a87d4206aade58726b60e3\ta"`
         assert_eq!(
-            h.to_string_as(HashFormat::Base16, false),
+            git_of(&nar).to_string_as(HashFormat::Base16, false),
             "352ba23c5179cd4c17119a3ab7d0a95dc397b14d"
+        );
+        // Nested: `d` is that tree, `x` the blob, executable.
+        let nar = {
+            let mut w = NarWriter::new(Vec::new()).unwrap();
+            w.directory().unwrap();
+            w.entry(b"d").unwrap();
+            w.directory().unwrap();
+            w.entry(b"a").unwrap();
+            hello(&mut w, false);
+            w.end_directory().unwrap();
+            w.entry(b"x").unwrap();
+            hello(&mut w, true);
+            w.end_directory().unwrap();
+            w.finish().unwrap()
+        };
+        assert_eq!(
+            git_of(&nar).to_string_as(HashFormat::Base16, false),
+            "e0ef2f44d600263d3c8e95dee62c8fde22a5f1ee"
         );
     }
 
     #[test]
     fn hashes_all_algos() {
-        let (h, n) = hash_reader(
-            &b"hello"[..],
-            &[
-                HashAlgo::Md5,
-                HashAlgo::Sha1,
-                HashAlgo::Sha256,
-                HashAlgo::Sha512,
-                HashAlgo::Blake3,
-            ],
-        )
-        .unwrap();
-        assert_eq!(n, 5);
-        for h in h {
-            assert_eq!(h, Hash::compute(h.algo(), b"hello"));
+        for algo in [
+            HashAlgo::Md5,
+            HashAlgo::Sha1,
+            HashAlgo::Sha256,
+            HashAlgo::Sha512,
+            HashAlgo::Blake3,
+        ] {
+            let mut h = Hasher::new(algo);
+            h.update(b"hel");
+            h.update(b"lo");
+            assert_eq!(h.finish(), Hash::compute(algo, b"hello"));
         }
     }
 }

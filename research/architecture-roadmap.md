@@ -167,6 +167,15 @@ Each milestone ends in something usable and is gated by the conformance phase sh
 - Crash loop: 25 SIGKILLs, all invariant checks clean.
 - Open: single large paths still ingest on one thread.
 
+**M2 status (2026-12-22): split into M2a (done) and M2b (wired in; NixOS module open)** ([docs/m2a-design.md](../docs/m2a-design.md), [docs/concerns.md](../docs/concerns.md)):
+- M2a: `ekabuildd` serves every non-build op, unprivileged (Decision 23), with socket activation (Decision 24). Upstream's suite against ekabuildd: 108 pass, 26 skip, 110 xfail, 0 unexpected. The control run stays 218/26/0.
+- M2b: `ekabuild-gc` and `ekabuild-subst` are wired into ekabuildd.
+  - **Store API:** adds are two-phase (`Store::ingest_nar`, then `Store::register_ingested` with the `.drv` outputs in the same write), so every check runs before anything is registered; a cas-only row is overwritten by the next add, or rolled back (`unregister_cas_only`) when materialisation fails. NAR adds stream into the CAS; only flat dumps are still spooled.
+  - **GC:** `CollectGarbage` (all actions, `maxFreed`; `ignoreLiveness` refused) on a blocking thread; `FindRoots` censored for untrusted clients; roots through `GcLayout`; one temp-root session per connection, and every added or substituted path is temp-rooted before it is registered; `gc.lock`, `gc-socket` and `temproots/*` in Owner and Isolated modes; Guest refuses GC. Deleting a path drops its row and tree; CAS objects wait for compaction (concern 35).
+  - **Substitution:** `EnsurePath`, `BuildPaths(WithResults)` (missing outputs are substituted; anything needing a build still fails with the M3 stub), `QueryValidPaths` with `substitute`, `QuerySubstitutablePath(s|Infos)` and `QueryMissing` (willSubstitute, sizes). Client overrides, `trusted-substituters`, `require-sigs` and `allowSubstitutes` are honoured; one daemon-wide `max-substitution-jobs` (Decision 22). The store checks the NAR again and verifies `git:` CAs before committing.
+  - Upstream's suite: **110 pass, 26 skip, 108 xfail** (all "M3: builds"), 0 unexpected; `path-info` and `substitute-with-invalid-ca` now pass. Every other GC and substitution test (`gc*`, `nix-collect-garbage-d`, `binary-cache-compression`, `nix-copy*`, `selfref-gc`, …) first fails at the M3 build stub. The control run stays 218/26/0.
+  - Open: the NixOS module; the privilege helper (deferred, Decision 23; runtime roots of other users' processes, concern 36); pack compaction; automatic GC (`min-free`/`max-free`).
+
 **Critical path:** M0 → M1 → M2 → M3 makes a trustworthy drop-in. M4 is the headline feature and can start, for its `ekacas` and publisher parts, in parallel with M3.
 
 ## 6. Risks

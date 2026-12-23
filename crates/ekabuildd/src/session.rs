@@ -8,15 +8,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, BufWriter, Write};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use ekabuild_config::{ClientOptions, DaemonSettings, apply_client_options};
 use ekabuild_core::build_result::BuildOutcome;
 use ekabuild_core::content_address::ContentAddressMethod;
-use ekabuild_core::derived_path::SingleDerivedPath;
 use ekabuild_core::{
     BuildFailureStatus, BuildResult, BuildSuccessStatus, ContentAddress, DerivedPath, DrvOutput,
-    KeyedBuildResult, OutputsSpec, Realisation, StorePath, UnkeyedRealisation,
-    UnkeyedValidPathInfo, ValidPathInfo,
+    KeyedBuildResult, Realisation, StorePath, UnkeyedRealisation, UnkeyedValidPathInfo,
+    ValidPathInfo,
 };
 use ekabuild_db::{Durability, NewPath};
 use ekabuild_wire::aio::ReadLimits;
@@ -30,15 +30,20 @@ use ekabuild_wire::daemon::{
 use ekabuild_wire::worker::BuildMode;
 use tokio::io::AsyncWriteExt;
 
-use crate::add;
+use crate::add::{self, Dump};
 use crate::drv;
+use crate::gc;
 use crate::keys::{self, PublicKeys};
+use crate::log::{self, Captured};
 use crate::state::{Daemon, op_err};
+use crate::subst::{SubstCx, build_result};
 
 /// The stub failure of every build (M3).
 pub(crate) const BUILD_STUB: &str = "building is not implemented yet (M3)";
-/// The stub failure of the garbage collector (M2b).
-pub(crate) const GC_STUB: &str = "garbage collection is not implemented yet (M2b)";
+
+/// Session numbers, the `{temp:<n>}` label of a session's temp roots
+/// (upstream labels them with the worker's PID).
+static SESSIONS: AtomicU64 = AtomicU64::new(1);
 
 /// Most log bytes accepted by `AddBuildLog`.
 const MAX_BUILD_LOG: u64 = 1 << 30;
@@ -47,15 +52,11 @@ const MAX_BUILD_LOG: u64 = 1 << 30;
 #[derive(Debug)]
 pub(crate) struct Session {
     daemon: Arc<Daemon>,
-    id: u64,
+    /// The session's temp roots (released when the connection ends, and
+    /// held by its substitutions while they run).
+    roots: add::Roots,
     /// Daemon settings merged with the client's `SetOptions`.
-    settings: DaemonSettings,
-}
-
-impl Drop for Session {
-    fn drop(&mut self) {
-        self.daemon.end_session(self.id);
-    }
+    settings: Arc<DaemonSettings>,
 }
 
 async fn blocking<T, F>(daemon: &Arc<Daemon>, f: F) -> OpResult<T>
@@ -106,110 +107,6 @@ pub(crate) fn output_map(
     Ok(out)
 }
 
-/// The derivation of a derived path, if it is a plain `.drv`.
-fn plain_drv(p: &SingleDerivedPath) -> Option<&StorePath> {
-    match p {
-        SingleDerivedPath::Opaque(p) => Some(p),
-        SingleDerivedPath::Built { .. } => None,
-    }
-}
-
-/// Whether `target` is already realised; on success, the realised
-/// outputs (for `BuildPathsWithResults`).
-fn realised(
-    d: &Daemon,
-    target: &DerivedPath,
-) -> OpResult<Option<BTreeMap<String, UnkeyedRealisation>>> {
-    match target {
-        DerivedPath::Opaque(p) => Ok(d.is_valid(p)?.then(BTreeMap::new)),
-        DerivedPath::Built { drv_path, outputs } => {
-            let Some(drv) = plain_drv(drv_path) else {
-                return Ok(None);
-            };
-            if !d.is_valid(drv)? {
-                return Ok(None);
-            }
-            let map = output_map(d, drv)?;
-            let wanted: Vec<&String> = match outputs {
-                OutputsSpec::All => map.keys().collect(),
-                OutputsSpec::Names(names) => {
-                    if let Some(bad) = names.iter().find(|n| !map.contains_key(*n)) {
-                        return Err(OpError::new(format!(
-                            "derivation '{}' does not have wanted outputs '{bad}'",
-                            d.print(drv)
-                        )));
-                    }
-                    names.iter().collect()
-                }
-            };
-            let mut built = BTreeMap::new();
-            for name in wanted {
-                match map.get(name).cloned().flatten() {
-                    Some(p) if d.is_valid(&p)? => {
-                        built.insert(name.clone(), UnkeyedRealisation::new(p));
-                    }
-                    _ => return Ok(None),
-                }
-            }
-            Ok(Some(built))
-        }
-    }
-}
-
-/// `queryMissing` without substituters: missing outputs mean building the
-/// derivation (and whatever of its inputs is missing); missing opaque
-/// paths are unknown.
-fn query_missing(d: &Daemon, targets: Vec<DerivedPath>) -> OpResult<MissingInfo> {
-    let mut res = MissingInfo::default();
-    let mut todo = targets;
-    let mut done: BTreeSet<DerivedPath> = BTreeSet::new();
-    while let Some(t) = todo.pop() {
-        if !done.insert(t.clone()) {
-            continue;
-        }
-        match &t {
-            DerivedPath::Opaque(p) => {
-                if !d.is_valid(p)? {
-                    res.unknown.insert(p.clone());
-                }
-            }
-            DerivedPath::Built { drv_path, .. } => {
-                let Some(drv) = plain_drv(drv_path) else {
-                    // Dynamic derivations: the inner derivation first.
-                    if let SingleDerivedPath::Built { drv_path, output } = drv_path {
-                        todo.push(DerivedPath::Built {
-                            drv_path: (**drv_path).clone(),
-                            outputs: OutputsSpec::names([output.clone()]),
-                        });
-                    }
-                    continue;
-                };
-                if !d.is_valid(drv)? {
-                    res.unknown.insert(drv.clone());
-                    continue;
-                }
-                if realised(d, &t)?.is_some() {
-                    continue;
-                }
-                res.will_build.insert(drv.clone());
-                let file = d.store_dir_path.join(drv.base_name());
-                let text = std::fs::read_to_string(&file).map_err(op_err)?;
-                let parsed = drv::parse(d.store_dir(), &text).map_err(op_err)?;
-                for (idrv, names) in parsed.input_drvs {
-                    let outputs = if names.is_empty() {
-                        OutputsSpec::All
-                    } else {
-                        OutputsSpec::Names(names)
-                    };
-                    todo.push(DerivedPath::built(idrv, outputs));
-                }
-                todo.extend(parsed.input_srcs.into_iter().map(DerivedPath::Opaque));
-            }
-        }
-    }
-    Ok(res)
-}
-
 /// A `Write` that sends chunks to an async receiver (for `NarFromPath`).
 struct ChanWriter(tokio::sync::mpsc::Sender<Vec<u8>>);
 
@@ -237,17 +134,67 @@ fn build_log_path(d: &Daemon, drv: &StorePath) -> std::path::PathBuf {
 
 impl Session {
     pub(crate) fn new(daemon: Arc<Daemon>) -> Self {
-        let id = daemon.new_session_id();
-        let settings = daemon.settings.clone();
+        let n = SESSIONS.fetch_add(1, Ordering::Relaxed);
+        let roots = Arc::new(daemon.temp_roots.session(n.to_string()));
+        let settings = Arc::new(daemon.settings.clone());
         Self {
             daemon,
-            id,
+            roots,
             settings,
         }
     }
 
     fn keys(&self) -> PublicKeys {
         PublicKeys::parse(&self.settings.trusted_public_keys)
+    }
+
+    /// The substitution context of this session's settings.
+    fn subst(&self) -> SubstCx {
+        SubstCx {
+            daemon: Arc::clone(&self.daemon),
+            roots: Arc::clone(&self.roots),
+            sub: self.daemon.subst.get(&self.settings),
+            settings: Arc::clone(&self.settings),
+            rt: tokio::runtime::Handle::current(),
+            log: Captured::default(),
+        }
+    }
+
+    /// Sends what `cx` captured to the client.
+    async fn forward_log(cx: &OpContext, s: &SubstCx) {
+        for (level, msg) in log::drain(&s.log) {
+            if level == tracing::Level::ERROR {
+                cx.logger.log_error_info(Verbosity::Error, &msg).await;
+            } else {
+                cx.logger.warn(&msg).await;
+            }
+        }
+    }
+
+    /// Runs `f` with the substitution context on a blocking thread.
+    async fn with_subst<T: Send + 'static>(
+        &self,
+        cx: &OpContext,
+        f: impl FnOnce(&SubstCx) -> OpResult<T> + Send + 'static,
+    ) -> OpResult<T> {
+        let s = self.subst();
+        let s2 = s.clone();
+        let r = tokio::task::spawn_blocking(move || f(&s2))
+            .await
+            .map_err(|e| OpError::new(format!("internal error: {e}")));
+        Self::forward_log(cx, &s).await;
+        r?
+    }
+
+    /// Temp-roots `paths` in this session (blocking while the GC deletes
+    /// one of them).
+    async fn temp_root(&self, paths: Vec<StorePath>) -> OpResult<()> {
+        let roots = Arc::clone(&self.roots);
+        blocking(&self.daemon, move |_| {
+            roots.add_all(&paths);
+            Ok(())
+        })
+        .await
     }
 
     async fn spool(
@@ -260,13 +207,17 @@ impl Session {
             .map_err(op_err)
     }
 
-    /// `addToStore(info, nar, repair, checkSigs)` for one path.
-    async fn add_one_nar(
+    /// `addToStore(info, nar, repair, checkSigs)` for one path, streaming
+    /// the NAR from `nar`.
+    async fn add_one_nar<R>(
         &self,
         info: ValidPathInfo,
         check_sigs: bool,
-        nar: std::fs::File,
-    ) -> OpResult<()> {
+        nar: &mut R,
+    ) -> OpResult<()>
+    where
+        R: tokio::io::AsyncRead + Unpin + ?Sized,
+    {
         if check_sigs
             && self.settings.require_sigs
             && !keys::path_info_is_trusted(self.daemon.store_dir(), &self.keys(), &info)
@@ -276,11 +227,59 @@ impl Session {
                 self.daemon.print(&info.path)
             )));
         }
-        blocking(&self.daemon, move |d| add::add_nar_with_info(d, info, nar)).await
+        let d = Arc::clone(&self.daemon);
+        let roots = Arc::clone(&self.roots);
+        add::with_stream(nar, move |r| add::add_nar_with_info(&d, &roots, info, r)).await
     }
 
-    fn build_failure(&self) -> BuildResult {
-        BuildResult::failure(BuildFailureStatus::MiscFailure, BUILD_STUB)
+    /// `BuildPaths`/`BuildPathsWithResults` without building: every target
+    /// is realised (substituted if needed) concurrently.
+    async fn realise_all(
+        &self,
+        op: &OpContext,
+        targets: Vec<DerivedPath>,
+        mode: BuildMode,
+    ) -> OpResult<Vec<(DerivedPath, BuildResult)>> {
+        if mode == BuildMode::Check {
+            return Ok(targets
+                .into_iter()
+                .map(|t| {
+                    (
+                        t,
+                        BuildResult::failure(BuildFailureStatus::MiscFailure, BUILD_STUB),
+                    )
+                })
+                .collect());
+        }
+        let cx = self.subst();
+        let tasks: Vec<_> = targets
+            .into_iter()
+            .map(|t| {
+                let cx = cx.clone();
+                tokio::task::spawn_blocking(move || {
+                    let r = cx.realise(&t)?;
+                    Ok::<_, OpError>((t, build_result(r.0, r.1)))
+                })
+            })
+            .collect();
+        let mut out = Vec::new();
+        let mut err = None;
+        for t in tasks {
+            match t.await {
+                Ok(Ok(r)) => out.push(r),
+                Ok(Err(e)) => {
+                    err.get_or_insert(e);
+                }
+                Err(e) => {
+                    err.get_or_insert(OpError::new(format!("internal error: {e}")));
+                }
+            }
+        }
+        Self::forward_log(op, &cx).await;
+        match err {
+            Some(e) => Err(e),
+            None => Ok(out),
+        }
     }
 }
 
@@ -313,21 +312,79 @@ impl OpHandler for Session {
         req: AddToStoreRequest,
         payload: &mut Payload<'_>,
     ) -> OpResult<ValidPathInfo> {
-        let (file, size) = self.spool(payload).await?;
-        blocking(&self.daemon, move |d| {
-            let (hash, content) = add::hash_dump(
-                file,
-                size,
-                req.dump == DumpFormat::Nar,
-                req.method,
-                req.hash_algo,
-                &req.name,
-                d,
-            )?;
-            let info = add::ca_info(d, &req.name, req.method, hash, req.references)?;
-            add::add_content_addressed(d, info, content)
-        })
-        .await
+        let d = Arc::clone(&self.daemon);
+        let roots = Arc::clone(&self.roots);
+        let AddToStoreRequest {
+            name,
+            method,
+            hash_algo,
+            references,
+            dump,
+            ..
+        } = req;
+        let flat = matches!(
+            method,
+            ContentAddressMethod::Flat | ContentAddressMethod::Text
+        );
+        match (dump == DumpFormat::Nar, flat) {
+            (true, false) => {
+                add::with_stream(payload, move |r| {
+                    add::add_dump(
+                        &d,
+                        &roots,
+                        r,
+                        Dump::Nar,
+                        method,
+                        hash_algo,
+                        &name,
+                        references,
+                    )
+                })
+                .await
+            }
+            // Protocol < 1.25 wraps flat dumps in a NAR.
+            (true, true) => {
+                add::with_stream(payload, move |r| {
+                    let (file, size) = add::unwrap_flat_nar(&d, r, &name)?;
+                    add::add_dump(
+                        &d,
+                        &roots,
+                        file,
+                        Dump::Flat(size),
+                        method,
+                        hash_algo,
+                        &name,
+                        references,
+                    )
+                })
+                .await
+            }
+            // The NAR of a file starts with its size: spool first.
+            (false, true) => {
+                let (file, size) = self.spool(payload).await?;
+                blocking(&self.daemon, move |d| {
+                    add::add_dump(
+                        d,
+                        &roots,
+                        file,
+                        Dump::Flat(size),
+                        method,
+                        hash_algo,
+                        &name,
+                        references,
+                    )
+                })
+                .await
+            }
+            (false, false) => Err(OpError::new(format!(
+                "a {}-hashed dump must be a NAR",
+                if method == ContentAddressMethod::Git {
+                    "Git"
+                } else {
+                    "NAR"
+                }
+            ))),
+        }
     }
 
     async fn add_text_to_store(
@@ -335,61 +392,67 @@ impl OpHandler for Session {
         _: &OpContext,
         req: AddTextToStoreRequest,
     ) -> OpResult<StorePath> {
-        let (file, size) = self.spool(&mut req.text.as_bytes()).await?;
+        let roots = Arc::clone(&self.roots);
         blocking(&self.daemon, move |d| {
-            let (hash, content) = add::hash_dump(
-                file,
-                size,
-                false,
+            let text = req.text.into_bytes();
+            let size = text.len() as u64;
+            Ok(add::add_dump(
+                d,
+                &roots,
+                &text[..],
+                Dump::Flat(size),
                 ContentAddressMethod::Text,
                 ekabuild_core::HashAlgo::Sha256,
                 &req.name,
-                d,
-            )?;
-            let info = add::ca_info(
-                d,
-                &req.name,
-                ContentAddressMethod::Text,
-                hash,
                 req.references,
-            )?;
-            Ok(add::add_content_addressed(d, info, content)?.path)
+            )?
+            .path)
         })
         .await
     }
 
-    async fn build_paths(&mut self, _: &OpContext, req: BuildPathsRequest) -> OpResult<()> {
-        let mode = req.mode;
-        blocking(&self.daemon, move |d| {
-            for t in &req.paths {
-                if mode == BuildMode::Check || realised(d, t)?.is_none() {
-                    return Err(OpError::new(BUILD_STUB));
+    async fn build_paths(&mut self, cx: &OpContext, req: BuildPathsRequest) -> OpResult<()> {
+        let results = self.realise_all(cx, req.paths, req.mode).await?;
+        // `Worker::buildPaths`: one failure is reported as itself; with
+        // several, each is logged and the error is "build of … failed".
+        let mut failed = Vec::new();
+        let mut msgs = Vec::new();
+        for (t, r) in &results {
+            if let BuildOutcome::Failure(f) = &r.outcome {
+                failed.push(format!("'{}'", t.render_with(self.daemon.store_dir())));
+                msgs.push(f.msg.clone());
+            }
+        }
+        match failed.len() {
+            0 => Ok(()),
+            1 => Err(OpError::new(msgs.remove(0))),
+            _ => {
+                for m in msgs.iter().skip(1).chain(msgs.first()) {
+                    cx.logger.log_error_info(Verbosity::Error, m).await;
                 }
+                Err(OpError::new(format!(
+                    "build of {} failed",
+                    failed.join(", ")
+                )))
             }
-            Ok(())
-        })
-        .await
+        }
     }
 
-    async fn ensure_path(&mut self, _: &OpContext, path: StorePath) -> OpResult<()> {
-        blocking(&self.daemon, move |d| {
-            if d.is_valid(&path)? {
-                Ok(())
-            } else {
-                Err(OpError::new(BUILD_STUB))
-            }
+    async fn ensure_path(&mut self, op: &OpContext, path: StorePath) -> OpResult<()> {
+        self.with_subst(op, move |cx| {
+            cx.substitute(&path)
+                .map(|_| ())
+                .map_err(|(_, msg)| OpError::new(msg))
         })
         .await
     }
 
     async fn add_temp_root(&mut self, _: &OpContext, path: StorePath) -> OpResult<()> {
-        self.daemon.add_temp_roots(self.id, [path]);
-        Ok(())
+        self.temp_root(vec![path]).await
     }
 
     async fn add_temp_roots(&mut self, _: &OpContext, paths: BTreeSet<StorePath>) -> OpResult<()> {
-        self.daemon.add_temp_roots(self.id, paths);
-        Ok(())
+        self.temp_root(paths.into_iter().collect()).await
     }
 
     async fn add_indirect_root(&mut self, _: &OpContext, path: String) -> OpResult<()> {
@@ -397,7 +460,7 @@ impl OpHandler for Session {
     }
 
     async fn add_perm_root(&mut self, _: &OpContext, req: AddPermRootRequest) -> OpResult<String> {
-        self.daemon.add_temp_roots(self.id, [req.path.clone()]);
+        self.temp_root(vec![req.path.clone()]).await?;
         blocking(&self.daemon, move |d| {
             d.add_perm_root(&req.path, &req.gc_root)
         })
@@ -406,7 +469,8 @@ impl OpHandler for Session {
 
     async fn find_roots(&mut self, cx: &OpContext) -> OpResult<Roots> {
         let censor = !cx.trusted;
-        blocking(&self.daemon, move |d| d.find_roots(censor)).await
+        let settings = Arc::clone(&self.settings);
+        blocking(&self.daemon, move |d| gc::find_roots(d, &settings, censor)).await
     }
 
     async fn query_deriver(
@@ -437,36 +501,54 @@ impl OpHandler for Session {
         for i in session.ignored.iter().filter(|i| i.warn_client()) {
             cx.logger.warn(&i.message()).await;
         }
-        self.settings = session.settings;
+        self.settings = Arc::new(session.settings);
         Ok(())
     }
 
-    async fn collect_garbage(&mut self, _: &OpContext, _: GcOptions) -> OpResult<GcResults> {
-        Err(OpError::new(GC_STUB))
+    async fn collect_garbage(&mut self, _: &OpContext, opts: GcOptions) -> OpResult<GcResults> {
+        let settings = Arc::clone(&self.settings);
+        // Blocking: the whole run happens on one blocking thread.
+        blocking(&self.daemon, move |d| {
+            gc::collect_garbage(d, &settings, opts)
+        })
+        .await
     }
 
     async fn query_substitutable_path_info(
         &mut self,
-        _: &OpContext,
-        _: StorePath,
+        op: &OpContext,
+        path: StorePath,
     ) -> OpResult<Option<SubstitutablePathInfo>> {
-        Ok(None)
+        self.with_subst(op, move |cx| {
+            Ok(cx.infos([path.clone()])?.remove(&path).map(wire_info))
+        })
+        .await
     }
 
     async fn query_substitutable_path_infos(
         &mut self,
-        _: &OpContext,
-        _: BTreeMap<StorePath, Option<ContentAddress>>,
+        op: &OpContext,
+        paths: BTreeMap<StorePath, Option<ContentAddress>>,
     ) -> OpResult<BTreeMap<StorePath, SubstitutablePathInfo>> {
-        Ok(BTreeMap::new())
+        // The content addresses only matter for caches of another store
+        // dir, which are not supported (docs/concerns.md).
+        self.with_subst(op, move |cx| {
+            Ok(cx
+                .infos(paths.into_keys())?
+                .into_iter()
+                .map(|(p, i)| (p, wire_info(i)))
+                .collect())
+        })
+        .await
     }
 
     async fn query_substitutable_paths(
         &mut self,
-        _: &OpContext,
-        _: BTreeSet<StorePath>,
+        op: &OpContext,
+        paths: BTreeSet<StorePath>,
     ) -> OpResult<BTreeSet<StorePath>> {
-        Ok(BTreeSet::new())
+        self.with_subst(op, move |cx| Ok(cx.substitutable_paths(paths)))
+            .await
     }
 
     async fn query_derivation_outputs(
@@ -534,9 +616,37 @@ impl OpHandler for Session {
 
     async fn query_valid_paths(
         &mut self,
-        _: &OpContext,
+        cx: &OpContext,
         req: QueryValidPathsRequest,
     ) -> OpResult<BTreeSet<StorePath>> {
+        if req.substitute {
+            // `Store::substitutePaths`: substitute what can be (not
+            // derivations); failures are only warnings.
+            let paths: Vec<StorePath> = req.paths.iter().cloned().collect();
+            let warnings = self
+                .with_subst(cx, move |s| {
+                    let targets = paths
+                        .into_iter()
+                        .filter(|p| !p.is_derivation())
+                        .map(DerivedPath::Opaque)
+                        .collect();
+                    let missing = s.query_missing(targets)?;
+                    let subs: Vec<StorePath> = missing.will_substitute.into_iter().collect();
+                    Ok(s.substitute_all(&subs)
+                        .into_iter()
+                        .filter_map(|r| r.err().map(|(_, m)| m))
+                        .collect::<Vec<_>>())
+                })
+                .await;
+            match warnings {
+                Ok(w) => {
+                    for m in w {
+                        cx.logger.warn(&m).await;
+                    }
+                }
+                Err(e) => cx.logger.warn(&e.msg).await,
+            }
+        }
         blocking(&self.daemon, move |d| {
             let v: Vec<StorePath> = req.paths.into_iter().collect();
             d.valid_subset(&v)
@@ -631,7 +741,7 @@ impl OpHandler for Session {
                 "you are not privileged to build input-addressed derivations",
             ));
         }
-        let fail = self.build_failure();
+        let fail = BuildResult::failure(BuildFailureStatus::MiscFailure, BUILD_STUB);
         blocking(&self.daemon, move |d| {
             if req.mode == BuildMode::Check {
                 return Ok(fail);
@@ -718,16 +828,17 @@ impl OpHandler for Session {
         req: AddToStoreNarRequest,
         payload: &mut Payload<'_>,
     ) -> OpResult<()> {
-        let (file, _) = self.spool(payload).await?;
-        self.add_one_nar(req.info, !req.dont_check_sigs, file).await
+        self.add_one_nar(req.info, !req.dont_check_sigs, payload)
+            .await
     }
 
     async fn query_missing(
         &mut self,
-        _: &OpContext,
+        op: &OpContext,
         targets: Vec<DerivedPath>,
     ) -> OpResult<MissingInfo> {
-        blocking(&self.daemon, move |d| query_missing(d, targets)).await
+        self.with_subst(op, move |cx| cx.query_missing(targets))
+            .await
     }
 
     async fn query_derivation_output_map(
@@ -784,8 +895,8 @@ impl OpHandler for Session {
         };
         let mut reader = AddMultipleToStoreReader::new(payload, cx.store_dir().clone(), limits);
         while let Some(info) = reader.next().await.map_err(op_err)? {
-            let (file, _) = self.spool(&mut reader.nar()).await?;
-            self.add_one_nar(info, !req.dont_check_sigs, file).await?;
+            self.add_one_nar(info, !req.dont_check_sigs, &mut reader.nar())
+                .await?;
         }
         Ok(())
     }
@@ -827,33 +938,15 @@ impl OpHandler for Session {
 
     async fn build_paths_with_results(
         &mut self,
-        _: &OpContext,
+        cx: &OpContext,
         req: BuildPathsRequest,
     ) -> OpResult<Vec<KeyedBuildResult>> {
-        let fail = self.build_failure();
-        blocking(&self.daemon, move |d| {
-            let mut out = Vec::new();
-            for t in req.paths {
-                let built = if req.mode == BuildMode::Check {
-                    None
-                } else {
-                    realised(d, &t)?
-                };
-                let result = match built {
-                    Some(b) => {
-                        let mut r = BuildResult::success(BuildSuccessStatus::AlreadyValid);
-                        if let BuildOutcome::Success(s) = &mut r.outcome {
-                            s.built_outputs = b;
-                        }
-                        r
-                    }
-                    None => fail.clone(),
-                };
-                out.push(KeyedBuildResult { path: t, result });
-            }
-            Ok(out)
-        })
-        .await
+        Ok(self
+            .realise_all(cx, req.paths, req.mode)
+            .await?
+            .into_iter()
+            .map(|(path, result)| KeyedBuildResult { path, result })
+            .collect())
     }
 
     async fn query_active_builds(&mut self, _: &OpContext) -> OpResult<String> {
@@ -875,5 +968,15 @@ impl OpHandler for Session {
             Ok(out)
         })
         .await
+    }
+}
+
+/// The wire form of what a substituter knows about a path.
+fn wire_info(i: ekabuild_subst::SubstitutablePathInfo) -> SubstitutablePathInfo {
+    SubstitutablePathInfo {
+        deriver: i.deriver,
+        references: i.references,
+        download_size: i.download_size,
+        nar_size: i.nar_size,
     }
 }

@@ -89,6 +89,36 @@ pub enum SubstituteOutcome {
     Substituted(Box<Substituted>),
 }
 
+fn narinfo_cache(config: &SubstConfig) -> NarInfoCache {
+    NarInfoCache::new(
+        config.narinfo_cache_positive_ttl,
+        config.narinfo_cache_negative_ttl,
+        config.narinfo_cache_max_entries,
+    )
+}
+
+/// State shared by several [`Substituter`]s of one process: the HTTP
+/// client, the `max-substitution-jobs` semaphore and the narinfo cache
+/// (keyed by cache URI, so caches of different substituters don't mix).
+#[derive(Debug, Clone)]
+pub struct SubstShared {
+    transfer: Arc<Transfer>,
+    jobs: Arc<Semaphore>,
+    narinfos: Arc<NarInfoCache>,
+}
+
+impl SubstShared {
+    /// From the daemon-wide settings in `config` (transfer settings, job
+    /// limit, narinfo TTLs).
+    pub fn new(config: &SubstConfig) -> Result<Self, SubstError> {
+        Ok(Self {
+            transfer: Arc::new(Transfer::new(config.transfer.clone())?),
+            jobs: Arc::new(Semaphore::new(config.max_substitution_jobs.max(1))),
+            narinfos: Arc::new(narinfo_cache(config)),
+        })
+    }
+}
+
 type Flight = Shared<BoxFuture<'static, Result<SubstituteOutcome, Arc<SubstError>>>>;
 
 struct Inner {
@@ -98,7 +128,7 @@ struct Inner {
     fallback: bool,
     meta_ttl: Duration,
     jobs: Arc<Semaphore>,
-    narinfos: NarInfoCache,
+    narinfos: Arc<NarInfoCache>,
     flights: Mutex<HashMap<StorePath, Flight>>,
 }
 
@@ -140,14 +170,21 @@ impl Substituter {
     /// `nix-cache-info` on first use). Fails only if the HTTP client cannot
     /// be created.
     pub fn new(config: &SubstConfig) -> Result<Self, SubstError> {
-        let transfer = Arc::new(Transfer::new(config.transfer.clone())?);
+        Ok(Self::new_shared(config, &SubstShared::new(config)?))
+    }
+
+    /// Like [`Substituter::new`], with the HTTP client, the download job
+    /// limit and the narinfo cache of `shared`: substituters for different
+    /// client settings of one daemon share them (Decision 22:
+    /// `max-substitution-jobs` is daemon-wide).
+    pub fn new_shared(config: &SubstConfig, shared: &SubstShared) -> Self {
         // Like `getDefaultSubstituters`: an unusable URI is warned about
         // and skipped.
         let caches = config
             .substituters
             .iter()
             .filter_map(|u| {
-                match BinaryCache::parse(u, transfer.clone(), config.disable_after_error) {
+                match BinaryCache::parse(u, shared.transfer.clone(), config.disable_after_error) {
                     Ok(c) => Some(Arc::new(c)),
                     Err(e) => {
                         warn!("{e}");
@@ -160,7 +197,13 @@ impl Substituter {
             require_sigs: config.require_sigs,
             keys: PublicKeys::from_settings(&config.trusted_public_keys, &config.secret_key_files),
         };
-        Ok(Self::with_caches(config, caches, policy))
+        Self::build(
+            config,
+            caches,
+            policy,
+            shared.jobs.clone(),
+            shared.narinfos.clone(),
+        )
     }
 
     /// Like [`Substituter::new`] with caches and policy built by the caller.
@@ -169,6 +212,22 @@ impl Substituter {
         caches: Vec<Arc<BinaryCache>>,
         policy: TrustPolicy,
     ) -> Self {
+        Self::build(
+            config,
+            caches,
+            policy,
+            Arc::new(Semaphore::new(config.max_substitution_jobs.max(1))),
+            Arc::new(narinfo_cache(config)),
+        )
+    }
+
+    fn build(
+        config: &SubstConfig,
+        caches: Vec<Arc<BinaryCache>>,
+        policy: TrustPolicy,
+        jobs: Arc<Semaphore>,
+        narinfos: Arc<NarInfoCache>,
+    ) -> Self {
         Self {
             inner: Arc::new(Inner {
                 store_dir: config.store_dir.clone(),
@@ -176,12 +235,8 @@ impl Substituter {
                 policy,
                 fallback: config.fallback,
                 meta_ttl: config.narinfo_cache_meta_ttl,
-                jobs: Arc::new(Semaphore::new(config.max_substitution_jobs.max(1))),
-                narinfos: NarInfoCache::new(
-                    config.narinfo_cache_positive_ttl,
-                    config.narinfo_cache_negative_ttl,
-                    config.narinfo_cache_max_entries,
-                ),
+                jobs,
+                narinfos,
                 flights: Mutex::new(HashMap::new()),
             }),
         }

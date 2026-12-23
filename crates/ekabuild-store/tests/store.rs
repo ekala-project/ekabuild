@@ -791,3 +791,111 @@ fn commit_set_includes_dependencies_written_by_others() {
         .unwrap();
     assert!(c.is_empty());
 }
+
+/// The two-phase add: nothing is registered by `ingest_nar`, so a caller
+/// can veto; a cas-only row left by a failed materialisation is overwritten
+/// by the next registration, or rolled back.
+#[test]
+fn ingest_then_register_and_cas_only_rows() {
+    use ekabuild_core::Signature;
+    use ekabuild_store::Registration;
+    let tmp = Tmp::new();
+    let store = open(&tmp.path().join("state"));
+    let src = tmp.path().join("src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("f"), b"two-phase").unwrap();
+    let nar = nar_of(&src);
+    let p = sp(900, "two-phase");
+
+    // Ingest alone registers nothing; dropping the result is a veto.
+    let ing = store.ingest_nar(&nar[..], None).unwrap();
+    assert_eq!(*ing.nar(), digest_of(&nar));
+    assert!(ing.verify(&p, &digest_of(b"other")).is_err());
+    drop(ing);
+    assert!(store.path_record(&p).unwrap().is_none());
+
+    // Register with drv outputs in the same write.
+    let drv = sp(901, "x.drv");
+    let out = sp(902, "x");
+    let ing = store.ingest_nar(&nar[..], Some(nar.len() as u64)).unwrap();
+    let mut reg = Registration::new(drv.clone(), new_info());
+    reg.drv_outputs.insert("out".into(), out.clone());
+    assert!(matches!(
+        store.register_ingested(ing, &reg).unwrap(),
+        AddOutcome::Added { .. }
+    ));
+    let rec = store.path_record(&drv).unwrap().unwrap();
+    assert_eq!(rec.state, PathState::CasOnly);
+    assert_eq!(rec.info.info.nar_hash, digest_of(&nar).hash);
+    assert_eq!(
+        store.db().read(|r| r.derivation_outputs(&drv)).unwrap(),
+        [("out".to_owned(), out.clone())].into()
+    );
+
+    // A cas-only row is overwritten by a later registration with other
+    // metadata (here: a signature and no outputs).
+    let mut info = UnkeyedValidPathInfo::new(UnkeyedValidPathInfo::dummy_hash());
+    info.sigs
+        .insert(Signature::parse("k:c2lnbmF0dXJl").unwrap());
+    let ing = store.ingest_nar(&nar[..], None).unwrap();
+    store
+        .register_ingested(ing, &Registration::new(drv.clone(), Some(info)))
+        .unwrap();
+    let rec = store.path_record(&drv).unwrap().unwrap();
+    assert_eq!(rec.info.info.sigs.len(), 1);
+    assert!(
+        store
+            .db()
+            .read(|r| r.derivation_outputs(&drv))
+            .unwrap()
+            .is_empty()
+    );
+
+    // Once valid, the metadata stays; a different NAR is refused.
+    let target = tmp.path().join("store");
+    fs::create_dir_all(&target).unwrap();
+    assert!(
+        store
+            .materialise(std::slice::from_ref(&drv), &target)
+            .unwrap()
+            .failed
+            .is_empty()
+    );
+    fs::write(src.join("f"), b"different").unwrap();
+    let other = nar_of(&src);
+    let ing = store.ingest_nar(&other[..], None).unwrap();
+    assert!(matches!(
+        store.register_ingested(ing, &Registration::new(drv.clone(), new_info())),
+        Err(StoreError::NarMismatch { .. })
+    ));
+    let ing = store.ingest_nar(&nar[..], None).unwrap();
+    assert!(matches!(
+        store
+            .register_ingested(ing, &Registration::new(drv.clone(), new_info()))
+            .unwrap(),
+        AddOutcome::AlreadyPresent { .. }
+    ));
+    assert_eq!(
+        store
+            .path_record(&drv)
+            .unwrap()
+            .unwrap()
+            .info
+            .info
+            .sigs
+            .len(),
+        1
+    );
+
+    // Rolling back: only cas-only rows go.
+    assert!(!store.unregister_cas_only(&drv).unwrap());
+    let q = sp(903, "rolled-back");
+    let ing = store.ingest_nar(&other[..], None).unwrap();
+    store
+        .register_ingested(ing, &Registration::new(q.clone(), new_info()))
+        .unwrap();
+    assert!(store.unregister_cas_only(&q).unwrap());
+    assert!(store.path_record(&q).unwrap().is_none());
+    let c = check_invariants(&store, Some(&target)).unwrap();
+    assert!(c.is_clean(), "{:?}", c.problems);
+}

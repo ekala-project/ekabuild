@@ -223,6 +223,13 @@ impl WriteTx<'_> {
         ops::import_paths(self.conn, paths)
     }
 
+    /// Overwrite an existing row completely (metadata, root, state,
+    /// references, derivation outputs), e.g. a cas-only row registered
+    /// again with other metadata. Fails with `InvalidPath` if absent.
+    pub fn replace_path(&self, path: &NewPath) -> Result<(), DbError> {
+        ops::replace_path(self.conn, path)
+    }
+
     pub fn set_state(&self, path: &StorePath, state: PathState) -> Result<(), DbError> {
         ops::set_state(self.conn, path, state)
     }

@@ -66,5 +66,5 @@ hook disables timeouts; `nix/conformance.nix` restores them).
 - Upstream golden data (LGPL-2.1) is **read at test time** from `$EKABUILD_NIX_SRC`
   (default: sibling checkout `../nix`, pinned at 2.37.0 `2984107c`). Never copy it
   into this repo.
-- No `unsafe` (workspace lint), except Decision 24: fd inheritance (socket activation, fence fd, `SCM_RIGHTS`) in the single crate `ekabuild-sys`, with `SAFETY` comments. `unwrap`/`expect` are only allowed in tests.
+- No `unsafe` (workspace lint), except Decision 24: fd inheritance (socket activation, fence fd, `SCM_RIGHTS`) and sandbox-helper syscalls (`unshare`, `personality`, seccomp install; only in the single-threaded helper) in the single crate `ekabuild-sys`, with `SAFETY` comments. `unwrap`/`expect` are only allowed in tests.
 - Upstream reference checkouts: `../nix`, `../casita`, `../ekapkgs-cli`.

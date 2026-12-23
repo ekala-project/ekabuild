@@ -1,0 +1,339 @@
+//! Garbage collection through the daemon: roots, `FindRoots` censoring,
+//! every `CollectGarbage` action, `maxFreed`, `DeleteSpecific` errors,
+//! temp roots under a concurrent GC, and the `gc-socket` protocol.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod common;
+
+use std::collections::BTreeSet;
+use std::io::{Read as _, Write as _};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use common::*;
+use ekabuild_core::StorePath;
+use ekabuild_wire::WorkerVersion;
+use ekabuild_wire::daemon::{
+    AddPermRootRequest, AddTextToStoreRequest, GcOptions, GcPaths, GcResults, Request, Response,
+};
+use ekabuild_wire::version::{
+    FEATURE_ADD_TEMP_ROOTS, FEATURE_DELETE_DEAD_SPECIFIC_REFERRERS,
+    FEATURE_EKABUILD_FORCE_UNTRUSTED, FEATURE_REALISATION_WITH_PATH,
+};
+use ekabuild_wire::worker::GcAction;
+
+async fn add_text(c: &mut Client, name: &str, text: &str, refs: &[&StorePath]) -> StorePath {
+    let req = Request::AddTextToStore(AddTextToStoreRequest {
+        name: name.into(),
+        text: text.into(),
+        references: refs.iter().map(|r| (*r).clone()).collect(),
+    });
+    match c.call(&req).await.unwrap() {
+        Response::Path(p) => p,
+        r => panic!("{r:?}"),
+    }
+}
+
+fn gc(action: GcAction, paths: Option<&[&StorePath]>, max_freed: u64) -> Request {
+    Request::CollectGarbage(GcOptions {
+        action,
+        paths: match paths {
+            None => GcPaths::WholeStore,
+            Some(p) => GcPaths::Specific {
+                paths: p.iter().map(|p| (*p).clone()).collect(),
+                delete_referrers: false,
+            },
+        },
+        ignore_liveness: false,
+        max_freed,
+    })
+}
+
+async fn collect(c: &mut Client, req: &Request) -> GcResults {
+    match c.call(req).await.unwrap() {
+        Response::Gc(r) => r,
+        r => panic!("{r:?}"),
+    }
+}
+
+fn names(d: &Daemon, r: &GcResults) -> BTreeSet<String> {
+    r.paths
+        .iter()
+        .map(|p| {
+            p.strip_prefix(&format!("{}/", d.store_dir.as_str()))
+                .unwrap()
+                .to_owned()
+        })
+        .collect()
+}
+
+fn on_disk(d: &Daemon, p: &StorePath) -> bool {
+    d.root()
+        .join("store")
+        .join(p.base_name())
+        .symlink_metadata()
+        .is_ok()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn roots_actions_and_errors() {
+    let d = Daemon::start(&["--force-trusted"], "");
+    let mut c1 = d.connect().await;
+    let a = add_text(&mut c1, "a", "aaaa", &[]).await;
+    let b = add_text(&mut c1, "b", "bbbb", &[&a]).await;
+    let dead: Vec<StorePath> = {
+        let mut v = Vec::new();
+        for i in 0..4 {
+            v.push(add_text(&mut c1, &format!("dead{i}"), &"x".repeat(1000 + i), &[]).await);
+        }
+        v
+    };
+    // A permanent root for `b` (`nix-build -o result`).
+    let link = d.root().join("result");
+    let Response::String(root) = c1
+        .call(&Request::AddPermRoot(AddPermRootRequest {
+            path: b.clone(),
+            gc_root: link.to_string_lossy().into_owned(),
+        }))
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(root, link.to_string_lossy());
+    assert_eq!(
+        std::fs::read_link(&link).unwrap(),
+        d.root().join("store").join(b.base_name())
+    );
+    // The adds were temp roots of c1: nothing is dead yet.
+    let r = collect(&mut c1, &gc(GcAction::ReturnDead, None, u64::MAX)).await;
+    assert!(r.paths.is_empty(), "{r:?}");
+    drop(c1);
+
+    let mut c = d.connect().await;
+    // FindRoots: the indirect root, by its link.
+    let Response::Roots(roots) = c.call(&Request::FindRoots).await.unwrap() else {
+        panic!()
+    };
+    assert_eq!(
+        roots.get(&b),
+        Some(&[link.to_string_lossy().into_owned()].into())
+    );
+
+    let live = collect(&mut c, &gc(GcAction::ReturnLive, None, u64::MAX)).await;
+    let want: BTreeSet<String> = [a.to_string(), b.to_string()].into();
+    assert!(want.is_subset(&names(&d, &live)), "{live:?}");
+    let r = collect(&mut c, &gc(GcAction::ReturnDead, None, u64::MAX)).await;
+    let want: BTreeSet<String> = dead.iter().map(ToString::to_string).collect();
+    assert_eq!(names(&d, &r), want);
+    assert_eq!(r.bytes_freed, 0);
+
+    // DeleteSpecific of a live path: upstream's error, nothing deleted.
+    let e = c
+        .call(&gc(GcAction::DeleteSpecific, Some(&[&a]), u64::MAX))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        e.msg,
+        format!(
+            "Cannot delete path '{}' since it is still alive. To find out why, use: nix-store \
+             --query --roots and nix-store --query --referrers",
+            d.store_dir.display(&a)
+        )
+    );
+    assert!(c.is_valid(&a).await);
+    // ... and of the whole store.
+    let e = c
+        .call(&gc(GcAction::DeleteSpecific, None, u64::MAX))
+        .await
+        .unwrap_err();
+    assert_eq!(e.msg, "Cannot delete the entire store");
+    // ignoreLiveness is refused for everyone.
+    let mut req = gc(GcAction::DeleteDead, None, u64::MAX);
+    if let Request::CollectGarbage(o) = &mut req {
+        o.ignore_liveness = true;
+    }
+    let e = c.call(&req).await.unwrap_err();
+    assert_eq!(e.msg, "you are not allowed to ignore liveness");
+
+    // DeleteSpecific of a dead path.
+    let r = collect(
+        &mut c,
+        &gc(GcAction::DeleteSpecific, Some(&[&dead[0]]), u64::MAX),
+    )
+    .await;
+    assert_eq!(names(&d, &r), [dead[0].to_string()].into());
+    assert!(r.bytes_freed >= 1000);
+    assert!(!c.is_valid(&dead[0]).await);
+    assert!(!on_disk(&d, &dead[0]));
+
+    // maxFreed: stops once more than that was freed.
+    let r = collect(&mut c, &gc(GcAction::DeleteDead, None, 1)).await;
+    assert_eq!(r.paths.len(), 1, "{r:?}");
+    // Whole-store GC with maxFreed 0 does nothing.
+    let r = collect(&mut c, &gc(GcAction::DeleteDead, None, 0)).await;
+    assert!(r.paths.is_empty());
+    let r = collect(&mut c, &gc(GcAction::DeleteDead, None, u64::MAX)).await;
+    assert_eq!(r.paths.len(), 2, "{r:?}");
+    for p in &dead {
+        assert!(!c.is_valid(p).await);
+        assert!(!on_disk(&d, p));
+    }
+    assert!(c.is_valid(&a).await && c.is_valid(&b).await);
+
+    // Without the root, `b` and then `a` go; a deleted path can be added
+    // again.
+    std::fs::remove_file(&link).unwrap();
+    let r = collect(&mut c, &gc(GcAction::DeleteDead, None, u64::MAX)).await;
+    assert_eq!(names(&d, &r), [a.to_string(), b.to_string()].into());
+    assert_eq!(add_text(&mut c, "a", "aaaa", &[]).await, a);
+    assert!(c.is_valid(&a).await && on_disk(&d, &a));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn find_roots_censors_temp_roots_for_untrusted_clients() {
+    let d = Daemon::start(&[], "trusted-users = *\n");
+    let mut holder = d.connect().await;
+    let p = add_text(&mut holder, "held", "held", &[]).await;
+    holder.call(&Request::AddTempRoot(p.clone())).await.unwrap();
+
+    let mut trusted = d.connect().await;
+    let Response::Roots(roots) = trusted.call(&Request::FindRoots).await.unwrap() else {
+        panic!()
+    };
+    let labels = roots.get(&p).unwrap();
+    assert!(labels.iter().all(|l| l.starts_with("{temp:")), "{labels:?}");
+
+    let v = WorkerVersion::latest().with_features([
+        FEATURE_REALISATION_WITH_PATH,
+        FEATURE_DELETE_DEAD_SPECIFIC_REFERRERS,
+        FEATURE_ADD_TEMP_ROOTS,
+        FEATURE_EKABUILD_FORCE_UNTRUSTED,
+    ]);
+    let mut untrusted = d.connect_with(&v).await;
+    let Response::Roots(roots) = untrusted.call(&Request::FindRoots).await.unwrap() else {
+        panic!()
+    };
+    assert_eq!(roots.get(&p), Some(&["{censored}".to_owned()].into()));
+
+    // Once the holder is gone, the path is garbage.
+    drop(holder);
+    let t0 = Instant::now();
+    loop {
+        let r = collect(
+            &mut trusted,
+            &gc(GcAction::DeleteSpecific, Some(&[&p]), u64::MAX),
+        )
+        .await;
+        if !r.paths.is_empty() {
+            break;
+        }
+        // The session ends when the daemon notices the closed connection.
+        assert!(t0.elapsed() < Duration::from_secs(10));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// A path added by a session is temp-rooted before it becomes valid, so a
+/// GC running concurrently never deletes it while the session lasts.
+#[tokio::test(flavor = "multi_thread")]
+async fn temp_roots_survive_a_concurrent_gc() {
+    let d = Arc::new(Daemon::start(&["--force-trusted"], ""));
+    let stop = Arc::new(AtomicBool::new(false));
+    let collector = {
+        let (d, stop) = (Arc::clone(&d), Arc::clone(&stop));
+        tokio::spawn(async move {
+            let mut c = d.connect().await;
+            let mut runs = 0u32;
+            while !stop.load(Ordering::SeqCst) {
+                collect(&mut c, &gc(GcAction::DeleteDead, None, u64::MAX)).await;
+                runs += 1;
+            }
+            runs
+        })
+    };
+    let mut adder = d.connect().await;
+    let mut added = Vec::new();
+    for i in 0..60 {
+        let dep = add_text(&mut adder, &format!("dep{i}"), &format!("dep {i}"), &[]).await;
+        let p = add_text(&mut adder, &format!("top{i}"), &format!("top {i}"), &[&dep]).await;
+        assert!(adder.is_valid(&dep).await, "dep{i} was collected");
+        assert!(adder.is_valid(&p).await, "top{i} was collected");
+        added.push(dep);
+        added.push(p);
+    }
+    stop.store(true, Ordering::SeqCst);
+    let runs = collector.await.unwrap();
+    assert!(runs > 0);
+    for p in &added {
+        assert!(adder.is_valid(p).await, "{p} was collected");
+        assert!(on_disk(&d, p));
+    }
+
+    // Without the session, they are garbage.
+    drop(adder);
+    let mut c = d.connect().await;
+    let t0 = Instant::now();
+    loop {
+        collect(&mut c, &gc(GcAction::DeleteDead, None, u64::MAX)).await;
+        let mut left = 0;
+        for p in &added {
+            left += usize::from(c.is_valid(p).await);
+        }
+        if left == 0 {
+            break;
+        }
+        assert!(t0.elapsed() < Duration::from_secs(10), "{left} left");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// While a GC runs, `<state>/gc-socket/socket` accepts C++ clients' temp
+/// roots: a `"<path>\n"` line, acknowledged with `'1'`.
+#[tokio::test(flavor = "multi_thread")]
+async fn gc_socket_acknowledges_roots() {
+    let d = Arc::new(Daemon::start(&["--force-trusted"], ""));
+    let stop = Arc::new(AtomicBool::new(false));
+    let collector = {
+        let (d, stop) = (Arc::clone(&d), Arc::clone(&stop));
+        tokio::spawn(async move {
+            let mut c = d.connect().await;
+            while !stop.load(Ordering::SeqCst) {
+                collect(&mut c, &gc(GcAction::ReturnLive, None, u64::MAX)).await;
+            }
+        })
+    };
+    let socket = d.root().join("var/nix/gc-socket/socket");
+    let line = format!(
+        "{}/0123456789abcdfghijklmnpqrsvwxyz-x\n",
+        d.store_dir.as_str()
+    );
+    let acked = tokio::task::spawn_blocking(move || {
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_secs(60) {
+            let Ok(mut s) = std::os::unix::net::UnixStream::connect(&socket) else {
+                std::thread::sleep(Duration::from_millis(1));
+                continue;
+            };
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            if s.write_all(line.as_bytes()).is_err() {
+                continue;
+            }
+            let mut b = [0u8; 1];
+            // A server stopping in between closes the connection instead.
+            if s.read_exact(&mut b).is_ok() {
+                return Some(b[0]);
+            }
+        }
+        None
+    })
+    .await
+    .unwrap();
+    stop.store(true, Ordering::SeqCst);
+    collector.await.unwrap();
+    assert_eq!(acked, Some(b'1'));
+    // `gc.lock` exists next to it (taken for every run).
+    assert!(d.root().join("var/nix/gc.lock").exists());
+}

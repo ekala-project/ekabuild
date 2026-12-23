@@ -8,7 +8,20 @@ rust-version.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[[bin]]
+name = "ekabuild-sandbox"
+path = "src/main.rs"
+
 [dependencies]
+# `event` for poll(2) on the pidfd and lifeline, `thread` for NO_NEW_PRIVS.
+rustix = { workspace = true, features = ["event", "thread"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+rustix = { workspace = true, features = ["event", "thread", "pty"] }
+tempfile.workspace = true
 
 [lints]
 workspace = true

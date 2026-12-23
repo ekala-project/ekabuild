@@ -24,6 +24,7 @@ use crate::cli::{Args, CoexistenceArg, NIX_VERSION};
 use crate::peer;
 use crate::session::Session;
 use crate::state::Daemon;
+use crate::subst::SubstPool;
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -80,7 +81,8 @@ fn open_daemon(args: &Args, paths: NixPaths) -> Result<Daemon, BoxError> {
     }
     let tmp = state.join("tmp");
     std::fs::create_dir_all(&tmp).map_err(|e| format!("creating '{}': {e}", tmp.display()))?;
-    Ok(Daemon::new(store, paths, loaded.settings, tmp))
+    let subst = SubstPool::new(&loaded.settings, paths.store_dir.clone());
+    Ok(Daemon::new(store, paths, loaded.settings, tmp, subst))
 }
 
 async fn open_daemon_async(args: &Args, paths: NixPaths) -> Result<Arc<Daemon>, BoxError> {

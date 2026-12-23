@@ -1,9 +1,11 @@
-//! NAR ingest: [`Store::add_nar`].
+//! NAR ingest: [`Store::add_nar`], or in two steps [`Store::ingest_nar`]
+//! then [`Store::register_ingested`].
 
+use std::collections::BTreeMap;
 use std::io::{self, Read};
 
 use ekabuild_core::{StorePath, UnkeyedValidPathInfo, ValidPathInfo};
-use ekabuild_db::{NewPath, PathState};
+use ekabuild_db::{Durability, NewPath, PathState};
 use ekabuild_nar::{Event, NarHasher, NarReader};
 use ekacas::{Directory, Name, Node, SymlinkTarget};
 
@@ -79,27 +81,80 @@ fn check(path: &StorePath, expected: &NarDigest, actual: &NarDigest) -> Result<(
     Ok(())
 }
 
+/// A NAR whose objects are in the CAS (written to packs, not yet indexed)
+/// but which is not registered as any path: the first half of
+/// [`Store::add_nar`], from [`Store::ingest_nar`]. Nothing refers to it
+/// until [`Store::register_ingested`]; dropping it leaves only
+/// unreferenced pack bytes (reclaimed by compaction), exactly like a
+/// failed verification.
+#[derive(Debug)]
+pub struct IngestedNar {
+    root: Node,
+    nar: NarDigest,
+    stats: TreeStats,
+    set: CommitSet,
+}
+
+impl IngestedNar {
+    /// The root node of the content.
+    pub fn root(&self) -> &Node {
+        &self.root
+    }
+
+    /// The NAR's SHA-256 hash and size, as computed while ingesting.
+    pub fn nar(&self) -> &NarDigest {
+        &self.nar
+    }
+
+    /// Regular files in the NAR.
+    pub fn files(&self) -> u64 {
+        self.stats.files
+    }
+
+    /// Fails with [`StoreError::NarMismatch`] unless the NAR is `expected`.
+    pub fn verify(&self, path: &StorePath, expected: &NarDigest) -> Result<(), StoreError> {
+        check(path, expected, &self.nar)
+    }
+}
+
+/// How to register an [`IngestedNar`] ([`Store::register_ingested`]).
+#[derive(Debug, Clone)]
+pub struct Registration {
+    /// The store path.
+    pub path: StorePath,
+    /// Metadata for the path. Its `nar_hash`/`nar_size` are replaced by the
+    /// ingested NAR's. `None`: the path must already be registered (e.g. by
+    /// a metadata import) with the same narHash.
+    pub info: Option<UnkeyedValidPathInfo>,
+    /// For a `.drv`: its statically known outputs, registered in the same
+    /// write as the path.
+    pub drv_outputs: BTreeMap<String, StorePath>,
+}
+
+impl Registration {
+    /// A registration of `path` with `info` and no derivation outputs.
+    pub fn new(path: StorePath, info: Option<UnkeyedValidPathInfo>) -> Self {
+        Self {
+            path,
+            info,
+            drv_outputs: BTreeMap::new(),
+        }
+    }
+}
+
+/// What the registration write found.
+enum Registered {
+    New,
+    Present(Node),
+}
+
 impl Store {
-    /// Ingests a NAR stream as the content of `req.path`.
-    ///
-    /// One pass over the stream: [`NarReader`] parses it strictly under a
-    /// [`NarHasher`] tee (narHash/narSize). Regular files go to
-    /// [`ObjectStore::put_file`](crate::objects::ObjectStore::put_file)
-    /// (chunked, deduplicated), symlinks become inline nodes, and
-    /// `directory.v1` objects are stored bottom-up as each directory
-    /// closes. The stream is consumed exactly up to the end of the NAR.
-    ///
-    /// Then the result is **verified** against `req.expected` and, for an
-    /// already registered path, its registered narHash; on mismatch
-    /// [`StoreError::NarMismatch`] is returned and nothing is registered
-    /// (objects already written stay as unreferenced pack bytes, reclaimed
-    /// by GC). Otherwise the commit follows the ordering contract: the
-    /// packs are fsynced, then **one** DB write batch inserts the object
-    /// rows and registers the path's root node (state cas-only, or
-    /// unchanged if already registered).
+    /// Ingests a NAR stream as the content of `req.path` and registers it:
+    /// [`ingest_nar`](Self::ingest_nar), a check against `req.expected`,
+    /// then [`register_ingested`](Self::register_ingested).
     ///
     /// If the path already has a root node, the stream is only parsed and
-    /// checked; nothing is written.
+    /// checked against `req.expected`; nothing is written.
     pub fn add_nar<R: Read>(&self, reader: R, req: &AddNar) -> Result<AddOutcome, StoreError> {
         self.add_nar_with(reader, req, true)
     }
@@ -124,16 +179,51 @@ impl Store {
                 root: node_from_root(root)?,
             });
         }
-        let registered = existing.as_ref().map(|rec| NarDigest {
-            hash: rec.info.info.nar_hash.clone(),
-            size: rec.info.info.nar_size,
-        });
-        let new_info = match (&registered, &req.info) {
-            (Some(_), _) => None,
-            (None, Some(info)) => Some(info.clone()),
-            (None, None) => return Err(StoreError::NotRegistered(req.path.to_string())),
-        };
+        if existing.is_none() && req.info.is_none() {
+            return Err(StoreError::NotRegistered(req.path.to_string()));
+        }
+        let ingested = self.ingest_nar_with(
+            reader,
+            req.expected.as_ref().map(|e| e.size),
+            may_parallelise,
+        )?;
+        if let Some(exp) = &req.expected {
+            ingested.verify(&req.path, exp)?;
+        }
+        self.register_ingested(
+            ingested,
+            &Registration::new(req.path.clone(), req.info.clone()),
+        )
+    }
 
+    /// The first half of [`add_nar`](Self::add_nar): parses the NAR from
+    /// `reader` and stores its content in the CAS, without registering
+    /// anything. The caller can then check the result (narHash, content
+    /// address, signatures, ...) before
+    /// [`register_ingested`](Self::register_ingested).
+    ///
+    /// One pass over the stream: [`NarReader`] parses it strictly under a
+    /// [`NarHasher`] tee (narHash/narSize). Regular files go to
+    /// [`ObjectStore::put_file`](crate::objects::ObjectStore::put_file)
+    /// (chunked, deduplicated), symlinks become inline nodes, and
+    /// `directory.v1` objects are stored bottom-up as each directory
+    /// closes. The stream is consumed exactly up to the end of the NAR.
+    /// `size_hint` (the expected NAR size, if known) decides whether the
+    /// NAR is worth ingesting in parallel.
+    pub fn ingest_nar<R: Read>(
+        &self,
+        reader: R,
+        size_hint: Option<u64>,
+    ) -> Result<IngestedNar, StoreError> {
+        self.ingest_nar_with(reader, size_hint, true)
+    }
+
+    fn ingest_nar_with<R: Read>(
+        &self,
+        reader: R,
+        size_hint: Option<u64>,
+        may_parallelise: bool,
+    ) -> Result<IngestedNar, StoreError> {
         let mut set = CommitSet::new();
         // Small NARs are not worth the hand-off, and while many NARs are
         // ingested at once the cores are busy anyway.
@@ -141,7 +231,7 @@ impl Store {
         let active = self.ingest_pool().map(|p| p.enter());
         let parallel = self.ingest_pool().filter(|p| {
             may_parallelise
-                && req.expected.as_ref().is_none_or(|e| e.size >= min)
+                && size_hint.is_none_or(|s| s >= min)
                 && active.as_ref().is_some_and(|(_, n)| p.has_room(*n))
         });
         let (root, stats, hash, size) = match parallel {
@@ -168,50 +258,128 @@ impl Store {
             }
         };
         drop(active);
-        let actual = NarDigest { hash, size };
-        if let Some(exp) = &req.expected {
-            check(&req.path, exp, &actual)?;
-        }
-        if let Some(reg) = &registered {
-            check(&req.path, reg, &actual)?;
-        }
+        Ok(IngestedNar {
+            root,
+            nar: NarDigest { hash, size },
+            stats,
+            set,
+        })
+    }
 
+    /// The second half of [`add_nar`](Self::add_nar): registers an
+    /// ingested NAR as `reg.path`, in state cas-only (call
+    /// [`materialise`](Self::materialise) to make it valid).
+    ///
+    /// The commit follows the ordering contract: the packs are fsynced,
+    /// then **one** DB write batch inserts the object rows and registers
+    /// the path (with its root node and `reg.drv_outputs`):
+    ///
+    /// - not registered: inserted (`reg.info` is required);
+    /// - registered but still cas-only, with `reg.info`: the row is
+    ///   **overwritten** (metadata, references, derivation outputs, root),
+    ///   so a path whose materialisation failed earlier takes the metadata
+    ///   of this add, not that of the failed attempt;
+    /// - otherwise (valid, or no `reg.info`): the ingested NAR must match
+    ///   the registered narHash ([`StoreError::NarMismatch`]); a missing
+    ///   root node is set, an existing one is kept
+    ///   ([`AddOutcome::AlreadyPresent`]).
+    pub fn register_ingested(
+        &self,
+        ingested: IngestedNar,
+        reg: &Registration,
+    ) -> Result<AddOutcome, StoreError> {
+        let IngestedNar {
+            root,
+            nar,
+            stats,
+            set,
+        } = ingested;
         // Steps 1-2 of the ordering contract: every uncommitted object this
         // path needs is now durable in the packs.
         let entries = self.objects().prepare_commit_set(&set)?;
         let db_root = root_from_node(&root);
-        let path = req.path.clone();
-        let nar = actual.clone();
+        let path = reg.path.clone();
+        let info = reg.info.clone();
+        let drv_outputs = reg.drv_outputs.clone();
+        let actual = nar.clone();
         // Step 3: object rows and path rows in one batch.
-        let entries = self.db().write(self.config().ingest_durability, move |t| {
+        let (entries, outcome) = self.db().write(self.config().ingest_durability, move |t| {
             insert_object_rows(t.conn(), &entries)?;
-            match new_info {
-                None => t.set_root(&path, Some(&db_root))?,
-                Some(mut info) => {
-                    info.nar_hash = nar.hash.clone();
-                    info.nar_size = nar.size;
-                    let mut np = NewPath::new(
-                        ValidPathInfo {
-                            path: path.clone(),
-                            info,
-                        },
-                        PathState::CasOnly,
-                    );
-                    np.root = Some(db_root);
-                    t.register_valid_paths(&[np])?;
+            let existing = t.path_info(&path)?;
+            let new_row = |mut info: UnkeyedValidPathInfo| {
+                info.nar_hash = actual.hash.clone();
+                info.nar_size = actual.size;
+                let mut np = NewPath::new(
+                    ValidPathInfo {
+                        path: path.clone(),
+                        info,
+                    },
+                    PathState::CasOnly,
+                );
+                np.root = Some(db_root.clone());
+                np.drv_outputs = drv_outputs.clone();
+                np
+            };
+            let outcome = match (existing, info) {
+                (None, Some(info)) => {
+                    t.register_valid_paths(&[new_row(info)])?;
+                    Ok(Registered::New)
                 }
+                (None, None) => Err(StoreError::NotRegistered(path.to_string())),
+                (Some(rec), Some(info)) if rec.state == PathState::CasOnly => {
+                    t.replace_path(&new_row(info))?;
+                    Ok(Registered::New)
+                }
+                (Some(rec), _) => {
+                    let registered = NarDigest {
+                        hash: rec.info.info.nar_hash.clone(),
+                        size: rec.info.info.nar_size,
+                    };
+                    match check(&path, &registered, &actual) {
+                        Err(e) => Err(e),
+                        Ok(()) => match &rec.root {
+                            Some(r) => node_from_root(r).map(Registered::Present),
+                            None => {
+                                t.set_root(&path, Some(&db_root))?;
+                                Ok(Registered::New)
+                            }
+                        },
+                    }
+                }
+            };
+            if outcome.is_ok() {
+                clear_failure(t.conn(), path.base_name())?;
             }
-            clear_failure(t.conn(), path.base_name())?;
-            Ok(entries)
+            // Object rows are committed either way: they are valid objects.
+            Ok((entries, outcome))
         })?;
         self.objects().mark_committed(&entries);
-        Ok(AddOutcome::Added {
-            root,
-            nar: actual,
-            files: stats.files,
-            new_objects: stats.new_objects,
-            new_bytes: stats.new_bytes,
+        Ok(match outcome? {
+            Registered::Present(root) => AddOutcome::AlreadyPresent { root },
+            Registered::New => AddOutcome::Added {
+                root,
+                nar,
+                files: stats.files,
+                new_objects: stats.new_objects,
+                new_bytes: stats.new_bytes,
+            },
         })
+    }
+
+    /// Rolls back the registration of a path that never became valid
+    /// (state cas-only), e.g. after its materialisation failed. Returns
+    /// whether a row was removed; a valid path is never touched. Fails with
+    /// the DB's `PathInUse` if another registered path refers to it.
+    pub fn unregister_cas_only(&self, path: &StorePath) -> Result<bool, StoreError> {
+        let path = path.clone();
+        Ok(self
+            .db()
+            .write(Durability::Relaxed, move |t| match t.path_info(&path)? {
+                Some(rec) if rec.state == PathState::CasOnly => {
+                    Ok(t.delete_paths(std::slice::from_ref(&path))? > 0)
+                }
+                _ => Ok(false),
+            })?)
     }
 
     /// Parses one NAR from `reader`, storing its objects through `sink`;

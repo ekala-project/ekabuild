@@ -241,7 +241,7 @@
 "output-normalization" = { xfail = "M3: builds (BuildPaths fails with the M3 stub)" }
 "pass-as-file" = { xfail = "M3: builds (BuildPaths fails with the M3 stub)" }
 "path-from-hash-part" = { xfail = "M3: builds (BuildPaths fails with the M3 stub)" }
-"path-info" = { xfail = "M2b: GC (nix-store --delete fails with the CollectGarbage stub)" }
+"path-info" = "pass"
 "placeholders" = { xfail = "M3: builds (BuildPaths fails with the M3 stub)" }
 "post-hook" = { xfail = "M3: builds (BuildPaths fails with the M3 stub)" }
 "pure-eval" = "pass"
@@ -265,7 +265,7 @@
 "store-info" = "pass"
 "store-print-env" = "pass"
 "structured-attrs" = { xfail = "M3: builds (BuildPaths fails with the M3 stub)" }
-"substitute-with-invalid-ca" = { xfail = "M2b: GC (nix-collect-garbage fails with the CollectGarbage stub)" }
+"substitute-with-invalid-ca" = "pass"
 "suggestions" = "pass"
 "supplementary-groups" = { skip = "Can't run through the daemon (The test uses --store always so we would just be bypassing the daemon)" }
 "symlinks" = { xfail = "M3: builds (BuildPaths fails with the M3 stub)" }
