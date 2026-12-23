@@ -8,6 +8,8 @@
 //! - [`store_path`]: store path base names, names and store directories.
 //! - [`content_address`]: content-address methods and their renderings.
 //! - [`signature`]: `<key-name>:<base64>` signatures.
+//! - [`derivation`]: derivations (`.drv`): ATerm/JSON, masked hashing,
+//!   output paths, placeholders, options, resolution.
 //! - [`derived_path`]: derived paths and outputs specs.
 //! - [`realisation`]: build-trace entries (`DrvOutput` → output path).
 //! - [`build_result`]: build results and timings.
@@ -15,6 +17,7 @@
 
 pub mod build_result;
 pub mod content_address;
+pub mod derivation;
 pub mod derived_path;
 pub mod hash;
 pub mod nix32;
