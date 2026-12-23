@@ -1,0 +1,130 @@
+//! What the scheduler needs from the rest of the daemon: the store, the
+//! substituters and a clock. All are traits so that the scheduler does no
+//! I/O itself; `ekabuildd` implements them over `ekabuild-store` and
+//! `ekabuild-subst`, the tests over in-memory fakes.
+
+use std::fmt;
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
+
+use ekabuild_core::derivation::{BasicDerivation, Derivation};
+use ekabuild_core::{BuildFailureStatus, StorePath};
+use futures::future::BoxFuture;
+
+/// A store error: its message, reported as upstream reports an `Error`
+/// thrown inside a goal (the whole operation fails).
+pub type StoreResult<T> = Result<T, String>;
+
+/// The store as the scheduler sees it. Methods return `'static` futures so
+/// that implementations can move blocking work to a blocking thread.
+pub trait StoreView: Send + Sync + 'static {
+    /// `isValidPath`.
+    fn is_valid(&self, path: &StorePath) -> BoxFuture<'static, StoreResult<bool>>;
+
+    /// `Worker::pathContentsGood`, used in repair mode: valid, and the
+    /// contents still hash to the registered NAR hash.
+    fn contents_good(&self, path: &StorePath) -> BoxFuture<'static, StoreResult<bool>> {
+        self.is_valid(path)
+    }
+
+    /// `readDerivation` of a valid `.drv`.
+    fn read_derivation(&self, drv_path: &StorePath) -> BoxFuture<'static, StoreResult<Derivation>>;
+
+    /// The build-trace entry (realisation) of a derivation output whose
+    /// path is not known statically (floating CA, deferred). `None` if the
+    /// output was never built here.
+    fn realisation(
+        &self,
+        drv_path: &StorePath,
+        output: &str,
+    ) -> BoxFuture<'static, StoreResult<Option<StorePath>>> {
+        let _ = (drv_path, output);
+        Box::pin(futures::future::ready(Ok(None)))
+    }
+
+    /// `writeDerivation` of a resolved derivation, before it is built
+    /// (`nix:src/libstore/build/derivation-goal.cc:322-338`).
+    fn write_derivation(&self, drv: &BasicDerivation)
+    -> BoxFuture<'static, StoreResult<StorePath>>;
+}
+
+/// Result of a successful [`Substitute::substitute`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubstOutcome {
+    AlreadyValid,
+    Substituted,
+}
+
+/// A failed substitution, with upstream's status (`NoSubstituters`,
+/// `TransientFailure`, `DependencyFailed`, …) and message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubstFailure {
+    pub status: BuildFailureStatus,
+    pub msg: String,
+}
+
+/// One client configuration's substituters (`ekabuild-subst`'s
+/// `Substituter` plus the daemon's sink, in `ekabuildd`). It substitutes
+/// a path and its missing references, verifying before it commits.
+///
+/// The daemon-wide `max-substitution-jobs` limit belongs to the
+/// implementation (`ekabuild-subst` shares one semaphore between all its
+/// substituters); [`crate::SchedConfig::max_substitution_jobs`] can bound
+/// whole substitutions on top of that.
+pub trait Substitute: Send + Sync + 'static {
+    /// Identity: substitutions of one path are shared between requests
+    /// whose substituters have equal keys (the same caches, keys and
+    /// trust settings).
+    fn key(&self) -> &str;
+
+    /// Substitute `path` (`StoreObjectSubstitutionGoal`). With `repair`,
+    /// substitute it even if it is valid.
+    fn substitute(
+        &self,
+        path: &StorePath,
+        repair: bool,
+    ) -> BoxFuture<'static, Result<SubstOutcome, SubstFailure>>;
+}
+
+/// A substituter compared and hashed by its [`Substitute::key`].
+#[derive(Clone)]
+pub(crate) struct SubstRef(pub(crate) Arc<dyn Substitute>);
+
+impl PartialEq for SubstRef {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.key() == other.0.key()
+    }
+}
+
+impl Eq for SubstRef {}
+
+impl Hash for SubstRef {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.key().hash(state);
+    }
+}
+
+impl fmt::Debug for SubstRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("SubstRef").field(&self.0.key()).finish()
+    }
+}
+
+/// Wall-clock time for `startTime`/`stopTime` (seconds since the epoch).
+/// Timeouts use `tokio::time`, not this.
+pub trait Clock: Send + Sync + 'static {
+    fn now(&self) -> i64;
+}
+
+/// The system clock.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now(&self) -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+            .unwrap_or(0)
+    }
+}

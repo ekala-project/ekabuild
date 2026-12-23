@@ -1,0 +1,622 @@
+//! The daemon-wide goal graph: deduplicated nodes, each a spawned task,
+//! with an *interest set* of requests (`docs/m3-design.md` §3.1).
+//!
+//! Every node tracks, per request, how many ways that request reaches it:
+//! once per parent node the request is interested in, plus once per
+//! top-level goal of the request. Interest flows down edges, so
+//! `reqs(child) ⊇ reqs(parent)` for every live edge. A node whose
+//! interest set becomes empty before it finishes is cancelled: its task
+//! is aborted, which drops its own edges and so cancels, transitively,
+//! whatever no other request still wants. That is how a client
+//! disconnect, or a request detaching after a sibling failure without
+//! `keep-going`, stops only the work nobody else needs.
+//!
+//! **Finished nodes** are kept for the requests that were interested when
+//! they finished (`seen`), until those requests end. A later lookup reuses
+//! a finished node only if every request it would serve has seen it, so a
+//! failure is not retried within a request (upstream keeps goals for the
+//! lifetime of its per-client `Worker`), but is retried for a newer one.
+
+use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
+
+use ekabuild_core::{BuildResult, OutputsSpec, SingleDerivedPath, StorePath};
+use futures::future::BoxFuture;
+use parking_lot::Mutex;
+use tokio::sync::{mpsc, watch};
+use tokio::task::AbortHandle;
+
+use crate::executor::BuildEvent;
+use crate::store::SubstRef;
+use crate::{BuildMode, Priority, RequestEvent, RequestOptions};
+
+pub(crate) type NodeId = u64;
+pub(crate) type RequestId = u64;
+
+/// A node's result: a `BuildResult`, or an `Error` thrown inside a goal,
+/// which fails the whole operation upstream.
+pub(crate) type Outcome = Result<BuildResult, String>;
+pub(crate) type Shared = Arc<Outcome>;
+
+/// What a request's goals are keyed by besides the thing they realise.
+/// Requests with different profiles get their own orchestration nodes
+/// (so `keep-going` and `fallback` keep their exact per-request meaning)
+/// but share substitutions (by substituter) and builds.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct Profile {
+    pub(crate) mode: BuildMode,
+    pub(crate) keep_going: bool,
+    pub(crate) fallback: bool,
+    /// The `substitute` setting.
+    pub(crate) use_substitutes: bool,
+    pub(crate) subst: Option<SubstRef>,
+}
+
+impl Profile {
+    /// The same profile in normal mode (obtaining derivations and inputs).
+    pub(crate) fn normal(&self) -> Self {
+        Self {
+            mode: BuildMode::Normal,
+            ..self.clone()
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum NodeKey {
+    /// `StoreObjectSubstitutionGoal`.
+    Path {
+        path: StorePath,
+        repair: bool,
+        subst: Option<SubstRef>,
+    },
+    /// `DerivationTrampolineGoal` for a derivation in the store.
+    Goal {
+        drv: SingleDerivedPath,
+        outputs: OutputsSpec,
+        profile: Profile,
+    },
+    /// `DerivationTrampolineGoal` for an in-memory derivation
+    /// (`BuildDerivation`).
+    Inline {
+        drv_path: StorePath,
+        profile: Profile,
+    },
+    /// `DerivationGoal`. `inline`: the derivation came with the request
+    /// (or from resolution) rather than from the store.
+    Output {
+        drv_path: StorePath,
+        output: String,
+        profile: Profile,
+        inline: bool,
+    },
+    /// `DerivationBuildingGoal`. `bmCheck` and `bmRepair` never share with
+    /// `bmNormal`.
+    Build {
+        drv_path: StorePath,
+        mode: BuildMode,
+    },
+}
+
+/// Aggregated options of the requests interested in a build node.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Policy {
+    /// Some interested request allows local builds (`max-jobs` ≠ 0).
+    pub(crate) local_builds: bool,
+    /// 0 = unlimited; the most permissive wins.
+    pub(crate) max_silent_time: u64,
+    pub(crate) build_timeout: u64,
+    pub(crate) max_log_size: u64,
+    pub(crate) log_lines: usize,
+    /// The most urgent.
+    pub(crate) priority: Priority,
+    /// 0 = all.
+    pub(crate) cores: u32,
+}
+
+/// Most permissive of two limits where 0 is "unlimited".
+fn permissive(a: u64, b: u64) -> u64 {
+    if a == 0 || b == 0 { 0 } else { a.max(b) }
+}
+
+impl Policy {
+    fn aggregate<'a>(opts: impl Iterator<Item = &'a RequestOptions>) -> Self {
+        let mut p: Option<Policy> = None;
+        for o in opts {
+            let q = Policy {
+                local_builds: o.max_jobs != 0,
+                max_silent_time: o.max_silent_time,
+                build_timeout: o.build_timeout,
+                max_log_size: o.max_log_size,
+                log_lines: o.log_lines,
+                priority: o.priority,
+                cores: o.cores,
+            };
+            p = Some(match p {
+                None => q,
+                Some(p) => Policy {
+                    local_builds: p.local_builds || q.local_builds,
+                    max_silent_time: permissive(p.max_silent_time, q.max_silent_time),
+                    build_timeout: permissive(p.build_timeout, q.build_timeout),
+                    max_log_size: permissive(p.max_log_size, q.max_log_size),
+                    log_lines: p.log_lines.max(q.log_lines),
+                    priority: p.priority.min(q.priority),
+                    cores: if p.cores == 0 || q.cores == 0 {
+                        0
+                    } else {
+                        p.cores.max(q.cores)
+                    },
+                },
+            });
+        }
+        p.unwrap_or(Policy {
+            local_builds: false,
+            max_silent_time: 0,
+            build_timeout: 0,
+            max_log_size: 0,
+            log_lines: 0,
+            priority: Priority::Batch,
+            cores: 0,
+        })
+    }
+}
+
+#[derive(Debug)]
+struct Entry {
+    key: NodeKey,
+    reqs: HashMap<RequestId, u32>,
+    /// One element per live edge (a multiset).
+    children: Vec<NodeId>,
+    tx: watch::Sender<Option<Shared>>,
+    abort: Option<AbortHandle>,
+    finished: bool,
+    seen: BTreeSet<RequestId>,
+    policy: Option<watch::Sender<Policy>>,
+    /// For events: the derivation a build node builds.
+    drv_path: Option<StorePath>,
+}
+
+#[derive(Debug)]
+pub(crate) struct ReqInfo {
+    pub(crate) opts: RequestOptions,
+    pub(crate) events: mpsc::UnboundedSender<RequestEvent>,
+    seen: Vec<NodeId>,
+}
+
+impl ReqInfo {
+    pub(crate) fn new(opts: RequestOptions, events: mpsc::UnboundedSender<RequestEvent>) -> Self {
+        Self {
+            opts,
+            events,
+            seen: Vec::new(),
+        }
+    }
+}
+
+/// Who wants a node.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Parent {
+    Request(RequestId),
+    Node(NodeId),
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct GraphState {
+    entries: HashMap<NodeId, Entry>,
+    by_key: HashMap<NodeKey, NodeId>,
+    pub(crate) requests: HashMap<RequestId, ReqInfo>,
+    next_id: NodeId,
+    /// Build nodes whose interest set changed.
+    dirty: Vec<NodeId>,
+    /// Tasks to abort once the lock is released.
+    aborts: Vec<AbortHandle>,
+}
+
+impl GraphState {
+    fn add_req(&mut self, node: NodeId, r: RequestId) {
+        let mut stack = vec![node];
+        while let Some(id) = stack.pop() {
+            let Some(e) = self.entries.get_mut(&id) else {
+                continue;
+            };
+            let c = e.reqs.entry(r).or_insert(0);
+            *c += 1;
+            if *c == 1 {
+                stack.extend(e.children.iter().copied());
+                if e.policy.is_some() {
+                    self.dirty.push(id);
+                }
+                if e.finished
+                    && e.seen.insert(r)
+                    && let Some(info) = self.requests.get_mut(&r)
+                {
+                    info.seen.push(id);
+                }
+            }
+        }
+    }
+
+    fn del_req(&mut self, node: NodeId, r: RequestId) {
+        let mut stack = vec![node];
+        while let Some(id) = stack.pop() {
+            let Some(e) = self.entries.get_mut(&id) else {
+                continue;
+            };
+            let Some(c) = e.reqs.get_mut(&r) else {
+                continue;
+            };
+            *c -= 1;
+            if *c > 0 {
+                continue;
+            }
+            e.reqs.remove(&r);
+            stack.extend(e.children.iter().copied());
+            if e.policy.is_some() {
+                self.dirty.push(id);
+            }
+            if e.reqs.is_empty() && !e.finished {
+                self.cancel(id);
+            }
+        }
+    }
+
+    /// Remove an unfinished node nobody wants. Its receivers see the
+    /// channel close without a value.
+    fn cancel(&mut self, id: NodeId) {
+        if let Some(e) = self.entries.remove(&id) {
+            if self.by_key.get(&e.key) == Some(&id) {
+                self.by_key.remove(&e.key);
+            }
+            if let Some(a) = e.abort {
+                self.aborts.push(a);
+            }
+        }
+    }
+
+    fn reqs_of(&self, parent: Parent) -> Vec<RequestId> {
+        match parent {
+            Parent::Request(r) => vec![r],
+            Parent::Node(p) => self
+                .entries
+                .get(&p)
+                .map(|e| e.reqs.keys().copied().collect())
+                .unwrap_or_default(),
+        }
+    }
+
+    fn link(&mut self, parent: Parent, child: NodeId) {
+        match parent {
+            Parent::Request(r) => self.add_req(child, r),
+            Parent::Node(p) => {
+                let Some(e) = self.entries.get_mut(&p) else {
+                    return;
+                };
+                e.children.push(child);
+                for r in self.reqs_of(parent) {
+                    self.add_req(child, r);
+                }
+            }
+        }
+    }
+
+    fn unlink(&mut self, parent: Parent, child: NodeId) {
+        match parent {
+            Parent::Request(r) => self.del_req(child, r),
+            Parent::Node(p) => {
+                let Some(e) = self.entries.get_mut(&p) else {
+                    return;
+                };
+                if let Some(i) = e.children.iter().position(|c| *c == child) {
+                    e.children.swap_remove(i);
+                    for r in self.reqs_of(parent) {
+                        self.del_req(child, r);
+                    }
+                }
+            }
+        }
+    }
+
+    /// A node that can serve `parent`: unfinished, or finished and seen by
+    /// every request `parent` serves.
+    fn lookup(&self, key: &NodeKey, parent: Parent) -> Option<NodeId> {
+        let id = *self.by_key.get(key)?;
+        let e = self.entries.get(&id)?;
+        if !e.finished {
+            return Some(id);
+        }
+        let reqs = self.reqs_of(parent);
+        (!reqs.is_empty() && reqs.iter().all(|r| e.seen.contains(r))).then_some(id)
+    }
+
+    /// Recompute the policies of build nodes whose interest changed.
+    fn flush_policies(&mut self) {
+        let dirty = std::mem::take(&mut self.dirty);
+        for id in dirty {
+            let Some(e) = self.entries.get(&id) else {
+                continue;
+            };
+            let Some(tx) = &e.policy else {
+                continue;
+            };
+            let p = Policy::aggregate(
+                e.reqs
+                    .keys()
+                    .filter_map(|r| self.requests.get(r).map(|i| &i.opts)),
+            );
+            tx.send_if_modified(|old| {
+                if *old == p {
+                    false
+                } else {
+                    *old = p;
+                    true
+                }
+            });
+        }
+    }
+
+    fn finish(&mut self, id: NodeId, out: Shared) {
+        let Some(e) = self.entries.get_mut(&id) else {
+            return;
+        };
+        e.finished = true;
+        e.tx.send_replace(Some(out));
+        e.seen = e.reqs.keys().copied().collect();
+        let seen: Vec<RequestId> = e.seen.iter().copied().collect();
+        if seen.is_empty() {
+            self.cancel(id);
+            return;
+        }
+        for r in seen {
+            if let Some(info) = self.requests.get_mut(&r) {
+                info.seen.push(id);
+            }
+        }
+    }
+
+    /// A request ended: forget it, and drop finished nodes only it kept.
+    pub(crate) fn end_request(&mut self, r: RequestId) {
+        let Some(info) = self.requests.remove(&r) else {
+            return;
+        };
+        for id in info.seen {
+            let Some(e) = self.entries.get_mut(&id) else {
+                continue;
+            };
+            e.seen.remove(&r);
+            if e.seen.is_empty() && e.finished {
+                let e = self.entries.remove(&id);
+                if let Some(e) = e
+                    && self.by_key.get(&e.key) == Some(&id)
+                {
+                    self.by_key.remove(&e.key);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn emit(&self, id: NodeId, event: &BuildEvent) {
+        let Some(e) = self.entries.get(&id) else {
+            return;
+        };
+        let Some(drv_path) = &e.drv_path else {
+            return;
+        };
+        for r in e.reqs.keys() {
+            if let Some(info) = self.requests.get(r) {
+                let _ = info.events.send(RequestEvent::Build {
+                    drv_path: drv_path.clone(),
+                    event: event.clone(),
+                });
+            }
+        }
+    }
+
+    /// Send a warning to every request interested in `id`.
+    pub(crate) fn warn(&self, id: NodeId, msg: &str) {
+        let Some(e) = self.entries.get(&id) else {
+            return;
+        };
+        for r in e.reqs.keys() {
+            if let Some(info) = self.requests.get(r) {
+                let _ = info.events.send(RequestEvent::Warning(msg.to_owned()));
+            }
+        }
+    }
+
+    pub(crate) fn live_nodes(&self) -> usize {
+        self.entries.values().filter(|e| !e.finished).count()
+    }
+}
+
+/// The graph and its lock.
+#[derive(Debug, Default)]
+pub(crate) struct Graph {
+    pub(crate) state: Mutex<GraphState>,
+}
+
+/// What a node computes, given its context.
+pub(crate) type Make = Box<dyn FnOnce(NodeCx) -> BoxFuture<'static, Outcome> + Send>;
+
+/// A node's handle to the graph.
+#[derive(Clone)]
+pub(crate) struct NodeCx {
+    pub(crate) id: NodeId,
+    pub(crate) graph: Arc<Graph>,
+    pub(crate) policy: Option<watch::Receiver<Policy>>,
+}
+
+impl std::fmt::Debug for NodeCx {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NodeCx").field("id", &self.id).finish()
+    }
+}
+
+impl NodeCx {
+    pub(crate) fn emit(&self, event: &BuildEvent) {
+        self.graph.state.lock().emit(self.id, event);
+    }
+
+    pub(crate) fn warn(&self, msg: &str) {
+        self.graph.state.lock().warn(self.id, msg);
+    }
+}
+
+/// Run `f` on the state, then flush policy changes and abort cancelled
+/// tasks outside the lock.
+pub(crate) fn with_state<T>(graph: &Graph, f: impl FnOnce(&mut GraphState) -> T) -> T {
+    let (t, aborts) = {
+        let mut st = graph.state.lock();
+        let t = f(&mut st);
+        st.flush_policies();
+        (t, std::mem::take(&mut st.aborts))
+    };
+    for a in aborts {
+        a.abort();
+    }
+    t
+}
+
+/// An edge from a parent (a node or a request) to a child node, removed on
+/// drop.
+#[derive(Debug)]
+struct EdgeGuard {
+    graph: Arc<Graph>,
+    parent: Parent,
+    child: Option<NodeId>,
+}
+
+impl Drop for EdgeGuard {
+    fn drop(&mut self) {
+        if let Some(child) = self.child {
+            with_state(&self.graph, |st| st.unlink(self.parent, child));
+        }
+    }
+}
+
+/// Interest in a node, and the way to its result.
+#[derive(Debug)]
+pub(crate) struct Dep {
+    rx: watch::Receiver<Option<Shared>>,
+    _edge: EdgeGuard,
+}
+
+impl Dep {
+    /// The node's result, or `None` if it was cancelled.
+    pub(crate) async fn wait(&mut self) -> Option<Shared> {
+        wait_rx(&mut self.rx).await
+    }
+
+    pub(crate) fn receiver(&self) -> watch::Receiver<Option<Shared>> {
+        self.rx.clone()
+    }
+
+    /// The result if the node has finished.
+    pub(crate) fn peek(&self) -> Option<Shared> {
+        self.rx.borrow().clone()
+    }
+}
+
+pub(crate) async fn wait_rx(rx: &mut watch::Receiver<Option<Shared>>) -> Option<Shared> {
+    loop {
+        if let Some(v) = rx.borrow_and_update().clone() {
+            return Some(v);
+        }
+        if rx.changed().await.is_err() {
+            return rx.borrow().clone();
+        }
+    }
+}
+
+/// Find or create the node for `key` on behalf of `parent`, and add the
+/// edge. `make` runs only if a new node is created; `build_drv` marks a
+/// build node (it gets a policy and routes build events).
+pub(crate) fn depend(
+    graph: &Arc<Graph>,
+    parent: Parent,
+    key: NodeKey,
+    build_drv: Option<StorePath>,
+    make: Make,
+) -> Dep {
+    with_state(graph, |st| {
+        if let Some(id) = st.lookup(&key, parent) {
+            let rx = st.entries.get(&id).map(|e| e.tx.subscribe());
+            if let Some(rx) = rx {
+                st.link(parent, id);
+                return Dep {
+                    rx,
+                    _edge: EdgeGuard {
+                        graph: Arc::clone(graph),
+                        parent,
+                        child: Some(id),
+                    },
+                };
+            }
+        }
+        st.next_id += 1;
+        let id = st.next_id;
+        let (tx, rx) = watch::channel(None);
+        let (policy_tx, policy_rx) = match build_drv {
+            Some(_) => {
+                let (t, r) = watch::channel(Policy::aggregate(std::iter::empty()));
+                (Some(t), Some(r))
+            }
+            None => (None, None),
+        };
+        st.entries.insert(
+            id,
+            Entry {
+                key: key.clone(),
+                reqs: HashMap::new(),
+                children: Vec::new(),
+                tx,
+                abort: None,
+                finished: false,
+                seen: BTreeSet::new(),
+                policy: policy_tx,
+                drv_path: build_drv,
+            },
+        );
+        st.by_key.insert(key, id);
+        if policy_rx.is_some() {
+            st.dirty.push(id);
+        }
+        st.link(parent, id);
+        let wanted = st.entries.get(&id).is_some_and(|e| !e.reqs.is_empty());
+        if !wanted {
+            // The parent is being cancelled: so is this.
+            st.cancel(id);
+            return Dep {
+                rx,
+                _edge: EdgeGuard {
+                    graph: Arc::clone(graph),
+                    parent,
+                    child: None,
+                },
+            };
+        }
+        // The policy must be current before the node first looks at it.
+        st.flush_policies();
+        let cx = NodeCx {
+            id,
+            graph: Arc::clone(graph),
+            policy: policy_rx,
+        };
+        let g = Arc::clone(graph);
+        let fut = make(cx);
+        let task = tokio::spawn(async move {
+            let out = fut.await;
+            with_state(&g, |st| st.finish(id, Arc::new(out)));
+        });
+        if let Some(e) = st.entries.get_mut(&id) {
+            e.abort = Some(task.abort_handle());
+        }
+        Dep {
+            rx,
+            _edge: EdgeGuard {
+                graph: Arc::clone(graph),
+                parent,
+                child: Some(id),
+            },
+        }
+    })
+}
