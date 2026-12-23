@@ -195,7 +195,7 @@
 "fetchurl" = { xfail = "M2b: substitution from a binary cache for another store dir is unsupported (concern 30)" }
 "filter-source" = "pass"
 "fixed" = "pass"
-"fixed-slow-vs-bad" = { xfail = "decision-22: needs two concurrent builds; the client's --max-jobs 2 does not raise the daemon-wide pool (max-jobs = 1), so the test hangs until its timeout (design §8: the harness should run the daemon with max-jobs >= 2); also M3b with sandbox support" }
+"fixed-slow-vs-bad" = "pass"
 "flamegraph-profiler" = "pass"
 "formatter" = "pass"
 "function-trace" = "pass"

@@ -15,8 +15,8 @@ use ekabuild_core::derivation::{
     InputNode, MaskedHashCache, Masker,
 };
 use ekabuild_core::{
-    BuildFailureStatus, BuildOutcome, BuildSuccessStatus, DerivedPath, OutputsSpec, StoreDir,
-    StorePath,
+    BuildFailureStatus, BuildOutcome, BuildSuccessStatus, ContentAddress, ContentAddressMethod,
+    DerivedPath, Hash, HashAlgo, OutputsSpec, StoreDir, StorePath,
 };
 use ekabuild_wire::daemon::{
     AddTextToStoreRequest, BuildPathsRequest, Request, Response, StderrMessage,
@@ -131,6 +131,38 @@ impl Drvs {
         assert_eq!(p, drv.store_path(&self.store_dir).unwrap());
         self.known.insert(p.clone(), drv);
         p
+    }
+
+    /// A flat sha256 fixed-output derivation declaring the hash of
+    /// `declared` and running `script`.
+    fn make_fixed(&mut self, name: &str, declared: &str, script: &str) -> Derivation {
+        let mut drv = self.make(name, &["out"], script, &[]);
+        drv.outputs.insert(
+            "out".to_owned(),
+            DerivationOutput::CaFixed {
+                ca: ContentAddress {
+                    method: ContentAddressMethod::Flat,
+                    hash: Hash::compute(HashAlgo::Sha256, declared.as_bytes()),
+                },
+            },
+        );
+        drv.env
+            .insert(b"out".as_slice().into(), b"".as_slice().into());
+        let known = self.known.clone();
+        let read = move |p: &StorePath| -> Result<Derivation, DerivationError> {
+            known
+                .get(p)
+                .cloned()
+                .ok_or_else(|| DerivationError::Read(p.to_string()))
+        };
+        let m = Masker {
+            store_dir: &self.store_dir,
+            read: &read,
+            cache: &self.cache,
+            xp: ExperimentalFeatures::default(),
+        };
+        m.fill_in_output_paths(&mut drv).unwrap();
+        drv
     }
 
     fn out(&self, drv: &StorePath, name: &str) -> StorePath {
@@ -434,5 +466,63 @@ async fn untrusted_build_derivation_needs_content_addressing() {
     assert_eq!(
         e.msg,
         "you are not privileged to build input-addressed derivations"
+    );
+}
+
+/// `fixed-slow-vs-bad` (NixOS/nix#15846): `bad`'s correct path is `slow`'s
+/// declared output, locked by `slow`'s build that never ends. `bad` must
+/// fail with the hash mismatch without taking that path, and the request
+/// (no `keep-going`) must then cancel `slow` and return.
+#[tokio::test(flavor = "multi_thread")]
+async fn wrong_hash_fixed_output_does_not_wait_for_a_locked_correct_path() {
+    let d = Daemon::start(&["--force-trusted"], "sandbox = false\nmax-jobs = 4\n");
+    let mut c = d.connect().await;
+    let mut drvs = Drvs::new(d.store_dir.clone());
+    let slow = drvs.make_fixed(
+        "fixed",
+        "fixed",
+        "echo slow-started; while :; do echo -n .; done",
+    );
+    let slow_out = slow.outputs["out"]
+        .path(&d.store_dir, "fixed", "out")
+        .unwrap()
+        .unwrap();
+    let slow = drvs.add(&mut c, slow).await;
+    let bad = drvs.make_fixed(
+        "fixed",
+        "wrong",
+        // Give `slow` time to start (`PATH` has no `sleep`).
+        "i=0; while [ $i -lt 100000 ]; do i=$((i+1)); done; printf fixed > $out",
+    );
+    let bad = drvs.add(&mut c, bad).await;
+
+    let (r, _, texts) = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        build(&mut c, vec![all(&slow), all(&bad)], BuildMode::Normal),
+    )
+    .await
+    .expect("the build hangs");
+    // `slow` was cancelled (no result); `bad` failed.
+    assert_eq!(r.len(), 1, "{r:?}");
+    assert_eq!(r[0].path, all(&bad));
+    let BuildOutcome::Failure(f) = &r[0].result.outcome else {
+        panic!("{r:?}")
+    };
+    assert!(
+        f.msg.contains("hash mismatch in fixed-output derivation"),
+        "{}",
+        f.msg
+    );
+    assert!(
+        texts
+            .iter()
+            .any(|t| t.contains("building") && t.contains(&slow.to_string())),
+        "{texts:?}"
+    );
+    // `bad`'s output was not moved to `slow`'s path.
+    assert!(
+        !PathBuf::from(d.store_dir.display(&slow_out)).exists(),
+        "{}",
+        d.store_dir.display(&slow_out)
     );
 }

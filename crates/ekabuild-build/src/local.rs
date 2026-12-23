@@ -1191,6 +1191,11 @@ async fn run(inner: Arc<Inner>, job: BuildJob, grant: Grant, events: EventSink) 
                     None => inner.host.signer(),
                 },
                 log_error: &log_error,
+                try_lock_path: &|p| {
+                    job.path_locks
+                        .try_lock(p)
+                        .map(|g| -> Box<dyn Send> { Box::new(g) })
+                },
             };
             let r = register_outputs(&req);
             if let (Ok(r), Some(roots)) = (&r, &settings.roots) {

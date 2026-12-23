@@ -1072,6 +1072,7 @@ async fn build_node(
             mode,
             outputs: outputs.clone(),
             context: policy.borrow().context.clone(),
+            path_locks: crate::locks::PathLocks::new(Arc::clone(&inner.locks)),
         };
         let mut tail = Tail::default();
         let res = monitor::run(&inner, &cx, &mut policy, job, grant, &mut tail).await;

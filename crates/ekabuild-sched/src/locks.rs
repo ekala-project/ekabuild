@@ -83,4 +83,71 @@ impl OutputLocks {
         }
         held
     }
+
+    /// Take the lock on `path` if it is free, without waiting.
+    fn try_lock_path(self: &Arc<Self>, path: &StorePath) -> Option<PathLockGuard> {
+        let key = LockKey::Path(path.clone());
+        let m = self.get(&key);
+        match Arc::clone(&m).try_lock_owned() {
+            Ok(g) => Some(PathLockGuard {
+                locks: Arc::clone(self),
+                key,
+                m,
+                guard: Some(g),
+            }),
+            Err(_) => {
+                self.release_entry(&key, &m);
+                None
+            }
+        }
+    }
+
+    /// Drops `key`'s map entry if `m` (ours) and the map's are the last
+    /// references.
+    fn release_entry(&self, key: &LockKey, m: &Arc<AsyncMutex<()>>) {
+        let mut map = self.map.lock();
+        if Arc::strong_count(m) == 2 {
+            map.remove(key);
+        }
+    }
+}
+
+/// The scheduler's output locks as seen by executors: a build that finds
+/// its output at a path other than the one it locked (a fixed-output
+/// derivation with the wrong hash) try-locks that path before moving the
+/// output there (`nix:src/libstore/build/derivation-builder-impl.cc`,
+/// "Lock final output path, if not already locked"; NixOS/nix#15846).
+#[derive(Debug, Clone)]
+pub struct PathLocks(Arc<OutputLocks>);
+
+impl PathLocks {
+    /// Locks of a scheduler-less executor (tests): nothing else holds them.
+    pub fn standalone() -> Self {
+        Self(Arc::default())
+    }
+
+    pub(crate) fn new(locks: Arc<OutputLocks>) -> Self {
+        Self(locks)
+    }
+
+    /// Take the lock on `path` if no build holds it; `None` if one does.
+    pub fn try_lock(&self, path: &StorePath) -> Option<PathLockGuard> {
+        self.0.try_lock_path(path)
+    }
+}
+
+/// A lock taken with [`PathLocks::try_lock`], released on drop.
+#[derive(Debug)]
+pub struct PathLockGuard {
+    locks: Arc<OutputLocks>,
+    key: LockKey,
+    m: Arc<AsyncMutex<()>>,
+    guard: Option<OwnedMutexGuard<()>>,
+}
+
+impl Drop for PathLockGuard {
+    fn drop(&mut self) {
+        drop(self.guard.take());
+        self.locks.release_entry(&self.key, &self.m);
+    }
 }

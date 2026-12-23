@@ -117,6 +117,15 @@ let
         passthru = (prev.passthru or { }) // {
           inherit shim backend;
         };
+      }
+      // lib.optionalAttrs (backend == "ekabuild") {
+        # Daemon-wide limits (Decision 22): tests like fixed-slow-vs-bad pass
+        # `--max-jobs 2`, which only lowers a client's share under ekabuild.
+        # Under `env`: the test derivation uses structured attrs, which
+        # export only `env.*` to the build environment.
+        env = (prev.env or { }) // {
+          _EKABUILD_DAEMON_EXTRA_CONFIG = "max-jobs = 4";
+        };
       });
 
   check =

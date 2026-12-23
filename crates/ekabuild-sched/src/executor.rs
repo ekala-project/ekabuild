@@ -24,6 +24,7 @@ use futures::future::BoxFuture;
 use tokio::sync::mpsc;
 
 use crate::BuildMode;
+use crate::locks::PathLocks;
 use crate::pool::{Grant, TokenPool};
 
 /// Identifies an executor in logs and in placement decisions.
@@ -101,6 +102,9 @@ pub struct BuildJob {
     pub outputs: BTreeMap<String, Option<StorePath>>,
     /// The requesting client's executor settings, if any.
     pub context: Option<JobContext>,
+    /// The scheduler's output locks, for an output that ends up at a path
+    /// the job did not lock.
+    pub path_locks: PathLocks,
 }
 
 /// A structured `@nix` log line or activity (`LogJson` in the design);

@@ -79,6 +79,7 @@ pub use executor::{
     BuildEvent, BuildJob, BuiltOutputs, EventSink, Executor, ExecutorId, JobContext, JobShape,
     LogJson, Rejection, RunFailure, RunOutcome,
 };
+pub use locks::{PathLockGuard, PathLocks};
 pub use pool::{Grant, Priority, Ticket, TokenPool};
 pub use store::{
     Clock, StoreResult, StoreView, SubstFailure, SubstOutcome, Substitute, SystemClock,
@@ -241,7 +242,7 @@ pub(crate) struct Inner {
     pub(crate) clock: Arc<dyn Clock>,
     pub(crate) graph: Arc<Graph>,
     pub(crate) roots: Mutex<BTreeMap<StorePath, usize>>,
-    pub(crate) locks: locks::OutputLocks,
+    pub(crate) locks: Arc<locks::OutputLocks>,
     pub(crate) subst_jobs: Option<Semaphore>,
     next_request: AtomicU64,
 }
@@ -310,7 +311,7 @@ impl Scheduler {
                 clock,
                 graph: Arc::new(Graph::default()),
                 roots: Mutex::new(BTreeMap::new()),
-                locks: locks::OutputLocks::default(),
+                locks: Arc::default(),
                 subst_jobs,
                 next_request: AtomicU64::new(0),
             }),

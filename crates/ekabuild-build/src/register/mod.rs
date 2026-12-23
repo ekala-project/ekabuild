@@ -151,7 +151,14 @@ pub struct RegisterRequest<'a> {
     pub signer: &'a dyn Signer,
     /// Upstream `printError`/`logError` (diff hook output and failures).
     pub log_error: &'a dyn Fn(&str),
+    /// Try-locks a path the build did not lock (the scheduler's
+    /// [`PathLocks`](ekabuild_sched::PathLocks)): the lock while held, or
+    /// `None` if another build holds it.
+    pub try_lock_path: TryLockPath<'a>,
 }
+
+/// See [`RegisterRequest::try_lock_path`].
+pub type TryLockPath<'a> = &'a dyn Fn(&StorePath) -> Option<Box<dyn Send>>;
 
 /// The result of [`register_outputs`].
 #[derive(Debug, Clone, Default)]
@@ -570,6 +577,9 @@ fn register_inner(ctx: &mut Ctx<'_, '_>) -> Result<Registered, RegisterError> {
     let mut output_rewrites: BTreeMap<String, String> = BTreeMap::new();
     let mut infos: BTreeMap<String, ValidPathInfo> = BTreeMap::new();
     let mut to_commit: Vec<OutputCommit> = Vec::new();
+    // Locks on final paths the scheduler did not lock, held until the
+    // outputs are registered.
+    let mut final_locks: Vec<Box<dyn Send>> = Vec::new();
     for name in sorted {
         let output = drv
             .outputs
@@ -698,6 +708,32 @@ fn register_inner(ctx: &mut Ctx<'_, '_>) -> Result<Registered, RegisterError> {
                 )));
             }
         };
+        // Lock the final path if it is not the one the scheduler locked:
+        // a fixed-output derivation with the wrong hash. Without waiting:
+        // a build of the derivation with the right hash may hold it, and
+        // waiting for it could deadlock (NixOS/nix#15846). If it is held,
+        // the output is dropped and the hash mismatch reported
+        // (`derivation-builder-impl.cc`, "Lock final output path").
+        // Floating CA outputs are not locked (upstream waits for them).
+        if let DerivationOutput::CaFixed { .. } = output
+            && output.path(req.store_dir, &drv.name, &name)?.as_ref() != Some(&info.path)
+        {
+            match (req.try_lock_path)(&info.path) {
+                Some(g) => final_locks.push(g),
+                None => {
+                    tracing::debug!(
+                        "failed to lock correct output path of {pdrv}, namely {}, not moving output",
+                        ctx.real(&info.path).display()
+                    );
+                    delete_path(&actual)?;
+                    check_ca_output(req.store_dir, req.drv_path, output, &info, &name)?;
+                    return Err(RegisterError::Other(format!(
+                        "output '{name}' of '{pdrv}' is at '{}', which another build holds",
+                        ctx.print(&info.path)
+                    )));
+                }
+            }
+        }
         if merged_ingest.is_none() {
             ctx.canon_no_uid(&actual)?;
         }

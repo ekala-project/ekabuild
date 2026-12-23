@@ -160,6 +160,7 @@ impl<'e> Run<'e> {
             tmp_dir: &tmp,
             signer: &NoSigner,
             log_error: &|_| {},
+            try_lock_path: &|_| Some(Box::new(())),
         };
         register_outputs(&req)
     }
