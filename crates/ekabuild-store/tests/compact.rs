@@ -454,3 +454,61 @@ fn compaction_waits_for_older_ingests() {
     assert_eq!(r.objects_dropped, 0, "{r:?}");
     assert_renders(&store, &BTreeMap::from([(sp(1), n)]));
 }
+
+/// A cancelled run stops before the mark, or between batches with what it
+/// did so far committed; the store stays consistent and the next run
+/// finishes the job.
+#[test]
+fn cancellation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path().join("state"), config()).unwrap();
+    let mut live = BTreeMap::new();
+    for v in 0..12 {
+        let n = nar(v, v);
+        add(&store, &sp(v), &n);
+        live.insert(sp(v), n);
+    }
+    for v in 0..10 {
+        delete(&store, &sp(v));
+        live.remove(&sp(v));
+    }
+    assert_eq!(store.pack_bytes().unwrap(), pack_bytes(&store));
+    let before = pack_bytes(&store);
+
+    let flag = Arc::new(AtomicBool::new(true));
+    let r = store
+        .compact_objects(&no_retention().with_cancel(flag.clone()))
+        .unwrap();
+    assert!(r.cancelled && r.skipped.is_some(), "{r:?}");
+    assert_eq!(pack_bytes(&store), before);
+
+    // Cancel once the first batch has committed.
+    flag.store(false, Ordering::SeqCst);
+    let f = flag.clone();
+    let hook: ekabuild_store::compact::CompactHook = Arc::new(move |s| {
+        if s == ekabuild_store::CompactStep::Committed {
+            f.store(true, Ordering::SeqCst);
+        }
+    });
+    let r = store
+        .compact_objects(&no_retention().with_cancel(flag).with_progress(hook))
+        .unwrap();
+    assert!(r.cancelled && r.skipped.is_none(), "{r:?}");
+    assert!(r.reclaimed_bytes > 0 && r.dead_bytes_left > 0, "{r:?}");
+    assert!(r.summary().contains("(cancelled)"), "{}", r.summary());
+    assert_renders(&store, &live);
+
+    let r = store.compact_objects(&no_retention()).unwrap();
+    assert!(!r.cancelled && r.reclaimed_bytes > 0, "{r:?}");
+    assert_renders(&store, &live);
+
+    // The outcome record, readable without the store's lock.
+    let state = tmp.path().join("state");
+    assert_eq!(ekabuild_store::read_last_compaction(&state).unwrap(), None);
+    store.record_last_compaction(&r.summary()).unwrap();
+    let (t, line) = ekabuild_store::read_last_compaction(&state)
+        .unwrap()
+        .unwrap();
+    assert!(t > 0);
+    assert_eq!(line, r.summary());
+}

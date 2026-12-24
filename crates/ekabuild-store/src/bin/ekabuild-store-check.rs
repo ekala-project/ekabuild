@@ -8,6 +8,7 @@
 //! ekabuild-store-check check --state DIR [--store-dir DIR]
 //! ekabuild-store-check stats --state DIR
 //! ekabuild-store-check compact --state DIR [--dry-run] [--retention-period DUR] [--retention-max-size N] [--dead-percent P]
+//! ekabuild-store-check last-compaction --state DIR
 //! ekabuild-store-check forget --state DIR --paths FILE...
 //! ekabuild-store-check crash-loop N --state DIR --store-dir DIR --paths FILE... [--max-delay-ms MS] [--power-loss]
 //! ```
@@ -33,7 +34,10 @@
 //! `compact`: CAS object reclamation (`ekabuild_store::compact`) with the
 //! daemon's defaults unless overridden (`DUR`: seconds or `s/m/h/d/w`;
 //! `N`: bytes with `K/M/G/T`). It needs the state dir's lock, so stop the
-//! daemon first (a running daemon compacts after every deleting GC).
+//! daemon first (a running daemon compacts in the background after a
+//! deleting GC). `last-compaction` prints the outcome of the latest run,
+//! the daemon's or `compact`'s; it takes no lock, so it works while the
+//! daemon runs.
 //! `forget` unregisters paths from the state dir only (no store dir is
 //! touched); a cas-only path still referenced by others keeps its row but
 //! loses its content (root node). For measuring compaction.
@@ -57,7 +61,7 @@ use ekabuild_store::objects::list_packs;
 use ekabuild_store::powerloss::simulate_power_loss;
 use ekabuild_store::{
     Coexistence, CompactOptions, ImportOptions, ImportProgress, NarDigest, NixCoexist, Store,
-    StoreConfig, dump_digest, remove_tree,
+    StoreConfig, dump_digest, read_last_compaction, remove_tree,
 };
 use parking_lot::Mutex;
 use rayon::prelude::*;
@@ -730,6 +734,11 @@ fn cmd_compact(a: &Args) -> Res<bool> {
         opts = opts.with_min_dead_percent(p);
     }
     let r = store.compact_objects(&opts).map_err(|e| e.to_string())?;
+    if !a.dry_run {
+        store
+            .record_last_compaction(&r.summary())
+            .map_err(|e| e.to_string())?;
+    }
     println!(
         "{}{}",
         if a.dry_run { "dry run: " } else { "" },
@@ -752,6 +761,24 @@ fn cmd_compact(a: &Args) -> Res<bool> {
     );
     print_stats(&store)?;
     Ok(r.skipped.is_none())
+}
+
+fn cmd_last_compaction(a: &Args) -> Res<bool> {
+    let state = a.state.as_ref().ok_or("--state is required")?;
+    match read_last_compaction(state).map_err(|e| e.to_string())? {
+        Some((time, summary)) => {
+            let ago = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs())
+                .saturating_sub(u64::try_from(time).unwrap_or(0));
+            println!("last compaction: {ago} s ago (at {time}): {summary}");
+            Ok(true)
+        }
+        None => {
+            println!("last compaction: none recorded");
+            Ok(true)
+        }
+    }
 }
 
 fn cmd_forget(a: &Args) -> Res<bool> {
@@ -1092,7 +1119,7 @@ fn main() -> ExitCode {
     let mut it = std::env::args().skip(1);
     let Some(cmd) = it.next() else {
         eprintln!(
-            "usage: ekabuild-store-check <dump-verify|import|render-verify|materialise|check|stats|compact|forget|crash-loop> ..."
+            "usage: ekabuild-store-check <dump-verify|import|render-verify|materialise|check|stats|compact|last-compaction|forget|crash-loop> ..."
         );
         return ExitCode::from(2);
     };
@@ -1114,6 +1141,7 @@ fn main() -> ExitCode {
             .map(|()| true),
         "content-digest" => cmd_content_digest(&args),
         "compact" => cmd_compact(&args),
+        "last-compaction" => cmd_last_compaction(&args),
         "forget" => cmd_forget(&args),
         "crash-loop" => cmd_crash_loop(&args),
         "crash-child" => cmd_crash_child(&args),

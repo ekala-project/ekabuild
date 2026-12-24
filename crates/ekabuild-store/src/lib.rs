@@ -41,7 +41,9 @@ pub mod tmpdir;
 mod verify;
 
 pub use coexist::{Coexistence, NixCoexist, StoreMode};
-pub use compact::{CompactOptions, CompactReport, CompactStep};
+pub use compact::{
+    CompactOptions, CompactReport, CompactStep, LAST_COMPACTION_FILE, read_last_compaction,
+};
 pub use error::{NarDigest, StoreError};
 pub use fsutil::{make_tree_writable, remove_tree};
 pub use import::{ImportFailure, ImportOptions, ImportProgress, ImportReport};

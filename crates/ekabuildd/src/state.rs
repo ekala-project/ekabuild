@@ -35,6 +35,8 @@ pub(crate) struct Daemon {
     pub(crate) masked_cache: ekabuild_core::derivation::MaskedHashCache,
     /// The scheduler and executor (set once at startup, [`Daemon::builds`]).
     pub(crate) builds: std::sync::OnceLock<crate::build_ops::Builds>,
+    /// Background CAS compaction after deleting GCs.
+    pub(crate) compactor: Arc<crate::compactor::Compactor>,
     path_locks: Arc<PathLocks>,
     spool_seq: AtomicU64,
 }
@@ -101,6 +103,7 @@ impl Daemon {
             subst,
             masked_cache: ekabuild_core::derivation::MaskedHashCache::default(),
             builds: std::sync::OnceLock::new(),
+            compactor: Arc::default(),
             path_locks: Arc::default(),
             spool_seq: AtomicU64::new(0),
         }

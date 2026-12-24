@@ -25,8 +25,8 @@ use std::thread::JoinHandle;
 use ekabuild_config::DaemonSettings;
 use ekabuild_core::derived_path::SingleDerivedPath;
 use ekabuild_core::{
-    BuildFailureStatus, BuildSuccessStatus, DerivedPath, DrvOutput, OutputsSpec, Realisation,
-    StoreDir, StorePath, UnkeyedRealisation, ValidPathInfo,
+    BuildFailureStatus, BuildSuccessStatus, ContentAddress, DerivedPath, DrvOutput, OutputsSpec,
+    Realisation, StoreDir, StorePath, UnkeyedRealisation, ValidPathInfo,
 };
 use ekabuild_store::IngestedNar;
 use ekabuild_subst::{
@@ -277,6 +277,13 @@ impl SubstCx {
 
     /// Substitutes `path` (and its missing references). Blocking.
     pub(crate) fn substitute(&self, path: &StorePath) -> Realised {
+        self.substitute_ca(path, None)
+    }
+
+    /// [`SubstCx::substitute`] with `path`'s content address, if known (a
+    /// fixed-output derivation's output), for caches of another store dir.
+    /// Blocking.
+    pub(crate) fn substitute_ca(&self, path: &StorePath, ca: Option<ContentAddress>) -> Realised {
         self.roots.add(path);
         match self.daemon.is_valid(path) {
             Ok(true) => return Ok(BuildSuccessStatus::AlreadyValid),
@@ -287,7 +294,7 @@ impl SubstCx {
             return Err(self.no_substituters(path));
         };
         match capture(&self.log, || {
-            self.rt.block_on(sub.substitute(path, self.sink()))
+            self.rt.block_on(sub.substitute_ca(path, ca, self.sink()))
         }) {
             Ok(SubstituteOutcome::AlreadyValid) => Ok(BuildSuccessStatus::AlreadyValid),
             Ok(SubstituteOutcome::Substituted(_)) => Ok(BuildSuccessStatus::Substituted),
@@ -378,11 +385,22 @@ impl SubstCx {
         &self,
         paths: impl IntoIterator<Item = StorePath>,
     ) -> Result<BTreeMap<StorePath, SubstitutablePathInfo>, OpError> {
+        self.infos_ca(paths.into_iter().map(|p| (p, None)))
+    }
+
+    /// [`SubstCx::infos`] with each path's content address, if known
+    /// (`StorePathCAMap`). Blocking.
+    pub(crate) fn infos_ca(
+        &self,
+        paths: impl IntoIterator<Item = (StorePath, Option<ContentAddress>)>,
+    ) -> Result<BTreeMap<StorePath, SubstitutablePathInfo>, OpError> {
         let Some(sub) = &self.sub else {
             return Ok(BTreeMap::new());
         };
-        capture(&self.log, || self.rt.block_on(sub.query_path_infos(paths)))
-            .map_err(|e| OpError::new(e.inner().to_string()))
+        capture(&self.log, || {
+            self.rt.block_on(sub.query_path_infos_ca(paths))
+        })
+        .map_err(|e| OpError::new(e.inner().to_string()))
     }
 
     /// `querySubstitutablePaths`. Blocking.
@@ -490,7 +508,9 @@ impl SubstCx {
                         }
                     }
                     if known && allowed {
-                        let infos = self.infos(invalid.iter().cloned())?;
+                        let ca = parsed.ca();
+                        let infos =
+                            self.infos_ca(invalid.iter().map(|p| (p.clone(), ca.cloned())))?;
                         if invalid.iter().all(|p| infos.contains_key(p)) {
                             todo.extend(invalid.into_iter().map(DerivedPath::Opaque));
                             continue;

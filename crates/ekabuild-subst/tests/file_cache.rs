@@ -527,3 +527,87 @@ async fn realisations() {
     let err = sub.query_realisation(&other).await.unwrap_err();
     assert!(err.to_string().contains("as a build trace value"), "{err}");
 }
+
+/// A cache for another store dir (`?store=`, concern 30) serves a
+/// content-addressed path without references when the caller knows its
+/// content address (`StoreObjectSubstitutionGoal`): it is looked up under
+/// the path recomputed in the cache's store dir and registered under ours.
+/// Nothing else comes from such a cache.
+#[tokio::test(flavor = "multi_thread")]
+async fn cache_for_another_store_dir() {
+    use ekabuild_core::{ContentAddressMethod, StoreDir};
+    let tmp = tempfile::tempdir().unwrap();
+    // The cache's paths are in /nix/store; ours in /other/store.
+    let (flat, flat_nar) = flat_ca_info("fetchurl.sh", b"#!/bin/sh\necho hi\n");
+    let ia_nar = nar_file(b"input-addressed");
+    let ia = info_for(&path(3, "ia"), &ia_nar, &[]);
+    write_cache(
+        tmp.path(),
+        INFO,
+        &[
+            Entry {
+                sign: false,
+                ..Entry::new(flat.clone(), flat_nar.clone())
+            },
+            Entry::new(ia.clone(), ia_nar),
+        ],
+    );
+    let ours = StoreDir::new("/other/store");
+    let uri = format!("{}?store=/nix/store/", file_uri(tmp.path()));
+    let mut c = config(vec![uri]);
+    c.store_dir = ours.clone();
+    let sub = Substituter::new(&c).unwrap();
+    let ca = flat.info.ca.clone().unwrap();
+    let here = ours
+        .make_fixed_output_path(
+            "fetchurl.sh",
+            ContentAddressMethod::Flat,
+            &ca.hash,
+            &Default::default(),
+            false,
+        )
+        .unwrap();
+    assert_ne!(here, flat.path);
+
+    let sink = MemSink::default();
+    // Without the content address the cache is not asked.
+    let err = sub.substitute(&here, sink.arc()).await.unwrap_err();
+    assert!(err.is_no_substituters(), "{err}");
+    let err = sub.substitute(&ia.path, sink.arc()).await.unwrap_err();
+    assert!(err.is_no_substituters(), "{err}");
+    assert!(
+        sub.query_substitutable_paths([ia.path.clone()])
+            .await
+            .is_empty()
+    );
+    assert!(
+        sub.query_path_infos([ia.path.clone()])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(sink.0.lock().begins, 0);
+
+    // With it, the object comes under our path.
+    let out = sub
+        .substitute_ca(&here, Some(ca.clone()), sink.arc())
+        .await
+        .unwrap();
+    let s = substituted(&out);
+    assert_eq!(s.info.path, here);
+    assert_eq!(s.info.info.ca, Some(ca.clone()));
+    assert!(s.verified.ca_verified);
+    assert_eq!(sink.0.lock().valid[&here].1, flat_nar);
+
+    // A `store` parameter that `nix-cache-info` contradicts makes the cache
+    // unusable.
+    let mut c = config(vec![format!("{}?store=/fnord/store", file_uri(tmp.path()))]);
+    c.store_dir = ours;
+    let sink = MemSink::default();
+    let err = Substituter::new(&c)
+        .unwrap()
+        .substitute_ca(&here, Some(ca), sink.arc())
+        .await
+        .unwrap_err();
+    assert!(err.is_no_substituters(), "{err}");
+}

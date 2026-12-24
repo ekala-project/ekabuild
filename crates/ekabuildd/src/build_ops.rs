@@ -512,11 +512,13 @@ impl Substitute for DaemonSubst {
         &self,
         path: &StorePath,
         _repair: bool,
+        ca: Option<&ekabuild_core::ContentAddress>,
     ) -> BoxFuture<'static, Result<SubstOutcome, SubstFailure>> {
         let cx = self.cx.clone();
         let p = path.clone();
+        let ca = ca.cloned();
         Box::pin(async move {
-            let r = tokio::task::spawn_blocking(move || cx.substitute(&p))
+            let r = tokio::task::spawn_blocking(move || cx.substitute_ca(&p, ca))
                 .await
                 .map_err(|e| SubstFailure {
                     status: BuildFailureStatus::MiscFailure,

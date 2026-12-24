@@ -265,6 +265,7 @@ impl Substitute for FakeSubst {
         &self,
         path: &StorePath,
         _repair: bool,
+        _ca: Option<&ekabuild_core::ContentAddress>,
     ) -> BoxFuture<'static, Result<SubstOutcome, SubstFailure>> {
         self.calls.lock().push(path.clone());
         let b = self.paths.lock().get(path).cloned();

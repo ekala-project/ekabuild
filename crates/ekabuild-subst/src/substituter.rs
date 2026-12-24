@@ -10,7 +10,11 @@
 //!   is `trusted`); references are substituted first; a NAR that is gone is
 //!   a warning, any other failure marks the result "transient"; an error
 //!   while *asking* a cache is logged when the next one is tried and, if
-//!   nothing had the path, returned unless `fallback` is set.
+//!   nothing had the path, returned unless `fallback` is set;
+//! - a cache for another store dir (`?store=`) only serves content-addressed
+//!   paths without references: the path is recomputed in the cache's store
+//!   dir from the content address the caller knows (a fixed-output
+//!   derivation's), and the object is registered under our path.
 //!
 //! Improvements adopted from `research/upstream/`:
 //! - narinfo lookups go to **all** caches concurrently (NixOS/nix#649,
@@ -34,7 +38,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use ekabuild_core::{DrvOutput, StoreDir, StorePath, UnkeyedRealisation, ValidPathInfo};
+use ekabuild_core::{
+    ContentAddress, ContentAddressMethod, DrvOutput, StoreDir, StorePath, UnkeyedRealisation,
+    ValidPathInfo,
+};
 use futures::future::{BoxFuture, FutureExt as _, Shared, join_all};
 use futures::stream::{self, StreamExt as _};
 use parking_lot::Mutex;
@@ -48,7 +55,7 @@ use crate::error::SubstError;
 use crate::narinfo::NarInfo;
 use crate::narinfo_cache::{Lookup, NarInfoCache};
 use crate::pipeline::{self, ChannelReader, Expected};
-use crate::signing::{PublicKeys, TrustPolicy};
+use crate::signing::{PublicKeys, TrustPolicy, is_content_addressed};
 use crate::sink::{NarSink, VerifiedNar};
 use crate::transfer::Transfer;
 
@@ -275,7 +282,8 @@ impl Substituter {
         let res = join_all(inner.caches.iter().map(|c| async move {
             (
                 c.clone(),
-                c.ensure_init(&inner.store_dir, inner.meta_ttl).await,
+                c.ensure_init(c.store_dir(&inner.store_dir), inner.meta_ttl)
+                    .await,
             )
         }))
         .await;
@@ -304,7 +312,7 @@ impl Substituter {
             Lookup::Absent => None,
             Lookup::Unknown => {
                 let r = cache
-                    .get_narinfo(&inner.store_dir, path)
+                    .get_narinfo(cache.store_dir(&inner.store_dir), path)
                     .await?
                     .map(Arc::new);
                 inner
@@ -379,11 +387,27 @@ impl Substituter {
         &self,
         paths: impl IntoIterator<Item = StorePath>,
     ) -> Result<BTreeMap<StorePath, SubstitutablePathInfo>, SubstError> {
+        self.query_path_infos_ca(paths.into_iter().map(|p| (p, None)))
+            .await
+    }
+
+    /// [`Substituter::query_path_infos`] with each path's content address,
+    /// if known (`StorePathCAMap`), as upstream's
+    /// `querySubstitutablePathInfos` (`nix:src/libstore/misc.cc:89-150`): a
+    /// cache for another store dir is asked only about a path with a
+    /// content address, and its answer counts only if content-addressed
+    /// there and without references. Upstream recomputes the path in *our*
+    /// store dir there (not the cache's, unlike the substitution goal), so
+    /// such a cache is asked for our path's hash part; that is kept.
+    pub async fn query_path_infos_ca(
+        &self,
+        paths: impl IntoIterator<Item = (StorePath, Option<ContentAddress>)>,
+    ) -> Result<BTreeMap<StorePath, SubstitutablePathInfo>, SubstError> {
         let caches = self.active_caches().await;
         let caches = &caches;
         let results: Vec<_> = stream::iter(paths)
-            .map(|p| async move {
-                let r = self.find(caches, &p).await;
+            .map(|(p, ca)| async move {
+                let r = self.find_for_query(caches, &p, ca.as_ref()).await;
                 (p, r)
             })
             .buffer_unordered(QUERY_CONCURRENCY)
@@ -406,6 +430,61 @@ impl Substituter {
         Ok(out)
     }
 
+    /// The loop of `querySubstitutablePathInfos` for one path.
+    async fn find_for_query(
+        &self,
+        caches: &[Arc<BinaryCache>],
+        path: &StorePath,
+        ca: Option<&ContentAddress>,
+    ) -> Result<Option<(Arc<BinaryCache>, Arc<NarInfo>)>, SubstError> {
+        let ours = &self.inner.store_dir;
+        let sub_path = match ca {
+            Some(ca) => match fixed_output_path(ours, path.name(), ca) {
+                Ok(p) => {
+                    if p != *path {
+                        debug!(
+                            "replaced path '{}' with '{}'",
+                            ours.display(path),
+                            ours.display(&p)
+                        );
+                    }
+                    p
+                }
+                Err(e) => {
+                    debug!("'{}': {e}", ours.display(path));
+                    path.clone()
+                }
+            },
+            None => path.clone(),
+        };
+        let asked: Vec<&Arc<BinaryCache>> = caches
+            .iter()
+            .filter(|c| ca.is_some() || c.store_dir(ours) == ours)
+            .collect();
+        let lookups = join_all(asked.iter().map(|c| self.lookup(c, &sub_path))).await;
+        let mut last_err = None;
+        for (c, r) in asked.into_iter().zip(lookups) {
+            if let Some(e) = last_err.take() {
+                error!("{e}");
+            }
+            match r {
+                Ok(Some(n)) => {
+                    let sd = c.store_dir(ours);
+                    if sd != ours
+                        && !(is_content_addressed(sd, &n.to_path_info()) && n.references.is_empty())
+                    {
+                        continue;
+                    }
+                    return Ok(Some((c.clone(), n)));
+                }
+                Ok(None) => {}
+                Err(e) => last_err = Some(e),
+            }
+        }
+        self.settle(last_err)?;
+        Ok(None)
+    }
+
     /// `querySubstitutablePaths`: which `paths` some cache with
     /// `want-mass-query` has. Errors are logged and count as absent.
     pub async fn query_substitutable_paths(
@@ -418,7 +497,10 @@ impl Substituter {
             if remaining.is_empty() {
                 break;
             }
-            if !cache.want_mass_query() {
+            // `store-api.cc`: only caches for our store dir.
+            if cache.store_dir(&self.inner.store_dir) != &self.inner.store_dir
+                || !cache.want_mass_query()
+            {
                 continue;
             }
             let cache = &cache;
@@ -504,13 +586,28 @@ impl Substituter {
         path: &StorePath,
         sink: Arc<dyn NarSink>,
     ) -> Result<SubstituteOutcome, SubstError> {
-        self.substitute_shared(path.clone(), sink, Arc::new(Vec::new()))
+        self.substitute_ca(path, None, sink).await
+    }
+
+    /// [`Substituter::substitute`] for a path whose content address the
+    /// caller knows (`StoreObjectSubstitutionGoal`'s `ca`, from a
+    /// fixed-output derivation): caches for another store dir can then
+    /// serve it. Concurrent substitutions of a path share the first one's
+    /// content address, as upstream's goals do.
+    pub async fn substitute_ca(
+        &self,
+        path: &StorePath,
+        ca: Option<ContentAddress>,
+        sink: Arc<dyn NarSink>,
+    ) -> Result<SubstituteOutcome, SubstError> {
+        self.substitute_shared(path.clone(), ca, sink, Arc::new(Vec::new()))
             .await
     }
 
     fn substitute_shared(
         &self,
         path: StorePath,
+        ca: Option<ContentAddress>,
         sink: Arc<dyn NarSink>,
         ancestors: Arc<Vec<StorePath>>,
     ) -> BoxFuture<'static, Result<SubstituteOutcome, SubstError>> {
@@ -526,7 +623,7 @@ impl Substituter {
                     let this = self.clone();
                     let p = path.clone();
                     let f = async move {
-                        this.substitute_one(p, sink, ancestors)
+                        this.substitute_one(p, ca, sink, ancestors)
                             .await
                             .map_err(Arc::new)
                     }
@@ -552,6 +649,7 @@ impl Substituter {
     async fn substitute_one(
         &self,
         path: StorePath,
+        ca: Option<ContentAddress>,
         sink: Arc<dyn NarSink>,
         ancestors: Arc<Vec<StorePath>>,
     ) -> Result<SubstituteOutcome, SubstError> {
@@ -565,7 +663,33 @@ impl Substituter {
         }
 
         let caches = self.active_caches().await;
-        let lookups = self.lookup_all(&caches, &path).await;
+        // The path as each cache knows it (`subPath`): recomputed in the
+        // cache's store dir from the content address; a cache for another
+        // store dir is skipped without one.
+        let sub_paths: Vec<Option<StorePath>> = caches
+            .iter()
+            .map(|c| {
+                let sd = c.store_dir(&inner.store_dir);
+                match &ca {
+                    Some(ca) => match fixed_output_path(sd, path.name(), ca) {
+                        Ok(p) => Some(p),
+                        Err(e) => {
+                            debug!("'{shown}' in '{}': {e}", c.uri());
+                            None
+                        }
+                    },
+                    None if sd != &inner.store_dir => None,
+                    None => Some(path.clone()),
+                }
+            })
+            .collect();
+        let lookups = join_all(caches.iter().zip(&sub_paths).map(|(c, p)| async move {
+            match p {
+                Some(p) => self.lookup(c, p).await,
+                None => Ok(None),
+            }
+        }))
+        .await;
         let mut chain = (*ancestors).clone();
         chain.push(path.clone());
         let chain = Arc::new(chain);
@@ -586,7 +710,22 @@ impl Substituter {
                     continue;
                 }
             };
-            let info = ni.to_path_info();
+            let mut info = ni.to_path_info();
+            if info.path != path {
+                // Another store dir: only a content-addressed object
+                // without references is the same object here.
+                let sd = cache.store_dir(&inner.store_dir);
+                if is_content_addressed(sd, &info) && info.info.references.is_empty() {
+                    info.path = path.clone();
+                } else {
+                    error!(
+                        "asked '{}' for '{shown}' but got '{}'",
+                        cache.uri(),
+                        sd.display(&info.path)
+                    );
+                    continue;
+                }
+            }
 
             // Bail out before downloading if the signature is missing.
             if !cache.is_trusted() && inner.policy.is_untrusted(&inner.store_dir, &info) {
@@ -608,7 +747,7 @@ impl Substituter {
                 .collect();
             let failures: Vec<SubstError> = join_all(
                 refs.iter()
-                    .map(|r| self.substitute_shared(r.clone(), sink.clone(), chain.clone())),
+                    .map(|r| self.substitute_shared(r.clone(), None, sink.clone(), chain.clone())),
             )
             .await
             .into_iter()
@@ -686,7 +825,7 @@ impl Substituter {
             return Err(CompressionError::Unsupported(ni.compression).into());
         }
         let exp = Expected {
-            path: self.inner.store_dir.display(&ni.path),
+            path: self.inner.store_dir.display(&info.path),
             compression: ni.compression,
             file_hash: ni.file_hash.clone(),
             file_size: ni.file_size,
@@ -731,4 +870,20 @@ impl Substituter {
             (Err(e), _) => Err(e),
         }
     }
+}
+
+/// `makeFixedOutputPathFromCA(name, ContentAddressWithReferences::withoutRefs(ca))`
+/// in `store_dir`.
+fn fixed_output_path(
+    store_dir: &StoreDir,
+    name: &str,
+    ca: &ContentAddress,
+) -> Result<StorePath, String> {
+    let none = BTreeSet::new();
+    if ca.method == ContentAddressMethod::Text {
+        store_dir.make_text_path(name, &ca.hash, &none, false)
+    } else {
+        store_dir.make_fixed_output_path(name, ca.method, &ca.hash, &none, false)
+    }
+    .map_err(|e| e.to_string())
 }

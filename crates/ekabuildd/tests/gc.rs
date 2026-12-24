@@ -358,8 +358,27 @@ fn noise(len: usize, seed: u64) -> String {
         .collect()
 }
 
-/// A deleting GC compacts the CAS by the `cas-*` policy and reports it as
-/// a log line; `bytesFreed` keeps upstream's meaning (the store dir only).
+/// `<state>/cas/last-compaction`, once a run has recorded its outcome.
+fn last_compaction(d: &Daemon) -> Option<String> {
+    std::fs::read_to_string(d.root().join("var/nix/ekabuild/cas/last-compaction")).ok()
+}
+
+/// Waits (up to 30 s) for a compaction run to record its outcome.
+async fn await_compaction(d: &Daemon) -> String {
+    let t0 = Instant::now();
+    loop {
+        if let Some(l) = last_compaction(d) {
+            return l;
+        }
+        assert!(t0.elapsed() < Duration::from_secs(30), "no compaction");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// A deleting GC compacts the CAS by the `cas-*` policy, in the background
+/// after its reply, and records the outcome for `ekabuild-store-check
+/// last-compaction`; `bytesFreed` keeps upstream's meaning (the store dir
+/// only).
 #[tokio::test(flavor = "multi_thread")]
 async fn gc_compacts_the_cas_by_policy() {
     for (conf, reclaim) in [
@@ -397,28 +416,106 @@ async fn gc_compacts_the_cas_by_policy() {
         let Response::Gc(r) = r.unwrap() else {
             panic!()
         };
+        // Nothing about the CAS reaches the client (it runs after the reply).
+        assert!(!log.contains("CAS compaction"), "{conf}: {log}");
         let want: BTreeSet<String> = dead.iter().map(ToString::to_string).collect();
         assert!(want.is_subset(&names(&d, &r)), "{conf}: {r:?}");
         // The trees only (upstream's `deletePath` accounting): about
         // 4 × 200 kB, never the pack bytes on top.
         assert!(r.bytes_freed >= 800_000, "{conf}: {r:?}");
         assert!(r.bytes_freed < 1_200_000, "{conf}: {r:?}");
+        if conf.contains("on-gc = false") {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert_eq!(last_compaction(&d), None, "{conf}");
+        } else {
+            let line = await_compaction(&d).await;
+            assert!(line.contains("CAS compaction:"), "{conf}: {line}");
+        }
         let after = pack_bytes(&d);
         if reclaim {
-            assert!(log.contains("CAS compaction:"), "{conf}: {log}");
-            assert!(
-                before - after >= 400_000,
-                "{conf}: {before} -> {after}\n{log}"
-            );
+            assert!(before - after >= 400_000, "{conf}: {before} -> {after}");
         } else {
-            assert!(after >= before, "{conf}: {before} -> {after}\n{log}");
+            assert!(after >= before, "{conf}: {before} -> {after}");
         }
-        assert_eq!(
-            log.contains("CAS compaction"),
-            !conf.contains("on-gc = false")
-        );
         // The kept path still renders from the CAS.
         assert!(c.is_valid(&keep).await);
         assert!(!c.nar_from_path(&keep).await.is_empty());
     }
+}
+
+/// The GC reply does not wait for CAS compaction (concern 79). Here the
+/// run has to wait for an ingest that started before it (a stalled
+/// `AddToStoreNar`, for up to the 10 s lease timeout); the reply comes at
+/// once all the same, and the run completes when the ingest does.
+#[tokio::test(flavor = "multi_thread")]
+async fn gc_replies_before_cas_compaction() {
+    use tokio::io::AsyncWriteExt as _;
+    let d = Daemon::start(
+        &["--force-trusted"],
+        "cas-retention-period = 0\ncas-compaction-dead-percent = 1\n",
+    );
+    let mut c = d.connect().await;
+    let dead = add_text(&mut c, "dead", &noise(200_000, 1), &[]).await;
+    drop(c); // its temp roots go with it
+    let mut c = d.connect().await;
+    // Another client starts adding a NAR and stalls half-way.
+    let nar = file_nar(noise(100_000, 2).as_bytes(), false);
+    let req = nar_req(info_for(input_addressed("stalled"), &nar));
+    let mut a = d.connect().await;
+    a.send(&req).await;
+    let (head, tail) = nar.split_at(nar.len() / 2);
+    a.w.write_all(&(head.len() as u64).to_le_bytes())
+        .await
+        .unwrap();
+    a.w.write_all(head).await.unwrap();
+    a.w.flush().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let t0 = Instant::now();
+    let r = collect(&mut c, &gc(GcAction::DeleteDead, None, u64::MAX)).await;
+    let took = t0.elapsed();
+    assert!(names(&d, &r).contains(&dead.to_string()), "{r:?}");
+    assert!(took < Duration::from_secs(5), "GC reply took {took:?}");
+    // The run is still waiting for the stalled ingest.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(last_compaction(&d), None);
+
+    // The ingest finishes; so does the run.
+    a.w.write_all(&(tail.len() as u64).to_le_bytes())
+        .await
+        .unwrap();
+    a.w.write_all(tail).await.unwrap();
+    a.w.write_all(&0u64.to_le_bytes()).await.unwrap();
+    a.finish(req.op()).await.unwrap();
+    let line = await_compaction(&d).await;
+    assert!(line.contains("CAS compaction:"), "{line}");
+}
+
+/// `DeleteSpecific` (every `nix-store --delete`) compacts only once the
+/// NAR bytes deleted since the last run reach `cas-compaction-dead-percent`
+/// of the pack bytes.
+#[tokio::test(flavor = "multi_thread")]
+async fn delete_specific_compacts_only_when_enough_is_dead() {
+    let d = Daemon::start(&["--force-trusted"], "cas-retention-period = 0\n");
+    let mut c = d.connect().await;
+    let big = add_text(&mut c, "big", &noise(1_000_000, 1), &[]).await;
+    let small = add_text(&mut c, "small", &noise(20_000, 2), &[]).await;
+    drop(c); // its temp roots go with it
+    let mut c = d.connect().await;
+    let r = collect(
+        &mut c,
+        &gc(GcAction::DeleteSpecific, Some(&[&small]), u64::MAX),
+    )
+    .await;
+    assert_eq!(r.paths.len(), 1, "{r:?}");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(last_compaction(&d), None);
+    let r = collect(
+        &mut c,
+        &gc(GcAction::DeleteSpecific, Some(&[&big]), u64::MAX),
+    )
+    .await;
+    assert_eq!(r.paths.len(), 1, "{r:?}");
+    let line = await_compaction(&d).await;
+    assert!(line.contains("CAS compaction:"), "{line}");
 }

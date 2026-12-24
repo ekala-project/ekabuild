@@ -246,7 +246,24 @@ async fn run_socket(
     if let Some(p) = owned_socket {
         let _ = std::fs::remove_file(p);
     }
+    // A CAS compaction in flight stops at its next step; one that does not
+    // in time is cut short by the exit, which it survives like a crash.
+    stop_compactor(&daemon, true).await;
     Ok(())
+}
+
+/// Closes the CAS compactor at exit: with `cancel`, the run in flight is
+/// asked to stop early; otherwise it is waited for (`--stdio`: the session
+/// asked for it). The wait is bounded either way.
+async fn stop_compactor(daemon: &Arc<Daemon>, cancel: bool) {
+    let c = Arc::clone(&daemon.compactor);
+    let timeout = Duration::from_secs(if cancel { 5 } else { 3600 });
+    let done = tokio::task::spawn_blocking(move || c.close(cancel, timeout))
+        .await
+        .unwrap_or(false);
+    if !done {
+        eprintln!("warning: exiting with a CAS compaction in flight");
+    }
 }
 
 async fn accept_loop(listener: UnixListener, daemon: Arc<Daemon>, force: Option<bool>) {
@@ -367,7 +384,16 @@ async fn run_stdio(args: &Args, paths: NixPaths) -> Result<(), BoxError> {
     // Nobody to authenticate on a pipe: trusted unless forced
     // (`processStdioConnection(store, forceTrustClientOpt.value_or(Trusted))`).
     let trusted = args.force_trust.unwrap_or(true);
-    serve(tokio::io::stdin(), tokio::io::stdout(), daemon, trusted).await
+    let res = serve(
+        tokio::io::stdin(),
+        tokio::io::stdout(),
+        Arc::clone(&daemon),
+        trusted,
+    )
+    .await;
+    // The session's reply is out; finish the compaction it asked for.
+    stop_compactor(&daemon, false).await;
+    res
 }
 
 async fn read_u64(r: &mut (impl AsyncRead + Unpin)) -> io::Result<u64> {

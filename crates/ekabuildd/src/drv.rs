@@ -8,13 +8,37 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use ekabuild_core::{StoreDir, StorePath};
+use ekabuild_core::{ContentAddress, ContentAddressMethod, Hash, StoreDir, StorePath};
 
 /// One output: its path if statically known (input-addressed or
 /// fixed-output).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DrvOutputInfo {
     pub(crate) path: Option<StorePath>,
+    /// The content address of a fixed output (hash algorithm and hash
+    /// both given, the hash not `impure`); `None` if it does not decode.
+    pub(crate) ca: Option<ContentAddress>,
+}
+
+/// A fixed output's content address from its ATerm fields
+/// (`ATermSerializer<Output>::parse`), leniently.
+fn fixed_ca(hash_algo: &str, hash: &str) -> Option<ContentAddress> {
+    if hash_algo.is_empty() || hash.is_empty() || hash == "impure" {
+        return None;
+    }
+    let (method, algo) = ContentAddressMethod::parse_legacy_prefix(hash_algo);
+    Some(ContentAddress {
+        method,
+        hash: Hash::parse_non_sri_unprefixed(hash, algo.parse().ok()?).ok()?,
+    })
+}
+
+impl Derivation {
+    /// `getDerivationCA` (`nix:src/libstore/misc.cc:79-87`): the content
+    /// address of a fixed-output derivation's `out`.
+    pub(crate) fn ca(&self) -> Option<&ContentAddress> {
+        self.outputs.get("out")?.ca.as_ref()
+    }
 }
 
 /// The parts of a derivation M2a needs.
@@ -194,7 +218,8 @@ pub(crate) fn parse(store_dir: &StoreDir, text: &str) -> Result<Derivation, Stri
         let name = as_str(&o[0])?.to_owned();
         let p = as_str(&o[1])?;
         let p = if p.is_empty() { None } else { Some(path(p)?) };
-        drv.outputs.insert(name, DrvOutputInfo { path: p });
+        let ca = fixed_ca(as_str(&o[2])?, as_str(&o[3])?);
+        drv.outputs.insert(name, DrvOutputInfo { path: p, ca });
     }
     for i in as_list(&args[1])? {
         let i = as_tuple(i, 2)?;

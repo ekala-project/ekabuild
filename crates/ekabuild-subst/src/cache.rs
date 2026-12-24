@@ -6,7 +6,8 @@
 //! - store URL parameters `priority`, `want-mass-query`, `trusted` and
 //!   `retry-attempts`/`retry-delay`/`retry-delay-rate-limited`/
 //!   `retry-max-delay` override the cache's own `nix-cache-info`;
-//! - `nix-cache-info` with a different `StoreDir` makes the cache unusable;
+//! - the `store` parameter is the cache's store dir (default: ours); a
+//!   `nix-cache-info` with a different `StoreDir` makes the cache unusable;
 //!   an HTTP cache without `nix-cache-info` "does not appear to be a binary
 //!   cache"; a `file://` cache without one uses defaults;
 //! - narinfo 404/403/410 means "absent"; a NAR 404/403/410 means the
@@ -60,6 +61,9 @@ pub struct CacheParams {
     pub want_mass_query: Option<bool>,
     /// `trusted`: substitutes need no signature.
     pub trusted: bool,
+    /// `store`: the store dir of the cache's paths (`StoreConfig::storeDir`,
+    /// canonicalised), if not ours.
+    pub store_dir: Option<StoreDir>,
     pub retry: RetryOverrides,
 }
 
@@ -116,6 +120,19 @@ impl BinaryCache {
                 "trusted" => {
                     params.trusted = parse_bool(&v).ok_or_else(|| bad("invalid trusted"))?
                 }
+                "store" => {
+                    // `StoreDirSetting::parse`: `canonStoreDir`.
+                    if v.is_empty() {
+                        return Err(bad("setting 'store' is a path and paths cannot be empty"));
+                    }
+                    let dir = ekabuild_config::paths::canon_path(Path::new(&*v))
+                        .ok_or_else(|| bad(&format!("not an absolute path: '{v}'")))?;
+                    let dir = dir
+                        .to_str()
+                        .ok_or_else(|| bad("store dir is not UTF-8"))?
+                        .to_owned();
+                    params.store_dir = Some(StoreDir::new(&dir));
+                }
                 "retry-attempts" => params.retry.attempts = Some(num(&v)? as u32),
                 "retry-delay" => params.retry.delay = Some(Duration::from_millis(num(&v)?)),
                 "retry-delay-rate-limited" => {
@@ -167,6 +184,12 @@ impl BinaryCache {
 
     pub fn params(&self) -> &CacheParams {
         &self.params
+    }
+
+    /// The store dir of the cache's paths: the `store` parameter, else
+    /// `ours` (upstream's default is the client's own `store` setting).
+    pub fn store_dir<'a>(&'a self, ours: &'a StoreDir) -> &'a StoreDir {
+        self.params.store_dir.as_ref().unwrap_or(ours)
     }
 
     /// `trusted` parameter.

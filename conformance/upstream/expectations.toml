@@ -192,7 +192,7 @@
 "fetchMercurial" = "pass"
 "fetchPath" = "pass"
 "fetchTree-file" = "pass"
-"fetchurl" = { xfail = "M2b: substitution from a binary cache for another store dir is unsupported (concern 30)" }
+"fetchurl" = "pass"
 "filter-source" = "pass"
 "fixed" = "pass"
 "fixed-slow-vs-bad" = "pass"

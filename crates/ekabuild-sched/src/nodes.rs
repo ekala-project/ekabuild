@@ -7,10 +7,12 @@ use std::sync::Arc;
 
 use ekabuild_core::derivation::options::DerivationOptions;
 use ekabuild_core::derivation::resolution::{should_resolve, try_resolve, unresolve};
-use ekabuild_core::derivation::{BasicDerivation, Derivation, ExperimentalFeature};
+use ekabuild_core::derivation::{
+    BasicDerivation, Derivation, DerivationOutput, ExperimentalFeature,
+};
 use ekabuild_core::{
     BuildFailure, BuildFailureStatus, BuildOutcome, BuildResult, BuildSuccess, BuildSuccessStatus,
-    DrvOutput, OutputsSpec, SingleDerivedPath, StorePath, UnkeyedRealisation,
+    ContentAddress, DrvOutput, OutputsSpec, SingleDerivedPath, StorePath, UnkeyedRealisation,
 };
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
@@ -132,12 +134,16 @@ async fn join(deps: Vec<Dep>, keep_going: bool) -> Joined {
 // ---------------------------------------------------------------------
 // Creating nodes
 
+/// A `StoreObjectSubstitutionGoal` for `path`. Like upstream's
+/// `makeStoreObjectSubstitutionGoal`, the node is keyed by the path (and
+/// repair and substituters), not `ca`: the first request's `ca` serves all.
 fn path_dep(
     inner: &Arc<Inner>,
     parent: Parent,
     path: StorePath,
     repair: bool,
     subst: Option<SubstRef>,
+    ca: Option<ContentAddress>,
 ) -> Dep {
     let key = NodeKey::Path {
         path: path.clone(),
@@ -150,7 +156,7 @@ fn path_dep(
         parent,
         key,
         None,
-        Box::new(move |cx| Box::pin(path_node(i, cx, path, repair, subst))),
+        Box::new(move |cx| Box::pin(path_node(i, cx, path, repair, subst, ca))),
     )
 }
 
@@ -335,6 +341,7 @@ pub(crate) async fn run_targets(
                     p.clone(),
                     profile.mode == BuildMode::Repair,
                     profile.subst.clone(),
+                    None,
                 )
             }
             Target::Path(ekabuild_core::DerivedPath::Built { drv_path, outputs }) => {
@@ -446,6 +453,15 @@ async fn valid_output_path<I>(
     Ok(None)
 }
 
+/// `getDerivationCA` (`nix:src/libstore/misc.cc:79-87`): the content
+/// address of a fixed-output derivation's `out`.
+fn derivation_ca<I>(drv: &Derivation<I>) -> Option<ContentAddress> {
+    match drv.outputs.get("out")? {
+        DerivationOutput::CaFixed { ca } => Some(ca.clone()),
+        _ => None,
+    }
+}
+
 /// Statically known output paths, for messages (`showKnownOutputs`).
 fn known_outputs<I>(inner: &Inner, drv: &Derivation<I>) -> BTreeSet<StorePath> {
     drv.outputs_and_opt_paths(inner.store_dir())
@@ -463,6 +479,7 @@ async fn path_node(
     path: StorePath,
     repair: bool,
     subst: Option<SubstRef>,
+    ca: Option<ContentAddress>,
 ) -> Outcome {
     let _root = inner.root(&path);
     if !repair && inner.store.is_valid(&path).await? {
@@ -478,7 +495,7 @@ async fn path_node(
         Some(sem) => Some(sem.acquire().await.map_err(|e| e.to_string())?),
         None => None,
     };
-    Ok(match s.0.substitute(&path, repair).await {
+    Ok(match s.0.substitute(&path, repair, ca.as_ref()).await {
         Ok(SubstOutcome::AlreadyValid) => {
             success(BuildSuccessStatus::AlreadyValid, BTreeMap::new())
         }
@@ -510,7 +527,7 @@ async fn goal_node(
     let drv_path = match &drv {
         SingleDerivedPath::Opaque(p) => {
             if !inner.store.is_valid(p).await? {
-                let mut d = path_dep(&inner, me, p.clone(), false, profile.subst.clone());
+                let mut d = path_dep(&inner, me, p.clone(), false, profile.subst.clone(), None);
                 match d.wait().await.as_deref() {
                     None => return cancelled(),
                     Some(Err(e)) => return Err(e.clone()),
@@ -733,9 +750,15 @@ async fn output_node(
                     BuildOutcome::Failure(f) if f.status != BuildFailureStatus::NoSubstituters)
             };
             // Without a known path, substitute the build-trace entry
-            // first, then the object it names.
+            // first, then the object it names; a known path is substituted
+            // with the derivation's content address, if fixed-output
+            // (`derivation-goal.cc:94-128`, `getDerivationCA`).
+            let mut ca = None;
             let path = match &path {
-                Some(p) => Some(p.clone()),
+                Some(p) => {
+                    ca = derivation_ca(&drv);
+                    Some(p.clone())
+                }
                 None => {
                     let id = DrvOutput {
                         drv_path: drv_path.clone(),
@@ -758,7 +781,7 @@ async fn output_node(
                 }
             };
             if let Some(p) = &path {
-                let mut d = path_dep(&inner, me, p.clone(), repair, profile.subst.clone());
+                let mut d = path_dep(&inner, me, p.clone(), repair, profile.subst.clone(), ca);
                 match d.wait().await.as_deref() {
                     None => return cancelled(),
                     Some(Err(e)) => return Err(e.clone()),
@@ -892,6 +915,7 @@ async fn output_node(
             p.clone(),
             false,
             profile.subst.clone(),
+            None,
         ));
     }
     let j = join(deps, profile.keep_going).await;

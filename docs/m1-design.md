@@ -66,7 +66,7 @@ The CAS is a **second copy** of the store's content, kept so closures and paths 
   - *Reads* hold the gate shared across index lookup and pack read, so once step 2 releases it no reader holds a location in an old pack, and the old packs (and their cached fds) can go.
   - *Ingest* may deduplicate against an object the run found dead. While a run is active, every dedup hit on a committed object is recorded (under the shared gate, so none falls between the run's last look and its commit); such objects are kept, and a batch whose dropped rows were hit after it was copied is abandoned and retried. Hits from before the run are covered by ingest leases (held from an ingest's first dedup check until its registration): the run waits for older leases before loading the index, and is skipped if they outlast `lease_timeout` (10 s in the daemon).
   - One run at a time; the store's state-dir lock keeps other processes out.
-- **Triggers.** `CollectGarbage` with a deleting action (`cas-compact-on-gc`, default on) compacts after the path-level run, outside `gc.lock`, and sends one `Info` log line (`CAS compaction: … MiB reclaimed; … MiB retained …`) to the client plus a `tracing` event. Manually: `ekabuild-store-check compact --state DIR [--dry-run] [--retention-period DUR] [--retention-max-size N] [--dead-percent P]` (daemon stopped).
+- **Triggers.** `CollectGarbage` with a deleting action (`cas-compact-on-gc`, default on) replies first, then compacts in the background (outside `gc.lock`; concern 79): always after `DeleteDead`; after `DeleteSpecific` (`nix-store --delete`) only once the NAR bytes of paths deleted since the last run reach `cas-compaction-dead-percent` of the pack bytes. At most one run is in flight and one queued; shutdown cancels a run at its next step (bounded wait). The outcome (`CAS compaction: … MiB reclaimed; … MiB retained …`) goes to a `tracing` event and `<state>/cas/last-compaction`, which `ekabuild-store-check last-compaction --state DIR` prints while the daemon runs. Manually: `ekabuild-store-check compact --state DIR [--dry-run] [--retention-period DUR] [--retention-max-size N] [--dead-percent P]` (daemon stopped).
 - **Settings** (ekabuild's own, daemon-wide: clients cannot override them):
 
   | Setting | Default | Meaning |
@@ -74,7 +74,7 @@ The CAS is a **second copy** of the store's content, kept so closures and paths 
   | `cas-retention-period` | `14d` | keep objects of paths deleted less than this ago (`s/m/h/d/w` suffixes; `0` keeps nothing) |
   | `cas-retention-max-size` | `4G` | at most this many bytes of pack records kept for deleted paths, newest first |
   | `cas-compaction-dead-percent` | `50` | rewrite a pack once this share of it is reclaimable (1–100; casita uses 50) |
-  | `cas-compact-on-gc` | `true` | compact after every deleting `CollectGarbage` |
+  | `cas-compact-on-gc` | `true` | compact in the background after a deleting `CollectGarbage` (see Triggers) |
 
   14 days covers two weekly update cycles; 4 GiB covers a few weekly deltas (0.9–1.8 GiB compressed per mass-rebuild week, `research/experiments/dedup-results.md`).
 - **Measured** (500 paths of the system closure, 1.70 GiB NAR, 649 MiB packs; 250 paths' content then dropped): with default retention nothing is reclaimed (319 MiB retained for 249 roots, 0.3 s); with `--retention-period 0` the default threshold reclaims 219 MiB from 2 of 3 packs in 1.9 s, and `--dead-percent 1` the remaining 100 MiB in 1.8 s (649 → 330 MiB, every remaining path re-renders its narHash).

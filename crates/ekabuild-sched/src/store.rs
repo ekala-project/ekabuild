@@ -8,7 +8,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use ekabuild_core::derivation::{BasicDerivation, Derivation};
-use ekabuild_core::{BuildFailureStatus, DrvOutput, StorePath, UnkeyedRealisation};
+use ekabuild_core::{BuildFailureStatus, ContentAddress, DrvOutput, StorePath, UnkeyedRealisation};
 use futures::future::BoxFuture;
 
 /// A store error: its message, reported as upstream reports an `Error`
@@ -102,11 +102,14 @@ pub trait Substitute: Send + Sync + 'static {
     fn key(&self) -> &str;
 
     /// Substitute `path` (`StoreObjectSubstitutionGoal`). With `repair`,
-    /// substitute it even if it is valid.
+    /// substitute it even if it is valid. `ca` is the path's content
+    /// address if known (a fixed-output derivation's output): caches for
+    /// another store dir can serve it then.
     fn substitute(
         &self,
         path: &StorePath,
         repair: bool,
+        ca: Option<&ContentAddress>,
     ) -> BoxFuture<'static, Result<SubstOutcome, SubstFailure>>;
 
     /// Substitute the build-trace entry (realisation) of `id`, without

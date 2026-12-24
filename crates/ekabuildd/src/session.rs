@@ -504,17 +504,22 @@ impl OpHandler for Session {
         Ok(())
     }
 
-    async fn collect_garbage(&mut self, cx: &OpContext, opts: GcOptions) -> OpResult<GcResults> {
+    async fn collect_garbage(&mut self, _: &OpContext, opts: GcOptions) -> OpResult<GcResults> {
         let settings = Arc::clone(&self.settings);
-        // Blocking: the whole run happens on one blocking thread.
-        let (r, cas) = blocking(&self.daemon, move |d| {
-            gc::collect_garbage(d, &settings, opts)
+        let daemon = Arc::clone(&self.daemon);
+        // Blocking: the whole run happens on one blocking thread. CAS
+        // reclamation is only requested here (a `stat` per pack at most)
+        // and runs after the reply, in the background (concern 79); it is
+        // reported in the daemon's log and `<state>/cas/last-compaction`,
+        // apart from `bytesFreed`.
+        let r = blocking(&self.daemon, move |d| {
+            let (r, cas) = gc::collect_garbage(d, &settings, opts)?;
+            if let Some(req) = cas {
+                gc::schedule_compaction(&daemon, req);
+            }
+            Ok(r)
         })
         .await?;
-        // CAS reclamation is reported apart from `bytesFreed` (store dir).
-        if let Some(line) = cas {
-            cx.logger.log(Verbosity::Info, &line).await;
-        }
         Ok(r)
     }
 
@@ -535,10 +540,10 @@ impl OpHandler for Session {
         paths: BTreeMap<StorePath, Option<ContentAddress>>,
     ) -> OpResult<BTreeMap<StorePath, SubstitutablePathInfo>> {
         // The content addresses only matter for caches of another store
-        // dir, which are not supported (docs/concerns.md).
+        // dir (`?store=`).
         self.with_subst(op, move |cx| {
             Ok(cx
-                .infos(paths.into_keys())?
+                .infos_ca(paths)?
                 .into_iter()
                 .map(|(p, i)| (p, wire_info(i)))
                 .collect())

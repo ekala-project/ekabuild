@@ -79,7 +79,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use ekabuild_db::Durability;
@@ -159,6 +159,10 @@ pub struct CompactOptions {
     pub now: Option<i64>,
     /// Called at every [`CompactStep`].
     pub progress: Option<CompactHook>,
+    /// Set to stop the run early (e.g. at daemon shutdown). Checked before
+    /// the mark, during it and between batches; a batch in progress is
+    /// finished first. Stopping is as safe as a crash, only tidier.
+    pub cancel: Option<Arc<AtomicBool>>,
 }
 
 impl fmt::Debug for CompactOptions {
@@ -171,6 +175,7 @@ impl fmt::Debug for CompactOptions {
             .field("dry_run", &self.dry_run)
             .field("now", &self.now)
             .field("progress", &self.progress.is_some())
+            .field("cancel", &self.cancel)
             .finish()
     }
 }
@@ -185,6 +190,7 @@ impl Default for CompactOptions {
             dry_run: false,
             now: None,
             progress: None,
+            cancel: None,
         }
     }
 }
@@ -232,6 +238,18 @@ impl CompactOptions {
         self
     }
 
+    /// Sets the cancellation flag ([`CompactOptions::cancel`]).
+    pub fn with_cancel(mut self, flag: Arc<AtomicBool>) -> Self {
+        self.cancel = Some(flag);
+        self
+    }
+
+    fn cancelled(&self) -> bool {
+        self.cancel
+            .as_ref()
+            .is_some_and(|c| c.load(Ordering::Relaxed))
+    }
+
     fn step(&self, s: CompactStep) {
         if let Some(h) = &self.progress {
             h(s);
@@ -244,6 +262,9 @@ impl CompactOptions {
 pub struct CompactReport {
     /// Why nothing was done, if the run was skipped.
     pub skipped: Option<String>,
+    /// The run was stopped early through [`CompactOptions::cancel`]; what
+    /// it did up to then is reported.
+    pub cancelled: bool,
     /// Packs on disk at the start.
     pub packs: usize,
     /// Pack bytes on disk at the start.
@@ -292,9 +313,10 @@ impl CompactReport {
             return format!("CAS compaction skipped: {why}");
         }
         format!(
-            "CAS compaction: {} of {} packs compacted, {} objects dropped, {} moved, \
+            "CAS compaction{}: {} of {} packs compacted, {} objects dropped, {} moved, \
              {:.1} MiB reclaimed; {:.1} MiB retained for {} recently deleted paths, \
              {:.1} MiB dead left in place ({:.1}s)",
+            if self.cancelled { " (cancelled)" } else { "" },
             self.packs_compacted.len(),
             self.packs,
             self.objects_dropped,
@@ -497,6 +519,13 @@ impl Store {
             return Ok(report);
         }
 
+        if opts.cancelled() {
+            report.skipped = Some("cancelled".into());
+            report.cancelled = true;
+            report.elapsed = start.elapsed();
+            return Ok(report);
+        }
+
         // Sealed packs: no index row can be added to them from now on.
         // The active pack is a candidate too, if it holds no pending object
         // now; it is sealed later, only if it is worth compacting and
@@ -590,7 +619,7 @@ impl Store {
         let live_bytes = AtomicU64::new(0);
         let first_err: Mutex<Option<ObjectError>> = Mutex::new(None);
         live_roots.par_iter().with_max_len(16).for_each(|n| {
-            if first_err.lock().is_some() {
+            if first_err.lock().is_some() || opts.cancelled() {
                 return;
             }
             if let Err(e) = marker.mark(n, LIVE, &live_bytes) {
@@ -605,6 +634,13 @@ impl Store {
             )));
         }
         report.live_bytes = live_bytes.into_inner();
+        // An incomplete mark must not drop anything.
+        if opts.cancelled() {
+            report.skipped = Some("cancelled".into());
+            report.cancelled = true;
+            report.elapsed = start.elapsed();
+            return Ok(report);
+        }
 
         let now = opts.now.unwrap_or_else(unix_now);
         let cutoff =
@@ -701,6 +737,14 @@ impl Store {
         }
 
         for batch in batches {
+            if opts.cancelled() {
+                report.cancelled = true;
+                for id in &batch {
+                    let p = &packs[id];
+                    report.dead_bytes_left += p.len.saturating_sub(PACK_HEADER_LEN + p.kept_bytes);
+                }
+                continue;
+            }
             let mut attempts = 0;
             loop {
                 attempts += 1;
@@ -865,6 +909,30 @@ impl Store {
         })
     }
 
+    /// Bytes of all pack files on disk (one `stat` per pack): the
+    /// denominator of cheap "is compaction worth it" estimates.
+    pub fn pack_bytes(&self) -> Result<u64, StoreError> {
+        let mut total = 0u64;
+        for (_, path) in list_packs(self.objects().packs_dir())? {
+            total += std::fs::metadata(&path)
+                .map_err(StoreError::io("stat", &path))?
+                .len();
+        }
+        Ok(total)
+    }
+
+    /// Records `line` (a [`CompactReport::summary`] or an error) as the
+    /// outcome of the latest compaction run, in
+    /// [`LAST_COMPACTION_FILE`] under the state dir, replaced atomically.
+    pub fn record_last_compaction(&self, line: &str) -> Result<(), StoreError> {
+        let path = self.state_dir().join(LAST_COMPACTION_FILE);
+        let tmp = path.with_extension("tmp");
+        std::fs::write(&tmp, format!("{} {}\n", unix_now(), line.trim_end()))
+            .map_err(StoreError::io("write", &tmp))?;
+        std::fs::rename(&tmp, &path).map_err(StoreError::io("rename", &path))?;
+        Ok(())
+    }
+
     /// The journal of dead roots (for tests and tools): `(kind, digest,
     /// time)`, newest first.
     pub fn dead_roots(&self) -> Result<Vec<(u8, Digest, i64)>, StoreError> {
@@ -913,6 +981,30 @@ fn apply_touched(tracking: &Tracking<'_>, rows: &[ObjectEntry], marks: &[AtomicU
                 marks[i].compare_exchange(UNMARKED, TOUCHED, Ordering::AcqRel, Ordering::Acquire);
         }
     }
+}
+
+/// Where [`Store::record_last_compaction`] keeps the latest run's outcome,
+/// relative to the state dir: one line, `<unix seconds> <summary>`.
+pub const LAST_COMPACTION_FILE: &str = "cas/last-compaction";
+
+/// The latest compaction run's outcome recorded under `state_dir`, as
+/// `(unix seconds, summary)`; `None` if no run was recorded. Needs no lock,
+/// so it works while a daemon holds the store.
+pub fn read_last_compaction(
+    state_dir: &std::path::Path,
+) -> Result<Option<(i64, String)>, StoreError> {
+    let path = state_dir.join(LAST_COMPACTION_FILE);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(StoreError::io("read", &path)(e)),
+    };
+    let line = text.trim_end();
+    let (time, summary) = line.split_once(' ').unwrap_or((line, ""));
+    let time = time
+        .parse()
+        .map_err(|_| StoreError::Other(format!("'{}' is malformed", path.display())))?;
+    Ok(Some((time, summary.to_owned())))
 }
 
 fn unix_now() -> i64 {

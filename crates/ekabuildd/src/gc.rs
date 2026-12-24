@@ -11,9 +11,13 @@
 //! outputs) and its materialised tree, which is all `bytesFreed` counts,
 //! exactly as upstream's `deletePath` (the store dir is the authoritative
 //! store). The CAS is a second copy kept for cheap updates and transfers:
-//! after a deleting run, [`compact_cas`] reclaims pack space by the
-//! `cas-*` retention policy (`ekabuild_store::compact`), and reports it
-//! separately, as a log line to the client and in the daemon's log.
+//! after a deleting run has replied, [`schedule_compaction`] reclaims pack
+//! space by the `cas-*` retention policy (`ekabuild_store::compact`) in the
+//! background ([`crate::compactor`]), and reports it separately: in the
+//! daemon's log and in `<state>/cas/last-compaction`.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use ekabuild_core::{StoreDir, StorePath};
 use ekabuild_db::{DbError, Durability, PathState};
@@ -28,8 +32,16 @@ use ekabuild_wire::worker::GcAction as WireAction;
 use crate::session::output_map;
 use crate::state::Daemon;
 
-/// The daemon's store, as the garbage collector sees it.
-pub(crate) struct GcView<'a>(pub(crate) &'a Daemon);
+/// The daemon's store, as the garbage collector sees it, with the NAR
+/// bytes of the deleted paths that had CAS content (a cheap estimate of
+/// the CAS bytes the run made dead).
+pub(crate) struct GcView<'a>(pub(crate) &'a Daemon, AtomicU64);
+
+impl<'a> GcView<'a> {
+    pub(crate) fn new(d: &'a Daemon) -> Self {
+        Self(d, AtomicU64::new(0))
+    }
+}
 
 fn boxed(e: impl std::fmt::Display) -> BoxError {
     e.to_string().into()
@@ -140,12 +152,15 @@ impl GcStore for GcView<'_> {
             .db()
             .write(Durability::Relaxed, move |t| match t.path_info(&p)? {
                 Some(rec) if matches!(rec.state, PathState::Materialised | PathState::CasOnly) => {
-                    t.delete_paths(std::slice::from_ref(&p))
+                    t.delete_paths(std::slice::from_ref(&p))?;
+                    Ok(rec.root.map_or(0, |_| rec.info.info.nar_size))
                 }
                 _ => Ok(0),
             });
         match deleted {
-            Ok(_) => {}
+            Ok(n) => {
+                self.1.fetch_add(n, Ordering::Relaxed);
+            }
             Err(DbError::PathInUse { path: _, referrer }) => {
                 return Err(DeleteError::PathInUse(format!(
                     "cannot delete path '{}' because it is in use by '{}/{referrer}'",
@@ -207,7 +222,7 @@ pub(crate) fn find_roots(
     // Finding roots takes no lock; a guest reads them too.
     let settings = gc_settings(d, s).unwrap_or_default();
     let _builds = scheduler_roots(d);
-    let view = GcView(d);
+    let view = GcView::new(d);
     let gc = GarbageCollector::new(&view, &d.gc_layout, &d.temp_roots, settings);
     let roots: Roots = gc.find_roots(censor).map_err(gc_err)?;
     Ok(roots)
@@ -223,13 +238,30 @@ pub(crate) fn compact_options(s: &ekabuild_config::DaemonSettings) -> CompactOpt
         .with_lease_timeout(std::time::Duration::from_secs(10))
 }
 
-/// Reclaims CAS pack space after a deleting GC (`cas-compact-on-gc`).
-/// Never fails the GC: returns the line to log to the client.
-pub(crate) fn compact_cas(d: &Daemon) -> Option<String> {
-    if !d.settings.cas_compact_on_gc {
-        return None;
-    }
-    let line = match d.store.compact_objects(&compact_options(&d.settings)) {
+/// What a deleting GC asks of the CAS compactor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CompactRequest {
+    /// A whole-store GC (`DeleteDead`): always worth a run.
+    pub(crate) whole_store: bool,
+    /// NAR bytes of the deleted paths that had CAS content.
+    pub(crate) dead_estimate: u64,
+}
+
+/// Whether `pending` estimated dead bytes justify a run after a
+/// `DeleteSpecific`: once they reach `dead_percent` of the pack bytes, at
+/// least that share of the packs could be reclaimable (NAR bytes
+/// overestimate compressed pack bytes, so this errs towards running).
+pub(crate) fn worth_compacting(pending: u64, pack_bytes: u64, dead_percent: u8) -> bool {
+    pending > 0 && u128::from(pending) * 100 >= u128::from(pack_bytes) * u128::from(dead_percent)
+}
+
+/// One compaction run (`cas-*` policy), logged and recorded in
+/// `<state>/cas/last-compaction`. Never fails the caller.
+pub(crate) fn run_compaction(d: &Daemon, cancel: &Arc<AtomicBool>) {
+    // Deletions from now on count towards the next run.
+    d.compactor.pending_dead.store(0, Ordering::Relaxed);
+    let opts = compact_options(&d.settings).with_cancel(Arc::clone(cancel));
+    let line = match d.store.compact_objects(&opts) {
         Ok(r) => {
             tracing::info!(
                 reclaimed_bytes = r.reclaimed_bytes,
@@ -246,16 +278,54 @@ pub(crate) fn compact_cas(d: &Daemon) -> Option<String> {
             msg
         }
     };
-    Some(line)
+    if let Err(e) = d.store.record_last_compaction(&line) {
+        tracing::warn!("recording the CAS compaction outcome: {e}");
+    }
+}
+
+/// After a deleting GC has replied: start (or queue) a background CAS
+/// compaction if `cas-compact-on-gc` is set and, for `DeleteSpecific`,
+/// enough dead bytes have accumulated ([`worth_compacting`]). Blocking (a
+/// `stat` per pack).
+pub(crate) fn schedule_compaction(d: &Arc<Daemon>, req: CompactRequest) {
+    if !d.settings.cas_compact_on_gc {
+        return;
+    }
+    let c = &d.compactor;
+    let pending = c
+        .pending_dead
+        .fetch_add(req.dead_estimate, Ordering::Relaxed)
+        .saturating_add(req.dead_estimate);
+    if !req.whole_store {
+        let pack_bytes = match d.store.pack_bytes() {
+            Ok(n) => n,
+            Err(e) => {
+                tracing::warn!("CAS compaction: {e}");
+                return;
+            }
+        };
+        if !worth_compacting(pending, pack_bytes, d.settings.cas_compaction_dead_percent) {
+            tracing::debug!(
+                pending,
+                pack_bytes,
+                "CAS compaction deferred: too few dead bytes"
+            );
+            return;
+        }
+    }
+    let daemon = Arc::clone(d);
+    let r = c.request(Box::new(move |cancel| run_compaction(&daemon, cancel)));
+    tracing::debug!(?r, pending, "CAS compaction requested");
 }
 
 /// `CollectGarbage` (op 20). Blocking. Returns the results and, after a
-/// deleting run, the CAS compaction line for the client's log.
+/// deleting run, what to ask of the CAS compactor
+/// ([`schedule_compaction`], once the reply is sent).
 pub(crate) fn collect_garbage(
     d: &Daemon,
     s: &ekabuild_config::DaemonSettings,
     opts: wire::GcOptions,
-) -> Result<(wire::GcResults, Option<String>), OpError> {
+) -> Result<(wire::GcResults, Option<CompactRequest>), OpError> {
     // `daemon.cc`: refused for every client.
     if opts.ignore_liveness {
         return Err(OpError::new("you are not allowed to ignore liveness"));
@@ -285,7 +355,7 @@ pub(crate) fn collect_garbage(
     // What running builds need (their inputs, derivations and known
     // outputs) is rooted for the whole run.
     let _builds = scheduler_roots(d);
-    let view = GcView(d);
+    let view = GcView::new(d);
     let gc = GarbageCollector::new(&view, &d.gc_layout, &d.temp_roots, settings);
     let r: GcResults = gc
         .collect_garbage(&GcOptions {
@@ -298,9 +368,11 @@ pub(crate) fn collect_garbage(
     // After the path-level run (and outside `gc.lock`): CAS objects are
     // never roots or paths, and compaction never changes what is valid.
     drop(_builds);
-    let cas = matches!(action, GcAction::DeleteDead | GcAction::DeleteSpecific)
-        .then(|| compact_cas(d))
-        .flatten();
+    let cas =
+        matches!(action, GcAction::DeleteDead | GcAction::DeleteSpecific).then(|| CompactRequest {
+            whole_store: action == GcAction::DeleteDead,
+            dead_estimate: view.1.load(Ordering::Relaxed),
+        });
     Ok((
         wire::GcResults {
             paths: r.paths,
@@ -308,4 +380,19 @@ pub(crate) fn collect_garbage(
         },
         cas,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::worth_compacting;
+
+    #[test]
+    fn delete_specific_compacts_once_enough_is_dead() {
+        assert!(!worth_compacting(0, 0, 50));
+        assert!(worth_compacting(1, 0, 50));
+        assert!(!worth_compacting(499, 1000, 50));
+        assert!(worth_compacting(500, 1000, 50));
+        assert!(worth_compacting(10, 1000, 1));
+        assert!(worth_compacting(u64::MAX, u64::MAX, 100));
+    }
 }

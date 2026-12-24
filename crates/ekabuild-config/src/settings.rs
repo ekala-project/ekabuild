@@ -379,8 +379,11 @@ pub struct DaemonSettings {
     /// `cas-compaction-dead-percent` (ekabuild; default 50): a pack is
     /// rewritten once at least this percentage of it is reclaimable (1–100).
     pub cas_compaction_dead_percent: u8,
-    /// `cas-compact-on-gc` (ekabuild; default `true`): every deleting
-    /// `CollectGarbage` then compacts the CAS.
+    /// `cas-compact-on-gc` (ekabuild; default `true`): a deleting
+    /// `CollectGarbage` then compacts the CAS in the background, after its
+    /// reply: always after `DeleteDead`, after `DeleteSpecific` once the
+    /// NAR bytes deleted since the last run reach
+    /// `cas-compaction-dead-percent` of the pack bytes.
     pub cas_compact_on_gc: bool,
     /// Other known settings, by canonical name, as written.
     pub other: BTreeMap<String, String>,
