@@ -14,9 +14,13 @@
 //!   (§4.2 stage 2 step 4), writes `"\2\n"` and `exec`s the builder with
 //!   [`std::os::unix::process::CommandExt::exec`].
 //!
-//! Only [`Isolation::None`] (`sandbox = false`/`relaxed`, M3a) is
-//! implemented. [`Isolation::Namespaces`] is the M3b seam and is refused
-//! with a setup error until Decision D2 (`unsafe` for `unshare`) is made.
+//! [`Isolation::None`] runs the builder without namespaces (`sandbox =
+//! false`/`relaxed`); [`Isolation::Namespaces`] is upstream's unprivileged
+//! single-user sandbox (§4.1): the builder runs as uid 1000/gid 100 mapped
+//! onto the daemon's uid/gid, PID 1 of its own PID namespace, in a
+//! `pivot_root`ed chroot ([`chroot::prepare_chroot`]) with its own mount,
+//! IPC, UTS and (unless a fixed-output derivation) network namespaces.
+//! [`probe::KernelProbe`] checks whether this kernel allows all that.
 //!
 //! # Invocation contract
 //!
@@ -56,8 +60,11 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+pub mod chroot;
 #[doc(hidden)]
 pub mod helper;
+pub mod probe;
+pub mod seccomp;
 
 /// The only accepted [`SandboxSpec::version`].
 pub const SPEC_VERSION: u32 = 1;
@@ -69,6 +76,18 @@ pub const EXIT_SETUP_FAILED: i32 = 125;
 
 /// Upper bound on the size of the JSON spec line read from stdin.
 pub const MAX_SPEC_BYTES: u64 = 64 << 20;
+
+/// The builder's uid and gid inside the namespace sandbox when it has a
+/// single host uid (`sandboxUid`/`sandboxGid` of
+/// `nix:src/libstore/linux/build/linux-derivation-builder.cc`).
+pub const SANDBOX_UID: u32 = 1000;
+pub const SANDBOX_GID: u32 = 100;
+
+/// Upstream's default `sandbox-build-dir`.
+pub const DEFAULT_SANDBOX_BUILD_DIR: &str = "/build";
+
+/// Upstream's default `sandbox-dev-shm-size`.
+pub const DEFAULT_DEV_SHM_SIZE: &str = "50%";
 
 /// Everything the helper needs to run one builder.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -108,21 +127,125 @@ pub enum Isolation {
     /// builder runs as the daemon uid in the host's view of the system,
     /// only with the [`Hardening`] (BE §3.10).
     None,
-    /// The unprivileged namespace sandbox of §4.2 (M3b). Not implemented:
-    /// entering it needs `unshare`, which waits on Decision D2. The spec is
-    /// accepted by the parser so the daemon can be written against it, and
-    /// refused by the helper with a setup error.
+    /// The unprivileged namespace sandbox of §4.2 (M3b).
     Namespaces(NamespaceSpec),
 }
 
-/// Namespace sandbox parameters (M3b). Only the fields needed to fix the
-/// wire shape exist so far; mounts, `/etc` files and devices come with M3b.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Namespace sandbox parameters (M3b), mirroring upstream's
+/// `ChrootLinuxDerivationBuilder` (`startChild`, `enterChroot`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NamespaceSpec {
-    /// Give the builder a private network namespace with only `lo`
-    /// (everything but FODs and impure derivations, §4.4).
+    /// Give the builder a private network namespace with only `lo`, and no
+    /// host `/etc/resolv.conf` and friends: upstream's
+    /// `derivationType.isSandboxed()` (everything but fixed-output and
+    /// impure derivations, §4.4; `fod-network = host`).
     pub private_network: bool,
+    /// The chroot root on the host, prepared by
+    /// [`chroot::prepare_chroot`] (`<real store>/<drv>.chroot/root`).
+    pub root: PathBuf,
+    /// The logical store directory (`/nix/store`). Bind targets inside it
+    /// are mounted read-only and `nosuid`.
+    pub store_dir: PathBuf,
+    /// Upstream's `pathsInChroot`: `sandbox-paths` (`/bin/sh`, …), the build
+    /// directory at `sandbox-build-dir`, the input closure, allowed impure
+    /// host deps and pre-build-hook paths. The helper adds the `/dev` nodes
+    /// and, without [`Self::private_network`], the `/etc` network files.
+    pub paths: Vec<SandboxPath>,
+    /// `sandbox-dev-shm-size`, the `size=` of the `/dev/shm` tmpfs.
+    pub dev_shm_size: String,
+    /// The `kvm` system feature: bind `/dev/kvm` if it exists.
+    #[serde(default)]
+    pub kvm: bool,
+    /// `ssl-cert-file` for fixed-output derivations, bound (if it exists) at
+    /// `/etc/ssl/certs/ca-certificates.crt`.
+    #[serde(default)]
+    pub ca_file: Option<PathBuf>,
+    /// Also unshare the cgroup namespace (upstream does iff the build has its
+    /// own cgroup).
+    #[serde(default)]
+    pub cgroup_namespace: bool,
+}
+
+/// One entry of [`NamespaceSpec::paths`]: bind `source` (host) at `target`
+/// (inside the chroot). Directories are bind-mounted recursively, other
+/// files are bind-mounted onto an empty file, symlinks are copied.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SandboxPath {
+    pub target: PathBuf,
+    pub source: PathBuf,
+    /// Skip the entry if `source` does not exist (`sandbox-paths` with `?`).
+    #[serde(default)]
+    pub optional: bool,
+}
+
+impl NamespaceSpec {
+    /// A spec with upstream's defaults and no paths.
+    pub fn new(root: PathBuf, store_dir: PathBuf, private_network: bool) -> Self {
+        Self {
+            private_network,
+            root,
+            store_dir,
+            paths: Vec::new(),
+            dev_shm_size: DEFAULT_DEV_SHM_SIZE.to_owned(),
+            kvm: false,
+            ca_file: None,
+            cgroup_namespace: false,
+        }
+    }
+
+    /// Add a `paths` entry.
+    pub fn bind(&mut self, target: impl Into<PathBuf>, source: impl Into<PathBuf>) -> &mut Self {
+        self.paths.push(SandboxPath {
+            target: target.into(),
+            source: source.into(),
+            optional: false,
+        });
+        self
+    }
+
+    fn validate(&self) -> Result<(), SpecError> {
+        let abs = |what: &'static str, path: &PathBuf| {
+            if !path.is_absolute() {
+                return Err(SpecError::NotAbsolute {
+                    what,
+                    path: path.clone(),
+                });
+            }
+            if path.as_os_str().as_encoded_bytes().contains(&0) {
+                return Err(SpecError::Nul(what.to_owned()));
+            }
+            Ok(())
+        };
+        abs("sandbox root", &self.root)?;
+        abs("store dir", &self.store_dir)?;
+        if self.store_dir.parent().is_none() {
+            return Err(SpecError::BadPath(self.store_dir.clone()));
+        }
+        if let Some(ca) = &self.ca_file {
+            abs("ca file", ca)?;
+        }
+        for p in &self.paths {
+            abs("sandbox path target", &p.target)?;
+            abs("sandbox path source", &p.source)?;
+            // No `..` (upstream allows them as long as they stay inside;
+            // nothing legitimate needs them) and a real final name.
+            use std::path::Component;
+            if p.target.parent().is_none()
+                || p.target
+                    .components()
+                    .any(|c| matches!(c, Component::ParentDir))
+            {
+                return Err(SpecError::BadPath(p.target.clone()));
+            }
+        }
+        // Spliced into the tmpfs mount options: no option injection.
+        if self.dev_shm_size.is_empty() || self.dev_shm_size.contains([',', '\0']) {
+            return Err(SpecError::BadShmSize(self.dev_shm_size.clone()));
+        }
+        Ok(())
+    }
 }
 
 /// Per-process hardening applied in stage 2 right before `exec`, in
@@ -135,8 +258,8 @@ pub struct NamespaceSpec {
 pub struct Hardening {
     /// `PR_SET_NO_NEW_PRIVS`; `false` is `allow-new-privileges = true`.
     pub no_new_privs: bool,
-    /// The seccomp filter of §4.4 (`filter-syscalls`). **Not implemented**
-    /// (needs D2); `true` is a setup error.
+    /// The seccomp filter of §4.4 (`filter-syscalls`), see [`seccomp`].
+    /// A setup error on an architecture without a filter.
     pub filter_syscalls: bool,
     /// Landlock `LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET`, best effort as
     /// upstream. Not implemented yet (the `landlock` crate is not a workspace
@@ -147,8 +270,7 @@ pub struct Hardening {
     pub personality: Personality,
 }
 
-/// `personality(2)` flags. **Not implemented** (rustix has no
-/// `personality`; needs D2): any `true` is a setup error.
+/// `personality(2)` flags (`nix:src/libstore/linux/personality.cc`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Personality {
@@ -156,12 +278,37 @@ pub struct Personality {
     pub linux32: bool,
     /// `ADDR_NO_RANDOMIZE`; upstream always sets it for Linux builds.
     pub addr_no_randomize: bool,
+    /// `UNAME26` (`impersonate-linux-26`). Removed upstream (not in 2.37);
+    /// kept as an opt-in for older configurations, off by default.
+    #[serde(default)]
+    pub uname26: bool,
+}
+
+impl Personality {
+    /// Upstream's `setPersonality` for a derivation's `system` on a host whose
+    /// `uname -m` is `host_machine`: 32-bit for `i686-linux` on x86_64 and the
+    /// `armv{5tel,6l,7l}-linux` systems, and ASLR always off.
+    pub fn for_system(system: &str, host_machine: &str) -> Self {
+        let linux32 = (system == "i686-linux" && host_machine == "x86_64")
+            || matches!(system, "armv7l-linux" | "armv6l-linux" | "armv5tel-linux");
+        Self {
+            linux32,
+            addr_no_randomize: true,
+            uname26: false,
+        }
+    }
+
+    /// [`Personality::for_system`] on this host (`uname(2)` machine).
+    pub fn for_system_on_this_host(system: &str) -> Self {
+        let uts = rustix::system::uname();
+        Self::for_system(system, &uts.machine().to_string_lossy())
+    }
 }
 
 impl Hardening {
     /// What upstream applies by default on Linux (`allow-new-privileges =
-    /// false`, `filter-syscalls = true`, Landlock, no ASLR). Until D2 the
-    /// helper refuses this; see [`Hardening::available`].
+    /// false`, `filter-syscalls = true`, Landlock, no ASLR) for a native
+    /// build.
     pub fn upstream_defaults() -> Self {
         Self {
             no_new_privs: true,
@@ -170,18 +317,17 @@ impl Hardening {
             personality: Personality {
                 linux32: false,
                 addr_no_randomize: true,
+                uname26: false,
             },
         }
     }
 
-    /// The subset of [`Hardening::upstream_defaults`] the helper can apply
-    /// without `unsafe`: `NO_NEW_PRIVS` only.
+    /// [`Hardening::upstream_defaults`] minus Landlock, which this helper
+    /// cannot apply yet (it would only log a line saying so).
     pub fn available() -> Self {
         Self {
-            no_new_privs: true,
-            filter_syscalls: false,
             landlock: false,
-            personality: Personality::default(),
+            ..Self::upstream_defaults()
         }
     }
 }
@@ -198,8 +344,12 @@ pub enum SpecError {
     Nul(String),
     #[error("invalid environment variable name {0:?}")]
     EnvName(String),
-    #[error("{0} is not supported yet (needs Decision D2: unsafe for sandbox syscalls)")]
+    #[error("{0} is not supported")]
     Unsupported(&'static str),
+    #[error("invalid sandbox path {0:?}")]
+    BadPath(PathBuf),
+    #[error("invalid sandbox-dev-shm-size {0:?}")]
+    BadShmSize(String),
 }
 
 impl SandboxSpec {
@@ -232,17 +382,13 @@ impl SandboxSpec {
                 return Err(SpecError::Nul(format!("environment variable {name}")));
             }
         }
-        if let Isolation::Namespaces(_) = self.isolation {
-            return Err(SpecError::Unsupported("the namespace sandbox"));
+        if let Isolation::Namespaces(ns) = &self.isolation {
+            ns.validate()?;
         }
-        if self.hardening.filter_syscalls {
+        if self.hardening.filter_syscalls && seccomp::Arch::native().is_none() {
             return Err(SpecError::Unsupported(
-                "the seccomp filter (filter-syscalls)",
+                "the seccomp filter (filter-syscalls) on this architecture",
             ));
-        }
-        let p = &self.hardening.personality;
-        if p.linux32 || p.addr_no_randomize {
-            return Err(SpecError::Unsupported("personality(2)"));
         }
         Ok(())
     }
@@ -329,14 +475,16 @@ mod tests {
         assert_eq!(line.last(), Some(&b'\n'));
         let back: SandboxSpec = serde_json::from_slice(&line).unwrap();
         assert_eq!(back, s);
+        let mut n = NamespaceSpec::new("/s/root".into(), "/nix/store".into(), true);
+        n.bind("/bin/sh", "/nix/store/x-bash/bin/bash");
         let ns = SandboxSpec {
-            isolation: Isolation::Namespaces(NamespaceSpec {
-                private_network: true,
-            }),
+            isolation: Isolation::Namespaces(n),
             ..s
         };
         let json = serde_json::to_string(&ns).unwrap();
-        assert!(json.contains(r#""isolation":{"mode":"namespaces","private_network":true}"#));
+        assert!(json.contains(
+            r#""isolation":{"mode":"namespaces","private_network":true,"root":"/s/root","#
+        ));
         assert_eq!(serde_json::from_str::<SandboxSpec>(&json).unwrap(), ns);
     }
 
@@ -373,17 +521,65 @@ mod tests {
             }),
             SpecError::EnvName(_)
         ));
+        let ns = || NamespaceSpec::new("/root".into(), "/nix/store".into(), true);
+        let with_ns = |f: fn(&mut NamespaceSpec)| {
+            let mut n = ns();
+            f(&mut n);
+            SandboxSpec {
+                isolation: Isolation::Namespaces(n),
+                ..spec()
+            }
+            .validate()
+        };
+        assert_eq!(with_ns(|_| {}), Ok(()));
         assert!(matches!(
-            bad(|s| s.isolation = Isolation::Namespaces(NamespaceSpec::default())),
-            SpecError::Unsupported(_)
+            with_ns(|n| n.root = "root".into()),
+            Err(SpecError::NotAbsolute { .. })
         ));
         assert!(matches!(
-            bad(|s| s.hardening = Hardening::upstream_defaults()),
-            SpecError::Unsupported(_)
+            with_ns(|n| n.store_dir = "/".into()),
+            Err(SpecError::BadPath(_))
+        ));
+        assert!(matches!(
+            with_ns(|n| {
+                n.bind("/nix/store/../etc", "/etc");
+            }),
+            Err(SpecError::BadPath(_))
+        ));
+        assert!(matches!(
+            with_ns(|n| {
+                n.bind("/", "/etc");
+            }),
+            Err(SpecError::BadPath(_))
+        ));
+        assert!(matches!(
+            with_ns(|n| {
+                n.bind("bin/sh", "/bin/sh");
+            }),
+            Err(SpecError::NotAbsolute { .. })
+        ));
+        assert!(matches!(
+            with_ns(|n| n.dev_shm_size = "1G,uid=0".into()),
+            Err(SpecError::BadShmSize(_))
         ));
         let mut s = spec();
-        s.hardening.landlock = true;
+        s.hardening = Hardening::upstream_defaults();
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         assert_eq!(s.validate(), Ok(()));
+    }
+
+    #[test]
+    fn personality_for_system() {
+        let p = |sys, host| Personality::for_system(sys, host);
+        assert!(p("i686-linux", "x86_64").linux32);
+        assert!(!p("i686-linux", "aarch64").linux32);
+        assert!(!p("x86_64-linux", "x86_64").linux32);
+        assert!(p("armv7l-linux", "aarch64").linux32);
+        assert!(p("armv6l-linux", "aarch64").linux32);
+        assert!(p("armv5tel-linux", "aarch64").linux32);
+        assert!(!p("aarch64-linux", "aarch64").linux32);
+        assert!(p("x86_64-linux", "x86_64").addr_no_randomize);
+        assert!(!p("x86_64-linux", "x86_64").uname26);
     }
 
     #[test]

@@ -164,6 +164,8 @@ fn hardening_and_limits() {
     if own.contains("NoNewPrivs:\t0") {
         let mut spec = sh_spec(script, dir.path());
         spec.hardening.no_new_privs = false;
+        // Installing the filter would need NNP or CAP_SYS_ADMIN.
+        spec.hardening.filter_syscalls = false;
         let out = run(&spec);
         exited(&out, 0);
         assert!(out.builder_output().starts_with("nnp 0\n"));
@@ -177,6 +179,56 @@ fn hardening_and_limits() {
     let log = String::from_utf8_lossy(&out.log);
     assert!(log.starts_with("landlock: "), "{log:?}");
     assert_eq!(out.builder_output(), "ran\n");
+}
+
+#[test]
+fn seccomp_and_personality_without_namespaces() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("f"), "").unwrap();
+    // `chmod` prints the error; the setuid bit must not stick.
+    let script = r#"
+        chmod u+s f 2>/dev/null; echo "suid $?"
+        chmod g+s f 2>/dev/null; echo "sgid $?"
+        chmod 1755 f; echo "sticky $?"
+        while read -r k v; do [ "$k" = Seccomp: ] && echo "seccomp $v"; done < /proc/self/status
+        cat /proc/self/personality
+    "#;
+    let out = run(&sh_spec(script, dir.path()));
+    exited(&out, 0);
+    assert_eq!(
+        out.builder_output(),
+        "suid 1\nsgid 1\nsticky 0\nseccomp 2\n00040000\n"
+    );
+    let mode = std::os::unix::fs::PermissionsExt::mode(
+        &std::fs::metadata(dir.path().join("f"))
+            .unwrap()
+            .permissions(),
+    );
+    assert_eq!(mode & 0o7777, 0o1755);
+
+    // filter-syscalls = false, ASLR left alone.
+    let mut spec = sh_spec(script, dir.path());
+    spec.hardening.filter_syscalls = false;
+    spec.hardening.personality.addr_no_randomize = false;
+    let out = run(&spec);
+    exited(&out, 0);
+    let own = std::fs::read_to_string("/proc/self/status").unwrap();
+    let parent_seccomp = own
+        .lines()
+        .find_map(|l| l.strip_prefix("Seccomp:"))
+        .unwrap()
+        .trim()
+        .to_owned();
+    let output = out.builder_output();
+    if parent_seccomp == "0" {
+        assert!(
+            output.starts_with("suid 0\nsgid 0\nsticky 0\nseccomp 0\n"),
+            "{output:?}"
+        );
+    }
+    // Inherited unchanged (`nix develop` itself runs with ASLR off).
+    let own = std::fs::read_to_string("/proc/self/personality").unwrap();
+    assert!(output.ends_with(&own), "{output:?}");
 }
 
 #[test]
@@ -378,14 +430,21 @@ fn setup_errors() {
     setup_failed(&run_line(b""), "no complete line");
 
     let mut spec = sh_spec("echo no", dir.path());
-    spec.isolation = Isolation::Namespaces(NamespaceSpec {
-        private_network: true,
-    });
-    setup_failed(&run(&spec), "namespace sandbox");
+    spec.isolation = Isolation::Namespaces(NamespaceSpec::new(
+        "relative".into(),
+        "/nix/store".into(),
+        true,
+    ));
+    setup_failed(&run(&spec), "must be an absolute path");
 
-    let mut spec = sh_spec("echo no", dir.path());
-    spec.hardening.filter_syscalls = true;
-    setup_failed(&run(&spec), "seccomp");
+    // allow-new-privileges without CAP_SYS_ADMIN: the filter cannot be
+    // installed (as upstream). Only if the runner itself is not NNP.
+    let own = std::fs::read_to_string("/proc/self/status").unwrap();
+    if own.contains("NoNewPrivs:\t0") {
+        let mut spec = sh_spec("echo no", dir.path());
+        spec.hardening.no_new_privs = false;
+        setup_failed(&run(&spec), "seccomp");
+    }
 
     // Detected in stage 2 (after the spawn), still a setup error.
     let spec = sh_spec("echo no", &dir.path().join("missing"));

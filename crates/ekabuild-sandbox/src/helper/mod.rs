@@ -6,6 +6,9 @@
 use std::io::Write;
 
 mod isolation;
+mod mounts;
+mod netlink;
+mod probe;
 mod procs;
 mod stage1;
 mod stage2;
@@ -13,12 +16,15 @@ mod stage2;
 /// The argument that selects stage 2; followed by stage 1's pid.
 const STAGE2_ARG: &str = "--stage2";
 
-/// Dispatch on argv: no arguments is stage 1, `--stage2 <pid>` stage 2.
+/// Dispatch on argv: no arguments is stage 1, `--stage2 <pid>` stage 2,
+/// `--probe` the kernel probe ([`crate::probe`]).
 pub fn main() -> ! {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     match args.as_slice() {
         [] => stage1::run(),
         [flag, parent] if flag == STAGE2_ARG => stage2::run(parent),
+        [flag] if flag == crate::probe::PROBE_ARG => probe::run(),
+        [flag] if flag == probe::PROBE_CHILD_ARG => probe::run_child(),
         _ => {
             setup_failure_message(
                 "ekabuild-sandbox takes no arguments; it reads its spec from stdin",

@@ -31,7 +31,11 @@ pub(super) fn run(parent: &OsStr) -> ! {
     };
     match setup(parent) {
         Ok(mut cmd) => {
-            let _ = status.write_all(READY);
+            // Fails (EPIPE) if stage 1 died before our PR_SET_PDEATHSIG: the
+            // builder must not run unsupervised.
+            if status.write_all(READY).is_err() {
+                std::process::exit(EXIT_SETUP_FAILED)
+            }
             // Upstream writes this right before `execve`, too.
             let _ = std::io::stderr().write_all(b"\x02\n");
             let err = cmd.exec();
@@ -53,15 +57,41 @@ pub(super) fn run(parent: &OsStr) -> ! {
     }
 }
 
+/// Upstream's `setPersonality` (`nix:src/libstore/linux/personality.cc`).
+fn set_personality(p: &crate::Personality) -> Result<(), String> {
+    const PER_LINUX32: u32 = 0x0008;
+    const ADDR_NO_RANDOMIZE: u32 = 0x0004_0000;
+    const UNAME26: u32 = 0x0002_0000;
+    const QUERY: u32 = 0xffff_ffff;
+    use ekabuild_sys::sandbox::personality;
+    if p.linux32 {
+        personality(PER_LINUX32).map_err(|e| format!("cannot set 32-bit personality: {e}"))?;
+    }
+    if p.uname26 {
+        let cur = personality(QUERY).map_err(|e| format!("cannot get personality: {e}"))?;
+        personality(cur | UNAME26).map_err(|e| format!("cannot set UNAME26 personality: {e}"))?;
+    }
+    // Best effort, as upstream.
+    if p.addr_no_randomize
+        && let Ok(cur) = personality(QUERY)
+    {
+        let _ = personality(cur | ADDR_NO_RANDOMIZE);
+    }
+    Ok(())
+}
+
 /// Everything up to the `exec`; returns the builder's command.
 fn setup(parent: &OsStr) -> Result<Command, String> {
     // Die with stage 1. Checked against the pid stage 1 passed, for the race
-    // where it died before the prctl.
+    // where it died before the prctl. As PID 1 of a new PID namespace our
+    // parent is outside it and `getppid` is 0; the `READY` write to stage 1
+    // then catches that race.
     rustix::process::set_parent_process_death_signal(Some(Signal::KILL))
         .map_err(|e| format!("PR_SET_PDEATHSIG: {e}"))?;
     let expected = parent.to_str().and_then(|s| s.parse::<i32>().ok());
     let actual = rustix::process::getppid().map(|p| p.as_raw_nonzero().get());
-    if expected.is_none() || expected != actual {
+    let own_pid_ns = rustix::process::getpid().as_raw_nonzero().get() == 1;
+    if expected.is_none() || (expected != actual && !(own_pid_ns && actual.is_none())) {
         return Err("sandbox stage 1 exited before stage 2 started".into());
     }
 
@@ -86,16 +116,21 @@ fn setup(parent: &OsStr) -> Result<Command, String> {
 
     // Hardening, in upstream's order: NO_NEW_PRIVS, seccomp, Landlock,
     // personality (`enterChroot`), then RLIMIT_CORE and umask (`runChild`).
-    // Seccomp and personality are refused by `validate` until D2.
     if spec.hardening.no_new_privs {
         rustix::thread::set_no_new_privs(true)
             .map_err(|e| format!("failed to set PR_SET_NO_NEW_PRIVS: {e}"))?;
+    }
+    if spec.hardening.filter_syscalls {
+        let prog = crate::seccomp::native_filter().map_err(|e| e.to_string())?;
+        ekabuild_sys::sandbox::install_seccomp_filter(&prog)
+            .map_err(|e| format!("unable to load seccomp BPF program: {e}"))?;
     }
     if spec.hardening.landlock {
         // A setup debug line, as upstream's warning on a kernel without it.
         let _ = std::io::stderr()
             .write_all(b"landlock: not supported by this ekabuild-sandbox build, skipped\n");
     }
+    set_personality(&spec.hardening.personality)?;
     // Disable core dumps. Upstream sets {0, RLIM_INFINITY}, which an
     // unprivileged process cannot do with a lower hard limit; keep the hard
     // limit instead.

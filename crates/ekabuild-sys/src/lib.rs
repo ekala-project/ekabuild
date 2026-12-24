@@ -15,6 +15,7 @@
 #![allow(unsafe_code)]
 
 pub mod notify;
+pub mod sandbox;
 
 use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixListener;

@@ -13,14 +13,17 @@ name = "ekabuild-sandbox"
 path = "src/main.rs"
 
 [dependencies]
-# `event` for poll(2) on the pidfd and lifeline, `thread` for NO_NEW_PRIVS.
-rustix = { workspace = true, features = ["event", "thread"] }
+# The sandbox-helper syscalls rustix does not offer safely (Decision 24).
+ekabuild-sys.workspace = true
+# `event` for poll(2) on the pidfd and lifeline, `thread` for NO_NEW_PRIVS
+# and capabilities, `mount` for the chroot.
+rustix = { workspace = true, features = ["event", "thread", "mount"] }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
-rustix = { workspace = true, features = ["event", "thread", "pty"] }
+rustix = { workspace = true, features = ["event", "thread", "mount", "pty"] }
 tempfile.workspace = true
 
 [lints]
