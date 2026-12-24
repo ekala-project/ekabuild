@@ -1,0 +1,4 @@
+fingerprint: ekacas-1;/nix/store/n5wkd9frr45pa74if5gpz9j7mifg27fh-sample-1.0;sha256:1ydc91qpw3q1ff65499ix3nkafsmf6djfndnmg47h74y4p4fsiff;73000;/nix/store/g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-dep,/nix/store/n5wkd9frr45pa74if5gpz9j7mifg27fh-sample-1.0;dir:ffbd65258af8aaadff836229ff9f0e6fd9b1889b53c53203b110e2a9e6af40c9:7
+CASSig: cache.example.org-1:DpTaVygiksGxUhl2bF3RRaxmcLo/Sdpsgge2V1LOs7jN735rW476cTsJQTbluOY3Z81a8jQS2tZMDPPo8cU/CA==
+Sig: cache.example.org-1:s3PHEdeTLdRyB6BmFwn7nCbI4VY275/y0p0FVXDq9z8GBp6uLZWbA5INi8+e0i8Q+FeJke8+9lLvGpEi9mDFAw==
+public key: cache.example.org-1:6kpsY+KcUgq+9VB7Ey7F+ZVHdq6+vnuSQh7qaRRG0iw=

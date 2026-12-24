@@ -16,167 +16,36 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use ed25519_dalek::{Signer as _, SigningKey, Verifier as _, VerifyingKey};
-use ekabuild_core::signature::base64_decode_lenient;
 use ekabuild_core::{
     ContentAddressMethod, DrvOutput, HashFormat, Signature, StoreDir, UnkeyedRealisation,
     ValidPathInfo,
 };
+pub use ekacas::keys::{KeyError, PublicKey, SecretKey};
 use tracing::{error, warn};
-
-/// `crypto_sign_SEEDBYTES`.
-const SEED_BYTES: usize = 32;
-/// `crypto_sign_PUBLICKEYBYTES`.
-const PUBLIC_KEY_BYTES: usize = 32;
-/// `crypto_sign_SECRETKEYBYTES`: seed followed by the public key.
-const SECRET_KEY_BYTES: usize = SEED_BYTES + PUBLIC_KEY_BYTES;
-/// `crypto_sign_BYTES`.
-const SIGNATURE_BYTES: usize = 64;
 
 /// Error handling keys or fingerprints.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SigningError {
-    #[error("key is corrupt")]
-    CorruptKey,
-    #[error("public key is not valid")]
-    BadPublicKey,
-    #[error("secret key is not valid")]
-    BadSecretKey,
+    #[error(transparent)]
+    Key(#[from] KeyError),
     #[error("cannot calculate fingerprint of path '{0}' because its size is not known")]
     UnknownSize(String),
 }
 
-/// `parseColonBase64`: a non-empty name, `:`, non-empty Base64 data.
-fn parse_colon_base64(s: &str) -> Result<(String, Vec<u8>), SigningError> {
-    let (name, data) = s.split_once(':').ok_or(SigningError::CorruptKey)?;
-    if name.is_empty() {
-        return Err(SigningError::CorruptKey);
-    }
-    let bytes = base64_decode_lenient(data).map_err(|_| SigningError::CorruptKey)?;
-    if data.is_empty() || bytes.is_empty() {
-        return Err(SigningError::CorruptKey);
-    }
-    Ok((name.to_owned(), bytes))
-}
-
-fn base64(bytes: &[u8]) -> String {
-    data_encoding::BASE64.encode(bytes)
-}
-
-/// An Ed25519 public key with its name (`PublicKey`).
-#[derive(Clone, PartialEq, Eq)]
-pub struct PublicKey {
-    pub name: String,
-    key: VerifyingKey,
-}
-
-impl std::fmt::Debug for PublicKey {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "PublicKey({})", self.to_string_repr())
+/// `signDetached` with `key`, as an [`ekabuild_core::Signature`]. The key
+/// types live in [`ekacas::keys`] (shared with `CASSig` signing, which
+/// `ekacas` must do without depending on ekabuild crates).
+pub fn sign_detached(key: &SecretKey, data: &[u8]) -> Signature {
+    let s = key.sign(data);
+    Signature {
+        key_name: s.key_name,
+        sig: s.sig,
     }
 }
 
-impl PublicKey {
-    /// Parse `<name>:<base64 of 32 bytes>`.
-    pub fn parse(s: &str) -> Result<Self, SigningError> {
-        let (name, bytes) = parse_colon_base64(s)?;
-        let arr: [u8; PUBLIC_KEY_BYTES] =
-            bytes.try_into().map_err(|_| SigningError::BadPublicKey)?;
-        let key = VerifyingKey::from_bytes(&arr).map_err(|_| SigningError::BadPublicKey)?;
-        Ok(Self { name, key })
-    }
-
-    /// The raw 32 key bytes.
-    pub fn bytes(&self) -> [u8; PUBLIC_KEY_BYTES] {
-        self.key.to_bytes()
-    }
-
-    /// `<name>:<base64>`.
-    pub fn to_string_repr(&self) -> String {
-        format!("{}:{}", self.name, base64(&self.key.to_bytes()))
-    }
-
-    /// `verifyDetached`: false if the key names differ.
-    pub fn verify_detached(&self, data: &[u8], sig: &Signature) -> bool {
-        sig.key_name == self.name && self.verify_detached_anon(data, sig)
-    }
-
-    /// `verifyDetachedAnon`. Upstream throws on a signature that is not 64
-    /// bytes; here it simply does not verify.
-    pub fn verify_detached_anon(&self, data: &[u8], sig: &Signature) -> bool {
-        let Ok(arr) = <[u8; SIGNATURE_BYTES]>::try_from(sig.sig.as_slice()) else {
-            return false;
-        };
-        let sig = ed25519_dalek::Signature::from_bytes(&arr);
-        self.key.verify(data, &sig).is_ok()
-    }
-}
-
-/// An Ed25519 secret key with its name (`SecretKey`).
-#[derive(Clone)]
-pub struct SecretKey {
-    pub name: String,
-    signing: SigningKey,
-    /// The public half as stored in the key (upstream does not check that
-    /// it matches the seed).
-    public: [u8; PUBLIC_KEY_BYTES],
-}
-
-impl std::fmt::Debug for SecretKey {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "SecretKey({}:<redacted>)", self.name)
-    }
-}
-
-impl SecretKey {
-    /// Parse `<name>:<base64 of seed ‖ public key>` (64 bytes).
-    pub fn parse(s: &str) -> Result<Self, SigningError> {
-        let (name, bytes) = parse_colon_base64(s)?;
-        if bytes.len() != SECRET_KEY_BYTES {
-            return Err(SigningError::BadSecretKey);
-        }
-        let mut seed = [0u8; SEED_BYTES];
-        seed.copy_from_slice(&bytes[..SEED_BYTES]);
-        let mut public = [0u8; PUBLIC_KEY_BYTES];
-        public.copy_from_slice(&bytes[SEED_BYTES..]);
-        Ok(Self {
-            name,
-            signing: SigningKey::from_bytes(&seed),
-            public,
-        })
-    }
-
-    /// A key from a 32-byte seed (what `nix key generate-secret` draws at
-    /// random); the public half is derived.
-    pub fn from_seed(name: &str, seed: &[u8; SEED_BYTES]) -> Self {
-        let signing = SigningKey::from_bytes(seed);
-        let public = signing.verifying_key().to_bytes();
-        Self {
-            name: name.to_owned(),
-            signing,
-            public,
-        }
-    }
-
-    /// `<name>:<base64>` as written to a key file.
-    pub fn to_string_repr(&self) -> String {
-        let mut b = self.signing.to_bytes().to_vec();
-        b.extend_from_slice(&self.public);
-        format!("{}:{}", self.name, base64(&b))
-    }
-
-    /// `toPublicKey`: the stored public half.
-    pub fn to_public_key(&self) -> Result<PublicKey, SigningError> {
-        PublicKey::parse(&format!("{}:{}", self.name, base64(&self.public)))
-    }
-
-    /// `signDetached`.
-    pub fn sign_detached(&self, data: &[u8]) -> Signature {
-        Signature {
-            key_name: self.name.clone(),
-            sig: self.signing.sign(data).to_bytes().to_vec(),
-        }
-    }
+/// `verifyDetached`: `sig` names `key` and verifies over `data`.
+pub fn verify_detached(key: &PublicKey, data: &[u8], sig: &Signature) -> bool {
+    sig.key_name == key.name && key.verify_anon(data, &sig.sig)
 }
 
 /// Trusted public keys by name (`PublicKeys`). The first key inserted
@@ -240,7 +109,7 @@ impl PublicKeys {
     /// must exist and verify it.
     pub fn verify_detached(&self, data: &[u8], sig: &Signature) -> bool {
         self.get(&sig.key_name)
-            .is_some_and(|k| k.verify_detached_anon(data, sig))
+            .is_some_and(|k| k.verify_anon(data, &sig.sig))
     }
 }
 
@@ -327,7 +196,7 @@ pub fn check_realisation_signatures(
 /// `UnkeyedRealisation::sign`: add a signature by `key`.
 pub fn sign_realisation(id: &DrvOutput, r: &mut UnkeyedRealisation, key: &SecretKey) {
     let fp = r.fingerprint(id);
-    r.signatures.insert(key.sign_detached(fp.as_bytes()));
+    r.signatures.insert(sign_detached(key, fp.as_bytes()));
 }
 
 /// `ValidPathInfo::sign`: add a signature by `key`.
@@ -337,7 +206,7 @@ pub fn sign(
     key: &SecretKey,
 ) -> Result<(), SigningError> {
     let fp = fingerprint(store_dir, info)?;
-    info.info.sigs.insert(key.sign_detached(fp.as_bytes()));
+    info.info.sigs.insert(sign_detached(key, fp.as_bytes()));
     Ok(())
 }
 
@@ -411,62 +280,20 @@ mod tests {
         ));
     }
 
-    /// RFC 8032 §7.1 test 3, the vector upstream's `local_keys` test uses.
     #[test]
-    fn rfc8032_vector() {
-        let hex = data_encoding::HEXLOWER;
-        let seed = hex
-            .decode(b"833fe62409237b9d62ec77587520911e9a759cec1d19755b7da901b96dca3d42")
-            .unwrap();
-        let pk = hex
-            .decode(b"ec172b93ad5e563bf4932c70e1245034c35467ef2efd4d64ebf819683467e2bf")
-            .unwrap();
-        let msg = hex
-            .decode(
-                b"ddaf35a193617abacc417349ae204131\
-            12e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd\
-            454d4423643ce80e2a9ac94fa54ca49f",
-            )
-            .unwrap();
-        let expected = hex
-            .decode(
-                b"dc2a4459e7369633a52b1bf277839a00201009a3efbf3ecb69bea2186c26b589\
-                09351fc9ac90b3ecfdfbc7c66431e0303dca179c138ac17ad9bef1177331a704",
-            )
-            .unwrap();
-        let mut sk_bytes = seed.clone();
-        sk_bytes.extend_from_slice(&pk);
-        let sk = SecretKey::parse(&format!("test:{}", base64(&sk_bytes))).unwrap();
-        let sig = sk.sign_detached(&msg);
-        assert_eq!(sig.key_name, "test");
-        assert_eq!(sig.sig, expected);
-        let pubk = sk.to_public_key().unwrap();
-        assert_eq!(pubk.bytes().to_vec(), pk);
-        assert!(pubk.verify_detached(&msg, &sig));
-        // Round trip of the textual forms.
-        assert_eq!(
-            SecretKey::parse(&sk.to_string_repr())
-                .unwrap()
-                .to_string_repr(),
-            sk.to_string_repr()
-        );
-        assert_eq!(PublicKey::parse(&pubk.to_string_repr()).unwrap(), pubk);
-    }
-
-    #[test]
-    fn key_parse_errors() {
-        assert!(PublicKey::parse("nocolon").is_err());
-        assert!(PublicKey::parse(":AAAA").is_err());
-        assert!(PublicKey::parse("k:").is_err());
-        assert_eq!(PublicKey::parse("k:AAAA"), Err(SigningError::BadPublicKey));
-        assert_eq!(
-            SecretKey::parse(&format!("k:{}", base64(&[0; 32]))).err(),
-            Some(SigningError::BadSecretKey)
-        );
-        assert!(
-            PublicKey::parse("cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=")
-                .is_ok()
-        );
+    fn detached_wrappers() {
+        let sk = key();
+        let pk = sk.to_public_key().unwrap();
+        let sig = sign_detached(&sk, b"data");
+        assert_eq!(sig.key_name, "cache.example.org-1");
+        assert!(verify_detached(&pk, b"data", &sig));
+        assert!(!verify_detached(&pk, b"other", &sig));
+        let renamed = Signature {
+            key_name: "x".into(),
+            ..sig
+        };
+        assert!(!verify_detached(&pk, b"data", &renamed));
+        assert_eq!(PublicKey::parse("k:AAAA"), Err(KeyError::BadPublicKey));
     }
 
     #[test]

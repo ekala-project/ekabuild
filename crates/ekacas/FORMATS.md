@@ -1,0 +1,289 @@
+# ekacas formats
+
+This file defines, byte by byte, every format `ekacas` reads and writes:
+the object model (frozen in M1) and the **ekacas cache v1** substitution
+formats (M4, `docs/m4-design.md` §2, Decision 30). The formats are licensed
+like the crate (MIT OR Apache-2.0), and so are the golden vectors in
+`testdata/cache-v1/`.
+
+**Freezing.** Every format here is versioned (a magic, a name such as
+`directory.v1`, or a path prefix such as `cas/v1/`) and frozen. A change
+needs a new version, not new golden values. Golden tests:
+`tests/golden.rs`, `tests/blob_golden.rs` (objects), `tests/golden_cache.rs`
+(cache v1). Property tests: `tests/properties.rs`,
+`tests/cache_properties.rs`.
+
+**Canonical encodings.** Every encoding has exactly one byte string per
+value, and every decoder rejects anything else: unknown versions, flags,
+kinds or tags; unsorted or duplicate entries; out-of-range values; trailing
+bytes. The only exception is the zstd-compressed bytes themselves: any
+conforming zstd encoder may produce them, so canonicality is defined over
+the decompressed content (and, for pack records, over everything except the
+zstd frame's internals).
+
+## 0. Conventions
+
+- Integers are unsigned little-endian: `u8`, `u32le`, `u64le`. There are no
+  varints and no alignment or padding.
+- `[32]` is 32 raw bytes: a BLAKE3 digest, or for `nar_hash` a SHA-256.
+- `str` (cache formats) is `u32le len` followed by `len` bytes, with
+  `len ≤ 4096`. Strings are UTF-8 unless stated otherwise.
+- `count` is a `u32le` number of entries. A decoder rejects a count larger
+  than *(remaining bytes) / (minimum entry size)* before allocating.
+- Digest text forms: lowercase hex (64 characters) in the cache formats;
+  `blake3-<unpadded base64url>` is the crate's display form.
+- **zstd frame** (cache formats): exactly one zstd frame with the content
+  size in the frame header, no dictionary; encoders use level 3 and no
+  checksum. A decoder reads the declared content size, checks it against the
+  cap *before* allocating, requires the frame to span the whole input (no
+  second frame, skippable frame or trailing byte), and decompresses with a
+  capacity of exactly the declared size.
+
+## 1. Objects (frozen in M1)
+
+All identities are plain unkeyed BLAKE3 (Decision 19). Objects are keyed by
+`(kind, digest)`:
+
+| Kind | Byte | Content | Key |
+|---|---|---|---|
+| chunk | 1 | raw file bytes, 0 to 65536 bytes | `BLAKE3(content)` |
+| directory | 2 | `directory.v1` | `BLAKE3(encoding)` |
+| blob-index | 3 | `blob.v1` | the **blob** digest, `BLAKE3(whole file)` |
+
+A file of at most 65536 bytes (`CHUNK_THRESHOLD`) is one chunk and its blob
+digest is its chunk digest; a larger file is FastCDC v2020 chunks
+(`fastcdc =3.2.1`, min/avg/max 4096/16384/65536, normalisation level 1) plus
+a blob index.
+
+### 1.1 `directory.v1`
+
+Byte-identical to casita's `casita.directory.v1`.
+
+```text
+u64le entry_count
+entry_count × (strictly ascending by raw name bytes):
+  u8    tag              0 directory, 1 file, 2 symlink
+  u64le name_len
+  name                   1..255 bytes, no NUL or '/', not "." or ".."
+  tag 0: [32] digest | u64le size        (size = the child's recursive entry count)
+  tag 1: [32] digest | u64le size | u8 executable (0 | 1)
+  tag 2: u64le target_len | target       (1..4095 bytes, no NUL)
+```
+
+A directory's recursive count (`size`) is the sum over its entries of 1,
+plus the child's own `size` for subdirectories.
+
+### 1.2 `blob.v1`
+
+```text
+u64le total_size                         > 65536
+u64le chunk_count
+chunk_count × (content order):
+  [32]  chunk digest
+  u32le chunk_len                        1..65536; ≥ 4096 except the last
+```
+
+Length is exactly `16 + 36 × chunk_count`, and the lengths sum to
+`total_size`. Correctness (that the chunks really make up the blob) is
+proven only by re-hashing the concatenation against the blob digest.
+
+## 2. Packs: `EKBPACK1` / `EKOB` (local and wire, Decision 30 D2)
+
+The local object store and published caches use the same bytes. A local
+pack is `<cas>/packs/pack-<id:010>.ekp`; a published pack has `pack_id = 0`
+and is named by the BLAKE3 of its whole bytes (§6).
+
+### 2.1 Pack header (16 bytes)
+
+```text
+off len
+0   8   magic "EKBPACK1"
+8   4   u32le pack_id                    (0 for published packs)
+12  4   zero
+```
+
+### 2.2 Record
+
+Records follow the header back to back:
+
+```text
+off len
+0   4   magic "EKOB"
+4   1   kind                 1 chunk, 2 directory, 3 blob-index
+5   32  digest               the object key
+37  1   codec                0 raw, 1 zstd
+38  4   u32le raw_len        decompressed length
+42  4   u32le stored_len     length of data
+46  32  check                blob-index records only: BLAKE3(raw data)
+46|78   stored_len  data
+```
+
+Header length: 46 bytes, or 78 for blob-index records.
+
+Rules (all checked by `pack::parse_header` / `pack::decode_payload`):
+
+- codec 0 (raw): `stored_len == raw_len`, and data is the object.
+- codec 1 (zstd): `stored_len < raw_len` (an encoder stores raw unless zstd
+  is strictly smaller, and always raw when empty); data is one zstd frame
+  (§0) declaring exactly `raw_len` bytes.
+- chunk: `raw_len ≤ 65536`.
+- chunk and directory: `BLAKE3(raw) == digest`.
+- blob-index: `BLAKE3(raw) == check`, and `raw` decodes as a strict
+  `blob.v1`.
+- A published pack (and a push upload) must be **exactly** the header
+  followed by verified records: no torn tail, no gaps
+  (`pack::PackRecords`). The local recovery scanner additionally tolerates
+  torn tails and resynchronises after corrupt records; that is IO policy,
+  not format.
+
+A record is self-verifying, so push and fetch copy records verbatim, without
+recompression.
+
+## 3. Path manifest: `ekm.v1` (Decision 30 D3)
+
+File: `cas/v1/m/<hashpart>.ekm`, one zstd frame (§0) of at most 64 MiB
+declaring at most 512 MiB of content.
+
+### 3.1 Content
+
+```text
+-- header --
+[4]    magic "EKM1"
+u32le  flags                    bit 0: delta section present; other bits must be 0
+-- statement (what Sig and CASSig cover) --
+str    store_path               full path
+[32]   nar_hash                 SHA-256 of the NAR
+u64le  nar_size                 > 0
+count  n; n × str reference     full paths, strictly ascending by bytes
+str    deriver                  "" = none
+str    ca                       "" = none
+node   root
+-- signatures --
+count  n; n × str sig           stock Sig, over the "1;" fingerprint
+count  n; n × str cas_sig       CASSig, over the "ekacas-1;" fingerprint
+-- tree (authenticated through root) --
+count  n; n × (u32le len, directory.v1 bytes)
+count  n; n × ([32] blob digest, u32le len, blob.v1 bytes)
+-- layout (unauthenticated hints) --
+count  n; n × str pack_url
+count  n; n × (u8 kind, [32] digest, u32le pack, u64le offset, u32le record_len)
+-- only if flags bit 0 --
+count  n; n × ([32] target blob, [32] base blob, u32le pack, u64le offset, u32le record_len)
+```
+
+`node` (the same tag values as `directory.v1`):
+
+```text
+u8 0  directory: [32] digest | u64le size         (recursive entry count)
+u8 1  file:      [32] digest | u64le size | u8 executable (0 | 1)
+u8 2  symlink:   str target                       (1..4095 bytes, no NUL; any bytes)
+```
+
+### 3.2 Rules
+
+Statement:
+- `store_path` is `<store dir>/<32 nix32 chars>-<name>`, with an absolute
+  store directory other than `/` (no empty, `.` or `..` components) and a
+  name valid under upstream `checkName` (1..211 of `[A-Za-z0-9+-._?=]`, not
+  `.`/`..` or starting `.-`/`..-`). At most 4096 bytes.
+- References and the deriver are store paths in the **same** store
+  directory. References are strictly ascending (so unique); the store path
+  itself may be one. The deriver ends in `.drv`.
+- `ca` is printable ASCII without spaces (not interpreted).
+- `nar_size > 0`.
+
+Signatures:
+- Each is `<key name>:<base64>` in its canonical text: padded standard
+  Base64, exactly as re-rendered after parsing (upstream's lenient forms,
+  such as missing padding, are rejected here).
+- Each list is strictly ascending by (key name bytes, raw signature bytes),
+  the order of upstream's `std::set<Signature>`.
+
+Tree:
+- Directories are every directory reachable from `root`, each **once**, in
+  walk order: a depth-first pre-order walk from the root, entries in name
+  order, a directory emitted at its first visit. So the root directory (if
+  any) is first. A non-directory root has none.
+- Each directory's `size` in its parent (or in `root`) equals its own
+  recursive count.
+- No node is at depth ≥ 64 (the root is at depth 0), as NAR.
+- Blob indexes are exactly those of the distinct file blobs of the tree
+  larger than 65536 bytes, strictly ascending by blob digest, each with
+  `total_size` equal to the file size. One blob digest never appears with
+  two sizes.
+- The sum of all file sizes, counting each occurrence, is ≤ `nar_size`.
+
+Layout:
+- Pack URLs are relative to the cache root: `/`-separated non-empty
+  segments of `[A-Za-z0-9._~-]`, none `.` or `..`, at most 4096 bytes.
+  Strictly ascending by bytes, and each is referenced by at least one
+  location or delta.
+- Locations are strictly ascending by `(kind, digest)`; `kind` is 1–3;
+  `pack` indexes the URL table; `offset ≥ 16`; `record_len` is at least the
+  record header length of `kind` (46 or 78); `offset + record_len` does not
+  overflow. Locations need not cover the tree (a pushed manifest has an
+  empty layout), and may name objects outside it.
+- Deltas (M4b) are strictly ascending by `(target, base)`, with
+  `target ≠ base`, `offset ≥ 16`, `record_len ≥ 46`. Flag bit 0 is set if
+  and only if there is at least one delta. The delta object itself (kind 4)
+  is defined in M4b.
+
+Nothing may follow the last section.
+
+## 4. `CASRoot`, the fingerprint and `CASSig`
+
+```text
+CASRoot:      dir:<hex>:<count> | file:<hex>:<size>:<0|1> | symlink:<hex of target bytes>
+fingerprint:  ekacas-1;<store_path>;sha256:<nix32 nar_hash>;<nar_size>;<refs>;<CASRoot>
+CASSig:       <key name>:<base64 ed25519(fingerprint)>
+```
+
+- `<hex>` is 64 lowercase hex characters; numbers are decimal without sign
+  or leading zeros; `<refs>` are the full reference paths, ascending,
+  joined with `,` (empty when none). The parser (`parse_cas_root`) accepts
+  only this form.
+- nix32 is Nix's base-32 (`0123456789abcdfghijklmnpqrsvwxyz`, least
+  significant 5-bit group last), as in stock fingerprints.
+- The stock fingerprint is
+  `1;<store_path>;sha256:<nix32 nar_hash>;<nar_size>;<refs>`
+  (`nix:src/libstore/path-info.cc`).
+- Keys are upstream's Ed25519 keys (`<name>:<base64 seed‖public>` secret,
+  `<name>:<base64 public>` public), the same `trusted-public-keys` as `Sig`.
+- narinfo fields: `CASRoot: <CASRoot>`, `CASManifest: cas/v1/m/<hashpart>.ekm`,
+  `CASSig: <CASSig>` (repeatable). Stock Nix ignores unknown keys.
+
+## 5. Closure listing: `EKC1`
+
+File: `cas/v1/r/<hashpart>.ekc`, one zstd frame (§0), compressed and
+decompressed sizes each ≤ 16 MiB. Content:
+
+```text
+"EKC1\n"
+n × (<base name> "\n")
+```
+
+Base names are `<32 nix32 chars>-<name>` (as §3.2), strictly ascending by
+bytes. An empty listing is `"EKC1\n"`. A listing is an unsigned hint.
+
+## 6. Static layout (`cas/v1`)
+
+| Path | Content |
+|---|---|
+| `nix-cache-info` | stock, plus a line `CASLayout: v1` |
+| `<hashpart>.narinfo` | stock, plus `CASRoot`/`CASManifest`/`CASSig` |
+| `cas/v1/config.json` | the exact bytes below |
+| `cas/v1/m/<hashpart>.ekm` | manifest (§3); `Cache-Control: max-age=300` |
+| `cas/v1/p/<blake3 hex of the pack>.ekbp` | published pack (§2); `Cache-Control: max-age=31536000, immutable` |
+| `cas/v1/r/<hashpart>.ekc` | closure listing (§5) |
+
+`<hashpart>` is the 32-character nix32 hash part; pack names are lowercase
+hex. `config.json` is exactly (one line, with a trailing newline):
+
+```json
+{"format":"ekacas-cache-v1","digest":"blake3","directory":"directory.v1","blob_index":"blob.v1","pack":"EKBPACK1","chunker":{"algo":"fastcdc-v2020","min":4096,"avg":16384,"max":65536,"threshold":65536}}
+```
+
+Publication order: packs, manifest, NAR, narinfo, listing. Packs are served
+with single-range `Range` support (`206` with an exact `Content-Range`, no
+`Content-Encoding`); a client accepts a `200` full body only for packs of at
+most 8 MiB and requests runs of at most 8 MiB.

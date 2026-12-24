@@ -186,14 +186,18 @@ impl Signer for KeySigner {
         }
         let fp = keys::fingerprint(&self.store_dir, info);
         for k in &self.keys {
-            info.info.sigs.insert(k.sign_detached(fp.as_bytes()));
+            info.info
+                .sigs
+                .insert(ekabuild_subst::signing::sign_detached(k, fp.as_bytes()));
         }
     }
 
     fn sign_realisation(&self, r: &mut Realisation) {
         let fp = keys::realisation_fingerprint(&r.id, &r.value);
         for k in &self.keys {
-            r.value.signatures.insert(k.sign_detached(fp.as_bytes()));
+            r.value
+                .signatures
+                .insert(ekabuild_subst::signing::sign_detached(k, fp.as_bytes()));
         }
     }
 }

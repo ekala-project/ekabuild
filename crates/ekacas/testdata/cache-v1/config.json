@@ -1,0 +1,1 @@
+{"format":"ekacas-cache-v1","digest":"blake3","directory":"directory.v1","blob_index":"blob.v1","pack":"EKBPACK1","chunker":{"algo":"fastcdc-v2020","min":4096,"avg":16384,"max":65536,"threshold":65536}}

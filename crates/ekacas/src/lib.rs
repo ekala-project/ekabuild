@@ -38,16 +38,50 @@
 //! invalidates existing digests or breaks dedup continuity. Golden tests pin
 //! the exact bytes, digests and cut points. A change needs a new format
 //! version, not an updated golden value.
+//!
+//! # Cache formats (ekacas cache v1)
+//!
+//! The substitution formats (`docs/m4-design.md` §2) live here too, so that
+//! ekabuild and ekapkgs-serve share one implementation:
+//!
+//! - [`pack`]: `EKBPACK1` packs of `EKOB` records, the local and wire pack
+//!   format;
+//! - [`manifest`]: `ekm.v1` path manifests;
+//! - [`fingerprint`]: `CASRoot` text, the `ekacas-1;` fingerprint and
+//!   `CASSig`, with the Ed25519 keys of [`keys`];
+//! - [`listing`]: `EKC1` closure listings;
+//! - [`layout`]: the static HTTP layout.
+//!
+//! Every encoding is versioned and canonical: decoders reject any input that
+//! the encoder would not produce byte for byte (zstd-compressed bytes
+//! excepted: canonicality is over the decompressed content). The byte-level
+//! definitions are in `FORMATS.md`, pinned by golden vectors in
+//! `tests/golden_cache.rs`.
+//!
+//! This crate depends on no other ekabuild crate.
 
 pub mod blob;
 pub mod chunking;
 pub mod digest;
 pub mod directory;
+pub mod fingerprint;
+mod frame;
+pub mod keys;
+pub mod layout;
+pub mod listing;
+pub mod manifest;
 pub mod name;
 pub mod node;
+pub mod pack;
+pub mod store_path;
 
 pub use blob::{BlobChunk, BlobIndex, BlobIndexError, BlobVerifier, BlobVerifyError};
 pub use digest::{BlobDigest, ChunkDigest, DIGEST_LEN, Digest, DigestError, DirectoryDigest};
 pub use directory::{DecodeError, Directory, DirectoryError};
+pub use frame::FrameError;
+pub use keys::{KeyError, PublicKey, SecretKey, Signature};
+pub use listing::{Listing, ListingError};
+pub use manifest::{Layout, Location, ManifestError, PathManifest, Statement, Tree};
 pub use name::{MAX_NAME_LEN, MAX_TARGET_LEN, Name, NameError, SymlinkTarget, SymlinkTargetError};
 pub use node::Node;
+pub use pack::{Codec, ObjectKind, RecordError};

@@ -10,13 +10,12 @@ publish.workspace = true
 
 [dependencies]
 ekabuild-core.workspace = true
+ekacas.workspace = true
 ekabuild-config.workspace = true
 blake3.workspace = true
 brotli-decompressor.workspace = true
 bytes.workspace = true
 bzip2.workspace = true
-data-encoding.workspace = true
-ed25519-dalek.workspace = true
 flate2.workspace = true
 futures.workspace = true
 lzma-rust2.workspace = true

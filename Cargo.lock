@@ -611,10 +611,9 @@ dependencies = [
  "brotli-decompressor",
  "bytes",
  "bzip2",
- "data-encoding",
- "ed25519-dalek",
  "ekabuild-config",
  "ekabuild-core",
+ "ekacas",
  "flate2",
  "futures",
  "lzma-rust2",
@@ -694,9 +693,11 @@ version = "0.0.0"
 dependencies = [
  "blake3",
  "data-encoding",
+ "ed25519-dalek",
  "fastcdc",
  "proptest",
  "thiserror",
+ "zstd",
 ]
 
 [[package]]

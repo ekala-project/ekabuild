@@ -16,6 +16,10 @@
 //!
 //! # Pack files (frozen)
 //!
+//! The record and pack formats are defined in [`ekacas::pack`] (and
+//! `crates/ekacas/FORMATS.md`); published packs use the same bytes with
+//! `pack_id = 0`.
+//!
 //! `<cas>/packs/pack-<id>.ekp`, with `<id>` the decimal `u32` pack id padded
 //! to 10 digits. A pack is a 16-byte header followed by records:
 //!
@@ -95,13 +99,13 @@ mod index;
 mod pack;
 mod store;
 
-use std::fmt;
 use std::io;
 use std::path::PathBuf;
 
 use ekacas::Digest;
 
 pub use codec::ZSTD_LEVEL;
+pub use ekacas::pack::{Codec, ObjectKind};
 pub(crate) use format::EncodedRecord;
 pub use format::{
     CHECK_LEN, PACK_HEADER_LEN, PACK_MAGIC, RECORD_HEADER_LEN, RECORD_MAGIC, RecordError,
@@ -113,61 +117,6 @@ pub use pack::{
 };
 pub use store::{CommitSet, FileReader, IngestLease, ObjectStore, StoreOptions, StoredFile};
 pub(crate) use store::{Precheck, Tracking, prepare_record};
-
-/// The kind of a stored object (the record's `kind` byte).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-#[repr(u8)]
-pub enum ObjectKind {
-    /// File content of at most `CHUNK_MAX` bytes.
-    Chunk = 1,
-    /// A `directory.v1` encoding.
-    Directory = 2,
-    /// A `blob.v1` chunk list, stored under the blob digest.
-    BlobIndex = 3,
-}
-
-impl ObjectKind {
-    /// The kind for a record byte, if known.
-    pub const fn from_u8(b: u8) -> Option<Self> {
-        match b {
-            1 => Some(Self::Chunk),
-            2 => Some(Self::Directory),
-            3 => Some(Self::BlobIndex),
-            _ => None,
-        }
-    }
-}
-
-impl fmt::Display for ObjectKind {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Chunk => "chunk",
-            Self::Directory => "directory",
-            Self::BlobIndex => "blob-index",
-        })
-    }
-}
-
-/// How a record's data is stored (the record's `codec` byte).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[repr(u8)]
-pub enum Codec {
-    /// Uncompressed.
-    Raw = 0,
-    /// One zstd frame.
-    Zstd = 1,
-}
-
-impl Codec {
-    /// The codec for a record byte, if known.
-    pub const fn from_u8(b: u8) -> Option<Self> {
-        match b {
-            0 => Some(Self::Raw),
-            1 => Some(Self::Zstd),
-            _ => None,
-        }
-    }
-}
 
 /// The key of an object in the index.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]

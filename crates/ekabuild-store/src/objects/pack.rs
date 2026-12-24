@@ -209,7 +209,7 @@ impl Writer {
         match a.file.write_all_at(&rec.bytes, offset) {
             Ok(()) => {
                 a.len += rec_len;
-                Ok(rec.location(a.id, offset))
+                Ok(super::format::location_of(rec, a.id, offset))
             }
             Err(e) => {
                 // The tail of this pack is now unknown; never append to it
