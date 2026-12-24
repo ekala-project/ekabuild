@@ -1,5 +1,6 @@
 //! Store-level crash and power-loss safety: SIGKILL a child that ingests
-//! and materialises, cut packs and the WAL back to random lengths at or
+//! and materialises (and, M4, migrates a v2 DB, sends paths to the cold
+//! tier and back, and adopts trees from verbatim records), cut packs and the WAL back to random lengths at or
 //! above their durable extents, reopen and check every invariant. Also the
 //! open-time recovery of index rows that point past the end of a pack.
 
@@ -11,12 +12,16 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use ekabuild_core::{Hash, HashAlgo, StorePath, UnkeyedValidPathInfo, nix32};
-use ekabuild_db::{Durability, PathState};
+use ekabuild_core::{Hash, HashAlgo, StorePath, UnkeyedValidPathInfo, ValidPathInfo, nix32};
+use ekabuild_db::{Db, DbOptions, Durability, NewPath, PathState};
 use ekabuild_store::check::check_invariants;
-use ekabuild_store::objects::list_packs;
+use ekabuild_store::manifest::{object_keys, tree_of};
+use ekabuild_store::objects::{RawRecord, list_packs};
 use ekabuild_store::powerloss::simulate_power_loss;
-use ekabuild_store::{AddNar, NarDigest, Registration, Store, StoreConfig, make_tree_writable};
+use ekabuild_store::{
+    AddNar, NarDigest, Registration, STORE_MIGRATIONS, Store, StoreConfig, make_tree_writable,
+};
+use ekacas::pack::{PackBuilder, PackRecords};
 use sha2::Digest as _;
 
 const CHILD_ENV: &str = "EKABUILD_STORE_POWERLOSS_CHILD";
@@ -94,6 +99,12 @@ fn parked_file(dir: &Path, seed: u64) -> PathBuf {
 /// until killed.
 fn child_main(dir: &Path, seed: u64, park_after: Option<u64>) {
     let store = Store::open(dir.join("state"), config(dir)).unwrap();
+    // A second store, the "cache" that CAS substitutions copy records from.
+    let cache = Store::open(
+        dir.join(format!("cache-{seed}")),
+        StoreConfig::isolated().with_ingest_threads(0),
+    )
+    .unwrap();
     let target = dir.join("store");
     let src = dir.join(format!("src-{seed}"));
     let mut n = seed * 1_000_000;
@@ -115,8 +126,16 @@ fn child_main(dir: &Path, seed: u64, park_after: Option<u64>) {
             )
             .unwrap();
         if n.is_multiple_of(3) {
-            let r = store.materialise(&[p], &target).unwrap();
+            let r = store
+                .materialise(std::slice::from_ref(&p), &target)
+                .unwrap();
             assert!(r.failed.is_empty(), "{:?}", r.failed);
+            if n.is_multiple_of(2) {
+                cold_cycle(&store, &target, &p);
+            }
+        }
+        if n.is_multiple_of(5) {
+            cas_substitute(&store, &cache, &src, &target, n);
         }
         if n.is_multiple_of(4) {
             batch_chain(&store, &src, &target, n);
@@ -162,6 +181,65 @@ fn batch_chain(store: &Store, src: &Path, target: &Path, n: u64) {
     assert!(r.failed.is_empty(), "{:?}", r.failed);
 }
 
+/// The cold tier under crashes: a GC by liveness (row, then tree), then
+/// re-materialisation from the CAS.
+fn cold_cycle(store: &Store, target: &Path, p: &StorePath) {
+    let x = p.clone();
+    store
+        .db()
+        .write(Durability::Relaxed, move |t| {
+            ekabuild_store::delete_paths_to_cold(t, &[x])
+        })
+        .unwrap();
+    let tree = target.join(p.base_name());
+    make_tree_writable(&tree).unwrap();
+    fs::remove_dir_all(&tree).unwrap();
+    assert!(store.cold_path(p).unwrap().is_some());
+    let r = store.adopt_cold(target, std::slice::from_ref(p)).unwrap();
+    assert_eq!(r.adopted.len(), 1, "{:?}", r.failed);
+}
+
+/// A CAS substitution under crashes: the path's records, from a pack the
+/// cache published, ingested verbatim and adopted.
+fn cas_substitute(store: &Store, cache: &Store, src: &Path, target: &Path, n: u64) {
+    let m = 700_000_000 + n;
+    let root = src.join(m.to_string());
+    build(&root, n % 100_000 + 7);
+    let nar = ekabuild_nar::dump_path(&root, Vec::new()).unwrap();
+    let ing = cache.ingest_nar(&nar[..], None).unwrap();
+    let node = ing.root().clone();
+    let p = sp(m);
+    cache
+        .register_ingested(
+            ing,
+            &Registration::new(
+                p.clone(),
+                Some(UnkeyedValidPathInfo::new(UnkeyedValidPathInfo::dummy_hash())),
+            ),
+        )
+        .unwrap();
+    let tree = tree_of(cache.objects(), &node).unwrap();
+    let mut pack = PackBuilder::published();
+    for k in object_keys(&tree, &node).unwrap() {
+        pack.push_bytes(&cache.objects().read_record(k.digest, k.kind).unwrap());
+    }
+    let pack = pack.finish();
+    let recs: Vec<_> = PackRecords::published(&pack)
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    let raw: Vec<RawRecord<'_>> = recs.iter().map(RawRecord::from).collect();
+    let lease = store.objects().ingest_lease();
+    store.objects().ingest_records(&raw).unwrap();
+    let d = digest_of(&nar);
+    let mut info = UnkeyedValidPathInfo::new(d.hash);
+    info.nar_size = d.size;
+    store
+        .adopt_tree(target, &ValidPathInfo { path: p, info }, &node)
+        .unwrap();
+    drop(lease);
+}
+
 /// Polls until `f` holds, failing after a generous timeout (the child may
 /// be slow under load; nothing here depends on its speed).
 fn wait_for(what: &str, child: &mut std::process::Child, mut f: impl FnMut() -> bool) {
@@ -185,6 +263,35 @@ fn read_progress(dir: &Path, seed: u64) -> u64 {
         .unwrap_or(0)
 }
 
+/// A state dir whose DB is at ekabuild-store schema v2, with a path: the
+/// first child migrates it (v3) and is killed some time after, so the
+/// migration is under the loop too.
+fn seed_v2_db(state: &Path) {
+    fs::create_dir_all(state.join("db")).unwrap();
+    let db = Db::open(
+        state.join("db/ekabuild.sqlite"),
+        DbOptions {
+            migrations: vec![&STORE_MIGRATIONS[..2]],
+            ..DbOptions::default()
+        },
+    )
+    .unwrap();
+    let mut info = UnkeyedValidPathInfo::new(UnkeyedValidPathInfo::dummy_hash());
+    info.nar_size = 1;
+    db.register_valid_paths(
+        vec![NewPath::new(
+            ValidPathInfo {
+                path: sp(999_999_999),
+                info,
+            },
+            PathState::CasOnly,
+        )],
+        Durability::Durable,
+    )
+    .unwrap();
+    db.checkpoint().unwrap();
+}
+
 #[test]
 fn powerloss_child() {
     let Ok(dir) = std::env::var(CHILD_ENV) else {
@@ -200,9 +307,10 @@ fn power_loss_loop() {
     let tmp = tempfile::tempdir().unwrap();
     let dir: PathBuf = tmp.path().to_path_buf();
     fs::create_dir_all(dir.join("store")).unwrap();
+    seed_v2_db(&dir.join("state"));
     let exe = std::env::current_exe().unwrap();
     let mut rng = Rng(0xfeed);
-    let (mut cut_packs, mut cut_wal, mut max_paths) = (0, 0, 0);
+    let (mut cut_packs, mut cut_wal, mut max_paths, mut cas_adopted) = (0, 0, 0, 0);
     for iter in 0..12u64 {
         // Kill points are chosen by progress, not wall-clock time, so the
         // loop does the same under load: even iterations are killed at a
@@ -256,6 +364,14 @@ fn power_loss_loop() {
         let c = check_invariants(&store, Some(&dir.join("store"))).unwrap();
         assert!(c.is_clean(), "iteration {iter}: {:?}", c.problems);
         max_paths = max_paths.max(c.paths_rendered);
+        // The seeded v2 path survived the migration.
+        assert!(store.path_record(&sp(999_999_999)).unwrap().is_some());
+        cas_adopted += store
+            .materialised_paths()
+            .unwrap()
+            .iter()
+            .filter(|p| p.name().starts_with("p70"))
+            .count();
         eprintln!(
             "power-loss iteration {iter}: {} paths, {} objects, {} materialised; \
              packs cut {:?}, WAL {:?}",
@@ -267,6 +383,10 @@ fn power_loss_loop() {
         );
     }
     assert!(max_paths > 0, "the child never committed a path");
+    assert!(
+        cas_adopted > 0,
+        "the child never adopted a CAS-substituted path"
+    );
     assert!(cut_packs > 0, "no pack was ever cut");
     let _ = cut_wal;
     let _ = make_tree_writable(&dir);

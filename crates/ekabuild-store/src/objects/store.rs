@@ -15,7 +15,7 @@ use ekacas::{
 use parking_lot::{Condvar, Mutex, MutexGuard, RwLock};
 
 use super::codec;
-use super::format::{EncodedRecord, encode_record};
+use super::format::{EncodedRecord, encode_record, parse_record_raw};
 use super::pack::{PACK_TARGET_SIZE, Packs};
 use super::{ObjectEntry, ObjectError, ObjectIndex, ObjectKey, ObjectKind, ObjectLocation};
 
@@ -43,6 +43,24 @@ impl StoredFile {
             size: self.size,
             executable,
         }
+    }
+}
+
+/// One whole pack record, verbatim (header and stored data), e.g. from a
+/// published pack ([`ekacas::pack::PackRecords`]) or a ranged fetch, for
+/// [`ObjectStore::ingest_records`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RawRecord<'a>(pub &'a [u8]);
+
+impl<'a> From<&'a [u8]> for RawRecord<'a> {
+    fn from(bytes: &'a [u8]) -> Self {
+        Self(bytes)
+    }
+}
+
+impl<'a> From<&ekacas::pack::Record<'a>> for RawRecord<'a> {
+    fn from(r: &ekacas::pack::Record<'a>) -> Self {
+        Self(r.bytes)
     }
 }
 
@@ -359,6 +377,97 @@ impl ObjectStore {
         let loc = writer.append(rec)?;
         self.pending.write().insert(key, loc);
         Ok(Some(rec.bytes.len() as u64))
+    }
+
+    /// Verifies `records` and appends them **verbatim** (no recompression)
+    /// to the active pack, leaving them pending (M4, `docs/m4-design.md`
+    /// §5.2 step 4): the client side of a CAS substitution.
+    ///
+    /// Every record must be exactly one record that parses and verifies as
+    /// [`ekacas::pack`] defines (digest or check, canonical codec, a strict
+    /// `blob.v1` for blob indexes), and a directory must also decode as a
+    /// strict `directory.v1`. The whole batch is checked before anything is
+    /// written, so a bad record writes nothing ([`ObjectError::BadRecord`],
+    /// [`ObjectError::BadObject`]). Whether a record is the object the
+    /// caller asked for (its kind and digest) is the caller's check, from
+    /// [`ekacas::pack::parse_header`]. A blob index's chunks need not be
+    /// present yet: [`read_file`](Self::read_file) verifies the blob on
+    /// every read, and [`Store::adopt_trees`](crate::Store::adopt_trees)
+    /// checks that every object of a tree is present before committing it.
+    ///
+    /// Objects already stored are skipped (a committed one counts as a
+    /// dedup hit for compaction, so hold an [`IngestLease`] from the diff
+    /// until the commit). The result holds every uncommitted object of the
+    /// batch: commit it with [`commit_set`](Self::commit_set), or pass it on
+    /// with the paths that reference it.
+    pub fn ingest_records(&self, records: &[RawRecord<'_>]) -> Result<CommitSet, ObjectError> {
+        let mut verified = Vec::with_capacity(records.len());
+        for (index, r) in records.iter().enumerate() {
+            let (h, n, raw) =
+                parse_record_raw(r.0).map_err(|reason| ObjectError::BadRecord { index, reason })?;
+            if n != r.0.len() {
+                return Err(ObjectError::BadRecord {
+                    index,
+                    reason: super::RecordError::HeaderMismatch,
+                });
+            }
+            if h.kind == ObjectKind::Directory
+                && let Err(e) = Directory::decode(&raw)
+            {
+                return Err(ObjectError::BadObject {
+                    index,
+                    kind: h.kind,
+                    digest: h.digest,
+                    reason: e.to_string(),
+                });
+            }
+            verified.push((
+                ObjectKey {
+                    kind: h.kind,
+                    digest: h.digest,
+                },
+                EncodedRecord {
+                    codec: h.codec,
+                    raw_len: h.raw_len,
+                    stored_len: h.stored_len,
+                    bytes: r.0.to_vec(),
+                },
+            ));
+        }
+        let mut set = CommitSet::new();
+        for (key, rec) in verified {
+            match self.precheck(&key)? {
+                Precheck::Pending => set.keys.push(key),
+                Precheck::Committed => {}
+                Precheck::Absent { generation } => {
+                    self.apply_prepared(key, generation, &rec, Some(&mut set))?;
+                }
+            }
+        }
+        Ok(set)
+    }
+
+    /// Commits the objects of `set` that are still pending, alone (no path
+    /// refers to them yet): pack sync, then the index rows. Returns the
+    /// number of rows committed.
+    pub fn commit_set(&self, set: &CommitSet) -> Result<usize, ObjectError> {
+        let entries = self.prepare_commit_set(set)?;
+        if entries.is_empty() {
+            return Ok(0);
+        }
+        self.index.insert_batch(&entries)?;
+        self.mark_committed(&entries);
+        Ok(entries.len())
+    }
+
+    /// The whole stored record of `(kind, digest)` (header and stored
+    /// data), verified, e.g. to copy it verbatim into a published pack.
+    pub fn read_record(&self, digest: Digest, kind: ObjectKind) -> Result<Vec<u8>, ObjectError> {
+        let _gate = self.gate.read();
+        let loc = self
+            .locate(&ObjectKey { kind, digest })?
+            .ok_or(ObjectError::NotFound { kind, digest })?;
+        self.packs.read_record(kind, digest, &loc)
     }
 
     /// Stores a chunk (at most `CHUNK_MAX` bytes). Returns its digest and
@@ -816,6 +925,11 @@ impl CommitSet {
     /// Adds every key of `other` (to commit several ingests at once).
     pub fn extend_from(&mut self, other: &CommitSet) {
         self.keys.extend_from_slice(&other.keys);
+    }
+
+    /// Records one key.
+    pub(crate) fn push(&mut self, key: ObjectKey) {
+        self.keys.push(key);
     }
 }
 

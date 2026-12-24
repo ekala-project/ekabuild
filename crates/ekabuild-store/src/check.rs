@@ -47,7 +47,10 @@ impl CheckReport {
 /// 5. the staging dir is empty (it is cleaned when the store is opened, so
 ///    this checks that cleaning works on whatever a crash left);
 /// 6. every reference of a materialised (valid) path is materialised too
-///    (the closure invariant, also across batch commits).
+///    (the closure invariant, also across batch commits);
+/// 7. the cold tier ([`crate::cold`]) never holds a registered path, every
+///    cold row with objects has its root in the dead-root journal, and no
+///    capture state is left over (`cold_capture`, `cold_pending_refs`).
 pub fn check_invariants(
     store: &Store,
     store_dir: Option<&Path>,
@@ -130,6 +133,30 @@ pub fn check_invariants(
             Ok(None) => {}
             Err(e) => problem(format!("materialised {p}: {e}")),
         });
+
+    let cold: Vec<String> = store.db().read(|r| {
+        let q = |sql: &str| -> Result<Vec<String>, ekabuild_db::DbError> {
+            let mut stmt = r.conn().prepare(sql)?;
+            let rows = stmt.query_map([], |row| row.get(0))?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        };
+        let mut out = q("select 'cold path ' || c.base_name || ' is registered' \
+             from cold_paths c join paths p on p.base_name = c.base_name")?;
+        out.extend(q(
+            "select 'cold path ' || c.base_name || ' has no dead-root entry' \
+             from cold_paths c where c.root_kind in (0, 1) \
+             and not exists (select 1 from cas_dead_roots d \
+                 where d.kind = c.root_kind and d.digest = c.root_digest)",
+        )?);
+        out.extend(q("select 'cold_capture has leftover rows' \
+             where exists (select 1 from cold_capture)")?);
+        out.extend(q("select 'cold_pending_refs has leftover rows' \
+             where exists (select 1 from cold_pending_refs)")?);
+        Ok(out)
+    })?;
+    for p in cold {
+        problem(p);
+    }
 
     let leftovers = fsutil::list_dir(store.staging_dir())
         .map_err(StoreError::io("list", store.staging_dir()))?;

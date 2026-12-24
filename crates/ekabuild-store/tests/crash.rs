@@ -12,6 +12,9 @@
 //! 2. loads the journal as the index and proves every indexed object reads
 //!    back verified, and every indexed file reads back whole;
 //! 3. rebuilds an index from the packs and checks it covers the journal.
+//!
+//! The child also appends verbatim records (`ingest_records`, M4) between
+//! files.
 
 // Test-only file: helpers outside `#[test]` fns may unwrap too.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -25,7 +28,7 @@ use std::time::{Duration, Instant};
 
 use ekabuild_store::objects::{
     Codec, MemoryIndex, ObjectEntry, ObjectIndex, ObjectKind, ObjectLocation, ObjectStore,
-    StoreOptions, list_packs, rebuild_index,
+    RawRecord, StoreOptions, list_packs, rebuild_index,
 };
 use ekacas::{BlobDigest, Digest};
 
@@ -178,6 +181,19 @@ fn child_main(dir: &Path, seed: u64) {
             } as usize;
             let data = content(len, rng.below(500));
             store.put_file(&data[..], len as u64).unwrap();
+        }
+        // M4: records fetched from a cache, appended verbatim.
+        if rng.below(3) == 0 {
+            let recs: Vec<Vec<u8>> = (0..=rng.below(3))
+                .map(|_| {
+                    let data = content(rng.below(60_000) as usize, 1000 + rng.below(200));
+                    ekacas::pack::prepare_record(ObjectKind::Chunk, Digest::of(&data), &data)
+                        .unwrap()
+                        .bytes
+                })
+                .collect();
+            let raw: Vec<RawRecord<'_>> = recs.iter().map(|r| RawRecord(r)).collect();
+            store.ingest_records(&raw).unwrap();
         }
         let entries = store.prepare_commit().unwrap();
         if entries.is_empty() {

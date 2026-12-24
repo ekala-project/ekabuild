@@ -34,12 +34,19 @@ use crate::state::Daemon;
 
 /// The daemon's store, as the garbage collector sees it, with the NAR
 /// bytes of the deleted paths that had CAS content (a cheap estimate of
-/// the CAS bytes the run made dead).
-pub(crate) struct GcView<'a>(pub(crate) &'a Daemon, AtomicU64);
+/// the CAS bytes the run made dead), and whether deleted valid paths go to
+/// the cold tier (`ekabuild_store::cold`: a GC by liveness only, D12).
+pub(crate) struct GcView<'a>(pub(crate) &'a Daemon, AtomicU64, bool);
 
 impl<'a> GcView<'a> {
     pub(crate) fn new(d: &'a Daemon) -> Self {
-        Self(d, AtomicU64::new(0))
+        Self(d, AtomicU64::new(0), false)
+    }
+
+    /// Deleted valid paths go to the cold tier.
+    pub(crate) fn with_cold_tier(mut self, cold: bool) -> Self {
+        self.2 = cold;
+        self
     }
 }
 
@@ -147,12 +154,18 @@ impl GcStore for GcView<'_> {
             }
         }
         let p = path.clone();
+        let cold = self.2;
         let deleted = d
             .store
             .db()
             .write(Durability::Relaxed, move |t| match t.path_info(&p)? {
                 Some(rec) if matches!(rec.state, PathState::Materialised | PathState::CasOnly) => {
-                    t.delete_paths(std::slice::from_ref(&p))?;
+                    let set = std::slice::from_ref(&p);
+                    if cold {
+                        ekabuild_store::delete_paths_to_cold(t, set)?;
+                    } else {
+                        t.delete_paths(set)?;
+                    }
                     Ok(rec.root.map_or(0, |_| rec.info.info.nar_size))
                 }
                 _ => Ok(0),
@@ -355,7 +368,9 @@ pub(crate) fn collect_garbage(
     // What running builds need (their inputs, derivations and known
     // outputs) is rooted for the whole run.
     let _builds = scheduler_roots(d);
-    let view = GcView::new(d);
+    // D12: the cold tier is on, for deletions by liveness only (WP4 adds
+    // the `cas-cold-tier` setting).
+    let view = GcView::new(d).with_cold_tier(action == GcAction::DeleteDead);
     let gc = GarbageCollector::new(&view, &d.gc_layout, &d.temp_roots, settings);
     let r: GcResults = gc
         .collect_garbage(&GcOptions {

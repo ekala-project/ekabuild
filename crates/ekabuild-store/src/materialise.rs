@@ -125,6 +125,18 @@ struct Plan {
     root_is_dir: bool,
 }
 
+/// What [`Store::stage_in`] staged.
+#[derive(Debug, Default)]
+pub(crate) struct Staged {
+    /// Paths (by index) whose staging failed, and why.
+    pub(crate) failures: HashMap<usize, String>,
+    /// Whether each path's root is a directory.
+    pub(crate) root_is_dir: Vec<bool>,
+}
+
+/// The last check of [`Store::stage_and_publish_checked`].
+pub(crate) type BeforePublish<'a> = &'a mut dyn FnMut(&HashSet<usize>) -> HashMap<usize, String>;
+
 fn errno_io(e: rustix::io::Errno) -> io::Error {
     e.into()
 }
@@ -299,10 +311,26 @@ impl Store {
         store_fd: BorrowedFd<'_>,
         report: &mut MaterialiseReport,
     ) -> Result<Vec<StorePath>, StoreError> {
+        self.stage_and_publish_checked(todo, store_dir, store_fd, report, &mut |_| HashMap::new())
+    }
+
+    /// [`stage_and_publish`](Self::stage_and_publish) with a last check
+    /// once everything is staged and synced, before anything is published:
+    /// `before_publish` gets the indexes (into `todo`) that failed staging
+    /// and returns more failures by index (e.g. a narHash mismatch); those
+    /// paths are not published, and their staged trees are removed.
+    pub(crate) fn stage_and_publish_checked(
+        &self,
+        todo: &[(StorePath, Node)],
+        store_dir: &Path,
+        store_fd: BorrowedFd<'_>,
+        report: &mut MaterialiseReport,
+        before_publish: BeforePublish<'_>,
+    ) -> Result<Vec<StorePath>, StoreError> {
         let batch = StoreTmpDir::new(store_dir)
             .map_err(StoreError::io("create a staging directory in", store_dir))?;
         let batch_path = batch.path();
-        let result = self.stage_and_publish_in(todo, batch.fd(), store_fd, report);
+        let result = self.stage_and_publish_in(todo, batch.fd(), store_fd, report, before_publish);
         // Whatever was not published (failed paths) goes, still locked.
         let cleanup = batch
             .remove()
@@ -314,7 +342,7 @@ impl Store {
 
     /// Before the first materialisation into `store_dir`: remove staging
     /// directories left there by a crash (unlocked `tmp-ekabuild-*`).
-    fn sweep_staging_once(&self, store_dir: &Path) {
+    pub(crate) fn sweep_staging_once(&self, store_dir: &Path) {
         if self.mark_store_dir_swept(store_dir) {
             // Best effort: a GC removes them too.
             let _ = crate::tmpdir::sweep_stale(store_dir);
@@ -327,7 +355,33 @@ impl Store {
         batch_fd: BorrowedFd<'_>,
         store_fd: BorrowedFd<'_>,
         report: &mut MaterialiseReport,
+        before_publish: BeforePublish<'_>,
     ) -> Result<Vec<StorePath>, StoreError> {
+        let staged = self.stage_in(todo, batch_fd, report)?;
+        let mut failures = staged.failures;
+        let failed: HashSet<usize> = failures.keys().copied().collect();
+        for (i, reason) in before_publish(&failed) {
+            failures.entry(i).or_insert(reason);
+        }
+        self.publish_from(
+            todo,
+            &staged.root_is_dir,
+            &failures,
+            batch_fd,
+            store_fd,
+            report,
+        )
+    }
+
+    /// Phases 1–4 (see the [module docs](self)): stage every path of
+    /// `todo` under `batch_fd`, then `syncfs`. Per-path failures are in the
+    /// result.
+    pub(crate) fn stage_in(
+        &self,
+        todo: &[(StorePath, Node)],
+        batch_fd: BorrowedFd<'_>,
+        report: &mut MaterialiseReport,
+    ) -> Result<Staged, StoreError> {
         let failures: Mutex<HashMap<usize, String>> = Mutex::new(HashMap::new());
         let fail = |i: usize, reason: String| {
             failures.lock().entry(i).or_insert(reason);
@@ -406,10 +460,25 @@ impl Store {
         self.syncfs(batch_fd)
             .map_err(StoreError::io("syncfs", "staging directory"))?;
 
-        // Phase 5: publish.
-        let failures = failures.into_inner();
+        Ok(Staged {
+            failures: failures.into_inner(),
+            root_is_dir: plans.iter().map(|p| p.root_is_dir).collect(),
+        })
+    }
+
+    /// Phase 5: publish every staged path of `todo` (under `batch_fd`)
+    /// except `failures` (reported), then `syncfs` the store dir.
+    pub(crate) fn publish_from(
+        &self,
+        todo: &[(StorePath, Node)],
+        root_is_dir: &[bool],
+        failures: &HashMap<usize, String>,
+        batch_fd: BorrowedFd<'_>,
+        store_fd: BorrowedFd<'_>,
+        report: &mut MaterialiseReport,
+    ) -> Result<Vec<StorePath>, StoreError> {
         let mut published = Vec::new();
-        for (i, ((p, _), plan)) in todo.iter().zip(&plans).enumerate() {
+        for (i, ((p, _), &root_is_dir)) in todo.iter().zip(root_is_dir).enumerate() {
             if let Some(reason) = failures.get(&i) {
                 report.failed.push(MaterialiseFailure {
                     path: p.clone(),
@@ -433,9 +502,7 @@ impl Store {
                     continue;
                 }
             }
-            if plan.root_is_dir
-                && let Err(e) = canonicalise_root(store_fd, name)
-            {
+            if root_is_dir && let Err(e) = canonicalise_root(store_fd, name) {
                 report.failed.push(MaterialiseFailure {
                     path: p.clone(),
                     reason: format!("published, but fixing root metadata failed: {e}"),
@@ -611,7 +678,7 @@ fn leaf(idx: usize, parent: Vec<u8>, name: Vec<u8>, node: &Node) -> Option<Leaf>
 
 /// Gives a published top-level directory its canonical mode and mtime
 /// (no-op for files and symlinks, which are staged with them).
-fn canonicalise_root(store_fd: BorrowedFd<'_>, name: &str) -> io::Result<()> {
+pub(crate) fn canonicalise_root(store_fd: BorrowedFd<'_>, name: &str) -> io::Result<()> {
     let st = statat(store_fd, name, AtFlags::SYMLINK_NOFOLLOW)?;
     if rustix::fs::FileType::from_raw_mode(st.st_mode) != rustix::fs::FileType::Directory {
         return Ok(());

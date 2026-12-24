@@ -40,6 +40,12 @@
 //! reached. Older entries are pruned. Dead objects with no journal entry
 //! (pre-existing garbage, abandoned ingests) are not retained.
 //!
+//! The **cold tier** (`crate::cold`) follows retention: before any object
+//! is dropped, the cold rows whose root this run does not retain (expired,
+//! over budget, or unreadable, unless a registered path shares the root)
+//! are deleted in one durable write, so a cold row never outlives its
+//! objects.
+//!
 //! # Compaction
 //!
 //! A pack is rewritten if at least [`CompactOptions::min_dead_percent`] of
@@ -285,6 +291,9 @@ pub struct CompactReport {
     pub roots_over_budget: u64,
     /// Expired journal entries pruned.
     pub roots_expired: u64,
+    /// Cold-tier rows pruned because their objects are no longer retained
+    /// ([`crate::cold`]).
+    pub cold_pruned: u64,
     /// Packs rewritten into new packs or deleted.
     pub packs_compacted: Vec<u32>,
     /// New packs written.
@@ -483,6 +492,15 @@ fn root_node(kind: i64, digest: &[u8], size: i64) -> Option<Node> {
     }
 }
 
+/// `(paths.root_kind, digest)` of a root that holds objects.
+fn root_key(node: &Node) -> Option<(u8, Digest)> {
+    match node {
+        Node::File { digest, .. } => Some((0, digest.digest())),
+        Node::Directory { digest, .. } => Some((1, digest.digest())),
+        Node::Symlink { .. } => None,
+    }
+}
+
 /// A journalled dead root.
 struct DeadRoot {
     node: Node,
@@ -646,18 +664,36 @@ impl Store {
         let cutoff =
             now.saturating_sub(i64::try_from(opts.retention_period.as_secs()).unwrap_or(i64::MAX));
         let retained_bytes = AtomicU64::new(0);
+        // The cold tier (`crate::cold`): rows whose root is not retained
+        // by this run go, `(kind, digest, died at or before)`. An expired
+        // root always goes (its journal entry is pruned below); one over
+        // budget, or unreadable, unless a registered path shares it.
+        let live_keys: HashSet<(u8, Digest)> = live_roots.iter().filter_map(root_key).collect();
+        let mut cold_prune: Vec<(u8, Digest, i64)> = Vec::new();
         for root in &dead_roots {
+            let key = root_key(&root.node);
+            let mut drop_cold = |expired: bool| {
+                if let Some((k, d)) = key
+                    && (expired || !live_keys.contains(&(k, d)))
+                {
+                    cold_prune.push((k, d, root.time));
+                }
+            };
             if root.time < cutoff || opts.retention_period.is_zero() {
+                drop_cold(true);
                 continue;
             }
             if retained_bytes.load(Ordering::Relaxed) >= opts.retention_max_bytes {
                 report.roots_over_budget += 1;
+                drop_cold(false);
                 continue;
             }
             report.retained_roots += 1;
             // Objects of a dead root may already be gone (dropped by an
             // earlier run, over budget then): retain what is left.
-            let _ = marker.mark(&root.node, RETAINED, &retained_bytes);
+            if marker.mark(&root.node, RETAINED, &retained_bytes).is_err() {
+                drop_cold(false);
+            }
         }
         report.retained_bytes = retained_bytes.into_inner();
         report.mark_time = mark_start.elapsed();
@@ -717,6 +753,35 @@ impl Store {
             report.elapsed = start.elapsed();
             return Ok(report);
         }
+
+        // The cold tier first: no cold row outlives its objects (a crash
+        // after this leaves fewer cold rows, never one without objects).
+        // Symlink roots hold no objects; they expire with the window.
+        let symlink_before = if opts.retention_period.is_zero() {
+            i64::MAX
+        } else {
+            cutoff
+        };
+        let durability = if cold_prune.is_empty() {
+            Durability::Relaxed
+        } else {
+            Durability::Durable
+        };
+        report.cold_pruned = self.db().write(durability, move |t| {
+            let mut stmt = t.conn().prepare_cached(
+                "delete from cold_paths where root_kind = ?1 and root_digest = ?2 \
+                 and died_at <= ?3",
+            )?;
+            let mut n = 0u64;
+            for (k, d, time) in &cold_prune {
+                n += stmt.execute(params![k, &d.as_bytes()[..], time])? as u64;
+            }
+            n += t.conn().execute(
+                "delete from cold_paths where root_kind = 2 and died_at < ?1",
+                params![symlink_before],
+            )? as u64;
+            Ok(n)
+        })?;
 
         // Batches of at most one pack's worth of kept records.
         let target = self.config().pack_target_size.max(1);

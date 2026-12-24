@@ -115,7 +115,9 @@ pub use pack::{
     PACK_TARGET_SIZE, PackScan, RebuildReport, ScanIssue, list_packs, pack_file_name,
     pack_sync_note, rebuild_index, scan_pack,
 };
-pub use store::{CommitSet, FileReader, IngestLease, ObjectStore, StoreOptions, StoredFile};
+pub use store::{
+    CommitSet, FileReader, IngestLease, ObjectStore, RawRecord, StoreOptions, StoredFile,
+};
 pub(crate) use store::{Precheck, Tracking, prepare_record};
 
 /// The key of an object in the index.
@@ -232,6 +234,29 @@ pub enum ObjectError {
     /// The writer failed earlier and the store must be reopened.
     #[error("the pack writer failed earlier: {0}")]
     WriterFailed(String),
+    /// A record handed to [`ObjectStore::ingest_records`] does not parse
+    /// or verify (nothing of its batch was written).
+    #[error("record {index} of the batch: {reason}")]
+    BadRecord {
+        /// Position of the record in the batch.
+        index: usize,
+        /// What failed.
+        reason: RecordError,
+    },
+    /// A record handed to [`ObjectStore::ingest_records`] verifies but its
+    /// object does not decode as its kind (nothing of its batch was
+    /// written).
+    #[error("record {index} of the batch: {kind} {digest} does not decode: {reason}")]
+    BadObject {
+        /// Position of the record in the batch.
+        index: usize,
+        /// Object kind.
+        kind: ObjectKind,
+        /// Object digest.
+        digest: Digest,
+        /// Decoder message.
+        reason: String,
+    },
     /// The object index failed.
     #[error(transparent)]
     Index(#[from] IndexError),

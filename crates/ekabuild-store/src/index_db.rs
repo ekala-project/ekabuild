@@ -79,6 +79,99 @@ begin
 end;
 "#;
 
+/// Schema v3 (M4, `docs/m4-design.md` §5.3, §6): the CASSigs of registered
+/// paths, and the **cold tier**.
+///
+/// - `path_cas_sigs`: the `CASSig`s a path was substituted with (or
+///   signed with), so they can be served again. They go with the row.
+/// - `cold_paths`: the metadata of paths deleted by the garbage collector
+///   **by liveness** (`DeleteDead`), kept while compaction retains their
+///   objects (`crate::compact` prunes them with their dead roots), so the
+///   path can be re-materialised with no download (`crate::cold`). A cold
+///   row is never a registered path: registering the path again deletes
+///   it, and nothing that answers validity reads this table.
+/// - The trigger split: the cold tier is filled by triggers on `paths` and
+///   `refs` **only while `cold_capture` has a row**, which
+///   [`crate::cold::delete_paths_to_cold`] inserts and removes inside the
+///   deleting transaction. Every other deletion (`DeleteSpecific`, i.e.
+///   `nix-store --delete`, invalidation, rollback of a cas-only row) leaves
+///   no cold row; its objects are still retained by `cas_dead_roots`.
+///   `delete_paths` drops a set's references before its rows, so the
+///   `refs` trigger collects them in `cold_pending_refs` first. Only valid
+///   paths with content become cold.
+const STORE_SCHEMA_V3: &str = r#"
+create table path_cas_sigs (
+    path_id integer not null references paths(id) on delete cascade,
+    sig     text    not null,                         -- '<key name>:<base64>'
+    primary key (path_id, sig)
+) without rowid;
+
+create table cold_paths (
+    base_name       text    primary key,
+    nar_hash        blob    not null check (length(nar_hash) = 32),
+    nar_size        integer not null check (nar_size >= 0),
+    root_kind       integer not null check (root_kind in (0, 1, 2)),
+    root_digest     blob,
+    root_size       integer,
+    root_executable integer,
+    root_target     blob,
+    deriver         text,                             -- base name
+    ca              text,
+    sigs            text,                             -- space-separated
+    cas_sigs        text,                             -- space-separated
+    refs            text,                             -- base names, space-separated
+    ultimate        integer not null default 0 check (ultimate in (0, 1)),
+    died_at         integer not null                  -- unix seconds
+) without rowid;
+create index cold_paths_root on cold_paths (root_kind, root_digest);
+
+-- One row while a deletion by liveness runs (inside its transaction).
+create table cold_capture (
+    id integer primary key check (id = 1)
+);
+
+-- References of paths being deleted into the cold tier, collected as
+-- `delete_paths` drops them (before the rows themselves).
+create table cold_pending_refs (
+    referrer  text not null,                          -- base name
+    reference text not null,                          -- base name
+    primary key (referrer, reference)
+) without rowid;
+
+create trigger cold_refs_capture before delete on refs
+when exists (select 1 from cold_capture)
+begin
+    insert or ignore into cold_pending_refs (referrer, reference)
+    select a.base_name, b.base_name from paths a, paths b
+    where a.id = old.referrer and b.id = old.reference
+      and a.state = 1 and a.root_kind is not null;
+end;
+
+create trigger cold_paths_capture before delete on paths
+when exists (select 1 from cold_capture) and old.state = 1 and old.root_kind is not null
+begin
+    insert or replace into cold_paths (base_name, nar_hash, nar_size, root_kind, root_digest,
+        root_size, root_executable, root_target, deriver, ca, sigs, cas_sigs, refs, ultimate,
+        died_at)
+    values (old.base_name, old.nar_hash, old.nar_size, old.root_kind, old.root_digest,
+        old.root_size, old.root_executable, old.root_target, old.deriver, old.ca, old.sigs,
+        (select group_concat(sig, ' ') from path_cas_sigs where path_id = old.id),
+        (select group_concat(n, ' ') from (
+            select b.base_name as n from refs r join paths b on b.id = r.reference
+            where r.referrer = old.id
+            union
+            select reference from cold_pending_refs where referrer = old.base_name)),
+        old.ultimate, cast(strftime('%s', 'now') as integer));
+    delete from cold_pending_refs where referrer = old.base_name;
+end;
+
+-- A registered path is never cold.
+create trigger cold_paths_on_register after insert on paths
+begin
+    delete from cold_paths where base_name = new.base_name;
+end;
+"#;
+
 /// ekabuild-store's migrations; pass them in
 /// [`DbOptions::migrations`](ekabuild_db::DbOptions::migrations).
 pub const STORE_MIGRATIONS: &[Migration] = &[
@@ -93,6 +186,12 @@ pub const STORE_MIGRATIONS: &[Migration] = &[
         version: 2,
         name: "cas-dead-roots",
         step: MigrationStep::Sql(STORE_SCHEMA_V2),
+    },
+    Migration {
+        domain: STORE_DOMAIN,
+        version: 3,
+        name: "cold-tier",
+        step: MigrationStep::Sql(STORE_SCHEMA_V3),
     },
 ];
 

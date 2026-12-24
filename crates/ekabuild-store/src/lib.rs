@@ -19,16 +19,25 @@
 //!   liveness from the registered roots, retention of recently deleted
 //!   paths' objects, and crash-safe pack compaction.
 //!
+//! - M4 (`docs/m4-design.md` §5.3, §6): path manifests
+//!   ([`Store::path_manifest`], [`manifest`]), verbatim record ingest
+//!   ([`ObjectStore::ingest_records`](objects::ObjectStore::ingest_records)),
+//!   committing trees already in the CAS ([`Store::adopt_trees`]), the
+//!   `CASSig`s of paths ([`Store::path_cas_sigs`]) and the [`cold`] tier.
+//!
 //! See `docs/m1-design.md`.
 
+mod adopt;
 pub mod check;
 pub mod coexist;
+pub mod cold;
 pub mod compact;
 mod error;
 mod fsutil;
 mod import;
 mod index_db;
 mod ingest;
+pub mod manifest;
 mod materialise;
 pub mod objects;
 pub mod optimise;
@@ -41,7 +50,9 @@ mod syncfs;
 pub mod tmpdir;
 mod verify;
 
+pub use adopt::{AdoptFailure, AdoptPath, AdoptReport, StagedTree};
 pub use coexist::{Coexistence, NixCoexist, StoreMode};
+pub use cold::{ColdPath, delete_paths_to_cold};
 pub use compact::{
     CompactOptions, CompactReport, CompactStep, LAST_COMPACTION_FILE, read_last_compaction,
 };

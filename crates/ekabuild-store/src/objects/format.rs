@@ -8,7 +8,7 @@ pub use ekacas::pack::{
 };
 pub(crate) use ekacas::pack::{
     EncodedRecord, RecordHeader, decode_payload, encode_record, header_len, pack_header,
-    parse_header, parse_pack_header, parse_record,
+    parse_header, parse_pack_header, parse_record, parse_record_raw,
 };
 
 use super::{ObjectEntry, ObjectLocation};
