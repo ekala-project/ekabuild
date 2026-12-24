@@ -73,13 +73,19 @@ impl<S: Subscriber> Layer<S> for ClientLayer {
 pub(crate) fn init() {
     let filter = tracing_subscriber::EnvFilter::try_from_env("EKABUILD_LOG")
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn"));
+    // `EKABUILD_LOG_UPTIME=1` prefixes each line with the time since
+    // startup (profiling, with `EKABUILD_LOG=debug`).
+    let uptime = std::env::var_os("EKABUILD_LOG_UPTIME").is_some_and(|v| v == "1");
     let fmt = tracing_subscriber::fmt::layer()
         .with_writer(std::io::stderr)
-        .with_target(false)
-        .without_time()
-        .with_filter(filter);
+        .with_target(false);
+    let fmt: Box<dyn Layer<tracing_subscriber::Registry> + Send + Sync> = if uptime {
+        Box::new(fmt.with_timer(tracing_subscriber::fmt::time::uptime()))
+    } else {
+        Box::new(fmt.without_time())
+    };
     let _ = tracing_subscriber::registry()
-        .with(fmt)
+        .with(fmt.with_filter(filter))
         .with(ClientLayer)
         .try_init();
 }

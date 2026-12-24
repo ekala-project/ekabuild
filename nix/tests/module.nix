@@ -11,7 +11,24 @@
   nix-cli,
   # The flake's NixOS module (sets services.ekabuild.package).
   module,
+  bash,
+  coreutils,
 }:
+
+let
+  # A build that shows its cgroup, burns some CPU, and waits until the test
+  # looked at its cgroup from outside (it runs the host's bash and
+  # coreutils from /nix/store, bound by `extra-sandbox-paths`).
+  cgroupBuild = name: script: ''
+    derivation {
+      name = "${name}";
+      system = builtins.currentSystem;
+      builder = "${bash}/bin/bash";
+      args = [ "-euc" ${builtins.toJSON script} ];
+      PATH = "${coreutils}/bin";
+    }
+  '';
+in
 
 testers.runNixOSTest {
   name = "ekabuild-module";
@@ -53,8 +70,29 @@ testers.runNixOSTest {
         build-users-group = "";
         substituters = [ ];
         experimental-features = [ "nix-command" ];
+        extra-sandbox-paths = [ "/nix/store" ];
+        # `use-cgroups` is on by default in the module.
+        build-memory-max = "96M";
       };
     };
+    virtualisation.memorySize = 1536;
+    # The test instrumentation panics on any OOM, even a cgroup's
+    # (`vm.panic_on_oom = 2`); the build-memory-max subtest causes one.
+    boot.kernel.sysctl."vm.panic_on_oom" = 0;
+
+    environment.etc."ekabuild-test/cgroup.nix".text = cgroupBuild "cgroup" ''
+      echo "cgroup=$(cat /proc/self/cgroup)" > "$out"
+      # A second or more of CPU.
+      end=$((SECONDS + 2)); while [ $SECONDS -lt $end ]; do :; done
+      touch /build/running
+      while [ ! -e /build/go ] && [ $SECONDS -lt 60 ]; do sleep 0.1; done
+      echo done >> "$out"
+    '';
+    environment.etc."ekabuild-test/oom.nix".text = cgroupBuild "oom" ''
+      # More than build-memory-max.
+      x=$(head -c 300000000 /dev/zero | tr '\0' a)
+      printf %s "$x" | wc -c > "$out"
+    '';
 
     users.users.alice = {
       isNormalUser = true;
@@ -94,6 +132,41 @@ testers.runNixOSTest {
         machine.succeed("test \"$(stat -c %U:%a /ekabuild/store)\" = ekabuild:1775")
         # Delegate=yes + DelegateSubgroup: the daemon sits in a subgroup.
         machine.succeed("grep -q '/ekabuild.service/supervisor$' /proc/$(pidof ekabuildd)/cgroup")
+
+    with subtest("a build runs in a cgroup of its own"):
+        svc = "/sys/fs/cgroup/system.slice/ekabuild.service"
+        machine.succeed(f"{env} nix-instantiate /etc/ekabuild-test/cgroup.nix")
+        machine.succeed(f"({env} nix build --json --no-link -f /etc/ekabuild-test/cgroup.nix > /tmp/cg.json 2>/tmp/cg.err &)")
+        cg = machine.wait_until_succeeds(f"ls -d {svc}/build-*", timeout=60).strip()
+        # The helper and the builder are inside, the daemon is not.
+        running = machine.wait_until_succeeds(
+            "find /ekabuild/var/nix/builds /ekabuild/store -maxdepth 6 -name running | grep .", timeout=60
+        ).strip().splitlines()[0]
+        procs = machine.succeed(f"cat {cg}/cgroup.procs").split()
+        assert len(procs) >= 2, procs
+        daemon = machine.succeed("pidof ekabuildd").split()
+        assert not set(daemon) & set(procs), (daemon, procs)
+        machine.succeed(f"grep -qw memory {svc}/cgroup.subtree_control")
+        assert machine.succeed(f"cat {cg}/memory.max").strip() == str(96 << 20)
+        machine.succeed(f"touch $(dirname {running})/go")
+        machine.wait_until_succeeds("test -s /tmp/cg.json", timeout=60)
+        built = json.loads(machine.succeed("cat /tmp/cg.json"))[0]
+        print(built)
+        # cpu.stat's user_usec, in seconds as `nix build --json` prints it.
+        assert built["cpuUser"] >= 0.5, built
+        assert "cpuSystem" in built, built
+        out = built["outputs"]["out"]
+        text = machine.succeed(f"cat {out}")
+        # The builder's cgroup namespace is rooted at its own cgroup.
+        assert text.splitlines()[0] == "cgroup=0::/", text
+        # Torn down: no build cgroup is left.
+        machine.wait_until_fails(f"ls -d {svc}/build-*", timeout=30)
+
+    with subtest("build-memory-max kills a build that needs more"):
+        err = machine.fail(f"{env} nix-build --no-out-link /etc/ekabuild-test/oom.nix 2>&1")
+        print(err)
+        assert "builder failed" in err, err
+        machine.wait_until_fails(f"ls -d {svc}/build-*", timeout=30)
 
     with subtest("path-info"):
         info = json.loads(machine.succeed(as_alice(f"nix path-info --json {p}")))

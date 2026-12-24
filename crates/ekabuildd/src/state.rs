@@ -132,6 +132,19 @@ impl Daemon {
         self.spool_seq.fetch_add(1, Ordering::Relaxed)
     }
 
+    /// [`Daemon::path_lock`] without waiting: `None` if it is held.
+    pub(crate) fn try_path_lock(&self, path: &StorePath) -> Option<PathGuard> {
+        let locks = &self.path_locks;
+        let mut held = lock(&locks.held);
+        if !held.insert(path.clone()) {
+            return None;
+        }
+        Some(PathGuard {
+            locks: Arc::clone(locks),
+            path: path.clone(),
+        })
+    }
+
     /// Takes the lock for `path`, blocking while someone else holds it.
     /// Call from a blocking context.
     pub(crate) fn path_lock(&self, path: &StorePath) -> PathGuard {

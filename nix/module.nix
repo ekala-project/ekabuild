@@ -202,6 +202,15 @@ in
               ]))
             ])
           );
+        # The service cgroup is delegated (`Delegate=yes`), so each build
+        # gets a cgroup of its own: `cgroup.kill` teardown, CPU times in
+        # the build result, `memory.peak` in `QueryActiveBuilds`, and
+        # `build-memory-max` (docs/m3-design.md §4.4).
+        options.use-cgroups = lib.mkOption {
+          type = lib.types.bool;
+          default = true;
+          description = "Run each build in a cgroup of its own, below the service's delegated cgroup.";
+        };
       };
       default = { };
       example = {

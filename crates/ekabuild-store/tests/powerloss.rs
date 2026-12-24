@@ -16,7 +16,7 @@ use ekabuild_db::{Durability, PathState};
 use ekabuild_store::check::check_invariants;
 use ekabuild_store::objects::list_packs;
 use ekabuild_store::powerloss::simulate_power_loss;
-use ekabuild_store::{AddNar, NarDigest, Store, StoreConfig, make_tree_writable};
+use ekabuild_store::{AddNar, NarDigest, Registration, Store, StoreConfig, make_tree_writable};
 use sha2::Digest as _;
 
 const CHILD_ENV: &str = "EKABUILD_STORE_POWERLOSS_CHILD";
@@ -118,6 +118,9 @@ fn child_main(dir: &Path, seed: u64, park_after: Option<u64>) {
             let r = store.materialise(&[p], &target).unwrap();
             assert!(r.failed.is_empty(), "{:?}", r.failed);
         }
+        if n.is_multiple_of(4) {
+            batch_chain(&store, &src, &target, n);
+        }
         done += 1;
         fs::write(progress_file(dir, seed), done.to_string()).unwrap();
         if park_after.is_some_and(|k| done >= k) {
@@ -131,6 +134,32 @@ fn child_main(dir: &Path, seed: u64, park_after: Option<u64>) {
             }
         }
     }
+}
+
+/// A group commit (`AddMultipleToStore`'s): three paths, each referring
+/// to the previous one, registered in one batch and materialised together.
+fn batch_chain(store: &Store, src: &Path, target: &Path, n: u64) {
+    let mut items = Vec::new();
+    let mut prev: Option<StorePath> = None;
+    for k in 0..3u64 {
+        let m = 500_000_000 + n * 10 + k;
+        let root = src.join(m.to_string());
+        // `build` sizes a file by its seed: keep it small.
+        build(&root, (n * 10 + k) % 100_000);
+        let nar = ekabuild_nar::dump_path(&root, Vec::new()).unwrap();
+        let p = sp(m);
+        let mut info = UnkeyedValidPathInfo::new(UnkeyedValidPathInfo::dummy_hash());
+        info.references.extend(prev.clone());
+        let ing = store.ingest_nar(&nar[..], None).unwrap();
+        items.push((ing, Registration::new(p.clone(), Some(info))));
+        prev = Some(p);
+    }
+    let paths: Vec<StorePath> = items.iter().map(|(_, r)| r.path.clone()).collect();
+    for r in store.register_ingested_batch(items).unwrap() {
+        r.unwrap();
+    }
+    let r = store.materialise(&paths, target).unwrap();
+    assert!(r.failed.is_empty(), "{:?}", r.failed);
 }
 
 /// Polls until `f` holds, failing after a generous timeout (the child may

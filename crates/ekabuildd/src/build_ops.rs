@@ -234,7 +234,10 @@ fn hook_env(daemon: &Daemon) -> Vec<(String, String)> {
 
 /// The startup kernel probe (§4.4): whether the namespace sandbox works
 /// here, logged loudly when it does not (Decision 27).
-fn probe_sandbox(helper: &std::path::Path, s: &DaemonSettings) -> SandboxSupport {
+fn probe_sandbox(
+    helper: &std::path::Path,
+    s: &DaemonSettings,
+) -> (SandboxSupport, ekabuild_sandbox::probe::CgroupProbe) {
     let probe = ekabuild_sandbox::probe::KernelProbe::run(helper);
     let support = SandboxSupport::from_probe(&probe);
     let wanted = s.sandbox.as_str() != "false";
@@ -267,7 +270,57 @@ fn probe_sandbox(helper: &std::path::Path, s: &DaemonSettings) -> SandboxSupport
             ekabuild_sandbox::probe::userns_hint()
         );
     }
-    support
+    (support, probe.cgroup)
+}
+
+/// Per-build cgroups (`use-cgroups`, design §4.4): the builds root, or
+/// `None` (with one warning when they were asked for but are impossible
+/// here, e.g. without systemd's `Delegate=yes`).
+fn setup_cgroups(
+    probe: &ekabuild_sandbox::probe::CgroupProbe,
+    s: &DaemonSettings,
+) -> Option<Arc<ekabuild_build::cgroup::CgroupRoot>> {
+    let memory_max = other(s, "build-memory-max");
+    if !other_bool(s, "use-cgroups", false) {
+        if memory_max.is_some() {
+            eprintln!("warning: 'build-memory-max' needs 'use-cgroups = true'; ignored");
+        }
+        return None;
+    }
+    let memory_max = match memory_max.map(ekabuild_build::cgroup::parse_memory_max) {
+        None => None,
+        Some(Ok(m)) => m,
+        Some(Err(e)) => {
+            eprintln!("warning: {e}; builds get no memory limit");
+            None
+        }
+    };
+    let own = match (&probe.path, probe.delegated) {
+        (Some(p), true) => p,
+        _ => {
+            eprintln!(
+                "warning: 'use-cgroups' is set, but builds run without cgroups: {}",
+                probe
+                    .detail
+                    .as_deref()
+                    .unwrap_or("this daemon's cgroup is not delegated")
+            );
+            return None;
+        }
+    };
+    match ekabuild_build::cgroup::CgroupRoot::setup(own, memory_max) {
+        Ok((root, warnings)) => {
+            for w in warnings {
+                eprintln!("warning: {w}");
+            }
+            tracing::info!("per-build cgroups in {}", root.dir().display());
+            Some(Arc::new(root))
+        }
+        Err(e) => {
+            eprintln!("warning: 'use-cgroups' is set, but builds run without cgroups: {e}");
+            None
+        }
+    }
 }
 
 /// Create the scheduler and the executor of `daemon`.
@@ -300,10 +353,11 @@ pub(crate) fn init(daemon: &Arc<Daemon>) -> Builds {
         }
     });
     let helper = helper_binary("EKABUILD_SANDBOX_HELPER", "ekabuild-sandbox");
-    let sandbox_support = probe_sandbox(&helper, s);
+    let (sandbox_support, cgroup_probe) = probe_sandbox(&helper, s);
     let config = LocalConfig {
         sandbox_support,
         builtins_host_paths: Vec::new(),
+        cgroups: setup_cgroups(&cgroup_probe, s),
         store_dir: daemon.store_dir().clone(),
         real_store_dir: daemon.store_dir_path.clone(),
         default_build_dir: daemon.paths.state_dir.join("builds"),
@@ -518,13 +572,22 @@ pub(crate) fn check_drv_invariants(
     d: &Daemon,
     path: &StorePath,
     text: &[u8],
+    pending: &std::collections::HashMap<StorePath, Vec<u8>>,
 ) -> Result<(), OpError> {
     let sd = d.store_dir();
-    let name = ekabuild_core::derivation::name_from_path(path).map_err(op_err)?;
-    let drv = Derivation::parse_aterm(sd, text, name, ExperimentalFeatures::ALL)
-        .map_err(|e| OpError::new(format!("error parsing derivation '{}': {e}", d.print(path))))?;
+    let parse = |p: &StorePath, text: &[u8]| {
+        let name = ekabuild_core::derivation::name_from_path(p).map_err(op_err)?;
+        Derivation::parse_aterm(sd, text, name, ExperimentalFeatures::ALL)
+            .map_err(|e| OpError::new(format!("error parsing derivation '{}': {e}", d.print(p))))
+    };
+    let drv = parse(path, text)?;
+    // Input derivations added earlier in the same batch are not in the
+    // store dir yet (`pending`, see `add::AddBatch`).
     let read = |p: &StorePath| -> Result<Derivation, DerivationError> {
-        read_drv(d, p).map_err(DerivationError::Read)
+        match pending.get(p) {
+            Some(t) => parse(p, t).map_err(|e| DerivationError::Read(e.msg)),
+            None => read_drv(d, p).map_err(DerivationError::Read),
+        }
     };
     let masker = Masker {
         store_dir: sd,
@@ -1237,6 +1300,7 @@ pub(crate) fn active_builds_json(d: &Arc<Daemon>) -> String {
         .active_builds()
         .into_iter()
         .map(|a| {
+            let stats = a.cgroup.as_deref().map(ekabuild_build::cgroup::read_stats);
             serde_json::json!({
                 "type": "build",
                 "nixPid": std::process::id(),
@@ -1245,7 +1309,14 @@ pub(crate) fn active_builds_json(d: &Arc<Daemon>) -> String {
                 "mainPid": a.pid,
                 "mainUser": {"uid": uid},
                 "mainUidCount": 1,
-                "cgroup": serde_json::Value::Null,
+                "cgroup": a.cgroup.as_ref().map(|c| {
+                    format!(
+                        "/{}",
+                        c.strip_prefix(ekabuild_build::cgroup::CGROUP_FS)
+                            .unwrap_or(c)
+                            .display()
+                    )
+                }),
                 "startTime": a.start_time,
                 "derivation": d.print(&a.drv_path),
                 // ekabuild: how the build is isolated (namespaces, disabled
@@ -1255,6 +1326,11 @@ pub(crate) fn active_builds_json(d: &Arc<Daemon>) -> String {
                 "stime": serde_json::Value::Null,
                 "rss": serde_json::Value::Null,
                 "processes": [],
+                // ekabuild: the build's cgroup stats so far (`cpu.stat`
+                // microseconds, `memory.peak` bytes), with `use-cgroups`.
+                "cpuUser": stats.and_then(|s| s.cpu_user_usec),
+                "cpuSystem": stats.and_then(|s| s.cpu_system_usec),
+                "memoryPeak": stats.and_then(|s| s.memory_peak),
             })
         })
         .collect();

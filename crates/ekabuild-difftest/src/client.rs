@@ -168,9 +168,20 @@ impl Client {
         paths: Vec<ekabuild_core::derived_path::DerivedPath>,
         stderr: &mut Stderr,
     ) -> Result<OpOutcome<Vec<KeyedBuildResult>>, Error> {
+        self.build_paths_with_results_mode(paths, ekabuild_wire::worker::BuildMode::Normal, stderr)
+            .await
+    }
+
+    /// `BuildPathsWithResults` with a build mode (e.g. `Check`).
+    pub async fn build_paths_with_results_mode(
+        &mut self,
+        paths: Vec<ekabuild_core::derived_path::DerivedPath>,
+        mode: ekabuild_wire::worker::BuildMode,
+        stderr: &mut Stderr,
+    ) -> Result<OpOutcome<Vec<KeyedBuildResult>>, Error> {
         let req = Request::BuildPathsWithResults(ekabuild_wire::daemon::BuildPathsRequest {
             paths,
-            mode: ekabuild_wire::worker::BuildMode::Normal,
+            mode,
         });
         match self.op(&req, stderr).await? {
             Ok(ekabuild_wire::daemon::Response::KeyedBuildResults(rs)) => Ok(Ok(rs)),

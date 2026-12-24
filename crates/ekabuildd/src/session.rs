@@ -228,6 +228,21 @@ impl Session {
 
     /// `addToStore(info, nar, repair, checkSigs)` for one path, streaming
     /// the NAR from `nar`.
+    /// With `check_sigs` and `require-sigs`, `info` needs a signature by
+    /// a trusted key.
+    fn check_sigs(&self, info: &ValidPathInfo, check_sigs: bool) -> OpResult<()> {
+        if check_sigs
+            && self.settings.require_sigs
+            && !keys::path_info_is_trusted(self.daemon.store_dir(), &self.keys(), info)
+        {
+            return Err(OpError::new(format!(
+                "cannot add path '{}' because it lacks a signature by a trusted key",
+                self.daemon.print(&info.path)
+            )));
+        }
+        Ok(())
+    }
+
     pub(crate) async fn add_one_nar<R>(
         &self,
         info: ValidPathInfo,
@@ -237,15 +252,7 @@ impl Session {
     where
         R: tokio::io::AsyncRead + Unpin + ?Sized,
     {
-        if check_sigs
-            && self.settings.require_sigs
-            && !keys::path_info_is_trusted(self.daemon.store_dir(), &self.keys(), &info)
-        {
-            return Err(OpError::new(format!(
-                "cannot add path '{}' because it lacks a signature by a trusted key",
-                self.daemon.print(&info.path)
-            )));
-        }
+        self.check_sigs(&info, check_sigs)?;
         let d = Arc::clone(&self.daemon);
         let roots = Arc::clone(&self.roots);
         let opt = crate::optimise::auto_optimise(&self.settings);
@@ -839,11 +846,45 @@ impl OpHandler for Session {
             max_total: 256 << 20,
         };
         let mut reader = AddMultipleToStoreReader::new(payload, cx.store_dir().clone(), limits);
-        while let Some(info) = reader.next().await.map_err(op_err)? {
-            self.add_one_nar(info, !req.dont_check_sigs, &mut reader.nar())
-                .await?;
+        let opt = crate::optimise::auto_optimise(&self.settings);
+        let mut batch = Some(add::AddBatch::new(opt));
+        let mut failed = None;
+        loop {
+            let info = match reader.next().await.map_err(op_err) {
+                Ok(Some(i)) => i,
+                Ok(None) => break,
+                Err(e) => {
+                    failed = Some(e);
+                    break;
+                }
+            };
+            if let Err(e) = self.check_sigs(&info, !req.dont_check_sigs) {
+                failed = Some(e);
+                break;
+            }
+            let d = Arc::clone(&self.daemon);
+            let roots = Arc::clone(&self.roots);
+            let mut b = batch.take().unwrap_or_default();
+            let (b, r) = add::with_stream(&mut reader.nar(), move |r| {
+                let res = b.add(&d, &roots, info, r);
+                Ok((b, res))
+            })
+            .await?;
+            batch = Some(b);
+            if let Err(e) = r {
+                failed = Some(e);
+                break;
+            }
         }
-        Ok(())
+        // What was added before a failure stays added, as upstream.
+        let committed = match batch {
+            Some(mut b) => blocking(&self.daemon, move |d| b.commit(d)).await,
+            None => Ok(()),
+        };
+        match failed {
+            Some(e) => Err(e),
+            None => committed,
+        }
     }
 
     async fn add_build_log(

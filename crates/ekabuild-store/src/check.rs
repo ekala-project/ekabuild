@@ -45,7 +45,9 @@ impl CheckReport {
 /// 4. every path marked materialised exists under `store_dir` (if given),
 ///    and its tree hashes to its narHash;
 /// 5. the staging dir is empty (it is cleaned when the store is opened, so
-///    this checks that cleaning works on whatever a crash left).
+///    this checks that cleaning works on whatever a crash left);
+/// 6. every reference of a materialised (valid) path is materialised too
+///    (the closure invariant, also across batch commits).
 pub fn check_invariants(
     store: &Store,
     store_dir: Option<&Path>,
@@ -113,6 +115,21 @@ pub fn check_invariants(
             }
         });
     }
+
+    let valid: std::collections::HashSet<&StorePath> = materialised.iter().collect();
+    materialised
+        .par_iter()
+        .for_each(|p| match store.path_record(p) {
+            Ok(Some(rec)) => {
+                for r in &rec.info.info.references {
+                    if r != p && !valid.contains(r) {
+                        problem(format!("materialised {p} refers to invalid {r}"));
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(e) => problem(format!("materialised {p}: {e}")),
+        });
 
     let leftovers = fsutil::list_dir(store.staging_dir())
         .map_err(StoreError::io("list", store.staging_dir()))?;

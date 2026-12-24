@@ -15,7 +15,8 @@ Usage: ekabuildd [OPTIONS]
   --default-trust         decide trust from trusted-users (default)
   --process-ops           process operations even when the store is a daemon
   --socket-path PATH      listen on PATH (default: $NIX_DAEMON_SOCKET_PATH)
-  --store URI             store to serve with --stdio (auto, daemon, unix://PATH)
+  --store URI             store to serve (auto, local, /ROOT, local?root=/ROOT;
+                          with --stdio also daemon, unix://PATH)
   --coexistence MODE      auto, guest, owner or isolated (default: auto)
   --version               print the Nix version this daemon implements
 ";

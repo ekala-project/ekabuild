@@ -141,10 +141,13 @@ impl NarSink for DaemonSink {
     }
 
     fn begin(&self, info: &ValidPathInfo) -> Result<Option<Box<dyn NarIngest>>, SinkError> {
-        let guard = match add::prepare_add(&self.daemon, &self.roots, info).map_err(sink_err)? {
-            Prepared::Valid => return Ok(None),
-            Prepared::Go(g) => g,
-        };
+        // The references are checked at the commit: the substituter
+        // downloads while it substitutes them.
+        let guard =
+            match add::prepare_add_unchecked(&self.daemon, &self.roots, info).map_err(sink_err)? {
+                Prepared::Valid => return Ok(None),
+                Prepared::Go(g) => g,
+            };
         let (tx, rx) = mpsc::channel::<io::Result<Vec<u8>>>(8);
         let d = Arc::clone(&self.daemon);
         let size = info.info.nar_size;
@@ -209,6 +212,7 @@ impl NarIngest for DaemonIngest {
     fn commit(mut self: Box<Self>, verified: &VerifiedNar) -> Result<(), SinkError> {
         let ing = self.join()?;
         let d = &self.daemon;
+        add::check_references(d, &self.info).map_err(sink_err)?;
         // The pipeline verified the download; the store computed its own
         // hash of what it ingested.
         add::check_ingested(d, &ing, &self.info).map_err(sink_err)?;
@@ -218,7 +222,13 @@ impl NarIngest for DaemonIngest {
             // `git:` content addresses are left to the store.
             add::check_ca(d, &ing, &self.info, ca).map_err(sink_err)?;
         }
+        let started = std::time::Instant::now();
         add::finish_add(d, &self.info, ing, self.optimise).map_err(sink_err)?;
+        tracing::debug!(
+            "substituted '{}': commit took {:.1} ms",
+            d.print(&self.info.path),
+            started.elapsed().as_secs_f64() * 1000.0
+        );
         Ok(())
     }
 

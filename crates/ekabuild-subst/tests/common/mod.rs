@@ -330,6 +330,15 @@ impl NarIngest for MemIngest {
         assert_eq!(verified.nar_size, self.data.len() as u64);
         assert_eq!(verified.nar_hash, sha256(&self.data));
         let mut st = self.state.lock();
+        // The closure invariant: references are valid first (the NAR may
+        // have been downloaded while they were substituted).
+        for r in &self.info.info.references {
+            assert!(
+                *r == self.info.path || st.valid.contains_key(r),
+                "{} committed before its reference {r}",
+                self.info.path
+            );
+        }
         st.order.push(self.info.path.clone());
         st.valid
             .insert(self.info.path.clone(), (self.info, self.data));

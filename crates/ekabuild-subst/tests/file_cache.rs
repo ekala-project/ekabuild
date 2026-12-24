@@ -285,6 +285,46 @@ async fn gone_nar_falls_back_and_priority_orders() {
     );
 }
 
+/// The NAR of a path is downloaded while its references are substituted,
+/// but committed only after them; if a reference fails, the downloaded
+/// path is aborted, never committed.
+#[tokio::test(flavor = "multi_thread")]
+async fn referrer_downloads_early_but_commits_after_its_references() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (dep_nar, top_nar) = (nar_file(b"dep"), nar_file(b"top"));
+    let (dep, top) = (path(7, "dep"), path(8, "top"));
+    let nis = write_cache(
+        tmp.path(),
+        INFO,
+        &[
+            Entry::new(info_for(&dep, &dep_nar, &[]), dep_nar.clone()),
+            Entry::new(info_for(&top, &top_nar, &[&dep]), top_nar.clone()),
+        ],
+    );
+    let sub = Substituter::new(&config(vec![file_uri(tmp.path())])).unwrap();
+    let sink = MemSink::default();
+    sub.substitute(&top, sink.arc()).await.unwrap();
+    assert_eq!(sink.0.lock().order, vec![dep.clone(), top.clone()]);
+
+    // The reference's NAR is gone: the referrer was downloaded (begun)
+    // but is aborted.
+    std::fs::remove_file(tmp.path().join(&nis[0].url)).unwrap();
+    let sub = Substituter::new(&config(vec![file_uri(tmp.path())])).unwrap();
+    let sink = MemSink::default();
+    let err = sub.substitute(&top, sink.arc()).await.unwrap_err();
+    assert!(
+        matches!(err.inner(), SubstError::DependencyFailed { .. }),
+        "{err}"
+    );
+    let st = sink.0.lock();
+    assert!(st.valid.is_empty(), "{:?}", st.valid.keys());
+    assert!(
+        st.aborted.iter().any(|(p, n, _)| *p == top && *n > 0),
+        "{:?}",
+        st.aborted
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn queries() {
     let tmp = tempfile::tempdir().unwrap();

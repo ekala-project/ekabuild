@@ -19,6 +19,7 @@
 
 pub mod backend;
 pub mod client;
+pub mod nixpkgs;
 pub mod record;
 
 use std::collections::BTreeMap;

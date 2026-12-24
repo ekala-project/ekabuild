@@ -494,17 +494,31 @@ pub(crate) fn prepare_add(
     roots: &TempRootSession,
     info: &ValidPathInfo,
 ) -> Result<Prepared, OpError> {
+    let p = prepare_add_unchecked(daemon, roots, info)?;
+    if matches!(p, Prepared::Go(_)) {
+        check_references(daemon, info)?;
+    }
+    Ok(p)
+}
+
+/// [`prepare_add`] without the reference check, for a substitution that
+/// downloads while its references are substituted: the caller checks them
+/// ([`check_references`]) before it registers the path.
+pub(crate) fn prepare_add_unchecked(
+    daemon: &Daemon,
+    roots: &TempRootSession,
+    info: &ValidPathInfo,
+) -> Result<Prepared, OpError> {
     roots.add(&info.path);
     let guard = daemon.path_lock(&info.path);
     if daemon.is_valid(&info.path)? {
         return Ok(Prepared::Valid);
     }
-    check_references(daemon, info)?;
     Ok(Prepared::Go(guard))
 }
 
 /// References must be valid (upstream: `queryValidPathId` throws).
-fn check_references(daemon: &Daemon, info: &ValidPathInfo) -> Result<(), OpError> {
+pub(crate) fn check_references(daemon: &Daemon, info: &ValidPathInfo) -> Result<(), OpError> {
     for r in &info.info.references {
         if *r != info.path && !daemon.is_valid(r)? {
             return Err(daemon.invalid_path(r));
@@ -537,6 +551,211 @@ pub(crate) fn add_nar_with_info(
     finish_add(daemon, &info, ing, optimise)?;
     drop(guard);
     Ok(())
+}
+
+/// Most paths, and NAR bytes, held in one [`AddBatch`] before it commits.
+const BATCH_MAX_PATHS: usize = 1024;
+const BATCH_MAX_BYTES: u64 = 256 << 20;
+
+/// One path of an [`AddBatch`]: ingested and verified, not registered.
+struct BatchItem {
+    info: ValidPathInfo,
+    ing: IngestedNar,
+    drv_outputs: BTreeMap<String, StorePath>,
+    /// Held until the batch commits.
+    guard: crate::state::PathGuard,
+}
+
+/// `AddMultipleToStore` with group commit: each path is ingested and
+/// verified as it arrives, and every few hundred paths are registered,
+/// materialised and made valid together, with one pack sync, one
+/// `syncfs` pair and two durable DB writes for all of them, instead of
+/// per path (`nix copy` of a drv closure sends thousands of small paths).
+///
+/// The durability order per path is unchanged (pack fsync, cas-only
+/// registration, materialised tree synced, then valid), and no path becomes
+/// valid before the paths of the batch it refers to (see
+/// [`Store::materialise`]). A path may refer to an earlier path of the
+/// batch. The path locks of a batch are held until it commits; to never
+/// hold some while waiting for another, a path locked elsewhere commits
+/// the batch first. Upstream adds the paths one by one
+/// (`nix:src/libstore/store-api.cc`, `Store::addMultipleToStore`), so the
+/// first failure leaves the earlier paths valid; so does this.
+#[derive(Default)]
+pub(crate) struct AddBatch {
+    items: Vec<BatchItem>,
+    names: std::collections::HashSet<StorePath>,
+    /// The texts of the batch's `.drv` files, which later ones may need
+    /// (their input derivations) before they are in the store dir.
+    drvs: std::collections::HashMap<StorePath, Vec<u8>>,
+    bytes: u64,
+    optimise: bool,
+}
+
+impl AddBatch {
+    pub(crate) fn new(optimise: bool) -> Self {
+        Self {
+            optimise,
+            ..Self::default()
+        }
+    }
+
+    /// Ingests and verifies one path (or skips it if valid); commits the
+    /// batch when full. Blocking.
+    pub(crate) fn add(
+        &mut self,
+        daemon: &Daemon,
+        roots: &TempRootSession,
+        info: ValidPathInfo,
+        reader: impl Read,
+    ) -> Result<(), OpError> {
+        roots.add(&info.path);
+        if self.names.contains(&info.path) {
+            return Ok(());
+        }
+        let guard = match daemon.try_path_lock(&info.path) {
+            Some(g) => g,
+            None => {
+                self.commit(daemon)?;
+                daemon.path_lock(&info.path)
+            }
+        };
+        if daemon.is_valid(&info.path)? {
+            return Ok(());
+        }
+        for r in &info.info.references {
+            if *r != info.path && !self.names.contains(r) && !daemon.is_valid(r)? {
+                return Err(daemon.invalid_path(r));
+            }
+        }
+        let ing = daemon
+            .store
+            .ingest_nar(
+                BufReader::with_capacity(256 * 1024, reader),
+                Some(info.info.nar_size),
+            )
+            .map_err(|e| store_err(daemon, &info.path, e))?;
+        check_ingested(daemon, &ing, &info)?;
+        let (drv_outputs, text) = drv_outputs_pending(daemon, &info.path, ing.root(), &self.drvs)?;
+        if info.path.is_derivation() {
+            self.drvs.insert(info.path.clone(), text);
+        }
+        self.bytes += info.info.nar_size;
+        self.names.insert(info.path.clone());
+        self.items.push(BatchItem {
+            info,
+            ing,
+            drv_outputs,
+            guard,
+        });
+        if self.items.len() >= BATCH_MAX_PATHS || self.bytes >= BATCH_MAX_BYTES {
+            self.commit(daemon)?;
+        }
+        Ok(())
+    }
+
+    /// Registers, materialises and validates the pending paths; returns
+    /// the first error, after committing what it could. Blocking.
+    pub(crate) fn commit(&mut self, daemon: &Daemon) -> Result<(), OpError> {
+        let items = std::mem::take(&mut self.items);
+        self.names.clear();
+        self.drvs.clear();
+        self.bytes = 0;
+        if items.is_empty() {
+            return Ok(());
+        }
+        let started = std::time::Instant::now();
+        let n = items.len();
+        let res = self.commit_items(daemon, items);
+        tracing::debug!(
+            "added {n} paths in one batch: commit took {:.1} ms",
+            started.elapsed().as_secs_f64() * 1000.0
+        );
+        res
+    }
+
+    fn commit_items(&self, daemon: &Daemon, items: Vec<BatchItem>) -> Result<(), OpError> {
+        let mut regs = Vec::with_capacity(items.len());
+        let mut rest = Vec::with_capacity(items.len());
+        for it in items {
+            regs.push((
+                it.ing,
+                Registration {
+                    path: it.info.path.clone(),
+                    info: Some(it.info.info.clone()),
+                    drv_outputs: it.drv_outputs,
+                },
+            ));
+            rest.push((it.info, it.guard));
+        }
+        let outcomes = daemon
+            .store
+            .register_ingested_batch(regs)
+            .map_err(|e| OpError::new(format!("while adding paths: {e}")))?;
+        // As upstream, which adds one path after the other, nothing after
+        // the first path that fails to register is added.
+        let mut reg_err = None;
+        let mut ok = Vec::with_capacity(outcomes.len());
+        for ((info, _), r) in rest.iter().zip(outcomes) {
+            match r {
+                Ok(_) => ok.push(true),
+                Err(e) => {
+                    reg_err.get_or_insert_with(|| store_err(daemon, &info.path, e));
+                    ok.push(false);
+                }
+            }
+        }
+        // An earlier path's materialisation error comes first.
+        let mut first_err = None;
+        let cut = ok.iter().position(|o| !o).unwrap_or(ok.len());
+        let registered: Vec<StorePath> = rest[..cut].iter().map(|(i, _)| i.path.clone()).collect();
+        let report = daemon
+            .store
+            .materialise(&registered, &daemon.store_dir_path)
+            .map_err(|e| OpError::new(format!("while adding paths: {e}")))?;
+        let failed: std::collections::HashSet<&StorePath> =
+            report.failed.iter().map(|f| &f.path).collect();
+        // Retry failures one by one in stream order (references first), as
+        // `finish_add` does: deleting an invalid tree in the way. A path
+        // referring to one that stays invalid stays invalid too.
+        let mut dead: Vec<StorePath> = Vec::new();
+        for (i, (info, _)) in rest.iter().enumerate() {
+            let p = &info.path;
+            if i >= cut {
+                if ok[i] {
+                    dead.push(p.clone());
+                }
+                continue;
+            }
+            if failed.contains(p) {
+                if info.info.references.iter().any(|r| dead.contains(r)) {
+                    dead.push(p.clone());
+                    continue;
+                }
+                if let Err(e) = materialise(daemon, p) {
+                    first_err.get_or_insert(e);
+                    dead.push(p.clone());
+                    continue;
+                }
+            }
+            crate::optimise::auto_optimise_path(daemon, self.optimise, p);
+        }
+        // Roll back the registrations that did not become valid, referrers
+        // first.
+        for p in dead.iter().rev() {
+            if let Err(r) = daemon.store.unregister_cas_only(p) {
+                eprintln!(
+                    "warning: rolling back the registration of '{}': {r}",
+                    daemon.print(p)
+                );
+            }
+        }
+        drop(rest);
+        match first_err.or(reg_err) {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
 }
 
 /// The content of a content-addressed add.
@@ -642,8 +861,19 @@ fn drv_outputs(
     path: &StorePath,
     root: &Node,
 ) -> Result<BTreeMap<String, StorePath>, OpError> {
+    Ok(drv_outputs_pending(daemon, path, root, &std::collections::HashMap::new())?.0)
+}
+
+/// [`drv_outputs`], with the `.drv` files of an [`AddBatch`] not yet in
+/// the store dir; also returns the `.drv`'s text.
+fn drv_outputs_pending(
+    daemon: &Daemon,
+    path: &StorePath,
+    root: &Node,
+    pending: &std::collections::HashMap<StorePath, Vec<u8>>,
+) -> Result<(BTreeMap<String, StorePath>, Vec<u8>), OpError> {
     if !path.is_derivation() {
-        return Ok(BTreeMap::new());
+        return Ok((BTreeMap::new(), Vec::new()));
     }
     let p = daemon.print(path);
     let Node::File { digest, .. } = root else {
@@ -657,15 +887,17 @@ fn drv_outputs(
         .map_err(op_err)?
         .read_to_end(&mut text)
         .map_err(op_err)?;
-    crate::build_ops::check_drv_invariants(daemon, path, &text)?;
-    let text = String::from_utf8(text)
+    crate::build_ops::check_drv_invariants(daemon, path, &text, pending)?;
+    let s = std::str::from_utf8(&text)
         .map_err(|_| OpError::new(format!("derivation '{p}' is not valid UTF-8")))?;
-    let d = drv::parse(daemon.store_dir(), &text)
+    let d = drv::parse(daemon.store_dir(), s)
         .map_err(|e| OpError::new(format!("error parsing derivation '{p}': {e}")))?;
-    Ok(d.outputs
+    let outs = d
+        .outputs
         .into_iter()
         .filter_map(|(name, o)| o.path.map(|op| (name, op)))
-        .collect())
+        .collect();
+    Ok((outs, text))
 }
 
 /// Registers verified, ingested content as `info.path` (with its

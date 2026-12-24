@@ -205,6 +205,7 @@ Everything above is safe Rust through rustix (`pivot_root`, `chroot`, mount, fso
   - `cpu.stat` into `BuildResult.cpuUser`/`cpuSystem`; `memory.peak` for active builds; an optional `memory.max`.
   - Without delegation: PID-namespace teardown, and process-group kill for unsandboxed builds; warn once.
   - `CLONE_INTO_CGROUP` is not available through `Command`; the daemon writes the stage-1 pid before releasing it, which is equivalent for us.
+  - *Implemented (M3b, 2026-12-24):* with `use-cgroups = true` (the NixOS module's default), `ekabuild-build::cgroup`; the optional limit is the ekabuild setting `build-memory-max`. Divergences and the builds-root layout: concern 97.
 - **Settings:**
   - `sandbox = true | relaxed | false` and `__noChroot`, per upstream's table (BE §3.1);
   - a relocated store forces the sandbox;
@@ -340,6 +341,7 @@ Everything above is safe Rust through rustix (`pivot_root`, `chroot`, mount, fso
    - Corpus:
      - (a) **builder-contract probes**: one drv per contract item (env and order, `/build`, passwd/group/hosts, `/dev`, `/proc/self/{uid_map,status}` capability lines, personality, rlimits, umask, fds, PTY `isatty`, seccomp and xattr errnos). The output must be **byte-identical**;
      - (b) a nixpkgs sample: the stdenv bootstrap chain plus ~200 leaf packages. Output narHashes must be identical outside a checked-in known-non-reproducible list;
+       *as run for the M3b exit (2026-12-24):* `conformance/difftest/nixpkgs-sample.nix`, leaf packages of the flake's nixpkgs built on fresh relocated stores with their inputs substituted from cache.nixos.org, not the bootstrap chain (`nix run .#difftest-nixpkgs`, concern 99);
      - (c) error cases: hash mismatch, output checks, timeouts, log limit. Status, message and exit code must match.
    - The same harness later drives M5 executors.
 

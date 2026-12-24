@@ -148,6 +148,8 @@ pub struct Store {
     /// Store dirs whose stale staging directories were swept.
     swept: parking_lot::Mutex<std::collections::HashSet<PathBuf>>,
     batch_seq: AtomicU64,
+    /// `syncfs` group commit across concurrent commits.
+    syncfs: crate::syncfs::SyncFs,
     ingest_pool: Option<IngestPool>,
     recovery: RecoveryReport,
     coexist: CoexistState,
@@ -218,6 +220,7 @@ impl Store {
             staging_cleaned,
             swept: parking_lot::Mutex::new(std::collections::HashSet::new()),
             batch_seq: AtomicU64::new(0),
+            syncfs: crate::syncfs::SyncFs::default(),
             ingest_pool,
             recovery,
             coexist,
@@ -301,6 +304,12 @@ impl Store {
     /// Records that `store_dir` is being swept; `false` if it was before.
     pub(crate) fn mark_store_dir_swept(&self, store_dir: &Path) -> bool {
         self.swept.lock().insert(store_dir.to_path_buf())
+    }
+
+    /// `syncfs(fd)`, shared with concurrent commits on the same
+    /// filesystem ([`crate::syncfs`]).
+    pub(crate) fn syncfs(&self, fd: std::os::fd::BorrowedFd<'_>) -> std::io::Result<()> {
+        self.syncfs.sync(fd)
     }
 
     pub(crate) fn next_batch_id(&self) -> u64 {

@@ -279,6 +279,9 @@ pub struct LocalConfig {
     /// the `ekabuild-builtins` binary and its libraries
     /// ([`crate::elfdeps`]). Empty: computed on first use.
     pub builtins_host_paths: Vec<PathBuf>,
+    /// Where per-build cgroups go (`use-cgroups` with a delegated cgroup,
+    /// [`crate::cgroup`]); `None`: builds get no cgroup.
+    pub cgroups: Option<Arc<crate::cgroup::CgroupRoot>>,
 }
 
 /// The local machine as an [`Executor`].
@@ -306,6 +309,8 @@ pub struct ActiveBuild {
     pub pid: Option<u32>,
     /// How it is isolated; `None` while it is being prepared.
     pub sandbox: Option<SandboxStatus>,
+    /// Its cgroup, if it has one ([`crate::cgroup`]).
+    pub cgroup: Option<PathBuf>,
 }
 
 /// Removes an [`ActiveBuild`] entry on drop.
@@ -429,12 +434,19 @@ fn misc(msg: impl Into<String>) -> RunFailure {
 }
 
 fn timings(start: i64) -> BuildTimings {
+    timings_cpu(start, None)
+}
+
+/// [`timings`] with the CPU times of the build's cgroup, if it had one
+/// (upstream reports them only then).
+fn timings_cpu(start: i64, cg: Option<crate::cgroup::CgroupStats>) -> BuildTimings {
+    let us = |v: Option<u64>| v.and_then(|v| i64::try_from(v).ok());
     BuildTimings {
         times_built: 1,
         start_time: start,
         stop_time: now(),
-        cpu_user: None,
-        cpu_system: None,
+        cpu_user: cg.and_then(|c| us(c.cpu_user_usec)),
+        cpu_system: cg.and_then(|c| us(c.cpu_system_usec)),
     }
 }
 
@@ -979,6 +991,8 @@ fn prepare(
             ns.dev_shm_size.clone_from(size);
         }
         ns.kvm = c.system_features.contains("kvm");
+        // As upstream, a build with a cgroup sees it as its root.
+        ns.cgroup_namespace = c.cgroups.is_some();
         ns.ca_file = Some(
             settings
                 .builtins
@@ -1187,6 +1201,19 @@ fn open_pty() -> std::io::Result<(std::fs::File, std::os::fd::OwnedFd)> {
     Ok((std::fs::File::from(master), slave))
 }
 
+/// Destroys a build's cgroup (killing what is left in it); its stats, or
+/// `None` with a warning. Blocking.
+fn destroy_cgroup(cg: crate::cgroup::BuildCgroup) -> Option<crate::cgroup::CgroupStats> {
+    let dir = cg.dir().to_owned();
+    match cg.destroy() {
+        Ok(s) => Some(s),
+        Err(e) => {
+            tracing::warn!("removing cgroup {}: {e}", dir.display());
+            None
+        }
+    }
+}
+
 /// The running helper. Dropping it (a cancelled build) closes the lifeline,
 /// so the helper kills the whole tree; a background task then reaps it and
 /// deletes the build directory.
@@ -1198,6 +1225,8 @@ struct Running {
     control: Option<Arc<HelperControl>>,
     build_dir: Option<BuildDir>,
     chroot: Option<PathBuf>,
+    /// Destroyed once the helper is gone.
+    cgroup: Option<crate::cgroup::BuildCgroup>,
 }
 
 impl Running {
@@ -1216,7 +1245,8 @@ impl Drop for Running {
         let child = self.child.take();
         let dir = self.build_dir.take();
         let chroot = self.chroot.take();
-        if child.is_none() && dir.is_none() && chroot.is_none() {
+        let cgroup = self.cgroup.take();
+        if child.is_none() && dir.is_none() && chroot.is_none() && cgroup.is_none() {
             return;
         }
         if let Ok(h) = tokio::runtime::Handle::try_current() {
@@ -1225,6 +1255,9 @@ impl Drop for Running {
                     let _ = c.wait().await;
                 }
                 let _ = tokio::task::spawn_blocking(move || {
+                    if let Some(cg) = cgroup {
+                        destroy_cgroup(cg);
+                    }
                     if let Some(d) = dir {
                         let _ = d.cleanup();
                     }
@@ -1256,6 +1289,7 @@ async fn run(inner: Arc<Inner>, job: BuildJob, grant: Grant, events: EventSink) 
             start_time: start,
             pid: None,
             sandbox: None,
+            cgroup: None,
         },
     );
     let _active = ActiveGuard {
@@ -1333,6 +1367,22 @@ async fn run(inner: Arc<Inner>, job: BuildJob, grant: Grant, events: EventSink) 
             );
         }
     };
+    // The build's cgroup, which the helper joins before it reads the spec.
+    let cgroup = match &inner.config.cgroups {
+        None => None,
+        Some(root) => match root.create(job.drv_path.hash_part()) {
+            Ok(cg) => Some(cg),
+            Err(e) => {
+                return RunOutcome::Failed(
+                    misc(format!(
+                        "creating a cgroup in {}: {e}",
+                        root.dir().display()
+                    )),
+                    timings(start),
+                );
+            }
+        },
+    };
     let mut cmd = tokio::process::Command::new(&inner.config.helper);
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1346,6 +1396,9 @@ async fn run(inner: Arc<Inner>, job: BuildJob, grant: Grant, events: EventSink) 
     let mut child = match spawned {
         Ok(c) => c,
         Err(e) => {
+            if let Some(cg) = cgroup {
+                let _ = tokio::task::spawn_blocking(move || destroy_cgroup(cg)).await;
+            }
             return RunOutcome::Failed(
                 misc(format!(
                     "executing the sandbox helper '{}': {e}",
@@ -1357,6 +1410,23 @@ async fn run(inner: Arc<Inner>, job: BuildJob, grant: Grant, events: EventSink) 
     };
     if let Some(a) = inner.active.lock().get_mut(&active_id) {
         a.pid = child.id();
+        a.cgroup = cgroup.as_ref().map(|c| c.dir().to_owned());
+    }
+    if let Some(cg) = &cgroup {
+        let placed = match child.id() {
+            Some(pid) => cg.add_pid(pid),
+            None => Err(std::io::Error::other("the helper already exited")),
+        };
+        if let Err(e) = placed {
+            let msg = format!("moving the build into {}: {e}", cg.dir().display());
+            // No spec: the helper exits when its stdin closes.
+            drop(child.stdin.take());
+            let _ = child.wait().await;
+            if let Some(cg) = cgroup {
+                let _ = tokio::task::spawn_blocking(move || destroy_cgroup(cg)).await;
+            }
+            return RunOutcome::Failed(misc(msg), timings(start));
+        }
     }
     let stdin = child.stdin.take();
     let mut stdout = child.stdout.take();
@@ -1382,6 +1452,7 @@ async fn run(inner: Arc<Inner>, job: BuildJob, grant: Grant, events: EventSink) 
         control: control.clone(),
         build_dir: Some(build_dir),
         chroot,
+        cgroup,
     };
     let (tx, mut rx) = mpsc::unbounded_channel();
     let reader = std::thread::Builder::new()
@@ -1433,6 +1504,14 @@ async fn run(inner: Arc<Inner>, job: BuildJob, grant: Grant, events: EventSink) 
     };
     running.child = None;
     running.close_lifeline();
+    // Kill whatever the helper left in the cgroup and take its CPU times.
+    let cg_stats = match running.cgroup.take() {
+        None => None,
+        Some(cg) => tokio::task::spawn_blocking(move || destroy_cgroup(cg))
+            .await
+            .ok()
+            .flatten(),
+    };
     // `stopDaemon`: the builder is gone, so are its connections.
     if let Some(h) = recursive_handle.take() {
         h.stop().await;
@@ -1495,7 +1574,7 @@ async fn run(inner: Arc<Inner>, job: BuildJob, grant: Grant, events: EventSink) 
                 }
             })
             .await;
-            RunOutcome::Failed(f, timings(start))
+            RunOutcome::Failed(f, timings_cpu(start, cg_stats))
         }
     };
 
@@ -1749,14 +1828,17 @@ async fn run(inner: Arc<Inner>, job: BuildJob, grant: Grant, events: EventSink) 
         .await;
         match r {
             Ok(Ok(())) => {}
-            Ok(Err(m)) => return RunOutcome::Failed(misc(m), timings(start)),
+            Ok(Err(m)) => return RunOutcome::Failed(misc(m), timings_cpu(start, cg_stats)),
             Err(e) => {
-                return RunOutcome::Failed(misc(format!("internal error: {e}")), timings(start));
+                return RunOutcome::Failed(
+                    misc(format!("internal error: {e}")),
+                    timings_cpu(start, cg_stats),
+                );
             }
         }
     }
 
-    RunOutcome::Registered(built, timings(start))
+    RunOutcome::Registered(built, timings_cpu(start, cg_stats))
 }
 
 /// The bytes of a [`ByteString`] as a lossy string (for messages).

@@ -233,6 +233,8 @@ pub static KNOWN_SETTINGS: &[SettingInfo] = &[
     o("cas-retention-max-size", &[], false),
     o("cas-compaction-dead-percent", &[], false),
     o("cas-compact-on-gc", &[], false),
+    // ekabuild: `memory.max` of each build's cgroup (with `use-cgroups`).
+    o("build-memory-max", &[], false),
 ];
 
 /// Look up a setting by canonical name or alias (exact match, no `extra-`).

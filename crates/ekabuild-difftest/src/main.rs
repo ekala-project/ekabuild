@@ -5,11 +5,22 @@
 //!                   [--corpus FILE] [--probe NAME]... [--nix-bin DIR]
 //!                   [--ekabuildd PATH] [--shell PATH] [--coreutils DIR]
 //!                   [--work DIR] [--keep] [--json FILE] [--sandbox] [--strict]
+//!
+//!
+//! ekabuild-difftest --nixpkgs-sample FILE --nixpkgs DIR --sandbox-shell PATH
+//!                   [--attr NAME]... [--substituters URIS]
+//!                   [--trusted-public-keys KEYS] [--max-jobs N] [--cores N]
+//!                   [--check-mismatches] [--cache-hashes]
+//!                   [--nix-bin DIR] [--ekabuildd PATH] [--work DIR] [--keep]
+//!                   [--json FILE]
 //! ```
 //!
 //! Exit status: 0 when every probe is the same (or unsupported, unless
 //! `--strict`) and the reference meets the corpus expectations; 1 on any
-//! difference; 2 on usage or infrastructure errors.
+//! difference; 2 on usage or infrastructure errors. With `--nixpkgs-sample`
+//! (the nixpkgs differential sample, [`ekabuild_difftest::nixpkgs`]): 0
+//! when no output differs outside the sample's known non-reproducible list
+//! and ekabuild built everything the C++ daemon built.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -38,7 +49,23 @@ compares BuildResults and output path infos.
   --sandbox             sandbox = true in both daemons (no fallback), plus
                         the sandbox probes of the corpus
   --strict              count unsupported probes as failures
+
+The nixpkgs sample (both daemons serve a fresh relocated store with the
+logical store dir /nix/store; inputs are substituted, the sample is built):
+
+  --nixpkgs-sample FILE conformance/difftest/nixpkgs-sample.nix
+  --nixpkgs DIR         the nixpkgs source tree
+  --sandbox-shell PATH  /bin/sh in both sandboxes (a static busybox)
+  --attr NAME           only this attribute of the sample (repeatable)
+  --substituters URIS   default https://cache.nixos.org
+  --trusted-public-keys KEYS  default cache.nixos.org's key
+  --max-jobs N          default 6
+  --cores N             default 4
+  --check-mismatches    rebuild differing outputs with the C++ daemon (--check)
+  --cache-hashes        also show the first substituter's narHash
 ";
+
+const CACHE_NIXOS_ORG_KEY: &str = "cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=";
 
 #[derive(Debug, Default)]
 struct Args {
@@ -56,6 +83,16 @@ struct Args {
     sandbox: bool,
     strict: bool,
     help: bool,
+    nixpkgs_sample: Option<PathBuf>,
+    nixpkgs: Option<PathBuf>,
+    sandbox_shell: Option<PathBuf>,
+    attrs: Vec<String>,
+    substituters: Option<String>,
+    trusted_public_keys: Option<String>,
+    max_jobs: Option<u32>,
+    cores: Option<u32>,
+    check_mismatches: bool,
+    cache_hashes: bool,
 }
 
 fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, Error> {
@@ -80,6 +117,28 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, Error> {
             "--keep" => a.keep = true,
             "--sandbox" => a.sandbox = true,
             "--strict" => a.strict = true,
+            "--nixpkgs-sample" => a.nixpkgs_sample = Some(value(&arg)?.into()),
+            "--nixpkgs" => a.nixpkgs = Some(value(&arg)?.into()),
+            "--sandbox-shell" => a.sandbox_shell = Some(value(&arg)?.into()),
+            "--attr" => a.attrs.push(value(&arg)?),
+            "--substituters" => a.substituters = Some(value(&arg)?),
+            "--trusted-public-keys" => a.trusted_public_keys = Some(value(&arg)?),
+            "--max-jobs" => {
+                a.max_jobs = Some(
+                    value(&arg)?
+                        .parse()
+                        .map_err(|_| Error::new("'--max-jobs' needs a number"))?,
+                );
+            }
+            "--cores" => {
+                a.cores = Some(
+                    value(&arg)?
+                        .parse()
+                        .map_err(|_| Error::new("'--cores' needs a number"))?,
+                );
+            }
+            "--check-mismatches" => a.check_mismatches = true,
+            "--cache-hashes" => a.cache_hashes = true,
             "-h" | "--help" => a.help = true,
             other => return Err(Error::new(format!("unrecognised argument '{other}'"))),
         }
@@ -111,7 +170,76 @@ fn absolute(p: PathBuf) -> Result<PathBuf, Error> {
     std::path::absolute(&p).map_err(|e| Error::new(format!("'{}': {e}", p.display())))
 }
 
+/// `--nixpkgs-sample`: the nixpkgs differential sample.
+fn run_sample(args: Args) -> Result<ExitCode, Error> {
+    let need = |o: Option<PathBuf>, flag: &str| {
+        o.ok_or_else(|| Error::new(format!("'--nixpkgs-sample' needs '{flag}'")))
+            .and_then(absolute)
+    };
+    let cfg = ekabuild_difftest::nixpkgs::SampleConfig {
+        sample: need(args.nixpkgs_sample, "--nixpkgs-sample")?,
+        nixpkgs: need(args.nixpkgs, "--nixpkgs")?,
+        sandbox_shell: need(args.sandbox_shell, "--sandbox-shell")?,
+        only: args.attrs,
+        substituters: args
+            .substituters
+            .unwrap_or_else(|| "https://cache.nixos.org".into()),
+        trusted_public_keys: args
+            .trusted_public_keys
+            .unwrap_or_else(|| CACHE_NIXOS_ORG_KEY.into()),
+        max_jobs: args.max_jobs.unwrap_or(6),
+        cores: args.cores.unwrap_or(4),
+        check_mismatches: args.check_mismatches,
+        cache_hashes: args.cache_hashes,
+        keep: args.keep,
+    };
+    let tools = Tools {
+        nix_bin: match args.nix_bin {
+            Some(d) => absolute(d)?,
+            None => parent(&which("nix-daemon")?, 1)?,
+        },
+        ekabuildd: match args.ekabuildd {
+            Some(p) => absolute(p)?,
+            None => which("ekabuildd")?,
+        },
+    };
+    let temporary = args.work.is_none();
+    let work = match args.work {
+        Some(w) => {
+            std::fs::create_dir_all(&w).map_err(|e| Error::new(format!("{}: {e}", w.display())))?;
+            absolute(w)?
+        }
+        None => tempfile::Builder::new()
+            .prefix("ekb-nixpkgs-")
+            .tempdir()
+            .map_err(|e| Error::new(format!("temporary directory: {e}")))?
+            .keep(),
+    };
+    let report = ekabuild_difftest::nixpkgs::run_sample(&tools, &cfg, &work)?;
+    if temporary && !cfg.keep {
+        let _ = std::fs::remove_dir(&work);
+    }
+    print!("{}", report.render());
+    if let Some(j) = &args.json {
+        let text =
+            serde_json::to_string_pretty(&report).map_err(|e| Error::new(format!("JSON: {e}")))?;
+        std::fs::write(j, text).map_err(|e| Error::new(format!("{}: {e}", j.display())))?;
+    }
+    if cfg.keep {
+        eprintln!("kept {}", work.display());
+    }
+    let (_, _, _, _, unexpected) = report.counts();
+    Ok(if unexpected > 0 || report.ekabuild_only_failures() > 0 {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    })
+}
+
 fn run(args: Args) -> Result<ExitCode, Error> {
+    if args.nixpkgs_sample.is_some() {
+        return run_sample(args);
+    }
     let reference = Backend::parse(args.reference.as_deref().unwrap_or("cpp"))?;
     let candidate = Backend::parse(args.candidate.as_deref().unwrap_or("ekabuild"))?;
     let nix_bin = match args.nix_bin {

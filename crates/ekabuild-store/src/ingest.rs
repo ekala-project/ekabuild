@@ -313,83 +313,81 @@ impl Store {
         ingested: IngestedNar,
         reg: &Registration,
     ) -> Result<AddOutcome, StoreError> {
-        let IngestedNar {
-            root,
-            nar,
-            stats,
-            set,
-            lease: _lease,
-        } = ingested;
-        // Steps 1-2 of the ordering contract: every uncommitted object this
-        // path needs is now durable in the packs.
-        let entries = self.objects().prepare_commit_set(&set)?;
-        let db_root = root_from_node(&root);
-        let path = reg.path.clone();
-        let info = reg.info.clone();
-        let drv_outputs = reg.drv_outputs.clone();
-        let actual = nar.clone();
-        // Step 3: object rows and path rows in one batch.
-        let (entries, outcome) = self.db().write(self.config().ingest_durability, move |t| {
-            insert_object_rows(t.conn(), &entries)?;
-            let existing = t.path_info(&path)?;
-            let new_row = |mut info: UnkeyedValidPathInfo| {
-                info.nar_hash = actual.hash.clone();
-                info.nar_size = actual.size;
-                let mut np = NewPath::new(
-                    ValidPathInfo {
-                        path: path.clone(),
-                        info,
-                    },
-                    PathState::CasOnly,
-                );
-                np.root = Some(db_root.clone());
-                np.drv_outputs = drv_outputs.clone();
-                np
-            };
-            let outcome = match (existing, info) {
-                (None, Some(info)) => {
-                    t.register_valid_paths(&[new_row(info)])?;
-                    Ok(Registered::New)
-                }
-                (None, None) => Err(StoreError::NotRegistered(path.to_string())),
-                (Some(rec), Some(info)) if rec.state == PathState::CasOnly => {
-                    t.replace_path(&new_row(info))?;
-                    Ok(Registered::New)
-                }
-                (Some(rec), _) => {
-                    let registered = NarDigest {
-                        hash: rec.info.info.nar_hash.clone(),
-                        size: rec.info.info.nar_size,
-                    };
-                    match check(&path, &registered, &actual) {
-                        Err(e) => Err(e),
-                        Ok(()) => match &rec.root {
-                            Some(r) => node_from_root(r).map(Registered::Present),
-                            None => {
-                                t.set_root(&path, Some(&db_root))?;
-                                Ok(Registered::New)
-                            }
-                        },
-                    }
-                }
-            };
-            if outcome.is_ok() {
-                clear_failure(t.conn(), path.base_name())?;
-            }
-            // Object rows are committed either way: they are valid objects.
-            Ok((entries, outcome))
-        })?;
-        self.objects().mark_committed(&entries);
-        Ok(match outcome? {
-            Registered::Present(root) => AddOutcome::AlreadyPresent { root },
-            Registered::New => AddOutcome::Added {
+        let mut out = self.register_ingested_batch(vec![(ingested, reg.clone())])?;
+        out.pop()
+            .unwrap_or_else(|| Err(StoreError::Other("internal: empty batch result".into())))
+    }
+
+    /// [`register_ingested`](Self::register_ingested) for several NARs at
+    /// once, with one pack sync and **one** DB write batch for all of them
+    /// (group commit, e.g. for `AddMultipleToStore`). Items are registered
+    /// in order, so a path may refer to an earlier one. The outer error is
+    /// a failure of the batch as a whole (nothing registered); the inner
+    /// results are per item, as `register_ingested` would give them.
+    pub fn register_ingested_batch(
+        &self,
+        items: Vec<(IngestedNar, Registration)>,
+    ) -> Result<Vec<Result<AddOutcome, StoreError>>, StoreError> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        // Steps 1-2 of the ordering contract: every uncommitted object these
+        // paths need is now durable in the packs (one sync for the batch).
+        let mut all = CommitSet::new();
+        for (ing, _) in &items {
+            all.extend_from(&ing.set);
+        }
+        let entries = self.objects().prepare_commit_set(&all)?;
+        let mut rows = Vec::with_capacity(items.len());
+        let mut kept = Vec::with_capacity(items.len());
+        for (ingested, reg) in items {
+            let IngestedNar {
                 root,
                 nar,
-                files: stats.files,
-                new_objects: stats.new_objects,
-                new_bytes: stats.new_bytes,
-            },
-        })
+                stats,
+                set: _,
+                lease,
+            } = ingested;
+            rows.push((
+                reg.path.clone(),
+                reg.info.clone(),
+                reg.drv_outputs.clone(),
+                root_from_node(&root),
+                nar.clone(),
+            ));
+            kept.push((root, nar, stats, lease));
+        }
+        // Step 3: object rows and path rows in one batch.
+        let (entries, outcomes) = self.db().write(self.config().ingest_durability, move |t| {
+            insert_object_rows(t.conn(), &entries)?;
+            let mut outcomes = Vec::with_capacity(rows.len());
+            for (path, info, drv_outputs, db_root, actual) in &rows {
+                let outcome = register_row(t, path, info.clone(), drv_outputs, db_root, actual)?;
+                if outcome.is_ok() {
+                    clear_failure(t.conn(), path.base_name())?;
+                }
+                outcomes.push(outcome);
+            }
+            // Object rows are committed either way: they are valid objects.
+            Ok((entries, outcomes))
+        })?;
+        self.objects().mark_committed(&entries);
+        Ok(outcomes
+            .into_iter()
+            .zip(kept)
+            .map(|(outcome, (root, nar, stats, _lease))| {
+                Ok(match outcome? {
+                    Registered::Present(root) => AddOutcome::AlreadyPresent { root },
+                    Registered::New => AddOutcome::Added {
+                        root,
+                        nar,
+                        files: stats.files,
+                        new_objects: stats.new_objects,
+                        new_bytes: stats.new_bytes,
+                    },
+                })
+            })
+            .collect())
     }
 
     /// Ingests the tree already at `<store_dir>/<path>` into the CAS, in
@@ -489,7 +487,8 @@ impl Store {
         }
         // Step 2: the in-place trees.
         let sfd = fsutil::open_dir(store_dir).map_err(StoreError::io("open", store_dir))?;
-        rustix::fs::syncfs(&sfd).map_err(|e| StoreError::io("syncfs", store_dir)(e.into()))?;
+        self.syncfs(sfd.as_fd())
+            .map_err(StoreError::io("syncfs", store_dir))?;
         // Step 3.
         let entries = self.db().write(Durability::Durable, move |t| {
             insert_object_rows(t.conn(), &entries)?;
@@ -612,6 +611,60 @@ impl Store {
         stats.new_bytes = s.new_bytes;
         Ok((root, stats))
     }
+}
+
+/// Registers one ingested NAR in the write batch `t` (see
+/// [`Store::register_ingested`]). The outer error aborts the batch.
+fn register_row(
+    t: &ekabuild_db::WriteTx<'_>,
+    path: &StorePath,
+    info: Option<UnkeyedValidPathInfo>,
+    drv_outputs: &BTreeMap<String, StorePath>,
+    db_root: &ekabuild_db::RootNode,
+    actual: &NarDigest,
+) -> Result<Result<Registered, StoreError>, ekabuild_db::DbError> {
+    let existing = t.path_info(path)?;
+    let new_row = |mut info: UnkeyedValidPathInfo| {
+        info.nar_hash = actual.hash.clone();
+        info.nar_size = actual.size;
+        let mut np = NewPath::new(
+            ValidPathInfo {
+                path: path.clone(),
+                info,
+            },
+            PathState::CasOnly,
+        );
+        np.root = Some(db_root.clone());
+        np.drv_outputs = drv_outputs.clone();
+        np
+    };
+    Ok(match (existing, info) {
+        (None, Some(info)) => {
+            t.register_valid_paths(&[new_row(info)])?;
+            Ok(Registered::New)
+        }
+        (None, None) => Err(StoreError::NotRegistered(path.to_string())),
+        (Some(rec), Some(info)) if rec.state == PathState::CasOnly => {
+            t.replace_path(&new_row(info))?;
+            Ok(Registered::New)
+        }
+        (Some(rec), _) => {
+            let registered = NarDigest {
+                hash: rec.info.info.nar_hash.clone(),
+                size: rec.info.info.nar_size,
+            };
+            match check(path, &registered, actual) {
+                Err(e) => Err(e),
+                Ok(()) => match &rec.root {
+                    Some(r) => node_from_root(r).map(Registered::Present),
+                    None => {
+                        t.set_root(path, Some(db_root))?;
+                        Ok(Registered::New)
+                    }
+                },
+            }
+        }
+    })
 }
 
 /// Parses a NAR without storing anything; returns its hash and size.

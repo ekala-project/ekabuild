@@ -122,7 +122,14 @@ pub async fn serve_connection<H: OpHandler>(
             trusted: config.trusted,
             op,
         };
-        match perform_op(&cx, &config, &mut reader, handler).await? {
+        let started = std::time::Instant::now();
+        let next = perform_op(&cx, &config, &mut reader, handler).await?;
+        // Per-operation timings for profiling (`EKABUILD_LOG=debug`).
+        tracing::debug!(
+            "op {op:?} took {:.1} ms",
+            started.elapsed().as_secs_f64() * 1000.0
+        );
+        match next {
             Next::Continue => {}
             Next::Close(e) => return Err(e),
         }

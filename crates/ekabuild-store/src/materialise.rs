@@ -25,7 +25,14 @@
 //!    it to a new parent, for its `..` entry), and gets 0555 and mtime 1
 //!    right after. A second `syncfs` makes these metadata-only changes
 //!    durable before the DB says so.
-//! 5. **Mark** the published paths `materialised` in one durable DB batch.
+//! 5. **Mark** the published paths `materialised` in one durable DB batch,
+//!    except a path referring to a path of the same call that did not
+//!    become valid (its tree stays, present but invalid).
+//!
+//! Both `syncfs` calls are shared with concurrent materialisations and
+//! commits on the same filesystem ([`crate::syncfs`]): a caller waits for
+//! the first `syncfs` that starts after its own writes, never for one
+//! already running.
 //!
 //! A crash anywhere leaves either an unlocked staging directory (removed by
 //! the next GC, or before the next materialisation into that store dir)
@@ -34,7 +41,7 @@
 //! re-hashing it against its narHash; anything else in the way is a
 //! conflict and is never replaced.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, Write};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
@@ -47,7 +54,7 @@ use parking_lot::Mutex;
 use rayon::prelude::*;
 use rustix::fs::{
     AtFlags, Mode, OFlags, RenameFlags, fchmod, futimens, mkdirat, openat, renameat_with, statat,
-    symlinkat, syncfs, utimensat,
+    symlinkat, utimensat,
 };
 
 use crate::error::{NarDigest, StoreError};
@@ -162,6 +169,9 @@ impl Store {
         // Classify.
         let mut todo: Vec<(StorePath, Node)> = Vec::new();
         let mut adopt: Vec<StorePath> = Vec::new();
+        // The references of each path of this call, so that no path becomes
+        // valid while a path of the same call it refers to does not.
+        let mut refs: HashMap<StorePath, Vec<StorePath>> = HashMap::new();
         for p in paths {
             let fail = |reason: String| MaterialiseFailure {
                 path: p.clone(),
@@ -171,6 +181,16 @@ impl Store {
                 report.failed.push(fail("not registered".into()));
                 continue;
             };
+            refs.insert(
+                p.clone(),
+                rec.info
+                    .info
+                    .references
+                    .iter()
+                    .filter(|r| *r != p)
+                    .cloned()
+                    .collect(),
+            );
             let Some(root) = &rec.root else {
                 report.failed.push(fail("no content in the CAS".into()));
                 continue;
@@ -226,8 +246,38 @@ impl Store {
             self.stage_and_publish(&todo, store_dir, store_fd.as_fd(), &mut report)?
         };
 
+        let mut published = published;
         let mut mark = published.clone();
         mark.extend(adopt.iter().cloned());
+        // A path whose reference (in this call) did not become valid stays
+        // invalid too, its tree present but unregistered as valid.
+        let in_call: HashSet<&StorePath> = paths.iter().collect();
+        let mut valid: HashSet<StorePath> = mark.iter().cloned().collect();
+        valid.extend(report.already.iter().cloned());
+        loop {
+            let broken: Vec<(StorePath, StorePath)> = mark
+                .iter()
+                .filter_map(|p| {
+                    refs.get(p)?
+                        .iter()
+                        .find(|r| in_call.contains(r) && !valid.contains(*r))
+                        .map(|r| (p.clone(), r.clone()))
+                })
+                .collect();
+            if broken.is_empty() {
+                break;
+            }
+            for (p, r) in broken {
+                valid.remove(&p);
+                mark.retain(|m| *m != p);
+                published.retain(|m| *m != p);
+                adopt.retain(|m| *m != p);
+                report.failed.push(MaterialiseFailure {
+                    path: p,
+                    reason: format!("its reference '{r}' did not become valid"),
+                });
+            }
+        }
         if !mark.is_empty() {
             let m = mark.clone();
             self.db().write(Durability::Durable, move |t| {
@@ -353,7 +403,8 @@ impl Store {
             .sum::<u64>();
 
         // Phase 4: one syncfs for all staged data.
-        syncfs(batch_fd).map_err(|e| StoreError::io("syncfs", "staging directory")(e.into()))?;
+        self.syncfs(batch_fd)
+            .map_err(StoreError::io("syncfs", "staging directory"))?;
 
         // Phase 5: publish.
         let failures = failures.into_inner();
@@ -394,7 +445,8 @@ impl Store {
             published.push(p.clone());
         }
         // The renames and root metadata changes, before the DB says so.
-        syncfs(store_fd).map_err(|e| StoreError::io("syncfs", "store dir")(e.into()))?;
+        self.syncfs(store_fd)
+            .map_err(StoreError::io("syncfs", "store dir"))?;
         Ok(published)
     }
 

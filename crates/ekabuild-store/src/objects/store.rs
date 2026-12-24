@@ -812,6 +812,11 @@ impl CommitSet {
     pub fn is_empty(&self) -> bool {
         self.keys.is_empty()
     }
+
+    /// Adds every key of `other` (to commit several ingests at once).
+    pub fn extend_from(&mut self, other: &CommitSet) {
+        self.keys.extend_from_slice(&other.keys);
+    }
 }
 
 /// A verified streaming reader over a stored file ([`ObjectStore::read_file`]).

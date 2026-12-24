@@ -22,6 +22,9 @@
       ];
       forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
 
+      # The static `/bin/sh` of the sandboxes (the pinned Nix's).
+      sandboxShellFor = system: nix-upstream.inputs.nixpkgs.legacyPackages.${system}.busybox-sandbox-shell;
+
       difftestFor =
         pkgs:
         let
@@ -125,6 +128,63 @@
           program = pkgs.lib.getExe self.packages.${pkgs.stdenv.hostPlatform.system}.difftest;
           meta.description = "Differential builds: the C++ daemon vs ekabuildd";
         };
+        # nix run .#difftest-nixpkgs -- [--attr NAME]… [--check-mismatches]
+        #   [--cache-hashes] [--keep] [--work DIR] [--json FILE]
+        # The nixpkgs differential sample (M3b exit; needs the network for
+        # cache.nixos.org): conformance/difftest/nixpkgs-sample.nix of this
+        # flake's nixpkgs, built by both daemons on temporary stores.
+        difftest-nixpkgs = {
+          type = "app";
+          program =
+            let
+              system = pkgs.stdenv.hostPlatform.system;
+              ekabuild = self.packages.${system}.ekabuild;
+            in
+            pkgs.lib.getExe (
+              pkgs.writeShellApplication {
+                name = "ekabuild-difftest-nixpkgs";
+                text = ''
+                  exec ${pkgs.lib.getExe' ekabuild "ekabuild-difftest"} \
+                    --nixpkgs-sample ${./conformance/difftest/nixpkgs-sample.nix} \
+                    --nixpkgs ${nixpkgs} \
+                    --sandbox-shell ${sandboxShellFor system}/bin/busybox \
+                    --nix-bin ${nix-upstream.packages.${system}.nix-cli}/bin \
+                    --ekabuildd "''${EKABUILDD:-${pkgs.lib.getExe' ekabuild "ekabuildd"}}" \
+                    "$@"
+                '';
+              }
+            );
+          meta.description = "The nixpkgs differential sample: the C++ daemon vs ekabuildd";
+        };
+        # nix run .#bench -- [--rounds N] [--work DIR] [--ekabuildd PATH] [--keep]
+        # Local benchmark (no VM, no network): substitution from a file://
+        # cache and small sandboxed builds, C++ daemon vs ekabuildd.
+        bench = {
+          type = "app";
+          program =
+            let
+              system = pkgs.stdenv.hostPlatform.system;
+            in
+            pkgs.lib.getExe (
+              pkgs.writeShellApplication {
+                name = "ekabuild-bench";
+                runtimeInputs = [
+                  pkgs.coreutils
+                  pkgs.gawk
+                  pkgs.gnugrep
+                ];
+                runtimeEnv = {
+                  NIX_BIN = "${nix-upstream.packages.${system}.nix-cli}/bin";
+                  EKABUILDD = pkgs.lib.getExe' self.packages.${system}.ekabuild "ekabuildd";
+                  BUSYBOX = "${pkgs.pkgsStatic.busybox}";
+                  SANDBOX_SHELL = "${sandboxShellFor system}/bin/busybox";
+                  BENCH_NIX = "${./conformance/bench/bench.nix}";
+                };
+                text = ''exec ${pkgs.bash}/bin/bash ${./conformance/bench/bench.sh} "$@"'';
+              }
+            );
+          meta.description = "Local benchmark: substitution and small builds, C++ daemon vs ekabuildd";
+        };
         # nix run .#conformance -- [--control] TEST…
         conformance = {
           type = "app";
@@ -167,7 +227,7 @@
             inherit backend tests;
             upstream = nix-upstream.packages.${system};
             ekabuild = self.packages.${system}.ekabuild;
-            sandboxShell = nix-upstream.inputs.nixpkgs.legacyPackages.${system}.busybox-sandbox-shell;
+            sandboxShell = sandboxShellFor system;
           };
       };
 

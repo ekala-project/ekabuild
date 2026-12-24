@@ -37,6 +37,7 @@ pub mod powerloss;
 pub mod recovery;
 mod render;
 mod store;
+mod syncfs;
 pub mod tmpdir;
 mod verify;
 

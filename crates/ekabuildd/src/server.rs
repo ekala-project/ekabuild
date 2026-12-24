@@ -207,14 +207,6 @@ fn keep_fence(store: &Store, adopted: bool) {
     }
 }
 
-async fn open_daemon_async(
-    args: &Args,
-    paths: NixPaths,
-    fence_fd: Option<OwnedFd>,
-) -> Result<Arc<Daemon>, BoxError> {
-    open_daemon_async_with(args, paths, fence_fd, Vec::new()).await
-}
-
 async fn open_daemon_async_with(
     args: &Args,
     paths: NixPaths,
@@ -253,7 +245,7 @@ fn bind_socket(path: &Path) -> io::Result<std::os::unix::net::UnixListener> {
 
 async fn run_socket(
     args: &Args,
-    paths: NixPaths,
+    mut paths: NixPaths,
     activated: Vec<(String, std::os::unix::net::UnixListener)>,
     fence_fd: Option<OwnedFd>,
 ) -> Result<(), BoxError> {
@@ -261,7 +253,25 @@ async fn run_socket(
         .socket_path
         .clone()
         .unwrap_or_else(|| paths.daemon_socket.clone());
-    let daemon = open_daemon_async(args, paths, fence_fd).await?;
+    // `--store /root` (or `local?root=…`): serve that store on the socket,
+    // as upstream's `nix-daemon --store` does (the socket stays the
+    // daemon's: `NIX_DAEMON_SOCKET_PATH` or the global state dir's).
+    let mut store_settings = Vec::new();
+    if let Some(uri) = &args.store
+        && uri.split('?').next() != Some("auto")
+    {
+        match parse_stdio_store(uri)? {
+            StdioStore::Local { root, params } => {
+                store_settings = relocate_local(&mut paths, root, params)?;
+            }
+            StdioStore::Forward(_) => {
+                return Err(
+                    format!("a daemon cannot serve the store '{uri}' on its socket").into(),
+                );
+            }
+        }
+    }
+    let daemon = open_daemon_async_with(args, paths, fence_fd, store_settings).await?;
 
     let mut owned_socket: Option<PathBuf> = None;
     let std_listeners = if activated.is_empty() {
@@ -492,30 +502,38 @@ async fn stdio_target(args: &Args, paths: &NixPaths) -> Result<StdioStore, BoxEr
     }
 }
 
+/// Serve the local store rooted at `root` (if any): relocates `paths` and
+/// creates the store's directories. Returns the URI's other parameters,
+/// which are store settings (e.g. a remote builder's `system-features`).
+fn relocate_local(
+    paths: &mut NixPaths,
+    root: Option<PathBuf>,
+    mut params: std::collections::BTreeMap<String, String>,
+) -> Result<Vec<(String, String)>, BoxError> {
+    if let Some(root) = root {
+        let root = std::path::absolute(&root)?;
+        paths.relocate(&root, &params)?;
+        for k in ["state", "log", "real", "store"] {
+            params.remove(k);
+        }
+        // As upstream's `LocalStore` constructor.
+        for d in [
+            paths.real_store_dir.clone().unwrap_or_default(),
+            paths.state_dir.clone(),
+            paths.log_dir.join("drvs"),
+        ] {
+            std::fs::create_dir_all(&d).map_err(|e| format!("creating '{}': {e}", d.display()))?;
+        }
+    }
+    Ok(params.into_iter().collect())
+}
+
 async fn run_stdio(args: &Args, mut paths: NixPaths) -> Result<(), BoxError> {
     let mut store_settings = Vec::new();
     let target = match stdio_target(args, &paths).await? {
         StdioStore::Forward(socket) => Some(socket),
-        StdioStore::Local { root, mut params } => {
-            if let Some(root) = root {
-                let root = std::path::absolute(&root)?;
-                paths.relocate(&root, &params)?;
-                for k in ["state", "log", "real", "store"] {
-                    params.remove(k);
-                }
-                // As upstream's `LocalStore` constructor.
-                for d in [
-                    paths.real_store_dir.clone().unwrap_or_default(),
-                    paths.state_dir.clone(),
-                    paths.log_dir.join("drvs"),
-                ] {
-                    std::fs::create_dir_all(&d)
-                        .map_err(|e| format!("creating '{}': {e}", d.display()))?;
-                }
-            }
-            // The other parameters are store settings, e.g. a remote
-            // builder's `system-features`.
-            store_settings = params.into_iter().collect();
+        StdioStore::Local { root, params } => {
+            store_settings = relocate_local(&mut paths, root, params)?;
             None
         }
     };

@@ -45,7 +45,7 @@ use ekabuild_core::{
 use futures::future::{BoxFuture, FutureExt as _, Shared, join_all};
 use futures::stream::{self, StreamExt as _};
 use parking_lot::Mutex;
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tracing::{debug, error, info, warn};
 
 use crate::cache::BinaryCache;
@@ -56,7 +56,7 @@ use crate::narinfo::NarInfo;
 use crate::narinfo_cache::{Lookup, NarInfoCache};
 use crate::pipeline::{self, ChannelReader, Expected};
 use crate::signing::{PublicKeys, TrustPolicy, is_content_addressed};
-use crate::sink::{NarSink, VerifiedNar};
+use crate::sink::{NarIngest, NarSink, VerifiedNar};
 use crate::transfer::Transfer;
 
 /// Paths whose narinfos are looked up at once by the batch queries.
@@ -737,7 +737,11 @@ impl Substituter {
                 continue;
             }
 
-            // The closure invariant: references first.
+            // The closure invariant: references are valid before the path
+            // is. The NAR is downloaded and ingested while the references
+            // are substituted, and committed only once they are valid
+            // (upstream downloads after them; the overlap saves a round of
+            // downloads per level of the closure).
             let refs: Vec<StorePath> = info
                 .info
                 .references
@@ -745,55 +749,75 @@ impl Substituter {
                 .filter(|r| **r != path)
                 .cloned()
                 .collect();
-            let failures: Vec<SubstError> = join_all(
-                refs.iter()
-                    .map(|r| self.substitute_shared(r.clone(), None, sink.clone(), chain.clone())),
-            )
-            .await
-            .into_iter()
-            .filter_map(Result::err)
-            .collect();
-            if !failures.is_empty() {
-                for f in &failures {
-                    debug!("reference of '{shown}': {f}");
-                }
-                return Err(SubstError::DependencyFailed {
-                    path: shown,
-                    only_lack_of_substituters: failures.iter().all(SubstError::is_no_substituters),
-                });
-            }
-            {
-                let (s, refs) = (sink.clone(), refs.clone());
-                let missing = blocking(move || {
-                    for r in refs {
-                        if !s.is_valid(&r).map_err(SubstError::Sink)? {
-                            return Ok(Some(r));
+            let (gate_tx, gate_rx) = oneshot::channel();
+            let refs_done = async {
+                let failures: Vec<SubstError> =
+                    join_all(refs.iter().map(|r| {
+                        self.substitute_shared(r.clone(), None, sink.clone(), chain.clone())
+                    }))
+                    .await
+                    .into_iter()
+                    .filter_map(Result::err)
+                    .collect();
+                let res = if failures.is_empty() {
+                    let (s, refs) = (sink.clone(), refs.clone());
+                    blocking(move || {
+                        for r in refs {
+                            if !s.is_valid(&r).map_err(SubstError::Sink)? {
+                                return Ok(Some(r));
+                            }
                         }
+                        Ok(None)
+                    })
+                    .await
+                    .map(RefsOutcome::Missing)
+                } else {
+                    Ok(RefsOutcome::Failed(failures))
+                };
+                let _ = gate_tx.send(matches!(res, Ok(RefsOutcome::Missing(None))));
+                res
+            };
+            let fetch = async {
+                // The job slot is given back once the download is done,
+                // before waiting for the references (which need slots).
+                let job = Arc::clone(&inner.jobs)
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| SubstError::Cancelled)?;
+                info!("copying path '{shown}' from '{}'", cache.uri());
+                self.fetch_into(cache, &ni, info, &sink, Some((job, gate_rx)))
+                    .await
+            };
+            let (refs_res, fetched) = tokio::join!(refs_done, fetch);
+            match refs_res {
+                Ok(RefsOutcome::Failed(failures)) => {
+                    for f in &failures {
+                        debug!("reference of '{shown}': {f}");
                     }
-                    Ok(None)
-                })
-                .await;
-                match missing {
-                    Ok(None) => {}
-                    Ok(Some(r)) => {
-                        some_failed = true;
-                        last_err = Some(SubstError::InvalidReference {
-                            reference: inner.store_dir.display(&r),
-                            path: shown.clone(),
-                        });
-                        continue;
-                    }
-                    Err(e) => {
-                        some_failed = true;
-                        last_err = Some(e);
-                        continue;
-                    }
+                    return Err(SubstError::DependencyFailed {
+                        path: shown,
+                        only_lack_of_substituters: failures
+                            .iter()
+                            .all(SubstError::is_no_substituters),
+                    });
+                }
+                Ok(RefsOutcome::Missing(None)) => {}
+                Ok(RefsOutcome::Missing(Some(r))) => {
+                    some_failed = true;
+                    last_err = Some(SubstError::InvalidReference {
+                        reference: inner.store_dir.display(&r),
+                        path: shown.clone(),
+                    });
+                    continue;
+                }
+                Err(e) => {
+                    some_failed = true;
+                    last_err = Some(e);
+                    continue;
                 }
             }
 
-            let _job = inner.jobs.acquire().await;
-            info!("copying path '{shown}' from '{}'", cache.uri());
-            match self.fetch_into(cache, &ni, info, &sink).await {
+            match fetched {
                 Ok(o) => return Ok(o),
                 Err(e @ SubstError::Gone { .. }) => warn!("{e}"),
                 Err(SubstError::Cancelled) => return Err(SubstError::Cancelled),
@@ -814,12 +838,17 @@ impl Substituter {
 
     /// Download the NAR of `ni` from `cache`, verify it and hand it to
     /// `sink` (the stock-NAR fetch plan).
+    ///
+    /// With `gate`, the job permit is released when the download is done,
+    /// and the commit waits for the gate: `true` commits, `false` (or a
+    /// dropped sender) aborts.
     async fn fetch_into(
         &self,
         cache: &BinaryCache,
         ni: &NarInfo,
         info: ValidPathInfo,
         sink: &Arc<dyn NarSink>,
+        gate: Option<(OwnedSemaphorePermit, oneshot::Receiver<bool>)>,
     ) -> Result<SubstituteOutcome, SubstError> {
         if !ni.compression.can_decode() {
             return Err(CompressionError::Unsupported(ni.compression).into());
@@ -839,13 +868,13 @@ impl Substituter {
         };
         let (tx, rx) = mpsc::channel::<io::Result<Bytes>>(CHANNEL_DEPTH);
         let (s, i) = (sink.clone(), info.clone());
-        let pipe =
-            tokio::task::spawn_blocking(move || -> Result<Option<VerifiedNar>, SubstError> {
-                let Some(ingest) = s.begin(&i).map_err(SubstError::Sink)? else {
-                    return Ok(None);
-                };
-                pipeline::run(ChannelReader::new(rx), &exp, ingest).map(Some)
-            });
+        type Verified = Option<(VerifiedNar, Box<dyn NarIngest>)>;
+        let pipe = tokio::task::spawn_blocking(move || -> Result<Verified, SubstError> {
+            let Some(ingest) = s.begin(&i).map_err(SubstError::Sink)? else {
+                return Ok(None);
+            };
+            pipeline::run_verified(ChannelReader::new(rx), &exp, ingest).map(Some)
+        });
         let download = async {
             let r = cache.stream_file(&ni.url, &tx).await;
             if let Err(e) = &r {
@@ -857,19 +886,53 @@ impl Substituter {
         };
         let (dl, pipe) = tokio::join!(download, pipe);
         let pipe = pipe.map_err(|e| SubstError::Sink(Box::new(e)))?;
-        match (dl, pipe) {
-            (_, Ok(None)) => Ok(SubstituteOutcome::AlreadyValid),
-            (Ok(_), Ok(Some(verified))) => {
-                Ok(SubstituteOutcome::Substituted(Box::new(Substituted {
-                    cache: cache.uri().to_owned(),
-                    info,
-                    verified,
-                })))
+        let (verified, ingest) = match (dl, pipe) {
+            (_, Ok(None)) => return Ok(SubstituteOutcome::AlreadyValid),
+            (Ok(_), Ok(Some(v))) => v,
+            (Err(e), Ok(Some((_, ingest)))) => {
+                let _ = blocking(move || {
+                    ingest.abort(&SubstError::Cancelled);
+                    Ok(())
+                })
+                .await;
+                return Err(e);
             }
-            (Err(SubstError::Cancelled), Err(e)) | (Ok(_), Err(e)) => Err(e),
-            (Err(e), _) => Err(e),
-        }
+            (Err(SubstError::Cancelled), Err(e)) | (Ok(_), Err(e)) => return Err(e),
+            (Err(e), _) => return Err(e),
+        };
+        // Wait for the references without a thread or a job slot.
+        let go = match gate {
+            None => true,
+            Some((permit, gate)) => {
+                drop(permit);
+                gate.await.unwrap_or(false)
+            }
+        };
+        let v = verified.clone();
+        blocking(move || {
+            if go {
+                ingest.commit(&v).map_err(SubstError::Sink)
+            } else {
+                let reason = SubstError::Sink("a reference was not substituted".into());
+                ingest.abort(&reason);
+                Err(reason)
+            }
+        })
+        .await?;
+        Ok(SubstituteOutcome::Substituted(Box::new(Substituted {
+            cache: cache.uri().to_owned(),
+            info,
+            verified,
+        })))
     }
+}
+
+/// What substituting a path's references found.
+enum RefsOutcome {
+    /// Some failed.
+    Failed(Vec<SubstError>),
+    /// All substituted; a reference that is still not valid, if any.
+    Missing(Option<StorePath>),
 }
 
 /// `makeFixedOutputPathFromCA(name, ContentAddressWithReferences::withoutRefs(ca))`

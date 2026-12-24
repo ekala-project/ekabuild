@@ -264,11 +264,25 @@ fn size_mismatch(stream: Stream, path: &str, expected: u64, got: u64) -> Result<
 
 /// Decode `raw`, verify it against `exp`, and feed `ingest`; commits on
 /// success, aborts on failure.
+#[cfg(test)]
 pub(crate) fn run<R: Read + Send>(
     raw: R,
     exp: &Expected,
-    mut ingest: Box<dyn NarIngest>,
+    ingest: Box<dyn NarIngest>,
 ) -> Result<VerifiedNar, SubstError> {
+    let (v, ingest) = run_verified(raw, exp, ingest)?;
+    ingest.commit(&v).map_err(SubstError::Sink)?;
+    Ok(v)
+}
+
+/// [`run`] up to the commit: on success, every byte (the held-back tail
+/// too) is written and the caller commits (or aborts) the returned
+/// ingest; on failure it is aborted.
+pub(crate) fn run_verified<R: Read + Send>(
+    raw: R,
+    exp: &Expected,
+    mut ingest: Box<dyn NarIngest>,
+) -> Result<(VerifiedNar, Box<dyn NarIngest>), SubstError> {
     let mut tail = Vec::new();
     match verify(raw, exp, &mut *ingest, &mut tail) {
         Ok(v) => {
@@ -277,8 +291,7 @@ pub(crate) fn run<R: Read + Send>(
                 ingest.abort(&err);
                 return Err(err);
             }
-            ingest.commit(&v).map_err(SubstError::Sink)?;
-            Ok(v)
+            Ok((v, ingest))
         }
         Err(e) => {
             ingest.abort(&e);

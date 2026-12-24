@@ -161,6 +161,20 @@ impl RunDir {
     }
 }
 
+/// How to start a daemon ([`Daemon::spawn`]).
+#[derive(Debug, Clone)]
+pub struct DaemonArgs {
+    /// Its whole environment.
+    pub env: Vec<(String, String)>,
+    pub cwd: PathBuf,
+    /// The socket it creates (`NIX_DAEMON_SOCKET_PATH` in `env`).
+    pub socket: PathBuf,
+    /// Its stdout and stderr.
+    pub log: PathBuf,
+    /// More arguments (e.g. `--store /root`).
+    pub extra_args: Vec<String>,
+}
+
 /// A running daemon, stopped on drop.
 #[derive(Debug)]
 pub struct Daemon {
@@ -170,9 +184,24 @@ pub struct Daemon {
 impl Daemon {
     /// Starts `backend` on `run` and waits for its socket.
     pub fn start(backend: Backend, run: &RunDir, tools: &Tools) -> Result<Self, Error> {
-        let socket = run.socket();
+        Self::spawn(
+            backend,
+            tools,
+            &DaemonArgs {
+                env: run.env(tools),
+                cwd: run.root.clone(),
+                socket: run.socket(),
+                log: run.daemon_log(),
+                extra_args: Vec::new(),
+            },
+        )
+    }
+
+    /// Starts `backend` as `args` say and waits for its socket.
+    pub fn spawn(backend: Backend, tools: &Tools, args: &DaemonArgs) -> Result<Self, Error> {
+        let socket = args.socket.clone();
         let _ = fs::remove_file(&socket);
-        let log_path = run.daemon_log();
+        let log_path = args.log.clone();
         let log = fs::File::create(&log_path).map_err(|e| io(&log_path, e))?;
         let log2 = log.try_clone().map_err(|e| io(&log_path, e))?;
         let mut cmd = match backend {
@@ -183,9 +212,10 @@ impl Daemon {
                 c
             }
         };
-        cmd.env_clear()
-            .envs(run.env(tools))
-            .current_dir(&run.root)
+        cmd.args(&args.extra_args)
+            .env_clear()
+            .envs(args.env.clone())
+            .current_dir(&args.cwd)
             .stdin(Stdio::null())
             .stdout(log)
             .stderr(log2);
@@ -254,7 +284,7 @@ pub fn tail(path: &Path) -> String {
     lines[lines.len().saturating_sub(20)..].join("\n")
 }
 
-fn make_writable(root: &Path) {
+pub(crate) fn make_writable(root: &Path) {
     use std::os::unix::fs::PermissionsExt;
     let mut stack = vec![root.to_owned()];
     while let Some(p) = stack.pop() {
@@ -273,6 +303,6 @@ fn make_writable(root: &Path) {
     }
 }
 
-fn io(path: &Path, e: std::io::Error) -> Error {
+pub(crate) fn io(path: &Path, e: std::io::Error) -> Error {
     Error::new(format!("{}: {e}", path.display()))
 }

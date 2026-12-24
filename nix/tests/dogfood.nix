@@ -21,6 +21,8 @@
   nix-cli,
   module,
   pkgs,
+  # Alternating C++/ekabuild rounds (each on a fresh remote root).
+  rounds ? 3,
 }:
 
 let
@@ -92,7 +94,7 @@ testers.runNixOSTest {
     # neither profits from the other's caches more than once.
     machine.succeed(alice(f"{nix} eval --raw -f /etc/dogfood/targets.nix tiny.drvPath"))
     times = {}
-    for run, name in enumerate(["cpp", "ekabuild", "cpp", "ekabuild"]):
+    for run, name in enumerate(["cpp", "ekabuild"] * ${toString rounds}):
         # Not resolved: the C++ `nix` dispatches on argv[0] (`nix-daemon`).
         prog = f"/etc/dogfood/{'ekabuildd' if name == 'ekabuild' else 'nix-daemon'}"
         root = f"/home/alice/dogfood-{name}-{run}"
