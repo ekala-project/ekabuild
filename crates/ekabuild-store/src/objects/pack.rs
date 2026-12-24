@@ -110,7 +110,40 @@ impl Writer {
         e
     }
 
-    fn create_pack(&mut self) -> Result<&mut Active, ObjectError> {
+    /// The active pack's id and length, if one is open.
+    pub(crate) fn active_extent(&self) -> Option<(u32, u64)> {
+        self.active.as_ref().map(|a| (a.id, a.len))
+    }
+
+    /// Stops appending to the active pack if it is still `(id, len)`: the
+    /// next write opens a fresh pack. Its bytes past the synced length can
+    /// only be orphans (the caller checked that it holds no pending
+    /// object), so it needs no sync.
+    pub(crate) fn retire_active(&mut self, id: u32, len: u64) -> bool {
+        if self.active_extent() == Some((id, len)) {
+            self.active = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// The id the next new pack will get (at least).
+    pub(crate) fn next_id(&self) -> u32 {
+        self.next_id
+    }
+
+    /// Creates a fresh pack file (`O_EXCL`) with its header, without making
+    /// it the active pack. The caller syncs it and the directory.
+    pub(crate) fn allocate_pack(&mut self) -> Result<(u32, PathBuf, File), ObjectError> {
+        self.check_failed()?;
+        let (id, path, file) = self.open_new_pack()?;
+        file.write_all_at(&pack_header(id), 0)
+            .map_err(io_err("writing pack header", &path))?;
+        Ok((id, path, file))
+    }
+
+    fn open_new_pack(&mut self) -> Result<(u32, PathBuf, File), ObjectError> {
         let (id, path, file) = loop {
             let id = self.next_id;
             let path = self.dir.join(pack_file_name(id));
@@ -132,6 +165,11 @@ impl Writer {
             }
         };
         self.next_id = id.saturating_add(1);
+        Ok((id, path, file))
+    }
+
+    fn create_pack(&mut self) -> Result<&mut Active, ObjectError> {
+        let (id, path, file) = self.open_new_pack()?;
         self.dir_dirty = true;
         self.created += 1;
         file.write_all_at(&pack_header(id), 0)
@@ -326,6 +364,94 @@ impl Packs {
                 Err(w.fail(e))
             }
         }
+    }
+
+    /// The power-loss test hook directory, if set.
+    pub(crate) fn sync_log(&self) -> Option<&Path> {
+        self.sync_log.as_deref()
+    }
+
+    /// fdatasyncs a pack written outside the writer (compaction), noting
+    /// its durable extent first for the power-loss hook.
+    pub(crate) fn sync_pack_file(
+        &self,
+        id: u32,
+        path: &Path,
+        file: &File,
+        len: u64,
+    ) -> Result<(), ObjectError> {
+        note_sync(self.sync_log(), id, len);
+        file.sync_data().map_err(io_err("syncing pack", path))
+    }
+
+    /// fsyncs the pack directory (after creating or removing packs).
+    pub(crate) fn sync_dir(&self) -> Result<(), ObjectError> {
+        File::open(&self.dir)
+            .and_then(|d| d.sync_all())
+            .map_err(io_err("syncing pack directory", &self.dir))
+    }
+
+    /// Unlinks pack `id` and forgets its cached reader. Call only once no
+    /// index row points into it and no reader can hold a location in it.
+    /// A pack that is already gone is not an error.
+    pub(crate) fn remove_pack(&self, id: u32) -> Result<(), ObjectError> {
+        let path = self.dir.join(pack_file_name(id));
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(io_err("removing pack", &path)(e)),
+        }
+        self.readers.write().remove(&id);
+        if let Some(log) = self.sync_log() {
+            // A later pack may reuse the id; its note must start afresh.
+            let _ = fs::remove_file(pack_sync_note(log, id));
+        }
+        Ok(())
+    }
+
+    /// Reads the whole record at `loc` (header and data), verified like
+    /// [`read`](Self::read): the bytes can be copied into another pack as
+    /// they are.
+    pub(crate) fn read_record(
+        &self,
+        kind: ObjectKind,
+        digest: Digest,
+        loc: &ObjectLocation,
+    ) -> Result<Vec<u8>, ObjectError> {
+        let corrupt = |reason| ObjectError::Corrupt {
+            kind,
+            digest,
+            pack: loc.pack,
+            offset: loc.offset,
+            reason,
+        };
+        let path = || self.dir.join(pack_file_name(loc.pack));
+        let file = match self.reader(loc.pack) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Err(corrupt(RecordError::PackMissing));
+            }
+            Err(e) => return Err(io_err("opening pack", &path())(e)),
+        };
+        let mut buf = vec![0u8; header_len(kind) + loc.stored_len as usize];
+        match file.read_exact_at(&mut buf, loc.offset) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                return Err(corrupt(RecordError::Truncated));
+            }
+            Err(e) => return Err(io_err("reading pack", &path())(e)),
+        }
+        let (h, n) = parse_record(&buf).map_err(corrupt)?;
+        if n != buf.len()
+            || h.kind != kind
+            || h.digest != digest
+            || h.codec != loc.codec
+            || h.raw_len != loc.raw_len
+            || h.stored_len != loc.stored_len
+        {
+            return Err(corrupt(RecordError::HeaderMismatch));
+        }
+        Ok(buf)
     }
 
     fn reader(&self, pack: u32) -> io::Result<Arc<File>> {

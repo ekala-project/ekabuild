@@ -123,6 +123,14 @@ fn open_daemon(
         eprintln!("warning: {w:?}");
     }
     keep_fence(&store, adopted);
+    // Upstream's `LocalStore` creates `<store>/.links` on open; not in a
+    // guest's (C++-owned) store dir.
+    if store.mode() != ekabuild_store::StoreMode::Guest {
+        let sd = std::path::Path::new(paths.store_dir.as_str());
+        if let Err(e) = ekabuild_store::optimise::create_links_dir(sd) {
+            eprintln!("warning: creating '{}/.links': {e}", sd.display());
+        }
+    }
     let tmp = state.join("tmp");
     std::fs::create_dir_all(&tmp).map_err(|e| format!("creating '{}': {e}", tmp.display()))?;
     let subst = SubstPool::new(&loaded.settings, paths.store_dir.clone());

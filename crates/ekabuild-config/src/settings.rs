@@ -226,6 +226,13 @@ pub static KNOWN_SETTINGS: &[SettingInfo] = &[
     // ekabuild's own (docs/m3-design.md §3.2): CPU tokens of the
     // daemon-wide build pool; default: the CPUs this process may use.
     s("build-cpus", &[], false),
+    // ekabuild's own: CAS retention and pack compaction
+    // (docs/m1-design.md "CAS reclamation"). Daemon-wide (`Other`), so no
+    // client can override them.
+    o("cas-retention-period", &[], false),
+    o("cas-retention-max-size", &[], false),
+    o("cas-compaction-dead-percent", &[], false),
+    o("cas-compact-on-gc", &[], false),
 ];
 
 /// Look up a setting by canonical name or alias (exact match, no `extra-`).
@@ -360,6 +367,21 @@ pub struct DaemonSettings {
     pub max_build_log_size: u64,
     /// `log-lines` (default 25).
     pub log_lines: u64,
+    /// `cas-retention-period` (ekabuild; default 14 days): CAS objects of a
+    /// path deleted less than this long ago are kept, so that the next
+    /// update or transfer can reuse them. A number of seconds, or with an
+    /// `s`, `m`, `h`, `d` or `w` suffix; 0 keeps nothing.
+    pub cas_retention_period: u64,
+    /// `cas-retention-max-size` (ekabuild; default 4G): at most this many
+    /// bytes of pack records are kept for deleted paths, newest deletions
+    /// first. `K`/`M`/`G`/`T` suffixes as for `min-free`.
+    pub cas_retention_max_size: u64,
+    /// `cas-compaction-dead-percent` (ekabuild; default 50): a pack is
+    /// rewritten once at least this percentage of it is reclaimable (1–100).
+    pub cas_compaction_dead_percent: u8,
+    /// `cas-compact-on-gc` (ekabuild; default `true`): every deleting
+    /// `CollectGarbage` then compacts the CAS.
+    pub cas_compact_on_gc: bool,
     /// Other known settings, by canonical name, as written.
     pub other: BTreeMap<String, String>,
 }
@@ -415,6 +437,10 @@ impl DaemonSettings {
             compress_build_log: true,
             max_build_log_size: 0,
             log_lines: 25,
+            cas_retention_period: 14 * 24 * 3600,
+            cas_retention_max_size: 4 << 30,
+            cas_compaction_dead_percent: 50,
+            cas_compact_on_gc: true,
             other: BTreeMap::new(),
         }
     }
@@ -487,6 +513,15 @@ impl DaemonSettings {
             "compress-build-log" => self.compress_build_log = b(value)?,
             "max-build-log-size" => self.max_build_log_size = parse_int(n, value)?,
             "log-lines" => self.log_lines = parse_int(n, value)?,
+            "cas-retention-period" => self.cas_retention_period = parse_duration(n, value)?,
+            "cas-retention-max-size" => self.cas_retention_max_size = parse_int(n, value)?,
+            "cas-compaction-dead-percent" => {
+                self.cas_compaction_dead_percent = parse_int(n, value)
+                    .ok()
+                    .filter(|p: &u8| (1..=100).contains(p))
+                    .ok_or_else(|| ValueError::Int(n.to_owned(), value.to_owned()))?;
+            }
+            "cas-compact-on-gc" => self.cas_compact_on_gc = b(value)?,
             _ => {
                 let joined = tokens(value).collect::<Vec<_>>().join(" ");
                 let entry = self.other.entry(n.to_owned()).or_default();
@@ -545,6 +580,22 @@ fn string2int<N: TryFrom<i128>>(s: &str) -> Option<N> {
     }
     let v: i128 = s.parse().ok()?;
     N::try_from(v).ok()
+}
+
+/// A duration in seconds (ekabuild's own settings): decimal digits with an
+/// optional `s`, `m`, `h`, `d` or `w` suffix.
+pub fn parse_duration(name: &str, v: &str) -> Result<u64, ValueError> {
+    let err = || ValueError::Int(name.to_owned(), v.to_owned());
+    let (num, mult): (&str, u64) = match v.as_bytes().last() {
+        Some(b's') => (&v[..v.len() - 1], 1),
+        Some(b'm') => (&v[..v.len() - 1], 60),
+        Some(b'h') => (&v[..v.len() - 1], 3600),
+        Some(b'd') => (&v[..v.len() - 1], 24 * 3600),
+        Some(b'w') => (&v[..v.len() - 1], 7 * 24 * 3600),
+        _ => (v, 1),
+    };
+    let n: u64 = string2int(num).ok_or_else(err)?;
+    n.checked_mul(mult).ok_or_else(err)
 }
 
 /// Integer settings (`string2IntWithUnitPrefix`): an optional
@@ -668,6 +719,33 @@ mod tests {
         assert!(d.set("cores", "4294967296").is_err());
         d.set("builders", "").unwrap();
         assert_eq!(d.builders, "");
+    }
+
+    #[test]
+    fn cas_settings() {
+        let mut d = DaemonSettings::default();
+        assert_eq!(d.cas_retention_period, 14 * 24 * 3600);
+        assert_eq!(d.cas_retention_max_size, 4 << 30);
+        assert_eq!(d.cas_compaction_dead_percent, 50);
+        assert!(d.cas_compact_on_gc);
+        d.set("cas-retention-period", "3d").unwrap();
+        assert_eq!(d.cas_retention_period, 3 * 24 * 3600);
+        d.set("cas-retention-period", "90").unwrap();
+        assert_eq!(d.cas_retention_period, 90);
+        d.set("cas-retention-period", "2w").unwrap();
+        assert_eq!(d.cas_retention_period, 14 * 24 * 3600);
+        assert!(d.set("cas-retention-period", "1y").is_err());
+        assert!(d.set("cas-retention-period", "-1d").is_err());
+        d.set("cas-retention-max-size", "512M").unwrap();
+        assert_eq!(d.cas_retention_max_size, 512 << 20);
+        d.set("cas-compaction-dead-percent", "100").unwrap();
+        assert_eq!(d.cas_compaction_dead_percent, 100);
+        assert!(d.set("cas-compaction-dead-percent", "0").is_err());
+        assert!(d.set("cas-compaction-dead-percent", "101").is_err());
+        d.set("cas-compact-on-gc", "false").unwrap();
+        assert!(!d.cas_compact_on_gc);
+        // Daemon-wide: not a store setting a client could override.
+        assert_eq!(lookup("cas-retention-period").unwrap().scope, Scope::Other);
     }
 
     #[test]

@@ -131,6 +131,8 @@ fn sink_err(e: OpError) -> SinkError {
 struct DaemonSink {
     daemon: Arc<Daemon>,
     roots: Roots,
+    /// The session's `auto-optimise-store`.
+    optimise: bool,
 }
 
 impl NarSink for DaemonSink {
@@ -159,6 +161,7 @@ impl NarSink for DaemonSink {
             tx: Some(tx),
             ingest: Some(ingest),
             _guard: guard,
+            optimise: self.optimise,
         })))
     }
 }
@@ -167,6 +170,7 @@ impl NarSink for DaemonSink {
 /// registered before [`NarIngest::commit`].
 struct DaemonIngest {
     daemon: Arc<Daemon>,
+    optimise: bool,
     info: ValidPathInfo,
     tx: Option<mpsc::Sender<io::Result<Vec<u8>>>>,
     ingest: Option<JoinHandle<Result<IngestedNar, String>>>,
@@ -214,7 +218,7 @@ impl NarIngest for DaemonIngest {
             // `git:` content addresses are left to the store.
             add::check_ca(d, &ing, &self.info, ca).map_err(sink_err)?;
         }
-        add::finish_add(d, &self.info, ing).map_err(sink_err)?;
+        add::finish_add(d, &self.info, ing, self.optimise).map_err(sink_err)?;
         Ok(())
     }
 
@@ -263,6 +267,7 @@ impl SubstCx {
         Arc::new(DaemonSink {
             daemon: Arc::clone(&self.daemon),
             roots: Arc::clone(&self.roots),
+            optimise: crate::optimise::auto_optimise(&self.settings),
         })
     }
 

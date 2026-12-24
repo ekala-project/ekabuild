@@ -17,12 +17,15 @@ mod drv;
 mod gc;
 mod keys;
 mod log;
+mod optimise;
 mod peer;
+mod recursive;
 mod roots;
 mod server;
 mod session;
 mod state;
 mod subst;
+mod verify;
 
 use std::process::ExitCode;
 

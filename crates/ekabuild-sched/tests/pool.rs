@@ -22,6 +22,32 @@ fn rt() -> tokio::runtime::Runtime {
         .unwrap()
 }
 
+/// A build that a running build waits for (recursive Nix) is admitted
+/// beyond `max-jobs`; the slot it takes counts until it ends.
+#[tokio::test(start_paused = true)]
+async fn nested_builds_do_not_wait_for_a_slot() {
+    let pool = TokenPool::new(1, 2);
+    let outer = pool.acquire(pool.ticket(), Priority::Interactive, 0).await;
+    assert_eq!(outer.cores(), 2);
+    let nested = pool.acquire_nested(0);
+    assert_eq!(nested.cores(), 1);
+    assert_eq!(pool.in_use(), (2, 3));
+    let pool2 = pool.clone();
+    let waiter = tokio::spawn(async move {
+        let t = pool2.ticket();
+        pool2.acquire(t, Priority::Interactive, 1).await
+    });
+    tokio::task::yield_now().await;
+    assert_eq!(pool.waiting(), 1);
+    drop(outer);
+    tokio::task::yield_now().await;
+    // Still over the limit with the nested build.
+    assert_eq!(pool.waiting(), 1);
+    drop(nested);
+    let g = waiter.await.unwrap();
+    assert_eq!(pool.in_use(), (1, g.cores()));
+}
+
 #[tokio::test(start_paused = true)]
 async fn priority_then_fifo() {
     let pool = TokenPool::new(1, 1);

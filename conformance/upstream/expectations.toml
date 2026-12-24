@@ -9,7 +9,7 @@
 #   result:  218 pass, 26 skip, 0 fail
 #
 # With ekabuildd as the backend (M2), each entry stays "pass" or "skip",
-# or becomes `{ xfail = "<M3 | M2b | decision-N | no-dot-links |
+# or becomes `{ xfail = "<M3 | M2b | decision-N |
 # local-store-only | client-only | bug>: <why>" }`, where a milestone names
 # the missing feature (M3: builds, M2b: GC and substitution). An unexpected
 # pass counts as a failure. The control run treats `xfail` as "pass"
@@ -41,7 +41,7 @@
 "nix-run" = "pass"
 "nix-shell" = "pass"
 "post-hook" = "pass"
-"recursive" = { xfail = "M3c: recursive Nix (the recursive-nix system feature)" }
+"recursive" = "pass"
 "repl" = "pass"
 "selfref-gc" = "pass"
 "signatures" = "pass"
@@ -51,13 +51,13 @@
 [dyn-drv]
 "build-built-drv" = "pass"
 "dep-built-drv" = "pass"
-"dep-built-drv-2" = { xfail = "M3c: dynamic derivations (building a derivation output of a built .drv)" }
-"dep-built-drv-submitted" = { xfail = "M3c: dynamic derivations (builder-rpc-v0 SubmitStore)" }
+"dep-built-drv-2" = "pass"
+"dep-built-drv-submitted" = "pass"
 "eval-outputOf" = "pass"
 "failing-outer" = "pass"
-"recursive-mod-json" = { xfail = "M3c: dynamic derivations (recursive Nix inside a dynamic derivation)" }
-"submit-failure" = { xfail = "M3c: dynamic derivations (builder-rpc submit-output)" }
-"submit-reference" = { xfail = "M3c: dynamic derivations (builder-rpc-v0 SubmitStore)" }
+"recursive-mod-json" = "pass"
+"submit-failure" = "pass"
+"submit-reference" = "pass"
 "text-hashed-output" = "pass"
 
 [flakes]
@@ -145,7 +145,7 @@
 [main]
 "absolute-path-literals" = "pass"
 "add" = "pass"
-"add-scanning" = { xfail = "M3c: recursive Nix (the recursive-nix system feature)" }
+"add-scanning" = "pass"
 "bash-profile" = "pass"
 "binary-cache" = { skip = "Can't run through the daemon ('--no-require-sigs' can’t be used with the daemon)" }
 "binary-cache-build-remote" = "pass"
@@ -237,7 +237,7 @@
 "nix-shell" = "pass"
 "nix_path" = "pass"
 "no-url-literals" = "pass"
-"optimise-store" = { xfail = "no-dot-links: expects optimise-store to hard-link identical files (ekabuild deduplicates in the CAS)" }
+"optimise-store" = "pass"
 "output-normalization" = "pass"
 "pass-as-file" = "pass"
 "path-from-hash-part" = "pass"
@@ -247,7 +247,7 @@
 "pure-eval" = "pass"
 "read-only-store" = { skip = "Can't run through the daemon (cannot open store read-only when daemon has already opened it writable)" }
 "readfile-context" = "pass"
-"recursive" = { xfail = "M3c: recursive Nix (the recursive-nix system feature)" }
+"recursive" = "pass"
 "referrers" = { skip = "Can't run through the daemon (uses some low-level store manipulations that aren’t available through the daemon)" }
 "register-validity" = { skip = "Can't run through the daemon (uses nix-store --register-validity)" }
 "remote-store" = { xfail = "local-store-only: `NIX_REMOTE= nix-store --dump-db` reads the C++ local store's database, not ekabuild's" }

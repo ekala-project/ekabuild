@@ -15,11 +15,15 @@
 //!   [`Store::remove_invalid_path`] (present-but-invalid recovery) and
 //!   [`Store::repair_from_cas`] (CAS-first repair).
 //! - [`check`]: the invariant checker used by the crash loop.
+//! - [`compact`]: CAS object reclamation ([`Store::compact_objects`]):
+//!   liveness from the registered roots, retention of recently deleted
+//!   paths' objects, and crash-safe pack compaction.
 //!
 //! See `docs/m1-design.md`.
 
 pub mod check;
 pub mod coexist;
+pub mod compact;
 mod error;
 mod fsutil;
 mod import;
@@ -27,6 +31,7 @@ mod index_db;
 mod ingest;
 mod materialise;
 pub mod objects;
+pub mod optimise;
 mod pipeline;
 pub mod powerloss;
 pub mod recovery;
@@ -36,6 +41,7 @@ pub mod tmpdir;
 mod verify;
 
 pub use coexist::{Coexistence, NixCoexist, StoreMode};
+pub use compact::{CompactOptions, CompactReport, CompactStep};
 pub use error::{NarDigest, StoreError};
 pub use fsutil::{make_tree_writable, remove_tree};
 pub use import::{ImportFailure, ImportOptions, ImportProgress, ImportReport};

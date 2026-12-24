@@ -39,14 +39,19 @@
 //!
 //! **Build uids** come from a [`UidBroker`] (Decision 26). The only one is
 //! [`SingleUid`]: every build runs as the daemon's own uid.
+//!
+//! **Recursive Nix** (`recursive-nix`, `builder-rpc-v0`): the build gets a
+//! daemon socket in its build directory, served by the
+//! [`RecursiveDaemon`] the daemon installed
+//! ([`LocalExecutor::set_recursive_daemon`]); see [`crate::recursive`].
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use ekabuild_core::derivation::{
     BasicDerivation, ByteString, Derivation, DerivationOptions, DerivationOutput, DerivationType,
@@ -73,6 +78,10 @@ use crate::env::{
 };
 use crate::hooks::{PostBuildHook, ProcStatus, run_post_build_hook, status_to_string};
 use crate::log::{LogFile, LogFileSettings};
+use crate::recursive::{
+    RecursiveDaemon, RecursiveHandle, RecursiveMode, RestrictionContext, bind_socket,
+    check_submitted_outputs,
+};
 use crate::register::{
     BuildMode as RegMode, CanonOptions, InitialOutput, RegisterError, RegisterRequest, Signer,
     magenta, path_fmt, register_outputs,
@@ -178,6 +187,8 @@ pub struct JobSettings {
     /// Signs outputs with the client's `secret-key-files` (a trusted
     /// client may set them); `None`: the daemon's.
     pub signer: Option<Arc<dyn Signer + Send + Sync>>,
+    /// `auto-optimise-store`: hard-link new outputs to `<store>/.links`.
+    pub auto_optimise_store: bool,
 }
 
 impl std::fmt::Debug for JobSettings {
@@ -232,6 +243,8 @@ pub struct LocalConfig {
     pub xp: ExperimentalFeatures,
     /// `configurable-impure-env` is enabled.
     pub configurable_impure_env: bool,
+    /// The `recursive-nix` experimental feature is enabled.
+    pub recursive_nix: bool,
     /// `ignored-acls`.
     pub ignored_acls: BTreeSet<String>,
     /// Extra environment of the post-build hook. The daemon sets
@@ -254,6 +267,7 @@ struct Inner {
     pool: TokenPool,
     warned_sandbox: AtomicBool,
     active: parking_lot::Mutex<BTreeMap<u64, ActiveBuild>>,
+    recursive: OnceLock<Arc<dyn RecursiveDaemon>>,
 }
 
 /// A build running now (`QueryActiveBuilds`).
@@ -301,8 +315,14 @@ impl LocalExecutor {
                 pool,
                 warned_sandbox: AtomicBool::new(false),
                 active: parking_lot::Mutex::new(BTreeMap::new()),
+                recursive: OnceLock::new(),
             }),
         }
+    }
+
+    /// Install the daemon that serves recursive builds' sockets (once).
+    pub fn set_recursive_daemon(&self, d: Arc<dyn RecursiveDaemon>) {
+        let _ = self.inner.recursive.set(d);
     }
 
     pub fn config(&self) -> &LocalConfig {
@@ -503,6 +523,8 @@ struct Prepared {
     log: LogFile,
     drv_type: DerivationType,
     uid: BuildUid,
+    /// The recursive daemon's context and socket.
+    recursive: Option<(Arc<RestrictionContext>, std::os::unix::net::UnixListener)>,
 }
 
 /// Steps 1–2 (blocking).
@@ -648,6 +670,10 @@ fn prepare(
         }
     }
 
+    // Recursive Nix (`startBuilder`, `unix-derivation-builder.cc:342-353`).
+    let recursive_mode =
+        RecursiveMode::from_features(&options.get_required_system_features(drv_type));
+
     let env_store = HostEnvStore {
         store,
         store_dir: sd,
@@ -670,7 +696,7 @@ fn prepare(
         impure_env: &settings.impure_env,
         configurable_impure_env: c.configurable_impure_env,
         host_env: &host_env,
-        recursive_nix: false,
+        recursive_nix: recursive_mode.is_some(),
     };
     let benv = BuilderEnv::new(
         &drv.builder,
@@ -690,6 +716,50 @@ fn prepare(
             magenta(path_fmt(crate::env::HOME_DIR))
         )));
     }
+
+    // `startDaemon` (`unix-derivation-builder.cc:666-692`).
+    let recursive = match recursive_mode {
+        None => None,
+        Some(mode) => {
+            if mode == RecursiveMode::Submitted && !drv_type.is_ca() {
+                return Err(misc(
+                    "The builder-rpc-v0 feature may only be used with content-addressing derivations",
+                ));
+            }
+            match mode {
+                RecursiveMode::Submitted => {
+                    c.xp.require(
+                        ekabuild_core::derivation::ExperimentalFeature::DynamicDerivations,
+                        None,
+                    )
+                    .map_err(|e| misc(e.to_string()))?
+                }
+                RecursiveMode::Recursive if !c.recursive_nix => {
+                    return Err(misc(
+                        "experimental Nix feature 'recursive-nix' is disabled; \
+                         add '--extra-experimental-features recursive-nix' to enable it",
+                    ));
+                }
+                RecursiveMode::Recursive => {}
+            }
+            if inner.recursive.get().is_none() {
+                return Err(misc("recursive Nix is not available in this daemon"));
+            }
+            let listener = bind_socket(&layout.tmp_dir).map_err(|e| {
+                misc(format!(
+                    "creating the recursive Nix socket in '{}': {e}",
+                    layout.tmp_dir.display()
+                ))
+            })?;
+            let ctx = RestrictionContext::new(
+                sd.clone(),
+                job.drv_path.clone(),
+                mode,
+                input_paths.clone(),
+            );
+            Some((Arc::new(ctx), listener))
+        }
+    };
 
     // The program.
     let (builder, args) = if drv.is_builtin() {
@@ -760,6 +830,7 @@ fn prepare(
         log,
         drv_type,
         uid,
+        recursive,
     })
 }
 
@@ -973,7 +1044,33 @@ async fn run(inner: Arc<Inner>, job: BuildJob, grant: Grant, events: EventSink) 
         log,
         drv_type,
         uid,
+        recursive,
     } = prep;
+
+    // The build's daemon runs from before the builder starts until it
+    // exits; dropping the handle (a cancelled build) kills it.
+    let mut recursive_handle: Option<RecursiveHandle> = None;
+    let recursive_ctx = match recursive {
+        None => None,
+        Some((ctx, listener)) => {
+            let Some(d) = inner.recursive.get() else {
+                return RunOutcome::Failed(
+                    misc("recursive Nix is not available in this daemon"),
+                    timings(start),
+                );
+            };
+            match d.start(listener, Arc::clone(&ctx)) {
+                Ok(h) => recursive_handle = Some(h),
+                Err(e) => {
+                    return RunOutcome::Failed(
+                        misc(format!("starting the recursive Nix daemon: {e}")),
+                        timings(start),
+                    );
+                }
+            }
+            Some(ctx)
+        }
+    };
 
     // Spawn the helper.
     let (master, slave) = match open_pty() {
@@ -1058,6 +1155,10 @@ async fn run(inner: Arc<Inner>, job: BuildJob, grant: Grant, events: EventSink) 
     };
     running.child = None;
     running.lifeline = None;
+    // `stopDaemon`: the builder is gone, so are its connections.
+    if let Some(h) = recursive_handle.take() {
+        h.stop().await;
+    }
     // The builder is gone: free the slot before registration.
     drop(grant);
 
@@ -1157,8 +1258,43 @@ async fn run(inner: Arc<Inner>, job: BuildJob, grant: Grant, events: EventSink) 
         let tmp = layout.top_tmp_dir.clone();
         let scratch_outputs = scratch.scratch.clone();
         let initial = initial.clone();
+        let recursive_ctx = recursive_ctx.clone();
         tokio::task::spawn_blocking(move || {
             let c = &inner.config;
+            let signer: &dyn Signer = match &settings.signer {
+                Some(s) => s.as_ref(),
+                None => inner.host.signer(),
+            };
+            let added_paths = recursive_ctx
+                .as_ref()
+                .map(|r| r.added_paths())
+                .unwrap_or_default();
+            // `builder-rpc-v0`: the outputs are what the builder submitted
+            // (`checkSubmittedOutputs`; `--check` is not supported, as
+            // upstream).
+            if let Some(ctx) = recursive_ctx
+                .as_ref()
+                .filter(|r| r.mode == RecursiveMode::Submitted)
+            {
+                let r = check_submitted_outputs(
+                    inner.host.store(),
+                    &c.store_dir,
+                    &c.real_store_dir,
+                    &job.drv_path,
+                    &job.drv,
+                    &job.options,
+                    &ctx.submitted(),
+                    signer,
+                );
+                if let (Ok(r), Some(roots)) = (&r, &settings.roots) {
+                    let v: Vec<StorePath> = r.values().map(|r| r.value.out_path.clone()).collect();
+                    roots(&v);
+                }
+                return r.map(|built_outputs| crate::register::Registered {
+                    infos: BTreeMap::new(),
+                    built_outputs,
+                });
+            }
             let mode = match job.mode {
                 SchedMode::Normal => RegMode::Normal,
                 SchedMode::Repair => RegMode::Repair,
@@ -1176,7 +1312,7 @@ async fn run(inner: Arc<Inner>, job: BuildJob, grant: Grant, events: EventSink) 
                 scratch_outputs: &scratch_outputs,
                 initial_outputs: &initial,
                 input_paths: &input_paths,
-                added_paths: &BTreeSet::new(),
+                added_paths: &added_paths,
                 output_locations: &BTreeMap::new(),
                 canon: CanonOptions {
                     uid_range: inner.uids.uid_range(uid),
@@ -1186,10 +1322,7 @@ async fn run(inner: Arc<Inner>, job: BuildJob, grant: Grant, events: EventSink) 
                 keep_failed: settings.keep_failed,
                 diff_hook: settings.diff_hook.as_deref(),
                 tmp_dir: &tmp,
-                signer: match &settings.signer {
-                    Some(s) => s.as_ref(),
-                    None => inner.host.signer(),
-                },
+                signer,
                 log_error: &log_error,
                 try_lock_path: &|p| {
                     job.path_locks
@@ -1198,6 +1331,23 @@ async fn run(inner: Arc<Inner>, job: BuildJob, grant: Grant, events: EventSink) 
                 },
             };
             let r = register_outputs(&req);
+            // Upstream `registerOutputs`: `optimisePath` on each output
+            // that was not valid yet, with `auto-optimise-store`
+            // (`nix:src/libstore/build/derivation-builder-impl.cc`).
+            if let (Ok(r), true) = (&r, settings.auto_optimise_store && mode != RegMode::Check) {
+                for info in r.infos.values() {
+                    let real = c.real_store_dir.join(info.path.base_name());
+                    let mut log = ekabuild_store::optimise::StderrLog;
+                    let mut o = ekabuild_store::optimise::Optimiser::new(
+                        &c.real_store_dir,
+                        false,
+                        &mut log,
+                    );
+                    if let Err(e) = o.optimise_path(&real) {
+                        log_error(&format!("optimising '{}': {e}", real.display()));
+                    }
+                }
+            }
             if let (Ok(r), Some(roots)) = (&r, &settings.roots) {
                 let v: Vec<StorePath> = r
                     .built_outputs

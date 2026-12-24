@@ -1,7 +1,7 @@
 //! [`ObjectStore`]: put/get of typed objects, streaming file ingest and
 //! verified read-back, over [`Packs`] and an [`ObjectIndex`].
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{self, Read};
 use std::path::Path;
 use std::sync::Arc;
@@ -12,7 +12,7 @@ use ekacas::chunking::CHUNK_MAX;
 use ekacas::{
     BlobDigest, BlobIndex, BlobVerifier, ChunkDigest, Digest, Directory, DirectoryDigest, Node,
 };
-use parking_lot::RwLock;
+use parking_lot::{Condvar, Mutex, MutexGuard, RwLock};
 
 use super::codec;
 use super::format::{EncodedRecord, encode_record};
@@ -97,6 +97,21 @@ pub struct ObjectStore {
     /// Bumped by every [`mark_committed`](Self::mark_committed), i.e. every
     /// time objects may have entered the index.
     generation: AtomicU64,
+    /// The reclamation gate. Held shared by every read across its index
+    /// lookup and pack read ([`get`](Self::get)), and by every dedup check
+    /// across its lookup and the touch it records; held exclusively by
+    /// compaction while it commits a rewrite (see `crate::compact`). So no
+    /// reader can hold a location into a pack whose rows were moved, and no
+    /// dedup hit can fall between compaction's last look at the touched set
+    /// and its commit.
+    gate: RwLock<()>,
+    /// While compaction runs: every committed object a dedup check found
+    /// (it may be about to be referenced by a new registration).
+    touched: Mutex<Option<HashSet<ObjectKey>>>,
+    /// In-flight ingests ([`IngestLease`]).
+    leases: Arc<Leases>,
+    /// Serialises compactions.
+    compacting: Mutex<()>,
 }
 
 impl ObjectStore {
@@ -121,7 +136,78 @@ impl ObjectStore {
             index,
             pending: RwLock::new(HashMap::new()),
             generation: AtomicU64::new(0),
+            gate: RwLock::new(()),
+            touched: Mutex::new(None),
+            leases: Arc::new(Leases::default()),
+            compacting: Mutex::new(()),
         })
+    }
+
+    pub(crate) fn packs(&self) -> &Packs {
+        &self.packs
+    }
+
+    /// Records a dedup hit on a committed object while compaction tracks
+    /// them. Call with the gate held shared.
+    fn touch(&self, key: &ObjectKey) {
+        if let Some(t) = self.touched.lock().as_mut() {
+            t.insert(*key);
+        }
+    }
+
+    /// Takes a lease for one ingest: from its first dedup check until its
+    /// objects are committed with the path that refers to them (or it is
+    /// abandoned). Compaction waits for leases older than its start
+    /// before it computes liveness, because their dedup hits on committed
+    /// objects were not tracked.
+    pub fn ingest_lease(&self) -> IngestLease {
+        let mut st = self.leases.state.lock();
+        let epoch = st.epoch;
+        *st.active.entry(epoch).or_insert(0) += 1;
+        IngestLease {
+            leases: Arc::clone(&self.leases),
+            epoch,
+        }
+    }
+
+    /// Starts tracking dedup hits and begins a new lease epoch. Tracking
+    /// stops when the guard is dropped. Only one compaction runs at a time:
+    /// this blocks while another holds its guard.
+    pub(crate) fn begin_tracking(&self) -> Tracking<'_> {
+        let serial = self.compacting.lock();
+        *self.touched.lock() = Some(HashSet::new());
+        let epoch = {
+            let mut st = self.leases.state.lock();
+            st.epoch += 1;
+            st.epoch
+        };
+        Tracking {
+            store: self,
+            epoch,
+            _serial: serial,
+        }
+    }
+
+    /// Which packs may still receive index rows: every pack holding a
+    /// pending (uncommitted) object, and the active pack (also returned
+    /// with its length, for [`retire_active`](Self::retire_active)); plus
+    /// the id of the next new pack.
+    pub(crate) fn unsealed_packs(&self) -> (HashSet<u32>, Option<(u32, u64)>, u32) {
+        let w = self.packs.writer();
+        let pending: HashSet<u32> = self.pending.read().values().map(|l| l.pack).collect();
+        (pending, w.active_extent(), w.next_id())
+    }
+
+    /// Seals the active pack for compaction if it is still `(id, len)`
+    /// (nothing was appended since [`unsealed_packs`](Self::unsealed_packs))
+    /// and holds no pending object: later writes go to a new pack, so no
+    /// row can be added to it any more.
+    pub(crate) fn retire_active(&self, id: u32, len: u64) -> bool {
+        let mut w = self.packs.writer();
+        if self.pending.read().values().any(|l| l.pack == id) {
+            return false;
+        }
+        w.retire_active(id, len)
     }
 
     /// The pack directory.
@@ -141,9 +227,19 @@ impl ObjectStore {
         Ok(self.index.lookup(key)?)
     }
 
-    /// Whether `(kind, digest)` is stored (committed or pending).
+    /// Whether `(kind, digest)` is stored (committed or pending). A
+    /// committed hit counts as a dedup hit for compaction.
     pub fn contains(&self, digest: Digest, kind: ObjectKind) -> Result<bool, ObjectError> {
-        Ok(self.locate(&ObjectKey { kind, digest })?.is_some())
+        let key = ObjectKey { kind, digest };
+        let _gate = self.gate.read();
+        if self.pending.read().contains_key(&key) {
+            return Ok(true);
+        }
+        let found = self.index.lookup(&key)?.is_some();
+        if found {
+            self.touch(&key);
+        }
+        Ok(found)
     }
 
     /// Stores `raw` under `(kind, digest)` unless it exists. Returns the
@@ -180,7 +276,9 @@ impl ObjectStore {
         if self.pending.read().contains_key(key) {
             return Ok(Precheck::Pending);
         }
+        let _gate = self.gate.read();
         if self.index.lookup(key)?.is_some() {
+            self.touch(key);
             return Ok(Precheck::Committed);
         }
         Ok(Precheck::Absent { generation })
@@ -207,10 +305,12 @@ impl ObjectStore {
             }
             return Ok(None);
         }
-        if self.generation.load(AtomicOrdering::Acquire) != generation
-            && self.index.lookup(&key)?.is_some()
-        {
-            return Ok(None);
+        if self.generation.load(AtomicOrdering::Acquire) != generation {
+            let _gate = self.gate.read();
+            if self.index.lookup(&key)?.is_some() {
+                self.touch(&key);
+                return Ok(None);
+            }
         }
         self.append_new(key, rec, track)
     }
@@ -349,6 +449,9 @@ impl ObjectStore {
 
     /// Reads and verifies object `(kind, digest)`, returning its raw bytes.
     pub fn get(&self, digest: Digest, kind: ObjectKind) -> Result<Vec<u8>, ObjectError> {
+        // The location is used only under the gate: compaction cannot move
+        // the record and delete its pack in between.
+        let _gate = self.gate.read();
         let loc = self
             .locate(&ObjectKey { kind, digest })?
             .ok_or(ObjectError::NotFound { kind, digest })?;
@@ -596,6 +699,81 @@ pub(crate) fn prepare_record(
     let stored = compressed.as_deref().unwrap_or(raw);
     let check = (kind == ObjectKind::BlobIndex).then(|| Digest::of(raw));
     encode_record(kind, digest, codec, raw_len, stored, check).ok_or_else(too_large)
+}
+
+/// In-flight ingests, by the lease epoch they started in.
+#[derive(Debug, Default)]
+struct Leases {
+    state: Mutex<LeaseState>,
+    released: Condvar,
+}
+
+#[derive(Debug, Default)]
+struct LeaseState {
+    epoch: u64,
+    active: BTreeMap<u64, usize>,
+}
+
+/// One in-flight ingest ([`ObjectStore::ingest_lease`]); released on drop.
+#[derive(Debug)]
+pub struct IngestLease {
+    leases: Arc<Leases>,
+    epoch: u64,
+}
+
+impl Drop for IngestLease {
+    fn drop(&mut self) {
+        let mut st = self.leases.state.lock();
+        if let Some(n) = st.active.get_mut(&self.epoch) {
+            *n -= 1;
+            if *n == 0 {
+                st.active.remove(&self.epoch);
+                self.leases.released.notify_all();
+            }
+        }
+    }
+}
+
+/// Compaction's view of dedup hits and leases
+/// ([`ObjectStore::begin_tracking`]); tracking ends on drop.
+pub(crate) struct Tracking<'a> {
+    store: &'a ObjectStore,
+    epoch: u64,
+    _serial: MutexGuard<'a, ()>,
+}
+
+impl Tracking<'_> {
+    /// Waits until every ingest that started before tracking did has
+    /// finished. `false` on timeout.
+    pub(crate) fn wait_for_older_ingests(&self, timeout: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        let leases = &self.store.leases;
+        let mut st = leases.state.lock();
+        while st.active.range(..self.epoch).next().is_some() {
+            if leases.released.wait_until(&mut st, deadline).timed_out() {
+                return st.active.range(..self.epoch).next().is_none();
+            }
+        }
+        true
+    }
+
+    /// The committed objects dedup has found since tracking started.
+    pub(crate) fn touched(&self) -> HashSet<ObjectKey> {
+        self.store.touched.lock().clone().unwrap_or_default()
+    }
+
+    /// Takes the gate exclusively: no read or dedup check is between its
+    /// lookup and its use. Then [`touched`](Self::touched) is final until
+    /// the guard is dropped.
+    pub(crate) fn exclusive(&self) -> parking_lot::RwLockWriteGuard<'_, ()> {
+        self.store.gate.write()
+    }
+}
+
+impl Drop for Tracking<'_> {
+    fn drop(&mut self) {
+        *self.store.touched.lock() = None;
+    }
 }
 
 /// The outcome of [`ObjectStore::precheck`].

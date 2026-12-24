@@ -15,7 +15,7 @@ use ekacas::{Directory, Name, Node, SymlinkTarget};
 use crate::error::{NarDigest, StoreError};
 use crate::fsutil;
 use crate::index_db::{clear_failure, insert_object_rows};
-use crate::objects::CommitSet;
+use crate::objects::{CommitSet, IngestLease};
 use crate::pipeline::{HashTee, ParSink, SeqSink, SinkStats, TreeSink};
 use crate::store::{Store, node_from_root, root_from_node};
 
@@ -97,6 +97,10 @@ pub struct IngestedNar {
     nar: NarDigest,
     stats: TreeStats,
     set: CommitSet,
+    /// Held until the objects are committed with the path (or dropped):
+    /// compaction must not drop committed objects this NAR deduplicated
+    /// against.
+    lease: IngestLease,
 }
 
 impl IngestedNar {
@@ -243,6 +247,7 @@ impl Store {
         size_hint: Option<u64>,
         may_parallelise: bool,
     ) -> Result<IngestedNar, StoreError> {
+        let lease = self.objects().ingest_lease();
         let mut set = CommitSet::new();
         // Small NARs are not worth the hand-off, and while many NARs are
         // ingested at once the cores are busy anyway.
@@ -282,6 +287,7 @@ impl Store {
             nar: NarDigest { hash, size },
             stats,
             set,
+            lease,
         })
     }
 
@@ -312,6 +318,7 @@ impl Store {
             nar,
             stats,
             set,
+            lease: _lease,
         } = ingested;
         // Steps 1-2 of the ordering contract: every uncommitted object this
         // path needs is now durable in the packs.
@@ -463,6 +470,8 @@ impl Store {
         }
         let mut entries = Vec::new();
         let mut rows = Vec::with_capacity(outs.len());
+        // Released after the commit, with the objects referenced.
+        let mut leases = Vec::with_capacity(outs.len());
         for o in outs {
             let OutputCommit { mut info, content } = o;
             let mut np_root = None;
@@ -472,6 +481,7 @@ impl Store {
                 // Step 1 of the ordering contract.
                 entries.extend(self.objects().prepare_commit_set(&ing.set)?);
                 np_root = Some(root_from_node(&ing.root));
+                leases.push(ing.lease);
             }
             let mut np = NewPath::new(info, PathState::Materialised);
             np.root = np_root;
@@ -511,6 +521,7 @@ impl Store {
             Ok(entries)
         })?;
         self.objects().mark_committed(&entries);
+        drop(leases);
         Ok(())
     }
 

@@ -15,9 +15,9 @@ use crate::worker::Op;
 use super::logger::{Logger, OpError};
 use super::ops::{
     AddBuildLogRequest, AddMultipleToStoreRequest, AddPermRootRequest, AddSignaturesRequest,
-    AddTextToStoreRequest, AddToStoreNarRequest, AddToStoreRequest, BuildDerivationRequest,
-    BuildPathsRequest, ClientSettings, GcOptions, GcResults, MissingInfo, QueryValidPathsRequest,
-    Roots, SubstitutablePathInfo, VerifyStoreRequest,
+    AddTextToStoreRequest, AddToStoreNarRequest, AddToStoreRequest, AddToStoreScanningRequest,
+    BuildDerivationRequest, BuildPathsRequest, ClientSettings, GcOptions, GcResults, MissingInfo,
+    QueryValidPathsRequest, Roots, SubmitOutputRequest, SubstitutablePathInfo, VerifyStoreRequest,
 };
 use super::payload::{NarSink, Payload};
 
@@ -479,5 +479,28 @@ pub trait OpHandler: Send {
     ) -> impl Future<Output = OpResult<Vec<ValidPathInfo>>> + Send {
         let _ = (cx, paths);
         unsupported!(QueryPathInfos)
+    }
+
+    /// `SubmitOutput` (1000): only on `builder-rpc-v0` sockets
+    /// ([`Recursion::Submitted`](super::Recursion::Submitted)).
+    fn submit_output(
+        &mut self,
+        cx: &OpContext,
+        req: SubmitOutputRequest,
+    ) -> impl Future<Output = OpResult<()>> + Send {
+        let _ = (cx, req);
+        unsupported!(SubmitOutput)
+    }
+
+    /// `AddToStoreScanning` (1001): only on recursive sockets. The payload
+    /// is the framed dump.
+    fn add_to_store_scanning(
+        &mut self,
+        cx: &OpContext,
+        req: AddToStoreScanningRequest,
+        payload: &mut Payload<'_>,
+    ) -> impl Future<Output = OpResult<ValidPathInfo>> + Send {
+        let _ = (cx, req, payload);
+        unsupported!(AddToStoreScanning)
     }
 }

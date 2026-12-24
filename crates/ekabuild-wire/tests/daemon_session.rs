@@ -10,15 +10,16 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
 use ekabuild_core::content_address::ContentAddressMethod;
-use ekabuild_core::{DrvOutput, Realisation, UnkeyedRealisation};
+use ekabuild_core::{DrvOutput, Realisation, SingleDerivedPath, UnkeyedRealisation};
 use ekabuild_core::{Hash, HashAlgo, StorePath, UnkeyedValidPathInfo, ValidPathInfo};
 use ekabuild_wire::aio::{self, ReadLimits, shapes};
 use ekabuild_wire::daemon::{
     ActivityType, AddBuildLogRequest, AddMultipleToStoreReader, AddMultipleToStoreRequest,
     AddPermRootRequest, AddToStoreNarRequest, AddToStoreRequest, BuildPathsRequest, ClientSettings,
     DumpFormat, Field, GcOptions, GcPaths, GcResults, NarSink, OpContext, OpError, OpHandler,
-    OpResult, Payload, Request, Response, ResultType, ServeError, ServerConfig, ServerConnection,
-    StderrMessage, Verbosity, VerifyStoreRequest, serve_connection,
+    OpResult, Payload, Recursion, Request, Response, ResultType, ServeError, ServerConfig,
+    ServerConnection, StderrMessage, SubmitOutputRequest, Verbosity, VerifyStoreRequest,
+    serve_connection,
 };
 use ekabuild_wire::primitives::{write_bytes, write_u64};
 use ekabuild_wire::version::{FEATURE_QUERY_PATH_INFOS, FEATURE_REALISATION_WITH_PATH};
@@ -224,6 +225,15 @@ impl OpHandler for Mock {
         id: DrvOutput,
     ) -> OpResult<Option<UnkeyedRealisation>> {
         Ok(Some(UnkeyedRealisation::new(sp(&id.output_name))))
+    }
+
+    async fn submit_output(&mut self, cx: &OpContext, req: SubmitOutputRequest) -> OpResult<()> {
+        self.call(format!(
+            "submit_output {} {}",
+            req.path.render_with(cx.store_dir()),
+            req.output
+        ));
+        Ok(())
     }
 }
 
@@ -1046,4 +1056,74 @@ async fn pipelined_requests() {
     }
     drop(c);
     server.await.unwrap().unwrap();
+}
+
+/// `builder-rpc-v0` sockets: the fixed version, `SubmitOutput` (with a
+/// nested `SingleDerivedPath`), and the allowlist refusing anything else
+/// before reading it (`daemon.cc:329-347`).
+#[tokio::test]
+async fn submitted_recursion_allowlist() {
+    let mut cfg = ServerConfig::recursive(Recursion::Submitted);
+    cfg.dynamic_derivations = true;
+    let client = WorkerVersion::builder_rpc_v0().with_features(["add-temp-roots-not"]);
+    let (mut c, _server, mock) = start_with(cfg, &client).await;
+    assert_eq!(c.version, WorkerVersion::builder_rpc_v0());
+    assert_eq!(c.info.remote_trusts_us, Some(TrustedFlag::NotTrusted));
+    let nested = SingleDerivedPath::Built {
+        drv_path: Box::new(SingleDerivedPath::Built {
+            drv_path: Box::new(SingleDerivedPath::Opaque(sp("a.drv"))),
+            output: "out".into(),
+        }),
+        output: "lib".into(),
+    };
+    let o = c
+        .call(&Request::SubmitOutput(SubmitOutputRequest {
+            path: nested,
+            output: "out".into(),
+        }))
+        .await;
+    assert!(matches!(o.result, Ok(Response::Ack)), "{o:?}");
+    assert_eq!(
+        mock.seen.lock().unwrap().calls.last().unwrap(),
+        &format!("submit_output /nix/store/{STORE}-a.drv^out^lib out")
+    );
+    let o = c.call(&Request::QueryAllValidPaths).await;
+    let e = o.result.unwrap_err();
+    assert!(
+        e.msg.contains("not allowed inside derivation") && e.msg.contains("23"),
+        "{e:?}"
+    );
+    c.expect_fatal_tail("not allowed inside derivation").await;
+}
+
+/// `SubmitOutput` is an invalid operation on other sockets, and refused
+/// without `dynamic-derivations` on `builder-rpc-v0` ones.
+#[tokio::test]
+async fn submit_output_elsewhere() {
+    let client = WorkerVersion::latest().with_features(["submit-output", "add-to-store-scanning"]);
+    for recursion in [Recursion::NotRecursive, Recursion::Recursive] {
+        let (mut c, _server, _) = start_with(ServerConfig::recursive(recursion), &client).await;
+        let o = c
+            .call(&Request::SubmitOutput(SubmitOutputRequest {
+                path: SingleDerivedPath::Opaque(sp("x")),
+                output: "out".into(),
+            }))
+            .await;
+        assert!(o.result.unwrap_err().msg.contains("invalid operation"));
+        c.expect_fatal_tail("invalid operation").await;
+    }
+    let cfg = ServerConfig::recursive(Recursion::Submitted);
+    let (mut c, _server, _) = start_with(cfg, &WorkerVersion::builder_rpc_v0()).await;
+    let o = c
+        .call(&Request::SubmitOutput(SubmitOutputRequest {
+            path: SingleDerivedPath::Opaque(sp("x")),
+            output: "out".into(),
+        }))
+        .await;
+    assert!(
+        o.result
+            .unwrap_err()
+            .msg
+            .contains("'dynamic-derivations' is disabled")
+    );
 }

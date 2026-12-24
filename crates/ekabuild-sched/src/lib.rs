@@ -124,6 +124,12 @@ pub struct RequestOptions {
     pub builders: String,
     /// Executor settings of this request's client (see [`JobContext`]).
     pub context: Option<JobContext>,
+    /// The request comes from a running build (recursive Nix), which
+    /// holds a slot while it waits: its builds are admitted at once,
+    /// beyond `max-jobs`, so nesting cannot deadlock. Upstream gives such
+    /// a request a fresh `Worker` with its own `max-jobs`
+    /// (`nix:src/libstore/build/derivation-building-goal.cc:1141-1154`).
+    pub nested: bool,
 }
 
 impl Default for RequestOptions {
@@ -141,6 +147,7 @@ impl Default for RequestOptions {
             priority: Priority::Interactive,
             builders: String::new(),
             context: None,
+            nested: false,
         }
     }
 }

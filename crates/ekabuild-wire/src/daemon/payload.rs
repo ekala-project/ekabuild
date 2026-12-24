@@ -118,6 +118,7 @@ enum Kind<'a> {
     RawNar(NarSource<&'a mut ConnReader>),
     Tunnel(TunnelSource<'a>),
     Buffered { data: Vec<u8>, pos: usize },
+    Reader(Pin<Box<dyn AsyncRead + Send + 'a>>),
 }
 
 /// The streamed input of an operation, as an [`AsyncRead`]: a framed
@@ -143,6 +144,7 @@ impl fmt::Debug for Payload<'_> {
             Kind::RawNar(_) => "raw NAR",
             Kind::Tunnel(_) => "tunnel",
             Kind::Buffered { .. } => "buffered",
+            Kind::Reader(_) => "reader",
         };
         f.debug_struct("Payload")
             .field("kind", &kind)
@@ -194,6 +196,16 @@ impl<'a> Payload<'a> {
         }
     }
 
+    /// A payload read from `r` (to hand a handler data that did not come
+    /// from the connection, e.g. a spooled dump). It counts as finished
+    /// only when empty: the caller owns what is left.
+    pub fn from_reader(r: impl AsyncRead + Send + 'a) -> Self {
+        Self {
+            kind: Kind::Reader(Box::pin(r)),
+            poisoned: false,
+        }
+    }
+
     /// Whether everything has been read.
     pub fn is_finished(&self) -> bool {
         match &self.kind {
@@ -202,6 +214,7 @@ impl<'a> Payload<'a> {
             Kind::RawNar(n) => n.is_finished(),
             Kind::Tunnel(t) => t.remaining == 0 && t.pos == t.buf.len(),
             Kind::Buffered { data, pos } => *pos == data.len(),
+            Kind::Reader(_) => false,
         }
     }
 
@@ -253,6 +266,7 @@ impl AsyncRead for Payload<'_> {
                 *pos += n;
                 Poll::Ready(Ok(()))
             }
+            Kind::Reader(r) => r.as_mut().poll_read(cx, buf),
         };
         if let Poll::Ready(Err(_)) = &res {
             this.poisoned = true;

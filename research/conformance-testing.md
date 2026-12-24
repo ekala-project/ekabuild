@@ -164,7 +164,7 @@ nix/conformance.nix            # functional-tests.override { test-daemon = shim;
    - This "control run" stays in CI permanently, as upstream's `againstSelf` does.
 4. **Expected deltas.** Every `xfail`/`exclude` names one of:
    - `decision-2` (no `db.sqlite`; e.g. `remote-store.sh:39-41`, `referrers.sh:39`);
-   - `no-dot-links` (CAS replaces `.links`; `optimise-store.sh`, `gc.sh:72`);
+   - `no-dot-links` (CAS replaces `.links`; `optimise-store.sh`, `gc.sh:72`). Retired 2026-12-23: the store dir keeps upstream's `.links` (Decision 3), and `optimise-store` passes;
    - `local-store-only` (`chroot-store.sh`, `read-only-store.sh`, `local-overlay-store/*`);
    - `client-only`;
    - `bug`, with an issue link.

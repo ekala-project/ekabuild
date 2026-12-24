@@ -7,6 +7,8 @@
 //! ekabuild-store-check materialise --state DIR --store-dir DIR --paths FILE... [--limit N]
 //! ekabuild-store-check check --state DIR [--store-dir DIR]
 //! ekabuild-store-check stats --state DIR
+//! ekabuild-store-check compact --state DIR [--dry-run] [--retention-period DUR] [--retention-max-size N] [--dead-percent P]
+//! ekabuild-store-check forget --state DIR --paths FILE...
 //! ekabuild-store-check crash-loop N --state DIR --store-dir DIR --paths FILE... [--max-delay-ms MS] [--power-loss]
 //! ```
 //!
@@ -28,6 +30,14 @@
 //! (see `ekabuild_store::powerloss`) before the store is reopened and
 //! checked.
 //!
+//! `compact`: CAS object reclamation (`ekabuild_store::compact`) with the
+//! daemon's defaults unless overridden (`DUR`: seconds or `s/m/h/d/w`;
+//! `N`: bytes with `K/M/G/T`). It needs the state dir's lock, so stop the
+//! daemon first (a running daemon compacts after every deleting GC).
+//! `forget` unregisters paths from the state dir only (no store dir is
+//! touched); a cas-only path still referenced by others keeps its row but
+//! loses its content (root node). For measuring compaction.
+//!
 //! Safety: the tool never writes under `/nix`; `--state` and `--store-dir`
 //! are refused there.
 
@@ -46,8 +56,8 @@ use ekabuild_store::check::check_invariants;
 use ekabuild_store::objects::list_packs;
 use ekabuild_store::powerloss::simulate_power_loss;
 use ekabuild_store::{
-    Coexistence, ImportOptions, ImportProgress, NarDigest, NixCoexist, Store, StoreConfig,
-    dump_digest, remove_tree,
+    Coexistence, CompactOptions, ImportOptions, ImportProgress, NarDigest, NixCoexist, Store,
+    StoreConfig, dump_digest, remove_tree,
 };
 use parking_lot::Mutex;
 use rayon::prelude::*;
@@ -78,6 +88,10 @@ struct Args {
     nix_state: Option<PathBuf>,
     mode: Option<String>,
     no_systemd: bool,
+    dry_run: bool,
+    retention_period: Option<u64>,
+    retention_max_size: Option<u64>,
+    dead_percent: Option<u8>,
 }
 
 fn parse_args(mut it: impl Iterator<Item = String>) -> Res<Args> {
@@ -119,6 +133,22 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Res<Args> {
             "--nix-state" => a.nix_state = Some(val()?.into()),
             "--mode" => a.mode = Some(val()?),
             "--no-systemd" => a.no_systemd = true,
+            "--dry-run" => a.dry_run = true,
+            "--retention-period" => {
+                a.retention_period = Some(duration_arg(&val()?)?);
+            }
+            "--retention-max-size" => {
+                a.retention_max_size = Some(size_arg(&val()?)?);
+            }
+            "--dead-percent" => {
+                let v = val()?;
+                a.dead_percent = Some(
+                    v.parse()
+                        .ok()
+                        .filter(|p| (1..=100).contains(p))
+                        .ok_or_else(|| format!("--dead-percent {v}: expected 1-100"))?,
+                );
+            }
             s if s.starts_with("--") => return Err(format!("unknown option {s}")),
             _ => a.positional.push(arg),
         }
@@ -687,6 +717,124 @@ fn cmd_check(a: &Args) -> Res<bool> {
     Ok(r.is_clean())
 }
 
+fn cmd_compact(a: &Args) -> Res<bool> {
+    let store = open_store(a)?;
+    let mut opts = CompactOptions::default().with_dry_run(a.dry_run);
+    if let Some(p) = a.retention_period {
+        opts = opts.with_retention_period(Duration::from_secs(p));
+    }
+    if let Some(n) = a.retention_max_size {
+        opts = opts.with_retention_max_bytes(n);
+    }
+    if let Some(p) = a.dead_percent {
+        opts = opts.with_min_dead_percent(p);
+    }
+    let r = store.compact_objects(&opts).map_err(|e| e.to_string())?;
+    println!(
+        "{}{}",
+        if a.dry_run { "dry run: " } else { "" },
+        r.summary()
+    );
+    println!(
+        "compact: {} packs ({:.1} MiB), {} objects: {} live ({:.1} MiB), {} retained \
+         ({:.1} MiB, {} roots, {} over budget, {} expired); mark {:.2} s",
+        r.packs,
+        r.pack_bytes as f64 / f64::from(1u32 << 20),
+        r.objects,
+        r.live_objects,
+        r.live_bytes as f64 / f64::from(1u32 << 20),
+        r.retained_objects,
+        r.retained_bytes as f64 / f64::from(1u32 << 20),
+        r.retained_roots,
+        r.roots_over_budget,
+        r.roots_expired,
+        r.mark_time.as_secs_f64(),
+    );
+    print_stats(&store)?;
+    Ok(r.skipped.is_none())
+}
+
+fn cmd_forget(a: &Args) -> Res<bool> {
+    let store = open_store(a)?;
+    let mut todo = read_paths(a)?;
+    let mut forgotten = 0u64;
+    // Referrers first: retry what is still in use while passes progress.
+    loop {
+        let before = forgotten;
+        let mut left = Vec::new();
+        for p in todo {
+            match store
+                .db()
+                .delete_paths(vec![p.clone()], ekabuild_db::Durability::Relaxed)
+            {
+                Ok(n) => forgotten += n,
+                Err(ekabuild_db::DbError::PathInUse { .. }) => left.push(p),
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        if left.is_empty() || forgotten == before {
+            // Still referenced (e.g. by imported metadata-only rows): drop
+            // the content of cas-only ones, keeping their registration.
+            let mut dropped = 0usize;
+            for p in &left {
+                let cas_only = matches!(
+                    store.path_record(p).map_err(|e| e.to_string())?,
+                    Some(r) if r.state == ekabuild_db::PathState::CasOnly && r.root.is_some()
+                );
+                if cas_only {
+                    let p = p.clone();
+                    store
+                        .db()
+                        .write(ekabuild_db::Durability::Relaxed, move |t| {
+                            t.set_root(&p, None)
+                        })
+                        .map_err(|e| e.to_string())?;
+                    dropped += 1;
+                }
+            }
+            println!(
+                "forget: {forgotten} paths unregistered; {dropped} still referenced, content \
+                 dropped (cas-only); {} left alone",
+                left.len() - dropped
+            );
+            return Ok(true);
+        }
+        todo = left;
+    }
+}
+
+/// Seconds, or with an `s`, `m`, `h`, `d` or `w` suffix (as the daemon's
+/// `cas-retention-period`).
+fn duration_arg(v: &str) -> Res<u64> {
+    let (num, mult) = match v.as_bytes().last() {
+        Some(b's') => (&v[..v.len() - 1], 1),
+        Some(b'm') => (&v[..v.len() - 1], 60),
+        Some(b'h') => (&v[..v.len() - 1], 3600),
+        Some(b'd') => (&v[..v.len() - 1], 86_400),
+        Some(b'w') => (&v[..v.len() - 1], 604_800),
+        _ => (v, 1u64),
+    };
+    num.parse::<u64>()
+        .ok()
+        .and_then(|n| n.checked_mul(mult))
+        .ok_or_else(|| format!("'{v}': expected seconds or a number with s/m/h/d/w"))
+}
+
+/// Bytes, with an optional `K`, `M`, `G` or `T` suffix.
+fn size_arg(v: &str) -> Res<u64> {
+    let (num, shift) = match v.as_bytes().last().map(u8::to_ascii_uppercase) {
+        Some(b'K') => (&v[..v.len() - 1], 10),
+        Some(b'M') => (&v[..v.len() - 1], 20),
+        Some(b'G') => (&v[..v.len() - 1], 30),
+        Some(b'T') => (&v[..v.len() - 1], 40),
+        _ => (v, 0u32),
+    };
+    num.parse::<u64>()
+        .ok()
+        .and_then(|n| n.checked_mul(1u64 << shift))
+        .ok_or_else(|| format!("'{v}': expected bytes, optionally with K/M/G/T"))
+}
+
 /// A layout-independent digest of the store's content: the sorted object
 /// keys (with raw lengths) and the sorted root nodes, for comparing two
 /// stores built from the same input in different ways.
@@ -944,7 +1092,7 @@ fn main() -> ExitCode {
     let mut it = std::env::args().skip(1);
     let Some(cmd) = it.next() else {
         eprintln!(
-            "usage: ekabuild-store-check <dump-verify|import|render-verify|materialise|check|stats|crash-loop> ..."
+            "usage: ekabuild-store-check <dump-verify|import|render-verify|materialise|check|stats|compact|forget|crash-loop> ..."
         );
         return ExitCode::from(2);
     };
@@ -965,6 +1113,8 @@ fn main() -> ExitCode {
             .and_then(|s| print_stats(&s))
             .map(|()| true),
         "content-digest" => cmd_content_digest(&args),
+        "compact" => cmd_compact(&args),
+        "forget" => cmd_forget(&args),
         "crash-loop" => cmd_crash_loop(&args),
         "crash-child" => cmd_crash_child(&args),
         other => Err(format!("unknown command {other}")),

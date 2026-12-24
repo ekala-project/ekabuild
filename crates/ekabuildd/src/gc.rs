@@ -8,9 +8,12 @@
 //! `ekabuild-gc`; this module supplies the store operations.
 //!
 //! Deleting a path removes its DB row (with its references and derivation
-//! outputs) and its materialised tree. Its CAS objects stay in the packs:
-//! object-level reclamation (pack compaction) is not implemented yet, see
-//! `docs/concerns.md`.
+//! outputs) and its materialised tree, which is all `bytesFreed` counts,
+//! exactly as upstream's `deletePath` (the store dir is the authoritative
+//! store). The CAS is a second copy kept for cheap updates and transfers:
+//! after a deleting run, [`compact_cas`] reclaims pack space by the
+//! `cas-*` retention policy (`ekabuild_store::compact`), and reports it
+//! separately, as a log line to the client and in the daemon's log.
 
 use ekabuild_core::{StoreDir, StorePath};
 use ekabuild_db::{DbError, Durability, PathState};
@@ -18,6 +21,7 @@ use ekabuild_gc::{
     BoxError, DeleteError, GarbageCollector, GcAction, GcError, GcOptions, GcPathInfo, GcPaths,
     GcResults, GcSettings, GcStore, PathValidity, Roots, fsutil,
 };
+use ekabuild_store::CompactOptions;
 use ekabuild_wire::daemon::{self as wire, OpError};
 use ekabuild_wire::worker::GcAction as WireAction;
 
@@ -162,8 +166,8 @@ impl GcStore for GcView<'_> {
     }
 
     fn deletion_finished(&self) -> Result<(), BoxError> {
-        // ekabuild never hard-links into `.links`, but a C++ client sharing
-        // an isolated or owned store may have (`nix-store --optimise`).
+        // Upstream `removeUnusedLinks`: `.links` entries that `OptimiseStore`
+        // or `auto-optimise-store` (or a C++ client) made and nothing uses.
         fsutil::clean_links_dir(&self.0.store_dir_path.join(".links"))?;
         Ok(())
     }
@@ -209,12 +213,49 @@ pub(crate) fn find_roots(
     Ok(roots)
 }
 
-/// `CollectGarbage` (op 20). Blocking.
+/// The compaction policy from the daemon's `cas-*` settings.
+pub(crate) fn compact_options(s: &ekabuild_config::DaemonSettings) -> CompactOptions {
+    CompactOptions::default()
+        .with_retention_period(std::time::Duration::from_secs(s.cas_retention_period))
+        .with_retention_max_bytes(s.cas_retention_max_size)
+        .with_min_dead_percent(s.cas_compaction_dead_percent)
+        // A GC reply should not wait long behind a running substitution.
+        .with_lease_timeout(std::time::Duration::from_secs(10))
+}
+
+/// Reclaims CAS pack space after a deleting GC (`cas-compact-on-gc`).
+/// Never fails the GC: returns the line to log to the client.
+pub(crate) fn compact_cas(d: &Daemon) -> Option<String> {
+    if !d.settings.cas_compact_on_gc {
+        return None;
+    }
+    let line = match d.store.compact_objects(&compact_options(&d.settings)) {
+        Ok(r) => {
+            tracing::info!(
+                reclaimed_bytes = r.reclaimed_bytes,
+                retained_bytes = r.retained_bytes,
+                packs_compacted = r.packs_compacted.len(),
+                "{}",
+                r.summary()
+            );
+            r.summary()
+        }
+        Err(e) => {
+            let msg = format!("CAS compaction failed: {e}");
+            tracing::warn!("{msg}");
+            msg
+        }
+    };
+    Some(line)
+}
+
+/// `CollectGarbage` (op 20). Blocking. Returns the results and, after a
+/// deleting run, the CAS compaction line for the client's log.
 pub(crate) fn collect_garbage(
     d: &Daemon,
     s: &ekabuild_config::DaemonSettings,
     opts: wire::GcOptions,
-) -> Result<wire::GcResults, OpError> {
+) -> Result<(wire::GcResults, Option<String>), OpError> {
     // `daemon.cc`: refused for every client.
     if opts.ignore_liveness {
         return Err(OpError::new("you are not allowed to ignore liveness"));
@@ -254,8 +295,17 @@ pub(crate) fn collect_garbage(
             max_freed: opts.max_freed,
         })
         .map_err(gc_err)?;
-    Ok(wire::GcResults {
-        paths: r.paths,
-        bytes_freed: r.bytes_freed,
-    })
+    // After the path-level run (and outside `gc.lock`): CAS objects are
+    // never roots or paths, and compaction never changes what is valid.
+    drop(_builds);
+    let cas = matches!(action, GcAction::DeleteDead | GcAction::DeleteSpecific)
+        .then(|| compact_cas(d))
+        .flatten();
+    Ok((
+        wire::GcResults {
+            paths: r.paths,
+            bytes_freed: r.bytes_freed,
+        },
+        cas,
+    ))
 }

@@ -42,14 +42,59 @@ create table ingest_failures (
 ) without rowid;
 "#;
 
+/// Schema v2: the journal of dead roots that drives CAS retention
+/// (`crate::compact`). Triggers on ekabuild-db's `paths` table record the
+/// root node of every path that is deleted, or whose root node is replaced
+/// or cleared, so every way a path's content can lose its last reference
+/// is covered without the deleting code knowing about the CAS. Symlink
+/// roots hold no objects and are not recorded.
+const STORE_SCHEMA_V2: &str = r#"
+create table cas_dead_roots (
+    kind   integer not null check (kind in (0, 1)),   -- paths.root_kind: file, directory
+    digest blob    not null check (length(digest) = 32),
+    size   integer not null check (size >= 0),
+    time   integer not null,                         -- unix seconds of the last death
+    seq    integer not null,                         -- order of deaths (ties in `time`)
+    primary key (digest, kind)
+) without rowid;
+create index cas_dead_roots_seq on cas_dead_roots (seq);
+
+create trigger cas_dead_roots_on_delete after delete on paths
+when old.root_kind in (0, 1)
+begin
+    insert into cas_dead_roots (kind, digest, size, time, seq)
+    values (old.root_kind, old.root_digest, old.root_size, cast(strftime('%s', 'now') as integer),
+            (select coalesce(max(seq), 0) + 1 from cas_dead_roots))
+    on conflict (digest, kind) do update set time = excluded.time, seq = excluded.seq;
+end;
+
+create trigger cas_dead_roots_on_update after update of root_kind, root_digest on paths
+when old.root_kind in (0, 1)
+     and (new.root_kind is not old.root_kind or new.root_digest is not old.root_digest)
+begin
+    insert into cas_dead_roots (kind, digest, size, time, seq)
+    values (old.root_kind, old.root_digest, old.root_size, cast(strftime('%s', 'now') as integer),
+            (select coalesce(max(seq), 0) + 1 from cas_dead_roots))
+    on conflict (digest, kind) do update set time = excluded.time, seq = excluded.seq;
+end;
+"#;
+
 /// ekabuild-store's migrations; pass them in
 /// [`DbOptions::migrations`](ekabuild_db::DbOptions::migrations).
-pub const STORE_MIGRATIONS: &[Migration] = &[Migration {
-    domain: STORE_DOMAIN,
-    version: 1,
-    name: "object-index",
-    step: MigrationStep::Sql(STORE_SCHEMA_V1),
-}];
+pub const STORE_MIGRATIONS: &[Migration] = &[
+    Migration {
+        domain: STORE_DOMAIN,
+        version: 1,
+        name: "object-index",
+        step: MigrationStep::Sql(STORE_SCHEMA_V1),
+    },
+    Migration {
+        domain: STORE_DOMAIN,
+        version: 2,
+        name: "cas-dead-roots",
+        step: MigrationStep::Sql(STORE_SCHEMA_V2),
+    },
+];
 
 /// Inserts object rows on `conn` (insert-or-ignore), e.g. inside a write
 /// batch together with path rows.
@@ -75,6 +120,61 @@ pub(crate) fn insert_object_rows(
             e.location.codec as u8,
             e.location.raw_len,
             e.location.stored_len,
+        ])?;
+    }
+    Ok(())
+}
+
+/// Moves object rows to new locations (compaction): each `(old, new)`
+/// pair updates the row of `old`'s key if it is still at `old`'s location.
+pub(crate) fn move_object_rows(
+    conn: &Connection,
+    moves: &[(ObjectEntry, ObjectLocation)],
+) -> Result<(), DbError> {
+    let mut stmt = conn.prepare_cached(
+        "update objects set pack = ?3, offset = ?4 \
+         where digest = ?1 and kind = ?2 and pack = ?5 and offset = ?6",
+    )?;
+    for (old, new) in moves {
+        let off = |o: u64| {
+            i64::try_from(o).map_err(|_| DbError::Corrupt {
+                table: "objects",
+                key: old.digest.to_string(),
+                reason: "offset out of range".into(),
+            })
+        };
+        stmt.execute(params![
+            &old.digest.as_bytes()[..],
+            old.kind as u8,
+            new.pack,
+            off(new.offset)?,
+            old.location.pack,
+            off(old.location.offset)?,
+        ])?;
+    }
+    Ok(())
+}
+
+/// Deletes object rows (compaction), each only if it is still at the
+/// given location.
+pub(crate) fn delete_object_rows(
+    conn: &Connection,
+    entries: &[ObjectEntry],
+) -> Result<(), DbError> {
+    let mut stmt = conn.prepare_cached(
+        "delete from objects where digest = ?1 and kind = ?2 and pack = ?3 and offset = ?4",
+    )?;
+    for e in entries {
+        let offset = i64::try_from(e.location.offset).map_err(|_| DbError::Corrupt {
+            table: "objects",
+            key: e.digest.to_string(),
+            reason: "offset out of range".into(),
+        })?;
+        stmt.execute(params![
+            &e.digest.as_bytes()[..],
+            e.kind as u8,
+            e.location.pack,
+            offset
         ])?;
     }
     Ok(())

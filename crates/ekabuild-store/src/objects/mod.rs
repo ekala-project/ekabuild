@@ -66,7 +66,20 @@
 //!   [`ObjectStore::prepare_commit`] does the first two steps and hands back
 //!   the rows; [`ObjectStore::commit`] also inserts them into the index.
 //!   Orphaned pack bytes (written, never committed) are allowed and are
-//!   reclaimed by compaction (post-M1).
+//!   reclaimed by compaction.
+//!
+//! # Reclamation
+//!
+//! Packs are never modified in place. Compaction (`crate::compact`,
+//! [`Store::compact_objects`](crate::Store::compact_objects)) copies the
+//! records worth keeping out of mostly-dead packs into a new pack, fsyncs
+//! it, moves their index rows in one durable transaction, and only then
+//! unlinks the old packs. Readers hold a shared *gate* across each lookup
+//! and pack read, which compaction takes exclusively while it commits, so
+//! no read uses a location into an unlinked pack. Dedup hits on committed
+//! objects are tracked while compaction runs, and ingests hold an
+//! [`IngestLease`] from their first dedup check until their registration,
+//! so an object an ingest is about to reference is never dropped.
 //!
 //! # Recovery
 //!
@@ -98,8 +111,8 @@ pub use pack::{
     PACK_TARGET_SIZE, PackScan, RebuildReport, ScanIssue, list_packs, pack_file_name,
     pack_sync_note, rebuild_index, scan_pack,
 };
-pub use store::{CommitSet, FileReader, ObjectStore, StoreOptions, StoredFile};
-pub(crate) use store::{Precheck, prepare_record};
+pub use store::{CommitSet, FileReader, IngestLease, ObjectStore, StoreOptions, StoredFile};
+pub(crate) use store::{Precheck, Tracking, prepare_record};
 
 /// The kind of a stored object (the record's `kind` byte).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]

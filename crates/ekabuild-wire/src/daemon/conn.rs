@@ -75,6 +75,21 @@ impl Limits {
     }
 }
 
+/// Which daemon a connection is served by (`daemon::RecursiveFlag`,
+/// `nix:src/libstore/include/nix/store/daemon.hh`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum Recursion {
+    /// The daemon socket.
+    #[default]
+    NotRecursive,
+    /// The socket of a `recursive-nix` build (`AddToStoreScanning` is
+    /// served).
+    Recursive,
+    /// The socket of a `builder-rpc-v0` build: only an allowlist of
+    /// operations, plus `SubmitOutput` (`daemon.cc:329-347`).
+    Submitted,
+}
+
 /// How the server greets a client.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerConfig {
@@ -97,6 +112,12 @@ pub struct ServerConfig {
     /// Whether a successful `SetOptions` sets the logger's verbosity to the
     /// client's (upstream: yes, except in recursive daemons).
     pub apply_client_verbosity: bool,
+    /// Which operations are served (see [`Recursion`]).
+    pub recursion: Recursion,
+    /// The `dynamic-derivations` experimental feature is enabled:
+    /// `SubmitOutput` and `AddToStoreScanning` require it before
+    /// `startWork`, so a refusal is fatal (`daemon.cc:1085`, `:1114`).
+    pub dynamic_derivations: bool,
 }
 
 impl ServerConfig {
@@ -115,7 +136,31 @@ impl ServerConfig {
             limits: Limits::default(),
             verbosity: Verbosity::Info,
             apply_client_verbosity: true,
+            recursion: Recursion::NotRecursive,
+            dynamic_derivations: false,
         }
+    }
+
+    /// The daemon of a recursive build (`processConnection` with
+    /// `NotTrusted` and a `RecursiveFlag`, `daemon.cc:1162-1180`): the
+    /// client is untrusted; a `recursive-nix` socket advertises
+    /// `disable-set-options` and `add-to-store-scanning` on top of the
+    /// latest version, a `builder-rpc-v0` socket the fixed
+    /// [`WorkerVersion::builder_rpc_v0`]; the client's verbosity is not
+    /// applied.
+    pub fn recursive(recursion: Recursion) -> Self {
+        let mut c = Self::new(false);
+        c.version = match recursion {
+            Recursion::NotRecursive => WorkerVersion::latest(),
+            Recursion::Recursive => WorkerVersion::latest().with_features([
+                crate::version::FEATURE_DISABLE_SET_OPTIONS,
+                crate::version::FEATURE_ADD_TO_STORE_SCANNING,
+            ]),
+            Recursion::Submitted => WorkerVersion::builder_rpc_v0(),
+        };
+        c.apply_client_verbosity = recursion == Recursion::NotRecursive;
+        c.recursion = recursion;
+        c
     }
 }
 

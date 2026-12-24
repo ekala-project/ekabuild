@@ -46,7 +46,38 @@
   2. fsync the pack;
   3. commit index rows plus path rows in one transaction.
 
-  Orphaned pack bytes are allowed and get reclaimed by compaction (post-M1).
+  Orphaned pack bytes are allowed and get reclaimed by compaction (see below).
+
+## CAS reclamation (pack compaction)
+
+*Added 2026-12-23 (concern 35). Code: `crates/ekabuild-store/src/compact.rs`, `Store::compact_objects`.*
+
+The CAS is a **second copy** of the store's content, kept so closures and paths can be updated and transferred cheaply (Decision 3). The store dir stays the authoritative, user-visible store: reclamation never touches it, never changes what is registered or valid ("valid" stays "materialised in the store dir"), and `CollectGarbage`'s `bytesFreed` keeps upstream's meaning (bytes `deletePath` freed in the store dir). CAS reclamation is reported separately.
+
+- **Liveness: mark, not refcounts.** An object is live if it is reachable from the root node of any registered path (valid or cas-only) through directory and blob-index objects. Each run loads every index row into one sorted array (≈60 B per object: ~180 MiB at 3 M objects), walks all registered roots in parallel, and reads each reachable directory and blob index once (verified); chunks are only marked. Refcounts were rejected: they put a read-modify-write per object on the ingest hot path, still need the old tree walked on delete, and leak after crashes (attic #64/#66/#361). Measured on 500 paths of this machine's system closure (110 k objects, 649 MiB of packs): marking takes 0.01–0.2 s warm.
+- **Retention.** Dead objects are what make the *next* update or transfer cheap: a new generation shares most chunks with the one just deleted. Triggers on `paths` journal the root node of every deleted path, and every replaced or cleared root, in `cas_dead_roots` (time and order of death). Roots that died less than `cas-retention-period` ago are walked like live roots, newest first, until `cas-retention-max-size` bytes of retained-only records is reached; older entries are pruned. Dead objects without a journal entry (abandoned ingests, garbage from before the journal) are not retained.
+- **Compaction.** A *sealed* pack (not the active pack, holding no pending object) is rewritten once at least `cas-compaction-dead-percent` of its bytes is neither live nor retained; a fully dead pack is just deleted. The active pack is sealed for compaction (later writes open a new pack) only if it qualifies, holds no pending object, and nothing was appended since the run's snapshot. Per batch (at most one pack's worth of kept records):
+  1. copy the kept records byte-for-byte, verified, into a fresh pack (`O_EXCL`, new id); fdatasync it; fsync the pack dir;
+  2. under the exclusive *reclamation gate*, one **durable** transaction moves the kept rows and deletes the dropped ones;
+  3. unlink the old packs; fsync the pack dir.
+
+  A crash before 2 leaves an orphan pack with no rows; after 2, old packs with no rows. Both are fully dead and deleted by the next run. A power loss can only lose unsynced bytes of the new pack, which no row references until 2 commits.
+- **Concurrency.**
+  - *Reads* hold the gate shared across index lookup and pack read, so once step 2 releases it no reader holds a location in an old pack, and the old packs (and their cached fds) can go.
+  - *Ingest* may deduplicate against an object the run found dead. While a run is active, every dedup hit on a committed object is recorded (under the shared gate, so none falls between the run's last look and its commit); such objects are kept, and a batch whose dropped rows were hit after it was copied is abandoned and retried. Hits from before the run are covered by ingest leases (held from an ingest's first dedup check until its registration): the run waits for older leases before loading the index, and is skipped if they outlast `lease_timeout` (10 s in the daemon).
+  - One run at a time; the store's state-dir lock keeps other processes out.
+- **Triggers.** `CollectGarbage` with a deleting action (`cas-compact-on-gc`, default on) compacts after the path-level run, outside `gc.lock`, and sends one `Info` log line (`CAS compaction: … MiB reclaimed; … MiB retained …`) to the client plus a `tracing` event. Manually: `ekabuild-store-check compact --state DIR [--dry-run] [--retention-period DUR] [--retention-max-size N] [--dead-percent P]` (daemon stopped).
+- **Settings** (ekabuild's own, daemon-wide: clients cannot override them):
+
+  | Setting | Default | Meaning |
+  |---|---|---|
+  | `cas-retention-period` | `14d` | keep objects of paths deleted less than this ago (`s/m/h/d/w` suffixes; `0` keeps nothing) |
+  | `cas-retention-max-size` | `4G` | at most this many bytes of pack records kept for deleted paths, newest first |
+  | `cas-compaction-dead-percent` | `50` | rewrite a pack once this share of it is reclaimable (1–100; casita uses 50) |
+  | `cas-compact-on-gc` | `true` | compact after every deleting `CollectGarbage` |
+
+  14 days covers two weekly update cycles; 4 GiB covers a few weekly deltas (0.9–1.8 GiB compressed per mass-rebuild week, `research/experiments/dedup-results.md`).
+- **Measured** (500 paths of the system closure, 1.70 GiB NAR, 649 MiB packs; 250 paths' content then dropped): with default retention nothing is reclaimed (319 MiB retained for 249 roots, 0.3 s); with `--retention-period 0` the default threshold reclaims 219 MiB from 2 of 3 packs in 1.9 s, and `--dead-percent 1` the remaining 100 MiB in 1.8 s (649 → 330 MiB, every remaining path re-renders its narHash).
 
 ## NAR (ekabuild-nar)
 

@@ -238,8 +238,16 @@ pub(crate) fn init(daemon: &Arc<Daemon>) -> Builds {
     let xp = xp_of(s);
     let mut system_features =
         other_list(s, "system-features").unwrap_or_else(default_system_features);
+    // `Store::Config::getDefaultSystemFeatures` (`nix:src/libstore/store-api.cc:398-413`).
     if xp.ca_derivations {
         system_features.insert("ca-derivations".to_owned());
+    }
+    let recursive_nix = xp_names.contains("recursive-nix");
+    if recursive_nix {
+        system_features.insert(ekabuild_build::recursive::FEATURE_RECURSIVE_NIX.to_owned());
+    }
+    if xp.dynamic_derivations {
+        system_features.insert(ekabuild_build::recursive::FEATURE_BUILDER_RPC_V0.to_owned());
     }
     let system = other(s, "system")
         .map(|v| v.trim().to_owned())
@@ -268,6 +276,7 @@ pub(crate) fn init(daemon: &Arc<Daemon>) -> Builds {
         system_features,
         xp,
         configurable_impure_env: xp_names.contains("configurable-impure-env"),
+        recursive_nix,
         ignored_acls: other_list(s, "ignored-acls")
             .unwrap_or_else(ekabuild_build::register::default_ignored_acls),
         hook_env: hook_env(daemon),
@@ -281,6 +290,7 @@ pub(crate) fn init(daemon: &Arc<Daemon>) -> Builds {
         signer: KeySigner::load(s, daemon.store_dir().clone()),
     });
     let executor = LocalExecutor::new(config, host, Arc::new(SingleUid), pool);
+    executor.set_recursive_daemon(Arc::new(crate::recursive::RecursiveServer::new(daemon)));
     let mut sc = SchedConfig::new(daemon.store_dir().clone());
     sc.xp = xp;
     sc.always_allow_substitutes = other_bool(s, "always-allow-substitutes", false);
@@ -454,6 +464,7 @@ pub(crate) fn write_derivation(d: &Daemon, drv: &Derivation) -> Result<StorePath
         ekabuild_core::HashAlgo::Sha256,
         &format!("{}.drv", drv.name),
         refs,
+        crate::optimise::auto_optimise(&d.settings),
     )
     .map_err(|e| e.msg)?;
     Ok(info.path)
@@ -548,6 +559,8 @@ pub(crate) struct RequestCx<'a> {
     pub(crate) roots: &'a Roots,
     pub(crate) settings: &'a Arc<DaemonSettings>,
     pub(crate) subst: SubstCx,
+    /// The request comes from a running build (recursive Nix).
+    pub(crate) nested: bool,
 }
 
 /// `builders`, with an `@file` resolved: empty when the file is missing
@@ -628,6 +641,7 @@ fn job_settings(cx: &RequestCx<'_>) -> JobSettings {
         },
         roots: Some(Arc::new(move |paths: &[StorePath]| roots.add_all(paths))),
         signer: Some(Arc::new(KeySigner::load(s, cx.daemon.store_dir().clone()))),
+        auto_optimise_store: crate::optimise::auto_optimise(s),
     }
 }
 
@@ -652,6 +666,7 @@ fn request(cx: &RequestCx<'_>, targets: Vec<Target>, mode: BuildMode) -> BuildRe
         priority: Priority::Interactive,
         builders: effective_builders(&s.builders),
         context: Some(JobContext::new(Arc::new(job_settings(cx)))),
+        nested: cx.nested,
     };
     BuildRequest {
         targets,

@@ -337,3 +337,88 @@ async fn gc_socket_acknowledges_roots() {
     // `gc.lock` exists next to it (taken for every run).
     assert!(d.root().join("var/nix/gc.lock").exists());
 }
+
+fn pack_bytes(d: &Daemon) -> u64 {
+    std::fs::read_dir(d.root().join("var/nix/ekabuild/cas/packs"))
+        .unwrap()
+        .map(|e| e.unwrap().metadata().unwrap().len())
+        .sum()
+}
+
+/// Hex text that zstd cannot shrink much.
+fn noise(len: usize, seed: u64) -> String {
+    let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    (0..len)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            char::from(b"0123456789abcdef"[(x & 15) as usize])
+        })
+        .collect()
+}
+
+/// A deleting GC compacts the CAS by the `cas-*` policy and reports it as
+/// a log line; `bytesFreed` keeps upstream's meaning (the store dir only).
+#[tokio::test(flavor = "multi_thread")]
+async fn gc_compacts_the_cas_by_policy() {
+    for (conf, reclaim) in [
+        (
+            "cas-retention-period = 0\ncas-compaction-dead-percent = 1\n",
+            true,
+        ),
+        ("cas-compaction-dead-percent = 1\n", false), // retained 14 days
+        (
+            "cas-retention-period = 0\ncas-compact-on-gc = false\n",
+            false,
+        ),
+    ] {
+        let d = Daemon::start(&["--force-trusted"], conf);
+        let mut c = d.connect().await;
+        let keep = add_text(&mut c, "keep", &noise(50_000, 99), &[]).await;
+        let mut dead = Vec::new();
+        for i in 0..4 {
+            dead.push(add_text(&mut c, &format!("dead{i}"), &noise(200_000, i), &[]).await);
+        }
+        drop(c);
+        let mut c = d.connect().await;
+        c.call(&set_options(&[])).await.unwrap();
+        let link = d.root().join("keep-root");
+        c.call(&Request::AddPermRoot(AddPermRootRequest {
+            path: keep.clone(),
+            gc_root: link.to_string_lossy().into_owned(),
+        }))
+        .await
+        .unwrap();
+        let before = pack_bytes(&d);
+        let (log, r) = c
+            .call_logged(&gc(GcAction::DeleteDead, None, u64::MAX))
+            .await;
+        let Response::Gc(r) = r.unwrap() else {
+            panic!()
+        };
+        let want: BTreeSet<String> = dead.iter().map(ToString::to_string).collect();
+        assert!(want.is_subset(&names(&d, &r)), "{conf}: {r:?}");
+        // The trees only (upstream's `deletePath` accounting): about
+        // 4 × 200 kB, never the pack bytes on top.
+        assert!(r.bytes_freed >= 800_000, "{conf}: {r:?}");
+        assert!(r.bytes_freed < 1_200_000, "{conf}: {r:?}");
+        let after = pack_bytes(&d);
+        if reclaim {
+            assert!(log.contains("CAS compaction:"), "{conf}: {log}");
+            assert!(
+                before - after >= 400_000,
+                "{conf}: {before} -> {after}\n{log}"
+            );
+        } else {
+            assert!(after >= before, "{conf}: {before} -> {after}\n{log}");
+        }
+        assert_eq!(
+            log.contains("CAS compaction"),
+            !conf.contains("on-gc = false")
+        );
+        // The kept path still renders from the CAS.
+        assert!(c.is_valid(&keep).await);
+        assert!(!c.nar_from_path(&keep).await.is_empty());
+    }
+}

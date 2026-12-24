@@ -24,7 +24,7 @@ mod ops;
 mod payload;
 mod serve;
 
-pub use conn::{Limits, ServeError, ServerConfig, ServerConnection};
+pub use conn::{Limits, Recursion, ServeError, ServerConfig, ServerConnection};
 pub use handler::{OpContext, OpHandler, OpResult};
 pub use logger::{
     ANSI_GREEN, ANSI_NORMAL, ANSI_RED, ANSI_WARNING, ActivityId, ActivityType, ConnReader,
@@ -33,11 +33,11 @@ pub use logger::{
 };
 pub use ops::{
     AddBuildLogRequest, AddMultipleToStoreRequest, AddPermRootRequest, AddSignaturesRequest,
-    AddTextToStoreRequest, AddToStoreNarRequest, AddToStoreRequest, BasicDerivation,
-    BuildDerivationRequest, BuildPathsRequest, ClientSettings, DerivationOutputRaw, DumpFormat,
-    GcOptions, GcPaths, GcResults, InputStream, MissingInfo, OpInfo, QueryValidPathsRequest,
-    Request, RequestError, Response, Roots, SubstitutablePathInfo, TrustRequirement,
-    VerifyStoreRequest, invalid_op, op_info,
+    AddTextToStoreRequest, AddToStoreNarRequest, AddToStoreRequest, AddToStoreScanningRequest,
+    BasicDerivation, BuildDerivationRequest, BuildPathsRequest, ClientSettings,
+    DerivationOutputRaw, DumpFormat, GcOptions, GcPaths, GcResults, InputStream, MissingInfo,
+    OpInfo, QueryValidPathsRequest, Request, RequestError, Response, Roots, SubmitOutputRequest,
+    SubstitutablePathInfo, TrustRequirement, VerifyStoreRequest, invalid_op, op_info,
 };
 pub use payload::{AddMultipleToStoreReader, NarReader, NarSink, Payload};
 pub use serve::serve_connection;

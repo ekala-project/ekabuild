@@ -129,7 +129,7 @@ pub struct LinksStats {
 
 /// Upstream's `.links` cleanup after deleting actions: unlink every entry
 /// with link count 1. Freed bytes are not counted (the deletions already
-/// were). A missing directory is fine (ekabuild never creates one).
+/// were). A missing directory is fine (upstream always has one).
 pub fn clean_links_dir(links_dir: &Path) -> io::Result<LinksStats> {
     let entries = match fs::read_dir(links_dir) {
         Ok(e) => e,

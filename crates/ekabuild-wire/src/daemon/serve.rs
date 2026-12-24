@@ -35,7 +35,7 @@ use crate::error::WireError;
 use crate::version::FEATURE_DELETE_DEAD_SPECIFIC_REFERRERS;
 use crate::worker::{BuildMode, GcAction, Op};
 
-use super::conn::{ServeError, ServerConnection};
+use super::conn::{Recursion, ServeError, ServerConnection};
 use super::handler::{OpContext, OpHandler, OpResult};
 use super::logger::{ConnReader, Logger, OpError, StderrMessage, magenta};
 use super::ops::{GcPaths, Request, RequestError, Response, invalid_op, op_info};
@@ -99,9 +99,18 @@ pub async fn serve_connection<H: OpHandler>(
             let _ = logger.stop_work(Err(&e)).await;
             return Err(ServeError::Fatal(e));
         }
+        if let Some(msg) = recursion_refusal(config.recursion, n) {
+            return Err(fatal(&logger, OpError::new(msg)).await);
+        }
         let op = Op::from_u64(n).filter(|op| {
             let info = op_info(*op);
-            info.served && info.feature.is_none_or(|f| version.has_feature(f))
+            let served = info.served
+                || match op {
+                    Op::SubmitOutput => config.recursion == Recursion::Submitted,
+                    Op::AddToStoreScanning => config.recursion != Recursion::NotRecursive,
+                    _ => false,
+                };
+            served && info.feature.is_none_or(|f| version.has_feature(f))
         });
         let Some(op) = op else {
             return Err(fatal(&logger, OpError::new(invalid_op(n))).await);
@@ -122,6 +131,32 @@ pub async fn serve_connection<H: OpHandler>(
 
 fn err(msg: &str) -> OpError {
     OpError::new(msg)
+}
+
+/// The operations a `builder-rpc-v0` socket serves (`daemon.cc:329-347`).
+const SUBMITTED_OPS: [Op; 7] = [
+    Op::AddToStore,
+    Op::AddMultipleToStore,
+    Op::AddToStoreNar,
+    Op::AddToStoreScanning,
+    Op::SubmitOutput,
+    Op::AddTempRoot,
+    Op::IsValidPath,
+];
+
+/// The allowlist of a `builder-rpc-v0` socket, checked before anything
+/// else (any other number, even an unknown one, is refused this way).
+fn recursion_refusal(recursion: Recursion, n: u64) -> Option<String> {
+    if recursion != Recursion::Submitted {
+        return None;
+    }
+    if SUBMITTED_OPS.iter().any(|op| *op as u64 == n) {
+        return None;
+    }
+    Some(format!(
+        "Operation {} not allowed inside derivation",
+        magenta(n)
+    ))
 }
 
 /// One operation (`performOp`). `Err` is an I/O failure on the connection.
@@ -148,6 +183,14 @@ async fn perform_op<H: OpHandler>(
                      and probably want to do that instead."),
             )
             .await,
+        ));
+    }
+
+    // `SubmitOutput` requires `dynamic-derivations` before reading its
+    // arguments (`daemon.cc:1114`).
+    if op == Op::SubmitOutput && !config.dynamic_derivations {
+        return Ok(Next::Close(
+            fatal(logger, missing_dynamic_derivations()).await,
         ));
     }
 
@@ -211,6 +254,13 @@ async fn perform_op<H: OpHandler>(
             {
                 Some("repairing is not allowed because you are not in 'trusted-users'")
             }
+            // After the name and method, before `startWork`
+            // (`daemon.cc:1081-1093`).
+            Request::AddToStoreScanning(_) if !config.dynamic_derivations => {
+                return Ok(Next::Close(
+                    fatal(logger, missing_dynamic_derivations()).await,
+                ));
+            }
             Request::CollectGarbage(o)
                 if o.action == GcAction::DeleteDead
                     && matches!(o.paths, GcPaths::Specific { .. })
@@ -269,9 +319,9 @@ async fn perform_op<H: OpHandler>(
             None if v.at_least(1, 23) => Payload::framed(reader, limits.max_frame),
             None => Payload::tunnel(reader, logger.chan.clone(), a.info.info.nar_size),
         },
-        Request::AddMultipleToStore(_) | Request::AddBuildLog(_) => {
-            Payload::framed(reader, limits.max_frame)
-        }
+        Request::AddMultipleToStore(_)
+        | Request::AddBuildLog(_)
+        | Request::AddToStoreScanning(_) => Payload::framed(reader, limits.max_frame),
         _ => Payload::empty(),
     };
 
@@ -328,6 +378,14 @@ async fn perform_op<H: OpHandler>(
             }
         }
     }
+}
+
+/// `experimentalFeatureSettings.require(Xp::DynamicDerivations)`.
+fn missing_dynamic_derivations() -> OpError {
+    OpError::new(
+        "experimental Nix feature 'dynamic-derivations' is disabled; \
+         add '--extra-experimental-features dynamic-derivations' to enable it",
+    )
 }
 
 /// Checks upstream makes after `startWork`: recoverable errors.
@@ -472,5 +530,12 @@ async fn dispatch<H: OpHandler>(
             R::Ack
         }
         Request::QueryPathInfos(ps) => R::PathInfos(h.query_path_infos(cx, ps).await?),
+        Request::SubmitOutput(r) => {
+            h.submit_output(cx, r).await?;
+            R::Ack
+        }
+        Request::AddToStoreScanning(r) => {
+            R::ValidPathInfo(h.add_to_store_scanning(cx, r, payload).await?)
+        }
     })
 }

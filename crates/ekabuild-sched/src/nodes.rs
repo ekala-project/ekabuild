@@ -812,9 +812,11 @@ async fn output_node(
         })
         .collect();
     for (idrv_path, node) in &drv.inputs.drvs {
+        // Dynamic inputs (`drv^out^…`) always go through resolution
+        // (`should_resolve`), which obtains them with their goals.
         if !node.dynamic_outputs.is_empty() {
             return Err(format!(
-                "derivation '{}' depends on outputs of a dynamic derivation, which is not supported yet",
+                "internal error: derivation '{}' depends on outputs of a dynamic derivation but was not resolved",
                 msg::m(sd.display(&drv_path))
             ));
         }
@@ -992,8 +994,9 @@ async fn resolve_inputs(
         .collect();
     let mut paths: BTreeMap<(SingleDerivedPath, String), StorePath> = BTreeMap::new();
 
-    // The build trace (`BuildTraceTrampolineGoal`). Dynamic inputs go
-    // straight to their goals below (M3c).
+    // The build trace (`BuildTraceTrampolineGoal`). Dynamic inputs
+    // (`drv^out^…`) go straight to their goals below, whose trampolines
+    // obtain the inner derivation first.
     let mut traced = Vec::new();
     let mut deps = Vec::new();
     for (d, o) in &inputs {
@@ -1351,6 +1354,9 @@ async fn build_node(
             let p = policy.borrow_and_update().clone();
             if let Some(r) = rejected(&p) {
                 return Ok(r);
+            }
+            if p.nested {
+                break pool.acquire_nested(p.cores);
             }
             if let Some(reason) = pool.wait_reason() {
                 cx.emit(&BuildEvent::Waiting(reason.to_owned()));

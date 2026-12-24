@@ -262,6 +262,24 @@ impl TokenPool {
         }
     }
 
+    /// Admit at once, even beyond the limits: a build that a running build
+    /// waits for (recursive Nix), which would otherwise deadlock when that
+    /// build holds the last slot. It takes the CPU tokens that are free
+    /// (at least one, at most `cores`; 0 = all).
+    pub fn acquire_nested(&self, cores: u32) -> Grant {
+        let mut st = self.state.lock();
+        let free = st.cpus.saturating_sub(st.used_cpus);
+        let want = if cores == 0 { st.cpus } else { cores };
+        let cores = want.min(free).max(1);
+        st.used_slots += 1;
+        st.used_cpus += cores;
+        Grant {
+            pool: Arc::clone(&self.state),
+            cores,
+            live: true,
+        }
+    }
+
     /// Wait for admission. `cores` is the build's effective `cores`
     /// setting (0 = all). Cancel-safe: dropping the future leaves the queue.
     pub async fn acquire(&self, ticket: Ticket, class: Priority, cores: u32) -> Grant {

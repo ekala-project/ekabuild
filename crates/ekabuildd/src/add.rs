@@ -521,6 +521,7 @@ pub(crate) fn add_nar_with_info(
     roots: &TempRootSession,
     info: ValidPathInfo,
     reader: impl Read,
+    optimise: bool,
 ) -> Result<(), OpError> {
     let Prepared::Go(guard) = prepare_add(daemon, roots, &info)? else {
         return Ok(());
@@ -533,7 +534,7 @@ pub(crate) fn add_nar_with_info(
         )
         .map_err(|e| store_err(daemon, &info.path, e))?;
     check_ingested(daemon, &ing, &info)?;
-    finish_add(daemon, &info, ing)?;
+    finish_add(daemon, &info, ing, optimise)?;
     drop(guard);
     Ok(())
 }
@@ -559,6 +560,7 @@ pub(crate) fn add_dump(
     algo: HashAlgo,
     name: &str,
     references: BTreeSet<StorePath>,
+    optimise: bool,
 ) -> Result<ValidPathInfo, OpError> {
     let mut reader = BufReader::with_capacity(256 * 1024, reader);
     let (ing, streamed) = match (dump, method) {
@@ -601,7 +603,7 @@ pub(crate) fn add_dump(
     check_references(daemon, &info)?;
     info.info.nar_hash = ing.nar().hash.clone();
     info.info.nar_size = ing.nar().size;
-    finish_add(daemon, &info, ing)
+    finish_add(daemon, &info, ing, optimise)
 }
 
 /// Hashes what passes through.
@@ -670,11 +672,14 @@ fn drv_outputs(
 /// derivation outputs, in the same write) and materialises it. The caller
 /// holds the path lock, has temp-rooted the path, checked its references
 /// and verified the content. A failed materialisation rolls the
-/// registration back. Blocking.
+/// registration back. With `optimise` (`auto-optimise-store`), the new
+/// tree is hard-linked to `.links` as upstream's `optimisePath`.
+/// Blocking.
 pub(crate) fn finish_add(
     daemon: &Daemon,
     info: &ValidPathInfo,
     ing: IngestedNar,
+    optimise: bool,
 ) -> Result<ValidPathInfo, OpError> {
     let path = &info.path;
     let p = daemon.print(path);
@@ -693,6 +698,7 @@ pub(crate) fn finish_add(
         }
         return Err(e);
     }
+    crate::optimise::auto_optimise_path(daemon, optimise, path);
     daemon.query_path_info(path)
 }
 

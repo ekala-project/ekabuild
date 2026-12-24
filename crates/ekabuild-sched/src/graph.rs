@@ -127,6 +127,9 @@ pub(crate) struct Policy {
     pub(crate) cores: u32,
     /// The executor context of the oldest interested request.
     pub(crate) context: Option<crate::JobContext>,
+    /// Some interested request comes from a running build (recursive
+    /// Nix): admit without waiting for a slot.
+    pub(crate) nested: bool,
 }
 
 /// Most permissive of two limits where 0 is "unlimited".
@@ -147,6 +150,7 @@ impl Policy {
                 priority: o.priority,
                 cores: o.cores,
                 context: o.context.clone(),
+                nested: o.nested,
             };
             p = Some(match p {
                 None => q,
@@ -163,6 +167,7 @@ impl Policy {
                         p.cores.max(q.cores)
                     },
                     context: p.context.or(q.context),
+                    nested: p.nested || q.nested,
                 },
             });
         }
@@ -175,6 +180,7 @@ impl Policy {
             priority: Priority::Batch,
             cores: 0,
             context: None,
+            nested: false,
         })
     }
 }

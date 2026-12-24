@@ -21,8 +21,8 @@ use std::io::{Read, Write};
 use ekabuild_core::hash::HashFormat;
 use ekabuild_core::{
     BuildResult, ContentAddress, ContentAddressMethod, DerivedPath, DrvOutput, Hash, HashAlgo,
-    KeyedBuildResult, Realisation, Signature, StorePath, UnkeyedRealisation, UnkeyedValidPathInfo,
-    ValidPathInfo,
+    KeyedBuildResult, Realisation, Signature, SingleDerivedPath, StorePath, UnkeyedRealisation,
+    UnkeyedValidPathInfo, ValidPathInfo,
 };
 use tokio::io::AsyncRead;
 
@@ -34,8 +34,8 @@ use crate::primitives::{
     write_string, write_strings, write_u64,
 };
 use crate::version::{
-    FEATURE_DELETE_DEAD_SPECIFIC_REFERRERS, FEATURE_QUERY_ACTIVE_BUILDS, FEATURE_QUERY_PATH_INFOS,
-    VersionNumber, WorkerVersion,
+    FEATURE_ADD_TO_STORE_SCANNING, FEATURE_DELETE_DEAD_SPECIFIC_REFERRERS,
+    FEATURE_QUERY_ACTIVE_BUILDS, FEATURE_QUERY_PATH_INFOS, VersionNumber, WorkerVersion,
 };
 use crate::worker::{BuildMode, GcAction, Op};
 
@@ -173,8 +173,15 @@ pub fn op_info(op: Op) -> OpInfo {
             info.served = true;
             info.feature = Some(FEATURE_QUERY_PATH_INFOS);
         }
-        // Recursive-nix / builder-rpc-v0 sockets only (`daemon.cc:348-357`).
-        Op::SubmitOutput | Op::AddToStoreScanning => info.served = false,
+        // Recursive-nix / builder-rpc-v0 sockets only (`daemon.cc:348-357`):
+        // [`serve_connection`](super::serve_connection) serves them
+        // according to [`super::Recursion`].
+        Op::SubmitOutput => info.served = false,
+        Op::AddToStoreScanning => {
+            info.served = false;
+            info.feature = Some(FEATURE_ADD_TO_STORE_SCANNING);
+            info.input = InputStream::Framed;
+        }
         _ => {}
     }
     info
@@ -543,6 +550,26 @@ pub struct AddToStoreRequest {
     pub dump: DumpFormat,
 }
 
+/// `AddToStoreScanning` (op 1001, recursive daemons only,
+/// `daemon.cc:1081-1111`): a content-addressed dump whose references are
+/// found by scanning it for the store paths the build may use. The payload
+/// is framed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AddToStoreScanningRequest {
+    pub name: String,
+    pub method: ContentAddressMethod,
+    pub hash_algo: HashAlgo,
+    pub dump: DumpFormat,
+}
+
+/// `SubmitOutput` (op 1000, `builder-rpc-v0` daemons only,
+/// `daemon.cc:1113-1126`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubmitOutputRequest {
+    pub path: SingleDerivedPath,
+    pub output: String,
+}
+
 /// `AddTextToStore` (obsolete since 1.25, `daemon.cc:571-589`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AddTextToStoreRequest {
@@ -730,6 +757,8 @@ pub enum Request {
     QueryActiveBuilds,
     AddTempRoots(BTreeSet<StorePath>),
     QueryPathInfos(BTreeSet<StorePath>),
+    SubmitOutput(SubmitOutputRequest),
+    AddToStoreScanning(AddToStoreScanningRequest),
 }
 
 /// A request that couldn't be decoded.
@@ -800,6 +829,34 @@ impl<R: AsyncRead + Unpin + ?Sized> ArgReader<'_, R> {
     async fn raw(&mut self, shape: &'static Shape, out: &mut Vec<u8>) -> Result<()> {
         aio::read_shaped(self.r, shape, self.limits, out).await
     }
+
+    /// `WorkerProto::Serialise<SingleDerivedPath>`: tags (1 per `Built`
+    /// level, then 0), the store path, then the output names innermost
+    /// first (see the sync codec in `types.rs`).
+    async fn single_derived_path(&mut self) -> Result<SingleDerivedPath> {
+        let mut buf = Vec::new();
+        let mut depth = 0usize;
+        loop {
+            let tag = aio::read_u64(self.r).await?;
+            buf.extend_from_slice(&tag.to_le_bytes());
+            match tag {
+                0 => break,
+                1 => {
+                    depth += 1;
+                    if depth > ekabuild_core::derived_path::MAX_NESTING {
+                        return Err(ekabuild_core::derived_path::DerivedPathError::TooDeep.into());
+                    }
+                }
+                _ => break,
+            }
+        }
+        if buf.ends_with(&0u64.to_le_bytes()) {
+            for _ in 0..=depth {
+                self.raw(&shapes::STR, &mut buf).await?;
+            }
+        }
+        self.ctx.decode_exact(&buf)
+    }
 }
 
 impl Request {
@@ -846,6 +903,8 @@ impl Request {
             Self::QueryActiveBuilds => Op::QueryActiveBuilds,
             Self::AddTempRoots(_) => Op::AddTempRoots,
             Self::QueryPathInfos(_) => Op::QueryPathInfos,
+            Self::SubmitOutput(_) => Op::SubmitOutput,
+            Self::AddToStoreScanning(_) => Op::AddToStoreScanning,
         }
     }
 
@@ -947,6 +1006,14 @@ impl Request {
             Self::AddPermRoot(req) => {
                 req.path.encode(ctx, w)?;
                 write_string(w, &req.gc_root)
+            }
+            Self::SubmitOutput(req) => {
+                req.path.encode(ctx, w)?;
+                write_string(w, &req.output)
+            }
+            Self::AddToStoreScanning(req) => {
+                write_string(w, &req.name)?;
+                write_string(w, &req.method.render_with_algo(req.hash_algo))
             }
         }
     }
@@ -1085,10 +1152,36 @@ impl Request {
             | Op::ExportPath
             | Op::QueryFailedPaths
             | Op::ClearFailedPaths
-            | Op::ImportPaths
-            | Op::SubmitOutput
-            | Op::AddToStoreScanning => return Err(RequestError::fatal(invalid_op(op as u64))),
+            | Op::ImportPaths => return Err(RequestError::fatal(invalid_op(op as u64))),
+            Op::SubmitOutput => Self::SubmitOutput(SubmitOutputRequest {
+                path: a.single_derived_path().await?,
+                output: a.string().await?,
+            }),
+            Op::AddToStoreScanning => {
+                let name = a.string().await?;
+                let cam = a.string().await?;
+                // Parsed inside the work block (`daemon.cc:1097-1100`).
+                let (method, hash_algo) =
+                    ContentAddressMethod::parse_with_algo(&cam).map_err(|e| RequestError {
+                        error: OpError::new(e.to_string()),
+                        after_start_work: true,
+                    })?;
+                Self::AddToStoreScanning(AddToStoreScanningRequest {
+                    name,
+                    method,
+                    hash_algo,
+                    dump: dump_format(method),
+                })
+            }
         })
+    }
+}
+
+/// `getFileSerialisationMethod`: how a dump for `method` is serialised.
+fn dump_format(method: ContentAddressMethod) -> DumpFormat {
+    match method {
+        ContentAddressMethod::Text | ContentAddressMethod::Flat => DumpFormat::Flat,
+        ContentAddressMethod::NixArchive | ContentAddressMethod::Git => DumpFormat::Nar,
     }
 }
 
@@ -1111,10 +1204,7 @@ async fn read_add_to_store<R: AsyncRead + Unpin + ?Sized>(
                 error: OpError::new(e.to_string()),
                 after_start_work: true,
             })?;
-        let dump = match method {
-            ContentAddressMethod::Text | ContentAddressMethod::Flat => DumpFormat::Flat,
-            ContentAddressMethod::NixArchive | ContentAddressMethod::Git => DumpFormat::Nar,
-        };
+        let dump = dump_format(method);
         Ok(AddToStoreRequest {
             name,
             method,
@@ -1288,14 +1378,17 @@ impl Response {
             | Op::OptimiseStore
             | Op::AddSignatures
             | Op::AddBuildLog
-            | Op::AddTempRoots => {
+            | Op::AddTempRoots
+            | Op::SubmitOutput => {
                 read_num_max(r, u32::MAX.into(), "unsigned int")?;
                 Self::Ack
             }
             Op::IsValidPath | Op::VerifyStore => Self::Bool(read_bool(r)?),
             Op::AddTextToStore => Self::Path(StorePath::decode(ctx, r)?),
             Op::AddToStore if !v.at_least(1, 25) => Self::Path(StorePath::decode(ctx, r)?),
-            Op::AddToStore => Self::ValidPathInfo(ValidPathInfo::decode(ctx, r)?),
+            Op::AddToStore | Op::AddToStoreScanning => {
+                Self::ValidPathInfo(ValidPathInfo::decode(ctx, r)?)
+            }
             Op::QueryDeriver | Op::QueryPathFromHashPart => Self::OptPath(Option::decode(ctx, r)?),
             Op::QueryReferrers
             | Op::QueryDerivationOutputs
@@ -1352,9 +1445,7 @@ impl Response {
             | Op::ExportPath
             | Op::QueryFailedPaths
             | Op::ClearFailedPaths
-            | Op::ImportPaths
-            | Op::SubmitOutput
-            | Op::AddToStoreScanning => {
+            | Op::ImportPaths => {
                 return Err(WireError::NotSupported(format!(
                     "no response for operation {}",
                     op.name()
@@ -1440,8 +1531,13 @@ async fn read_response_raw<R: AsyncRead + Unpin + ?Sized>(
         | Op::AddSignatures
         | Op::AddBuildLog
         | Op::AddTempRoots
+        | Op::SubmitOutput
         | Op::IsValidPath
         | Op::VerifyStore => &Shape::U64,
+        Op::AddToStoreScanning => {
+            const S: Shape = Shape::Tuple(&[Shape::Str, UNKEYED_PATH_INFO]);
+            &S
+        }
         Op::AddToStore if v.at_least(1, 25) => {
             const S: Shape = Shape::Tuple(&[Shape::Str, UNKEYED_PATH_INFO]);
             &S
@@ -1522,9 +1618,7 @@ async fn read_response_raw<R: AsyncRead + Unpin + ?Sized>(
         | Op::ExportPath
         | Op::QueryFailedPaths
         | Op::ClearFailedPaths
-        | Op::ImportPaths
-        | Op::SubmitOutput
-        | Op::AddToStoreScanning => {
+        | Op::ImportPaths => {
             return Err(WireError::NotSupported(format!(
                 "no response for operation {}",
                 op.name()

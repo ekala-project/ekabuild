@@ -334,3 +334,214 @@ fn recovery_drops_rows_past_pack_end() {
     drop(store);
     let _ = make_tree_writable(tmp.path());
 }
+
+const COMPACT_CHILD_ENV: &str = "EKABUILD_STORE_COMPACT_CHILD";
+const COMPACT_KILL_ENV: &str = "EKABUILD_STORE_COMPACT_KILL";
+
+fn compact_config(dir: &Path) -> StoreConfig {
+    StoreConfig::isolated()
+        .with_pack_target_size(256 << 10)
+        .with_sync_log(dir.join("state/sync-log"))
+        .with_ingest_threads(0)
+}
+
+fn compact_step_kind(s: ekabuild_store::CompactStep) -> u64 {
+    use ekabuild_store::CompactStep as S;
+    match s {
+        S::Marked => 0,
+        S::Copied { .. } => 1,
+        S::Synced { .. } => 2,
+        S::Committed => 3,
+        S::Removed { .. } => 4,
+        _ => 5,
+    }
+}
+
+/// The compaction child: deletes the paths listed in `delete` (relaxed
+/// durability, so a power loss may undo them), then compacts with no
+/// retention. It parks at the `nth` step of kind `kind` (see
+/// [`compact_step_kind`]), or after the run if it has fewer.
+fn compact_child_main(dir: &Path, seed: u64, kill: (u64, u64)) {
+    let store = Store::open(dir.join("state"), compact_config(dir)).unwrap();
+    let del: Vec<u64> = fs::read_to_string(dir.join(format!("delete-{seed}")))
+        .unwrap()
+        .split_whitespace()
+        .map(|s| s.parse().unwrap())
+        .collect();
+    for n in del {
+        store
+            .db()
+            .delete_paths(vec![sp(n)], Durability::Relaxed)
+            .unwrap();
+    }
+    let parked = parked_file(dir, seed);
+    let seen = std::sync::Mutex::new(0u64);
+    let park = move || {
+        fs::write(&parked, b"").unwrap();
+        loop {
+            std::thread::sleep(Duration::from_secs(60));
+        }
+    };
+    let park2 = park.clone();
+    let hook: ekabuild_store::compact::CompactHook = std::sync::Arc::new(move |s| {
+        if compact_step_kind(s) == kill.0 {
+            let mut n = seen.lock().unwrap();
+            *n += 1;
+            if *n == kill.1 {
+                park2();
+            }
+        }
+    });
+    let opts = ekabuild_store::CompactOptions::default()
+        .with_retention_period(Duration::ZERO)
+        .with_min_dead_percent(1)
+        .with_progress(hook);
+    store.compact_objects(&opts).unwrap();
+    park();
+}
+
+#[test]
+fn compact_powerloss_child() {
+    let Ok(dir) = std::env::var(COMPACT_CHILD_ENV) else {
+        return; // Only runs when spawned by `compaction_crash_loop`.
+    };
+    let seed = std::env::var(SEED_ENV).unwrap().parse().unwrap();
+    let kill: Vec<u64> = std::env::var(COMPACT_KILL_ENV)
+        .unwrap()
+        .split(',')
+        .map(|s| s.parse().unwrap())
+        .collect();
+    compact_child_main(Path::new(&dir), seed, (kill[0], kill[1]));
+}
+
+/// SIGKILL (and, every other iteration, a simulated power loss) at a
+/// kill point inside compaction chosen from its progress: after liveness,
+/// mid-copy, after the new pack is synced, after the index commit, between
+/// unlinks. Every registered path must still render its narHash, nothing
+/// is reset by recovery, and the next full compaction cleans up whatever
+/// the crash left (orphan packs, unlinked-but-not-yet-removed packs).
+#[test]
+fn compaction_crash_loop() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir: PathBuf = tmp.path().to_path_buf();
+    let exe = std::env::current_exe().unwrap();
+    let mut rng = Rng(0xc0ffee);
+    const PATHS: u64 = 18;
+    let mut nars = std::collections::BTreeMap::new();
+    for n in 1..=PATHS {
+        let root = dir.join(format!("src/{n}"));
+        build(&root, n);
+        nars.insert(n, ekabuild_nar::dump_path(&root, Vec::new()).unwrap());
+    }
+    let add_missing = |store: &Store| {
+        for (n, nar) in &nars {
+            if store.path_record(&sp(*n)).unwrap().is_none() {
+                store
+                    .add_nar(
+                        &nar[..],
+                        &AddNar {
+                            path: sp(*n),
+                            expected: Some(digest_of(nar)),
+                            info: Some(UnkeyedValidPathInfo::new(
+                                UnkeyedValidPathInfo::dummy_hash(),
+                            )),
+                        },
+                    )
+                    .unwrap();
+            }
+        }
+    };
+    {
+        let store = Store::open(dir.join("state"), compact_config(&dir)).unwrap();
+        add_missing(&store);
+    }
+    let (mut cut_packs, mut kinds_hit) = (0, [0u32; 5]);
+    for iter in 0..16u64 {
+        let seed = iter + 1;
+        let power_loss = iter % 2 == 0;
+        let ndel = 3 + rng.next() % 8;
+        let del: Vec<String> = (0..ndel)
+            .map(|_| (1 + rng.next() % PATHS).to_string())
+            .collect();
+        fs::write(dir.join(format!("delete-{seed}")), del.join(" ")).unwrap();
+        let kind = rng.next() % 5;
+        let nth = 1 + rng.next() % if kind == 1 { 40 } else { 3 };
+        let mut child = Command::new(&exe)
+            .args([
+                "compact_powerloss_child",
+                "--exact",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(COMPACT_CHILD_ENV, &dir)
+            .env(SEED_ENV, seed.to_string())
+            .env(COMPACT_KILL_ENV, format!("{kind},{nth}"))
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap();
+        wait_for("the compaction child to park", &mut child, || {
+            parked_file(&dir, seed).exists()
+        });
+        child.kill().unwrap();
+        assert!(!child.wait().unwrap().success(), "child exited early");
+        kinds_hit[kind as usize] += 1;
+        if power_loss {
+            let r =
+                simulate_power_loss(&dir.join("state"), &dir.join("state/sync-log"), &mut || {
+                    rng.next()
+                })
+                .unwrap();
+            cut_packs += usize::from(r.packs.iter().any(|t| t.lost() > 0));
+        }
+
+        let store = Store::open(dir.join("state"), compact_config(&dir)).unwrap();
+        let rec = store.recovery_on_open();
+        assert!(!rec.repaired(), "iteration {iter}: {rec:?}");
+        let c = check_invariants(&store, None).unwrap();
+        assert!(c.is_clean(), "iteration {iter}: {:?}", c.problems);
+        let registered = store.paths_with_content().unwrap().len();
+        // The next run finishes whatever the crash interrupted: afterwards
+        // nothing dead is left in any pack.
+        let full = ekabuild_store::CompactOptions::default()
+            .with_retention_period(Duration::ZERO)
+            .with_min_dead_percent(1);
+        store.compact_objects(&full).unwrap();
+        let again = store.compact_objects(&full).unwrap();
+        assert_eq!(again.objects_dropped, 0, "iteration {iter}: {again:?}");
+        assert!(
+            again.packs_compacted.is_empty(),
+            "iteration {iter}: {again:?}"
+        );
+        assert!(
+            again.dead_bytes_left * 100 < again.pack_bytes.max(1),
+            "iteration {iter}: {again:?}"
+        );
+        // No orphan pack and no unlinked-too-late pack survives.
+        let on_disk: std::collections::BTreeSet<u32> = list_packs(&dir.join("state/cas/packs"))
+            .unwrap()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        let with_rows: std::collections::BTreeSet<u32> = store
+            .indexed_objects()
+            .unwrap()
+            .iter()
+            .map(|e| e.location.pack)
+            .collect();
+        assert_eq!(on_disk, with_rows, "iteration {iter}");
+        let c = check_invariants(&store, None).unwrap();
+        assert!(c.is_clean(), "iteration {iter}: {:?}", c.problems);
+        assert_eq!(c.paths_rendered, registered);
+        eprintln!(
+            "compaction crash iteration {iter}: kill at step kind {kind} #{nth}, \
+             power loss {power_loss}, {registered} paths, {} objects, {} packs",
+            c.objects_read, again.packs
+        );
+        // Put the deleted paths back (deduplicating against whatever
+        // survived) for the next round.
+        add_missing(&store);
+    }
+    eprintln!("kill kinds {kinds_hit:?}, packs cut in {cut_packs} power losses");
+    let _ = make_tree_writable(&dir);
+}

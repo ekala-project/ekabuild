@@ -87,6 +87,16 @@ let
           # doClearStore); see the file for what and why.
           echo 'source ${../conformance/upstream/overrides.sh}' >> common/functions.sh
 
+          # optimise-store.sh optimises with `NIX_REMOTE=""`, i.e. the C++
+          # local store behind the daemon (upstream: "XXX: This should work
+          # through the daemon too"). ekabuild never writes `db.sqlite`, so
+          # that store is empty; send the same operation (`OptimiseStore`)
+          # through the daemon instead, for both backends (docs/concerns.md).
+          substituteInPlace optimise-store.sh \
+            --replace-fail 'NIX_REMOTE="" nix-store --optimise' 'nix-store --optimise' \
+            --replace-fail 'NIX_REMOTE="" nix store optimise' 'nix store optimise' \
+            --replace-fail 'NIX_REMOTE="" nix store optimize' 'nix store optimize'
+
           # The ssh-ng remote side goes through the shim's nix-daemon too.
           for f in common/nix2-daemon-stdio.sh common/nix2-daemon-untrusting.sh; do
             substituteInPlace "$f" --replace-fail 'exec nix-daemon ' \

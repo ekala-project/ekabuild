@@ -228,7 +228,7 @@ impl Session {
 
     /// `addToStore(info, nar, repair, checkSigs)` for one path, streaming
     /// the NAR from `nar`.
-    async fn add_one_nar<R>(
+    pub(crate) async fn add_one_nar<R>(
         &self,
         info: ValidPathInfo,
         check_sigs: bool,
@@ -248,7 +248,11 @@ impl Session {
         }
         let d = Arc::clone(&self.daemon);
         let roots = Arc::clone(&self.roots);
-        add::with_stream(nar, move |r| add::add_nar_with_info(&d, &roots, info, r)).await
+        let opt = crate::optimise::auto_optimise(&self.settings);
+        add::with_stream(nar, move |r| {
+            add::add_nar_with_info(&d, &roots, info, r, opt)
+        })
+        .await
     }
 
     /// The context of this session's build requests.
@@ -258,7 +262,21 @@ impl Session {
             roots: &self.roots,
             settings: &self.settings,
             subst: self.subst(),
+            nested: false,
         }
+    }
+
+    /// The context of build requests from a running build (recursive Nix).
+    pub(crate) fn nested_request_cx(&self) -> build_ops::RequestCx<'_> {
+        build_ops::RequestCx {
+            nested: true,
+            ..self.request_cx()
+        }
+    }
+
+    /// The daemon.
+    pub(crate) fn daemon(&self) -> &Arc<Daemon> {
+        &self.daemon
     }
 }
 
@@ -293,6 +311,7 @@ impl OpHandler for Session {
     ) -> OpResult<ValidPathInfo> {
         let d = Arc::clone(&self.daemon);
         let roots = Arc::clone(&self.roots);
+        let opt = crate::optimise::auto_optimise(&self.settings);
         let AddToStoreRequest {
             name,
             method,
@@ -317,6 +336,7 @@ impl OpHandler for Session {
                         hash_algo,
                         &name,
                         references,
+                        opt,
                     )
                 })
                 .await
@@ -334,6 +354,7 @@ impl OpHandler for Session {
                         hash_algo,
                         &name,
                         references,
+                        opt,
                     )
                 })
                 .await
@@ -351,6 +372,7 @@ impl OpHandler for Session {
                         hash_algo,
                         &name,
                         references,
+                        opt,
                     )
                 })
                 .await
@@ -372,6 +394,7 @@ impl OpHandler for Session {
         req: AddTextToStoreRequest,
     ) -> OpResult<StorePath> {
         let roots = Arc::clone(&self.roots);
+        let opt = crate::optimise::auto_optimise(&self.settings);
         blocking(&self.daemon, move |d| {
             let text = req.text.into_bytes();
             let size = text.len() as u64;
@@ -384,6 +407,7 @@ impl OpHandler for Session {
                 ekabuild_core::HashAlgo::Sha256,
                 &req.name,
                 req.references,
+                opt,
             )?
             .path)
         })
@@ -480,13 +504,18 @@ impl OpHandler for Session {
         Ok(())
     }
 
-    async fn collect_garbage(&mut self, _: &OpContext, opts: GcOptions) -> OpResult<GcResults> {
+    async fn collect_garbage(&mut self, cx: &OpContext, opts: GcOptions) -> OpResult<GcResults> {
         let settings = Arc::clone(&self.settings);
         // Blocking: the whole run happens on one blocking thread.
-        blocking(&self.daemon, move |d| {
+        let (r, cas) = blocking(&self.daemon, move |d| {
             gc::collect_garbage(d, &settings, opts)
         })
-        .await
+        .await?;
+        // CAS reclamation is reported apart from `bytesFreed` (store dir).
+        if let Some(line) = cas {
+            cx.logger.log(Verbosity::Info, &line).await;
+        }
+        Ok(r)
     }
 
     async fn query_substitutable_path_info(
@@ -647,56 +676,12 @@ impl OpHandler for Session {
         .await
     }
 
-    async fn optimise_store(&mut self, _: &OpContext) -> OpResult<()> {
-        // Deduplication happens at ingest (the CAS).
-        Ok(())
+    async fn optimise_store(&mut self, cx: &OpContext) -> OpResult<()> {
+        crate::optimise::serve(&self.daemon, &self.roots, cx).await
     }
 
     async fn verify_store(&mut self, cx: &OpContext, req: VerifyStoreRequest) -> OpResult<bool> {
-        if req.repair {
-            return Err(OpError::new(
-                "repairing the store is not implemented yet (M2b)",
-            ));
-        }
-        let check = req.check_contents;
-        let (errors, msgs) = blocking(&self.daemon, move |d| {
-            let mut msgs = Vec::new();
-            for p in d.store.materialised_paths().map_err(op_err)? {
-                let Some(rec) = d.store.path_record(&p).map_err(op_err)? else {
-                    continue;
-                };
-                let fs = d.store_dir_path.join(p.base_name());
-                if std::fs::symlink_metadata(&fs).is_err() {
-                    msgs.push(format!(
-                        "path '{}' disappeared, but it is still valid",
-                        d.print(&p)
-                    ));
-                    continue;
-                }
-                if check {
-                    match ekabuild_store::dump_digest(&fs) {
-                        Ok(got) if got.hash == rec.info.info.nar_hash => {}
-                        Ok(got) => msgs.push(format!(
-                            "path '{}' was modified! expected hash '{}', got '{}'",
-                            d.print(&p),
-                            rec.info
-                                .info
-                                .nar_hash
-                                .to_string_as(ekabuild_core::HashFormat::Nix32, true),
-                            got.hash
-                                .to_string_as(ekabuild_core::HashFormat::Nix32, true)
-                        )),
-                        Err(e) => msgs.push(format!("checking '{}': {e}", d.print(&p))),
-                    }
-                }
-            }
-            Ok((!msgs.is_empty(), msgs))
-        })
-        .await?;
-        for m in msgs {
-            cx.logger.log_error_info(Verbosity::Error, &m).await;
-        }
-        Ok(errors)
+        crate::verify::serve(&self.request_cx(), cx, req).await
     }
 
     async fn build_derivation(
@@ -763,8 +748,11 @@ impl OpHandler for Session {
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(4);
         let d = Arc::clone(&self.daemon);
         let task = tokio::task::spawn_blocking(move || {
+            // From the store dir, as upstream's `LocalFSStore` accessor:
+            // the store dir is authoritative, the CAS a duplicate.
             let w = BufWriter::with_capacity(256 * 1024, ChanWriter(tx));
-            let mut w = d.store.write_nar(&path, w).map_err(op_err)?;
+            let real = d.store_dir_path.join(path.base_name());
+            let mut w = ekabuild_nar::dump_path(&real, w).map_err(op_err)?;
             w.flush().map_err(op_err)
         });
         let mut write_err = None;
