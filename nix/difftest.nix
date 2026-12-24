@@ -50,8 +50,12 @@ let
     {
       reference ? "cpp",
       candidate ? "cpp",
+      # `sandbox = true` in both daemons plus the sandbox probes: needs
+      # unprivileged user namespaces in the build sandbox (Nix's own
+      # sandbox allows them; the C++ daemon then sandboxes too).
+      sandbox ? false,
     }:
-    runCommand "ekabuild-difftest-${reference}-vs-${candidate}"
+    runCommand "ekabuild-difftest-${reference}-vs-${candidate}${lib.optionalString sandbox "-sandbox"}"
       {
         # Builds run in nested unsandboxed daemons; time-based probes
         # (timeout, max-silent-time) need a few seconds each.
@@ -68,6 +72,7 @@ let
           --ekabuildd ${lib.getExe' ekabuild "ekabuildd"} \
           ${lib.escapeShellArgs fixedArgs} \
           --work "$work" --json $out/report.json \
+          ${lib.optionalString sandbox "--sandbox"} \
           > $out/report.txt || status=$?
         cat $out/report.txt
         exit "$status"

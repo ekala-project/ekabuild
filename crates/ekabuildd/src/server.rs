@@ -93,15 +93,30 @@ fn open_daemon(
     args: &Args,
     paths: NixPaths,
     fence_fd: Option<OwnedFd>,
+    store_settings: &[(String, String)],
 ) -> Result<Daemon, BoxError> {
     let adopted = fence_fd.is_some();
     let is_root = rustix::process::geteuid().is_root();
-    let loaded = load_daemon_config(&paths, LoadOptions::upstream(is_root))?;
+    let mut loaded = load_daemon_config(&paths, LoadOptions::upstream(is_root))?;
     for w in &loaded.warnings {
         eprintln!("warning: {w}");
     }
+    // Store URI parameters (`--stdio --store URI?k=v`) override nix.conf.
+    for (k, v) in store_settings {
+        match loaded.settings.set(k, v) {
+            Ok(Some(_)) => {}
+            Ok(None) => eprintln!("warning: unknown store setting '{k}'"),
+            Err(e) => return Err(format!("store setting '{k}': {e}").into()),
+        }
+    }
+    // A relocated ("chroot") store served with `--stdio --store /root`,
+    // typically a remote builder's: `auto` means `isolated`. Nothing else
+    // owns that root, and the auto policy, which looks for a C++ daemon to
+    // be a guest of, would refuse it (docs/concerns.md).
+    let relocated_auto = paths.real_store_dir.is_some() && args.coexistence == CoexistenceArg::Auto;
     let coexist = match args.coexistence {
         CoexistenceArg::Isolated => Coexistence::Isolated,
+        _ if relocated_auto => Coexistence::Isolated,
         mode => {
             let requested = match mode {
                 CoexistenceArg::Guest => Requested::Guest,
@@ -110,6 +125,15 @@ fn open_daemon(
             };
             let mut c = NixCoexist::new(NixStateDir::new(&paths.state_dir), requested)
                 .with_store_dir(paths.store_dir.as_str());
+            if paths.real_store_dir.is_some() {
+                // A relocated ("chroot") store: the system's nix-daemon
+                // units serve the system store, not this one; only its own
+                // state dir (locks, socket) tells whether C++ Nix uses it.
+                c = c.with_detect(ekabuild_coexist::DetectOptions {
+                    systemd: false,
+                    ..ekabuild_coexist::DetectOptions::default()
+                });
+            }
             if let Some(fd) = fence_fd {
                 c = c.with_fence_fd(fd);
             }
@@ -117,8 +141,22 @@ fn open_daemon(
         }
     };
     let state = &paths.ekabuild_state_dir;
-    let store = Store::open(state, StoreConfig::default().with_coexist(coexist))
-        .map_err(|e| format!("opening the store state in '{}': {e}", state.display()))?;
+    let config = StoreConfig::default().with_coexist(coexist);
+    // A `--stdio` session waits for the previous one on the same store
+    // (several short-lived sessions, e.g. a remote builder's) instead of
+    // failing: upstream's local store has no such exclusive lock.
+    let waited = std::time::Instant::now();
+    let store = loop {
+        match Store::open(state, config.clone()) {
+            Err(ekabuild_store::StoreError::Locked(_))
+                if args.stdio && waited.elapsed() < Duration::from_secs(300) =>
+            {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            r => break r,
+        }
+    }
+    .map_err(|e| format!("opening the store state in '{}': {e}", state.display()))?;
     for w in store.coexist_warnings() {
         eprintln!("warning: {w:?}");
     }
@@ -126,7 +164,10 @@ fn open_daemon(
     // Upstream's `LocalStore` creates `<store>/.links` on open; not in a
     // guest's (C++-owned) store dir.
     if store.mode() != ekabuild_store::StoreMode::Guest {
-        let sd = std::path::Path::new(paths.store_dir.as_str());
+        let sd = paths
+            .real_store_dir
+            .as_deref()
+            .unwrap_or(std::path::Path::new(paths.store_dir.as_str()));
         if let Err(e) = ekabuild_store::optimise::create_links_dir(sd) {
             eprintln!("warning: creating '{}/.links': {e}", sd.display());
         }
@@ -171,9 +212,20 @@ async fn open_daemon_async(
     paths: NixPaths,
     fence_fd: Option<OwnedFd>,
 ) -> Result<Arc<Daemon>, BoxError> {
+    open_daemon_async_with(args, paths, fence_fd, Vec::new()).await
+}
+
+async fn open_daemon_async_with(
+    args: &Args,
+    paths: NixPaths,
+    fence_fd: Option<OwnedFd>,
+    store_settings: Vec<(String, String)>,
+) -> Result<Arc<Daemon>, BoxError> {
     let args = args.clone();
-    let daemon =
-        Arc::new(tokio::task::spawn_blocking(move || open_daemon(&args, paths, fence_fd)).await??);
+    let daemon = Arc::new(
+        tokio::task::spawn_blocking(move || open_daemon(&args, paths, fence_fd, &store_settings))
+            .await??,
+    );
     // The scheduler and executor, from the daemon's settings.
     let _ = daemon.builds();
     Ok(daemon)
@@ -347,40 +399,133 @@ where
 // --stdio
 // ---------------------------------------------------------------------------
 
-/// The daemon socket the `--stdio` session should be forwarded to, if the
-/// store is a daemon: `daemon`, `unix://PATH`, or `auto` with a live
-/// socket (upstream opens a `RemoteStore` and forwards to it).
-async fn stdio_target(args: &Args, paths: &NixPaths) -> Result<Option<PathBuf>, BoxError> {
+/// What a `--stdio` session serves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StdioStore {
+    /// Forward to this daemon socket: `daemon`, `unix://PATH`, or `auto`
+    /// with a live socket (upstream opens a `RemoteStore` and forwards to
+    /// it).
+    Forward(PathBuf),
+    /// Serve the local store ourselves: `local`, `auto` without a daemon,
+    /// or a store rooted elsewhere (`/root`, `local?root=/root`, upstream's
+    /// "chroot store"), with the URI's query parameters.
+    Local {
+        root: Option<PathBuf>,
+        params: std::collections::BTreeMap<String, String>,
+    },
+}
+
+/// `%XX` decoding of a URI query component.
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%'
+            && let Some(h) = s.get(i + 1..i + 3)
+            && let Ok(v) = u8::from_str_radix(h, 16)
+        {
+            out.push(v);
+            i += 3;
+            continue;
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Parse a store URI for `--stdio` (upstream `StoreReference::parse`, for
+/// the store types a daemon serves).
+fn parse_stdio_store(uri: &str) -> Result<StdioStore, String> {
+    let (base, query) = uri.split_once('?').unwrap_or((uri, ""));
+    let mut params = std::collections::BTreeMap::new();
+    for kv in query.split('&').filter(|kv| !kv.is_empty()) {
+        let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
+        params.insert(percent_decode(k), percent_decode(v));
+    }
+    let local = |root: Option<PathBuf>, mut params: std::collections::BTreeMap<String, String>| {
+        let root = root.or_else(|| params.remove("root").map(PathBuf::from));
+        Ok(StdioStore::Local { root, params })
+    };
+    match base {
+        "daemon" => Ok(StdioStore::Forward(PathBuf::new())),
+        "local" | "" => local(None, params),
+        _ if base.starts_with('/') || base.starts_with("./") || base.starts_with("../") => {
+            local(Some(PathBuf::from(base)), params)
+        }
+        _ => match base.strip_prefix("unix://") {
+            Some(p) => Ok(StdioStore::Forward(PathBuf::from(p))),
+            None => match base.strip_prefix("local://") {
+                Some(p) if !p.is_empty() => local(Some(PathBuf::from(p)), params),
+                _ => Err(format!(
+                    "ekabuildd --stdio does not support the store '{base}' yet"
+                )),
+            },
+        },
+    }
+}
+
+/// What the `--stdio` session should serve.
+async fn stdio_target(args: &Args, paths: &NixPaths) -> Result<StdioStore, BoxError> {
     let uri = args
         .store
         .clone()
         .or_else(|| paths.nix_remote.clone().filter(|s| !s.is_empty()))
         .unwrap_or_else(|| "auto".to_owned());
-    let uri = uri.split('?').next().unwrap_or_default().to_owned();
-    if uri == "daemon" {
-        return Ok(Some(paths.daemon_socket.clone()));
-    }
-    if let Some(p) = uri.strip_prefix("unix://") {
-        return Ok(Some(PathBuf::from(p)));
-    }
-    if uri == "auto" {
+    if uri.split('?').next() == Some("auto") {
         let s = &paths.daemon_socket;
-        return Ok(UnixStream::connect(s).await.is_ok().then(|| s.clone()));
+        return Ok(if UnixStream::connect(s).await.is_ok() {
+            StdioStore::Forward(s.clone())
+        } else {
+            StdioStore::Local {
+                root: None,
+                params: std::collections::BTreeMap::new(),
+            }
+        });
     }
-    if uri == "local" {
-        return Ok(None);
+    match parse_stdio_store(&uri)? {
+        StdioStore::Forward(p) if p.as_os_str().is_empty() => {
+            Ok(StdioStore::Forward(paths.daemon_socket.clone()))
+        }
+        other => Ok(other),
     }
-    Err(format!("ekabuildd --stdio does not support the store '{uri}' yet").into())
 }
 
-async fn run_stdio(args: &Args, paths: NixPaths) -> Result<(), BoxError> {
-    if let Some(socket) = stdio_target(args, &paths).await? {
+async fn run_stdio(args: &Args, mut paths: NixPaths) -> Result<(), BoxError> {
+    let mut store_settings = Vec::new();
+    let target = match stdio_target(args, &paths).await? {
+        StdioStore::Forward(socket) => Some(socket),
+        StdioStore::Local { root, mut params } => {
+            if let Some(root) = root {
+                let root = std::path::absolute(&root)?;
+                paths.relocate(&root, &params)?;
+                for k in ["state", "log", "real", "store"] {
+                    params.remove(k);
+                }
+                // As upstream's `LocalStore` constructor.
+                for d in [
+                    paths.real_store_dir.clone().unwrap_or_default(),
+                    paths.state_dir.clone(),
+                    paths.log_dir.join("drvs"),
+                ] {
+                    std::fs::create_dir_all(&d)
+                        .map_err(|e| format!("creating '{}': {e}", d.display()))?;
+                }
+            }
+            // The other parameters are store settings, e.g. a remote
+            // builder's `system-features`.
+            store_settings = params.into_iter().collect();
+            None
+        }
+    };
+    if let Some(socket) = target {
         // `--process-ops` without `--force-untrusted` gives the same
         // observable trust as forwarding; see docs/concerns.md.
         let untrusted = args.force_trust == Some(false);
         return forward_stdio(&socket, untrusted).await;
     }
-    let daemon = open_daemon_async(args, paths, None).await?;
+    let daemon = open_daemon_async_with(args, paths, None, store_settings).await?;
     // Nobody to authenticate on a pipe: trusted unless forced
     // (`processStdioConnection(store, forceTrustClientOpt.value_or(Trusted))`).
     let trusted = args.force_trust.unwrap_or(true);
@@ -497,6 +642,40 @@ async fn forward_stdio(socket: &Path, untrusted: bool) -> Result<(), BoxError> {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    #[test]
+    fn stdio_store_uris() {
+        let local = |root: Option<&str>, kv: &[(&str, &str)]| StdioStore::Local {
+            root: root.map(PathBuf::from),
+            params: kv
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect(),
+        };
+        assert_eq!(parse_stdio_store("local").unwrap(), local(None, &[]));
+        assert_eq!(
+            parse_stdio_store("/tmp/remote?system-features=foo%20bar baz").unwrap(),
+            local(Some("/tmp/remote"), &[("system-features", "foo bar baz")])
+        );
+        assert_eq!(
+            parse_stdio_store("local?root=/r&store=/s").unwrap(),
+            local(Some("/r"), &[("store", "/s")])
+        );
+        assert_eq!(
+            parse_stdio_store("local:///r").unwrap(),
+            local(Some("/r"), &[])
+        );
+        assert_eq!(
+            parse_stdio_store("unix:///x/sock").unwrap(),
+            StdioStore::Forward("/x/sock".into())
+        );
+        assert_eq!(
+            parse_stdio_store("daemon").unwrap(),
+            StdioStore::Forward(PathBuf::new())
+        );
+        assert!(parse_stdio_store("s3://bucket").is_err());
+        assert_eq!(percent_decode("a%3Fb%2"), "a?b%2");
+    }
 
     /// A stored fence fd (or any other non-socket fd) among the inherited
     /// ones no longer stops the daemon (concern 56).

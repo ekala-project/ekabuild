@@ -36,7 +36,7 @@
 "import-from-derivation" = "pass"
 "issue-13247" = "pass"
 "multiple-outputs" = "pass"
-"new-build-cmd" = { xfail = "M3b: sources build.sh, whose `--option sandbox true --no-sandbox-fallback -j2` check needs the namespace sandbox and two concurrent builds (decision-22)" }
+"new-build-cmd" = "pass"
 "nix-copy" = "pass"
 "nix-run" = "pass"
 "nix-shell" = "pass"
@@ -150,18 +150,18 @@
 "binary-cache" = { skip = "Can't run through the daemon ('--no-require-sigs' can’t be used with the daemon)" }
 "binary-cache-build-remote" = "pass"
 "binary-cache-compression" = "pass"
-"build" = { xfail = "M3b: `nix flake check --option sandbox true --no-sandbox-fallback -j2` (build.sh:246) needs the namespace sandbox and two concurrent builds (decision-22: the daemon-wide max-jobs is 1)" }
+"build" = "pass"
 "build-cores" = "pass"
 "build-delete" = "pass"
 "build-dry" = "pass"
 "build-remote-content-addressed-fixed" = "pass"
 "build-remote-content-addressed-floating" = "pass"
 "build-remote-input-addressed" = "pass"
-"build-remote-trustless-should-fail-0" = { xfail = "M3b: the remote ssh-ng builder is ekabuildd --stdio on a relocated chroot store (forces the sandbox; concern 16)" }
+"build-remote-trustless-should-fail-0" = "pass"
 "build-remote-trustless-should-pass-0" = "pass"
 "build-remote-trustless-should-pass-1" = "pass"
-"build-remote-trustless-should-pass-2" = { xfail = "M3b: the remote ssh-ng builder is ekabuildd --stdio on a relocated chroot store (forces the sandbox; concern 16)" }
-"build-remote-trustless-should-pass-3" = { xfail = "M3b: the remote ssh-ng builder is ekabuildd --stdio on a relocated chroot store (forces the sandbox; concern 16)" }
+"build-remote-trustless-should-pass-2" = "pass"
+"build-remote-trustless-should-pass-3" = "pass"
 "build-remote-with-mounted-ssh-ng" = "pass"
 "ca-old-daemon" = "pass"
 "characterisation-test-infra" = "pass"

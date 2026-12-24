@@ -28,6 +28,10 @@
   ekabuild,
   # "control" (C++ daemon of the pin) or "ekabuild" (`ekabuildd`).
   backend,
+  # The pin's `SANDBOX_SHELL` (its nixpkgs' busybox-sandbox-shell), which
+  # the tests also use as `$busybox`: ekabuildd's default `/bin/sh` in the
+  # sandbox must be the same file (build-remote-trustless binds it by path).
+  sandboxShell ? null,
   expectations ? ../conformance/upstream/expectations.toml,
   tests ? [ ],
   jq,
@@ -97,6 +101,20 @@ let
             --replace-fail 'NIX_REMOTE="" nix store optimise' 'nix store optimise' \
             --replace-fail 'NIX_REMOTE="" nix store optimize' 'nix store optimize'
 
+          # build.sh's "--keep-going and FOD" block passes `-j1` so that only
+          # x1 runs (and fails) first. Under Decision 22 a client's job count
+          # is not a per-request limit, so map it to the admin-set daemon-wide
+          # value, as the harness does for `--max-jobs 2` (max-jobs = 4
+          # below): restart the daemon with max-jobs = 1 around the block.
+          # Harmless for the C++ daemon (its client-side -j1 already applies).
+          substituteInPlace build.sh \
+            --replace-fail '# --keep-going and FOD' \
+              '_ekabuildSavedConfig=''${_EKABUILD_DAEMON_EXTRA_CONFIG-}; _EKABUILD_DAEMON_EXTRA_CONFIG="max-jobs = 1" restartDaemon
+          # --keep-going and FOD' \
+            --replace-fail '# Regression test: cancelled builds should not be reported as failures' \
+              '_EKABUILD_DAEMON_EXTRA_CONFIG=$_ekabuildSavedConfig restartDaemon
+          # Regression test: cancelled builds should not be reported as failures'
+
           # The ssh-ng remote side goes through the shim's nix-daemon too.
           for f in common/nix2-daemon-stdio.sh common/nix2-daemon-untrusting.sh; do
             substituteInPlace "$f" --replace-fail 'exec nix-daemon ' \
@@ -133,9 +151,14 @@ let
         # `--max-jobs 2`, which only lowers a client's share under ekabuild.
         # Under `env`: the test derivation uses structured attrs, which
         # export only `env.*` to the build environment.
-        env = (prev.env or { }) // {
-          _EKABUILD_DAEMON_EXTRA_CONFIG = "max-jobs = 4";
-        };
+        env =
+          (prev.env or { })
+          // {
+            _EKABUILD_DAEMON_EXTRA_CONFIG = "max-jobs = 4";
+          }
+          // lib.optionalAttrs (sandboxShell != null) {
+            EKABUILD_SANDBOX_SHELL = "${sandboxShell}/bin/busybox";
+          };
       });
 
   check =

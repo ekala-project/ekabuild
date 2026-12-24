@@ -6,12 +6,15 @@
 //!
 //! - **Stage 1** (the process the daemon spawns) reads the [`SandboxSpec`],
 //!   checks fd hygiene, becomes a child subreaper, enters the isolation
-//!   ([`Isolation`]), spawns stage 2, supervises it (timeout, lifeline), kills
-//!   and reaps the whole process tree afterwards, writes a [`Report`] and
-//!   relays the builder's exit status.
+//!   ([`Isolation`]: for namespaces, it creates them and sets up the chroot's
+//!   mounts, staying in that mount namespace), spawns stage 2, supervises it
+//!   (timeout, lifeline, [control requests](ControlRequest)), kills and reaps
+//!   the whole process tree afterwards, writes a [`Report`] and relays the
+//!   builder's exit status.
 //! - **Stage 2** (`/proc/self/exe --stage2`) sets `PR_SET_PDEATHSIG`, calls
-//!   `setsid`, prepares the root (namespaces only), applies the hardening
-//!   (§4.2 stage 2 step 4), writes `"\2\n"` and `exec`s the builder with
+//!   `setsid`, enters the root (namespaces only: `/proc`, a second mount
+//!   namespace, `pivot_root`), applies the hardening (§4.2 stage 2 step 4),
+//!   writes `"\2\n"` and `exec`s the builder with
 //!   [`std::os::unix::process::CommandExt::exec`].
 //!
 //! [`Isolation::None`] runs the builder without namespaces (`sandbox =
@@ -29,9 +32,13 @@
 //! - **stdin**: a pipe. The daemon writes the spec as one line of JSON
 //!   ([`SandboxSpec::to_line`]). If [`SandboxSpec::lifeline`] is set, it then
 //!   keeps the pipe open for the whole build; closing it (or writing
-//!   anything more) cancels the build. Otherwise it may close the pipe.
+//!   anything more) cancels the build. With [`SandboxSpec::control`], it may
+//!   write [`ControlRequest`] lines instead, each answered by a
+//!   [`ControlReply`] line on stdout. Otherwise it may close the pipe.
 //! - **stdout**: where the helper writes its [`Report`] (one JSON line) when
-//!   it is done. A pipe or `/dev/null`. The builder never sees it.
+//!   it is done, preceded by one [`ControlReply`] line per control request
+//!   (see [`SandboxSpec::control`]). A pipe or `/dev/null`. The builder
+//!   never sees it.
 //! - **stderr**: the PTY slave or pipe that carries the build log. The
 //!   builder's stdout and stderr both go there (upstream dups stderr onto
 //!   stdout, `nix:src/libstore/unix/build/child.cc:27-29`). Before the builder
@@ -117,6 +124,56 @@ pub struct SandboxSpec {
     /// Treat stdin as a lifeline after the spec line: EOF or any further
     /// input cancels the build (whole tree killed, [`Report::cancelled`]).
     pub lifeline: bool,
+    /// With [`Self::lifeline`]: stdin lines after the spec are
+    /// [`ControlRequest`]s, each answered by one [`ControlReply`] line on
+    /// stdout (in order); only EOF or a line that is not a request cancels.
+    #[serde(default)]
+    pub control: bool,
+}
+
+/// A request to the running helper over the control channel
+/// ([`SandboxSpec::control`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub enum ControlRequest {
+    /// Recursive Nix's `addDependency`: make the store path `source` (on
+    /// the host) visible at `target` (its logical path) in the running
+    /// namespace sandbox, read-only. A no-op without namespaces.
+    AddPath { source: PathBuf, target: PathBuf },
+}
+
+impl ControlRequest {
+    /// The request as one line for the helper's stdin.
+    pub fn to_line(&self) -> Vec<u8> {
+        let mut line = serde_json::to_vec(self).unwrap_or_default();
+        line.push(b'\n');
+        line
+    }
+}
+
+/// The helper's answer to one [`ControlRequest`], a line on stdout.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ControlReply {
+    /// `Err` with the message if the request failed.
+    pub control: Result<(), String>,
+}
+
+/// One line of the helper's stdout.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HelperLine {
+    Reply(ControlReply),
+    Report(Report),
+}
+
+impl HelperLine {
+    /// Parse one line (without its newline).
+    pub fn parse(line: &[u8]) -> Result<Self, serde_json::Error> {
+        match serde_json::from_slice::<ControlReply>(line) {
+            Ok(r) => Ok(Self::Reply(r)),
+            Err(_) => serde_json::from_slice::<Report>(line).map(Self::Report),
+        }
+    }
 }
 
 /// The isolation mode: the seam where the M3b namespace sandbox plugs in.
@@ -431,9 +488,14 @@ pub enum BuilderStatus {
 }
 
 impl Report {
-    /// Parse the helper's stdout.
+    /// Parse the helper's stdout: the last non-empty line (earlier lines
+    /// are [`ControlReply`]s).
     pub fn parse(bytes: &[u8]) -> Result<Self, serde_json::Error> {
-        serde_json::from_slice(bytes)
+        let last = bytes
+            .split(|&b| b == b'\n')
+            .rfind(|l| !l.is_empty())
+            .unwrap_or(bytes);
+        serde_json::from_slice(last)
     }
 
     pub(crate) fn setup_failed(message: String) -> Self {
@@ -464,6 +526,7 @@ mod tests {
             hardening: Hardening::available(),
             timeout_secs: None,
             lifeline: false,
+            control: false,
         }
     }
 
@@ -587,6 +650,34 @@ mod tests {
         let mut v = serde_json::to_value(spec()).unwrap();
         v["sandbox_paths"] = serde_json::json!([]);
         assert!(serde_json::from_value::<SandboxSpec>(v).is_err());
+    }
+
+    #[test]
+    fn control_lines() {
+        let req = ControlRequest::AddPath {
+            source: "/real/store/x".into(),
+            target: "/nix/store/x".into(),
+        };
+        let line = req.to_line();
+        assert_eq!(
+            serde_json::from_slice::<ControlRequest>(&line).unwrap(),
+            req
+        );
+        let ok = serde_json::to_vec(&ControlReply { control: Ok(()) }).unwrap();
+        assert_eq!(
+            HelperLine::parse(&ok).unwrap(),
+            HelperLine::Reply(ControlReply { control: Ok(()) })
+        );
+        let report = Report::setup_failed("x".into());
+        let mut out = ok.clone();
+        out.push(b'\n');
+        out.extend(serde_json::to_vec(&report).unwrap());
+        out.push(b'\n');
+        assert_eq!(Report::parse(&out).unwrap(), report);
+        assert!(matches!(
+            HelperLine::parse(&serde_json::to_vec(&report).unwrap()).unwrap(),
+            HelperLine::Report(_)
+        ));
     }
 
     #[test]

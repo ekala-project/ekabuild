@@ -68,6 +68,8 @@ pub struct Corpus {
     pub coreutils: PathBuf,
     /// Only these probes (all if empty).
     pub only: Vec<String>,
+    /// `--arg sandbox true`: the corpus adds the sandbox probes.
+    pub sandbox: bool,
 }
 
 impl Corpus {
@@ -80,6 +82,9 @@ impl Corpus {
             "--argstr".into(),
             "coreutils".into(),
             self.coreutils.to_string_lossy().into_owned(),
+            "--arg".into(),
+            "sandbox".into(),
+            if self.sandbox { "true" } else { "false" }.into(),
         ]
     }
 }
@@ -105,7 +110,7 @@ pub fn run_backend(
     corpus: &Corpus,
     sandbox: bool,
 ) -> Result<(BTreeMap<String, ProbeMeta>, BackendReport), Error> {
-    run.create(sandbox)?;
+    run.create(sandbox.then_some(corpus.shell.as_path()))?;
     let daemon = Daemon::start(backend, run, tools)?;
     let res = run_probes(backend, run, tools, corpus);
     drop(daemon);

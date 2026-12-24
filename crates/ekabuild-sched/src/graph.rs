@@ -406,6 +406,19 @@ impl GraphState {
         }
     }
 
+    /// Log `msg` as an error (`logError`) for every request interested in
+    /// node `id`.
+    pub(crate) fn log_error(&mut self, id: NodeId, msg: &str) {
+        let Some(e) = self.entries.get(&id) else {
+            return;
+        };
+        for r in e.reqs.keys() {
+            if let Some(info) = self.requests.get(r) {
+                let _ = info.events.send(RequestEvent::Error(msg.to_owned()));
+            }
+        }
+    }
+
     fn finish(&mut self, id: NodeId, out: Shared) {
         let Some(e) = self.entries.get_mut(&id) else {
             return;

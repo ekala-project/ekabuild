@@ -64,6 +64,10 @@ pub struct NixPaths {
     pub nix_remote: Option<String>,
     /// `NIX_IGNORE_SYMLINK_STORE=1`: default of `allow-symlinked-store`.
     pub ignore_symlink_store: bool,
+    /// Where store paths live on disk when that is not [`Self::store_dir`]
+    /// (upstream `realStoreDir` of a relocated "chroot" store, e.g.
+    /// `--store /some/root`); see [`NixPaths::relocate`].
+    pub real_store_dir: Option<PathBuf>,
 }
 
 impl NixPaths {
@@ -173,7 +177,54 @@ impl NixPaths {
             nix_config: string_var("NIX_CONFIG")?,
             nix_remote: string_var("NIX_REMOTE")?,
             ignore_symlink_store: get("NIX_IGNORE_SYMLINK_STORE").is_some_and(|v| v == "1"),
+            real_store_dir: None,
         })
+    }
+
+    /// Serve the local store rooted at `root` (upstream
+    /// `LocalFSStoreConfig` with `root`, `nix:src/libstore/local-fs-store.cc`):
+    /// the state dir becomes `<root>/nix/var/nix`, the log dir
+    /// `<root>/nix/var/log/nix`, the store paths live in `<root><store dir>`
+    /// (the logical store dir is unchanged), and ekabuild's state is
+    /// `<state>/ekabuild` (`EKABUILD_STATE_DIR` belongs to the daemon's own
+    /// store, not to this one). `state`, `log`, `real` and `store` override
+    /// these as upstream's store parameters of the same names.
+    pub fn relocate(
+        &mut self,
+        root: &Path,
+        params: &std::collections::BTreeMap<String, String>,
+    ) -> Result<(), PathsError> {
+        let canon = |var: &'static str, p: PathBuf| {
+            canon_path(&p).ok_or_else(|| PathsError::NotAbsolute {
+                var,
+                value: p.to_string_lossy().into_owned(),
+            })
+        };
+        let root = canon("root", root.to_owned())?;
+        if let Some(sd) = params.get("store") {
+            let c = canon_path(Path::new(sd))
+                .ok_or_else(|| PathsError::StoreDirNotAbsolute(sd.clone()))?;
+            self.store_dir = StoreDir::new(c.to_str().ok_or(PathsError::NotUtf8("store"))?);
+        }
+        let state = match params.get("state") {
+            Some(p) => canon("state", PathBuf::from(p))?,
+            None => root.join("nix/var/nix"),
+        };
+        self.log_dir = match params.get("log") {
+            Some(p) => canon("log", PathBuf::from(p))?,
+            None => root.join("nix/var/log/nix"),
+        };
+        let real = params.get("real").map(PathBuf::from).unwrap_or_else(|| {
+            root.join(
+                Path::new(self.store_dir.as_str())
+                    .strip_prefix("/")
+                    .unwrap_or(Path::new(self.store_dir.as_str())),
+            )
+        });
+        self.ekabuild_state_dir = state.join("ekabuild");
+        self.state_dir = state;
+        self.real_store_dir = Some(real);
+        Ok(())
     }
 
     /// `$NIX_CONF_DIR/nix.conf` (`nixConfFile`).

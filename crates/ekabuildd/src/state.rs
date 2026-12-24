@@ -21,7 +21,8 @@ pub(crate) struct Daemon {
     pub(crate) store: Store,
     pub(crate) paths: NixPaths,
     pub(crate) settings: DaemonSettings,
-    /// `paths.store_dir` as a filesystem path.
+    /// Where store paths live on disk: `paths.store_dir`, or the real store
+    /// dir of a relocated store (`paths.real_store_dir`).
     pub(crate) store_dir_path: PathBuf,
     /// Spool files for flat dumps of unknown size (`<ekabuild state>/tmp`).
     pub(crate) tmp_dir: PathBuf,
@@ -90,7 +91,10 @@ impl Daemon {
         tmp_dir: PathBuf,
         subst: SubstPool,
     ) -> Self {
-        let store_dir_path = PathBuf::from(paths.store_dir.as_str());
+        let store_dir_path = paths
+            .real_store_dir
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(paths.store_dir.as_str()));
         let gc_layout = GcLayout::new(paths.store_dir.clone(), &paths.state_dir);
         Self {
             store,

@@ -173,6 +173,7 @@ impl Sandbox {
             hardening: Hardening::available(),
             timeout_secs: Some(60),
             lifeline: false,
+            control: false,
         }
     }
 }
@@ -383,11 +384,22 @@ fn seccomp_effects() {
 #[test]
 fn timeout_kills_the_namespace() {
     let Some(sb) = Sandbox::new() else { return };
+    // The marker must be unique to this run: the check below scans every
+    // process on the host, and a concurrent run of this test (another
+    // `cargo test`, another worktree) has its own, legitimately alive,
+    // `sleep`s and builder shell (docs/concerns.md #85).
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .subsec_nanos();
+    let marker = format!("987.{}{nanos:09}", std::process::id());
     // A daemonised grandchild too: the PID namespace dies with PID 1.
-    let script = r#"
-        ( (sleep 987.654 &) & ) ; sleep 987.654 & echo started; wait
-    "#;
-    let mut spec = sb.spec(script, true);
+    let script = format!(
+        r#"
+        ( (sleep {marker} &) & ) ; sleep {marker} & echo started; wait
+    "#
+    );
+    let mut spec = sb.spec(&script, true);
     spec.timeout_secs = Some(1);
     let start = std::time::Instant::now();
     let out = run(&spec);
@@ -401,11 +413,13 @@ fn timeout_kills_the_namespace() {
         })
     );
     assert_eq!(out.builder_output(), "started\n");
-    // No `sleep 987.654` survives anywhere.
+    // Nothing of this run survives anywhere.
     for e in std::fs::read_dir("/proc").unwrap().flatten() {
         let cmdline = std::fs::read(e.path().join("cmdline")).unwrap_or_default();
         assert!(
-            !cmdline.windows(7).any(|w| w == b"987.654"),
+            !cmdline
+                .windows(marker.len())
+                .any(|w| w == marker.as_bytes()),
             "{:?} survived: {:?} {:?}",
             e.path(),
             String::from_utf8_lossy(&cmdline),
@@ -483,4 +497,84 @@ fn probe_reports() {
     let missing = KernelProbe::run(Path::new("/nonexistent/ekabuild-sandbox"));
     assert!(!missing.sandbox_available());
     assert!(missing.problems()[0].contains("/nonexistent"));
+}
+
+/// Recursive Nix's `addDependency`: a path bound into the running sandbox
+/// over the control channel is visible to the builder, read-only.
+#[test]
+fn control_add_path_reaches_the_running_builder() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::process::Stdio;
+
+    use ekabuild_sandbox::{ControlReply, ControlRequest, HelperLine, Report};
+
+    let Some(sb) = Sandbox::new() else { return };
+    let source = sb.dir.path().join("added-src");
+    std::fs::create_dir_all(&source).unwrap();
+    std::fs::write(source.join("f"), "added\n").unwrap();
+    let target = "/nix/store/11111111111111111111111111111111-added";
+    let script = format!(
+        r#"
+        echo waiting
+        i=0; while [ ! -e {target}/f ] && [ $i -lt 400 ]; do sleep 0.05; i=$((i+1)); done
+        echo "content=$(cat {target}/f)"
+        touch {target}/g 2>/dev/null; echo "write=$?"
+        echo "mount=$(match '* {target} *' /proc/self/mountinfo | cut -d' ' -f6)"
+        "#
+    );
+    let mut spec = sb.spec(&script, true);
+    spec.lifeline = true;
+    spec.control = true;
+    let mut child = Command::new(HELPER)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(&spec.to_line()).unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let req = ControlRequest::AddPath {
+        source: source.clone(),
+        target: target.into(),
+    };
+    let mut reply = |stdin: &mut std::process::ChildStdin| {
+        stdin.write_all(&req.to_line()).unwrap();
+        let mut line = Vec::new();
+        stdout.read_until(b'\n', &mut line).unwrap();
+        match HelperLine::parse(line.trim_ascii_end()).unwrap() {
+            HelperLine::Reply(r) => r,
+            HelperLine::Report(r) => panic!("early report {r:?}"),
+        }
+    };
+    assert_eq!(reply(&mut stdin), ControlReply { control: Ok(()) });
+    let again = reply(&mut stdin);
+    assert!(
+        again
+            .control
+            .as_ref()
+            .is_err_and(|e| e.contains("already exists")),
+        "{again:?}"
+    );
+    let status = child.wait().unwrap();
+    drop(stdin);
+    let mut rest = Vec::new();
+    stdout.read_to_end(&mut rest).unwrap();
+    let report = Report::parse(&rest).unwrap();
+    let mut log = Vec::new();
+    child.stderr.take().unwrap().read_to_end(&mut log).unwrap();
+    let out = Outcome {
+        report,
+        status,
+        log,
+    };
+    let output = ok(&out);
+    let f = fields(&output);
+    assert_eq!(f["content"], "added", "{output}");
+    assert_eq!(f["write"], "1", "{output}");
+    let opts: BTreeSet<&str> = f["mount"].split(',').collect();
+    assert!(opts.contains("ro") && opts.contains("nosuid"), "{output}");
+    // Nothing was written to the host source.
+    assert!(!source.join("g").exists());
+    remove_chroot(&sb.chroot_parent()).unwrap();
 }

@@ -439,3 +439,79 @@ async fn builder_rpc_fails_without_a_submission() {
     };
     assert!(f.msg.contains("failed to submit output"), "{}", f.msg);
 }
+
+/// Concern 84: in the namespace sandbox, a path added through the build's
+/// socket is bind-mounted into the running chroot (`addDependency`), so the
+/// builder can read it.
+#[tokio::test(flavor = "multi_thread")]
+async fn sandboxed_recursive_nix_sees_added_paths() {
+    let helper = Path::new(env!("CARGO_BIN_EXE_ekabuildd")).with_file_name("ekabuild-sandbox");
+    if !sh().starts_with("/nix/store/") || !helper.exists() {
+        eprintln!("SKIPPED: sh is not in /nix/store or the helper is not built");
+        return;
+    }
+    if !ekabuild_sandbox::probe::KernelProbe::run(&helper).sandbox_available() {
+        eprintln!("SKIPPED: no namespace sandbox");
+        return;
+    }
+    let probe_dir = tempfile::tempdir().unwrap();
+    let ctl = probe_dir.path().canonicalize().unwrap();
+    let d = Daemon::start(
+        &["--force-trusted"],
+        &format!(
+            "sandbox = true\nsandbox-fallback = false\nsandbox-paths = /nix/store /ctl={}\n{XP}",
+            ctl.display()
+        ),
+    );
+    let sd = d.store_dir.clone();
+    let mut c = d.connect().await;
+    let drv = derivation(
+        &sd,
+        "rec-sandboxed",
+        DerivationOutput::Deferred,
+        &script(
+            Path::new("/ctl/report"),
+            Path::new("/ctl/go"),
+            "read p < /ctl/go; { read -r l || true; echo \"$l\"; } < \"$p\" > $out",
+        ),
+        "recursive-nix",
+    );
+    let drv_path = add_drv(&mut c, &sd, &drv).await;
+    let out = drv.outputs["out"]
+        .path(&sd, "rec-sandboxed", "out")
+        .unwrap()
+        .unwrap();
+    let build = spawn_build(c, drv_path);
+
+    let in_sandbox = wait_report(&ctl.join("report")).await;
+    assert_eq!(in_sandbox, Path::new("/build/.nix-socket"));
+    // The same socket on the host, in the build directory.
+    let builds = d.root().join("var/nix/builds");
+    let socket = std::fs::read_dir(&builds)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path().join("build/.nix-socket"))
+        .find(|p| p.exists())
+        .expect("the build's socket");
+    let mut r = Client::handshake(&socket, &builder_client_version(), sd.clone()).await;
+    let Response::Path(foo) = r
+        .call(&Request::AddTextToStore(AddTextToStoreRequest {
+            name: "foo".into(),
+            text: "added-through-the-socket".into(),
+            references: BTreeSet::new(),
+        }))
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    std::fs::write(ctl.join("go"), format!("{}\n", sd.display(&foo))).unwrap();
+    drop(r);
+    let results = build.await.unwrap().unwrap();
+    assert!(
+        matches!(results[0].result.outcome, BuildOutcome::Success(_)),
+        "{results:?}"
+    );
+    let got = std::fs::read_to_string(PathBuf::from(sd.display(&out))).unwrap();
+    assert_eq!(got, "added-through-the-socket\n");
+}

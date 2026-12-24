@@ -165,6 +165,24 @@ impl Drvs {
         drv
     }
 
+    /// Recompute the output paths after editing a derivation.
+    fn refill(&self, drv: &mut Derivation) {
+        let known = self.known.clone();
+        let read = move |p: &StorePath| -> Result<Derivation, DerivationError> {
+            known
+                .get(p)
+                .cloned()
+                .ok_or_else(|| DerivationError::Read(p.to_string()))
+        };
+        let m = Masker {
+            store_dir: &self.store_dir,
+            read: &read,
+            cache: &self.cache,
+            xp: ExperimentalFeatures::default(),
+        };
+        m.fill_in_output_paths(drv).unwrap();
+    }
+
     fn out(&self, drv: &StorePath, name: &str) -> StorePath {
         let DerivationOutput::InputAddressed { path } = &self.known[drv].outputs[name] else {
             panic!()
@@ -525,4 +543,109 @@ async fn wrong_hash_fixed_output_does_not_wait_for_a_locked_correct_path() {
         "{}",
         d.store_dir.display(&slow_out)
     );
+}
+
+/// Whether the namespace sandbox works here and the builder (`sh`) is in
+/// the host's `/nix/store` (bound in with `sandbox-paths = /nix/store`, as
+/// upstream's functional tests do for a separate test store).
+fn sandbox_usable() -> bool {
+    if !sh().starts_with("/nix/store/") {
+        eprintln!("SKIPPED: sh is not in /nix/store");
+        return false;
+    }
+    // Where the daemon finds it too (built by `cargo test --workspace`).
+    let helper =
+        std::path::Path::new(env!("CARGO_BIN_EXE_ekabuildd")).with_file_name("ekabuild-sandbox");
+    if !helper.exists() {
+        eprintln!("SKIPPED: {} is not built", helper.display());
+        return false;
+    }
+    let probe = ekabuild_sandbox::probe::KernelProbe::run(&helper);
+    if !probe.sandbox_available() {
+        eprintln!("SKIPPED: no namespace sandbox: {:?}", probe.problems());
+        return false;
+    }
+    true
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sandboxed_builds() {
+    if !sandbox_usable() {
+        return;
+    }
+    let d = Daemon::start(
+        &["--force-trusted"],
+        "sandbox = true\nsandbox-fallback = false\nsandbox-paths = /nix/store\nmax-jobs = 2\n",
+    );
+    let mut c = d.connect().await;
+    let mut drvs = Drvs::new(d.store_dir.clone());
+    let dep = drvs.make("dep", &["out"], "echo dep-content > $out", &[]);
+    let dep = drvs.add(&mut c, dep).await;
+    let script = r#"
+        {
+          echo "uid=$UID"
+          echo "map=$(< /proc/self/uid_map)"
+          echo "host=$(< /proc/sys/kernel/hostname)"
+          echo "pwd=$PWD"
+          echo "top=$NIX_BUILD_TOP"
+          echo "pid=$$"
+          n=0; while read -r l; do n=$((n+1)); done < /proc/net/dev; echo "netdevs=$((n-2))"
+          echo "dep=$(< $dep0)"
+          ( echo x > $dep0 ) 2>/dev/null && echo "depwrite=yes" || echo "depwrite=no"
+          [ -e /etc/passwd ] && echo "passwd=yes"
+        } > $out
+    "#;
+    let top = drvs.make("probe", &["out"], script, &[&dep]);
+    let top = drvs.add(&mut c, top).await;
+    let (r, _, texts) = build(&mut c, vec![all(&top)], BuildMode::Normal).await;
+    assert!(
+        matches!(r[0].result.outcome, BuildOutcome::Success { .. }),
+        "{r:?} {texts:?}"
+    );
+    let out = read_file(&d, &drvs.out(&top, "out"));
+    let f: BTreeMap<&str, &str> = out.lines().filter_map(|l| l.split_once('=')).collect();
+    assert_eq!(f["uid"], "1000", "{out}");
+    assert!(f["map"].trim_start().starts_with("1000 "), "{out}");
+    assert_eq!(f["host"], "localhost", "{out}");
+    assert_eq!(f["pwd"], "/build", "{out}");
+    assert_eq!(f["top"], "/build", "{out}");
+    assert_eq!(f["pid"], "1", "{out}");
+    assert_eq!(f["netdevs"], "1", "only lo: {out}");
+    assert_eq!(f["dep"], "dep-content", "{out}");
+    assert_eq!(f["depwrite"], "no", "{out}");
+    assert_eq!(f["passwd"], "yes", "{out}");
+    // The chroot is gone.
+    let leftovers: Vec<_> = std::fs::read_dir(PathBuf::from(d.store_dir.as_str()))
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".chroot"))
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+
+    // `__noChroot` is refused with `sandbox = true`.
+    let nc = drvs.make("nochroot", &["out"], "true; __noChroot=1; echo > $out", &[]);
+    let mut nc = nc;
+    nc.env
+        .insert(b"__noChroot".as_slice().into(), b"1".as_slice().into());
+    for (name, o) in nc.outputs.iter_mut() {
+        *o = DerivationOutput::Deferred;
+        nc.env.insert(name.as_bytes().into(), b"".as_slice().into());
+    }
+    drvs.refill(&mut nc);
+    let nc = drvs.add(&mut c, nc).await;
+    let (r, _, _) = build(&mut c, vec![all(&nc)], BuildMode::Normal).await;
+    let BuildOutcome::Failure(f) = &r[0].result.outcome else {
+        panic!("{r:?}")
+    };
+    assert!(f.msg.contains("'__noChroot' set"), "{f:?}");
+
+    // A failing builder in the sandbox.
+    let bad = drvs.make("bad", &["out"], "echo oops; exit 3", &[]);
+    let bad = drvs.add(&mut c, bad).await;
+    let (r, lines, _) = build(&mut c, vec![all(&bad)], BuildMode::Normal).await;
+    assert!(
+        matches!(&r[0].result.outcome, BuildOutcome::Failure(f) if f.status == BuildFailureStatus::PermanentFailure),
+        "{r:?}"
+    );
+    assert!(lines.iter().any(|l| l == "oops"), "{lines:?}");
 }

@@ -206,3 +206,105 @@ fn remount_read_only(parent: BorrowedFd<'_>, name: &std::ffi::OsStr) -> rustix::
     }
     rustix::mount::mount_remount(format!("/proc/self/fd/{}", fd.as_raw_fd()), flags, "")
 }
+
+/// Bind `source` at `<store>/<name>` (`store` being a shared mount)
+/// read-only and `nosuid` from the start: the mount is made and remounted
+/// read-only at a private staging point under `staging`, then moved, so
+/// the copies propagated into other mount namespaces are read-only too (a
+/// remount does not propagate). A symlink is copied instead. Fails if
+/// `<store>/<name>` exists (upstream: "already exists in the sandbox").
+pub(super) fn bind_into_shared(
+    source: &Path,
+    staging: &Path,
+    store: &Path,
+    name: &std::ffi::OsStr,
+) -> Result<(), String> {
+    let src = rustix::fs::open(
+        source,
+        OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| format!("getting attributes of path {}: {e}", source.display()))?;
+    let st = rustix::fs::fstat(&src)
+        .map_err(|e| format!("getting attributes of path {}: {e}", source.display()))?;
+    let store_fd = rustix::fs::open(
+        store,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| format!("opening {}: {e}", store.display()))?;
+    match rustix::fs::statat(&store_fd, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Err(Errno::NOENT) => {}
+        Ok(_) => return Err("it already exists in the sandbox".into()),
+        Err(e) => return Err(format!("checking the sandbox store: {e}")),
+    }
+    let file_type = FileType::from_raw_mode(st.st_mode);
+    if file_type == FileType::Symlink {
+        let link = rustix::fs::readlinkat(&src, "", Vec::new())
+            .map_err(|e| format!("reading symlink {}: {e}", source.display()))?;
+        return rustix::fs::symlinkat(link.as_c_str(), &store_fd, name)
+            .map_err(|e| format!("creating symlink: {e}"));
+    }
+    let is_dir = file_type == FileType::Directory;
+
+    // The staging point, in the private part of the mount tree.
+    static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let staging_fd = rustix::fs::open(
+        staging,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| format!("opening {}: {e}", staging.display()))?;
+    let stage_name = format!(
+        "add-{}",
+        SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    );
+    let make_point = |dir: BorrowedFd<'_>, n: &std::ffi::OsStr| -> rustix::io::Result<OwnedFd> {
+        if is_dir {
+            rustix::fs::mkdirat(dir, n, Mode::from_raw_mode(0o555))?;
+            open_dir(dir, n)
+        } else {
+            rustix::fs::openat(
+                dir,
+                n,
+                OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::from_raw_mode(0o444),
+            )
+        }
+    };
+    let stage_os = std::ffi::OsStr::new(&stage_name);
+    let point = make_point(staging_fd.as_fd(), stage_os)
+        .map_err(|e| format!("creating the staging point: {e}"))?;
+    let remove_point = || {
+        let flags = if is_dir {
+            AtFlags::REMOVEDIR
+        } else {
+            AtFlags::empty()
+        };
+        let _ = rustix::fs::unlinkat(&staging_fd, stage_os, flags);
+    };
+    let staged = staging.join(&stage_name);
+    let r = (|| {
+        mount_tree(&src, &point).map_err(|e| format!("bind mount: {e}"))?;
+        drop(point);
+        remount_read_only(staging_fd.as_fd(), stage_os)
+            .map_err(|e| format!("making it read-only: {e}"))?;
+        let dest = make_point(store_fd.as_fd(), name)
+            .map_err(|e| format!("creating the mount point: {e}"))?;
+        let moved =
+            rustix::mount::mount_move(&staged, format!("/proc/self/fd/{}", dest.as_raw_fd()));
+        if let Err(e) = moved {
+            let flags = if is_dir {
+                AtFlags::REMOVEDIR
+            } else {
+                AtFlags::empty()
+            };
+            let _ = rustix::fs::unlinkat(&store_fd, name, flags);
+            let _ = rustix::mount::unmount(&staged, rustix::mount::UnmountFlags::DETACH);
+            return Err(format!("moving the mount into the sandbox: {e}"));
+        }
+        Ok(())
+    })();
+    remove_point();
+    r
+}

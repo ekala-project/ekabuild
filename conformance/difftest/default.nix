@@ -3,9 +3,10 @@
 # Evaluated with the pinned C++ `nix-instantiate` against each daemon's
 # isolated store, so every path here is relative to that store. Plain
 # `derivation`s only: no nixpkgs, no stdenv. Builders run a host `bash` with
-# a host coreutils on `PATH`, outside the test store, which works only with
-# `sandbox = false` (M3a). Sandboxed runs (M3b) will need those tools in the
-# store or in `sandbox-paths`.
+# a host coreutils on `PATH`, outside the test store. Sandboxed runs
+# (`ekabuild-difftest --sandbox`, M3b) bind the host's `/nix/store` and
+# `/bin/sh` through `sandbox-paths` in both daemons, and add the
+# `sandbox-*` probes, whose outputs capture what the builder sees.
 #
 # Returns:
 #
@@ -24,6 +25,8 @@
   # Prefix of a coreutils (its `bin` goes on `PATH`).
   coreutils,
   system ? builtins.currentSystem,
+  # Both daemons run with `sandbox = true`: add the sandbox probes.
+  sandbox ? false,
 }:
 
 let
@@ -70,6 +73,130 @@ let
   };
 
   fixedContents = "fixed output\n";
+
+  # What a sandboxed builder sees. Every line must be the same for both
+  # daemons (same host, same uid, same run directory).
+  sandboxProbes = {
+    # Identity, namespaces, the chroot's layout and `/etc`.
+    sandbox-identity = probe {
+      drv = mk {
+        name = "difftest-sandbox-identity";
+        script = ''
+          {
+            echo "id: $(id -u) $(id -g) $(id -un) $(id -gn) [$(id -G)]"
+            echo "uid_map: $(tr -s ' ' < /proc/self/uid_map)"
+            echo "gid_map: $(tr -s ' ' < /proc/self/gid_map)"
+            echo "setgroups: $(cat /proc/self/setgroups)"
+            echo "hostname: $(cat /proc/sys/kernel/hostname)"
+            echo "domainname: $(cat /proc/sys/kernel/domainname)"
+            echo "pid: $$ ppid: $PPID"
+            echo "pwd: $PWD top: $NIX_BUILD_TOP tmp: $TMPDIR home: $HOME"
+            echo "umask: $(umask)"
+            echo "/:"; ls -1A /
+            echo "/dev:"; ls -1A /dev
+            echo "/dev types:"; for f in /dev/*; do echo "$f $(stat -c %F "$f")"; done
+            echo "/etc:"; ls -1A /etc
+            echo "/etc/passwd:"; cat /etc/passwd
+            echo "/etc/group:"; cat /etc/group
+            echo "/etc/hosts:"; cat /etc/hosts
+            echo "/build:"; ls -1A /build
+            echo "modes:"; stat -c '%n %a %u:%g' / /build /tmp /etc /dev/shm /proc
+            echo "store:"; stat -c '%a %u:%g' "$(dirname "$out")"
+          } > "$out"
+        '';
+      };
+    };
+
+    # `/proc`: PID 1, capabilities, no-new-privs, seccomp, what else runs.
+    sandbox-proc = probe {
+      drv = mk {
+        name = "difftest-sandbox-proc";
+        script = ''
+          {
+            while IFS= read -r l; do
+              case $l in Cap*|NoNewPrivs*|Seccomp*) echo "$l" ;; esac
+            done < /proc/self/status
+            echo "processes: $(ls -d /proc/[0-9]* | wc -l)"
+            read -r -d "" pid1 < /proc/1/cmdline || true
+            echo "pid 1: $pid1"
+            echo "core limit: $(ulimit -c)"
+            echo "personality: $(cat /proc/self/personality)"
+            echo "mounts:"
+            cut -d' ' -f5 /proc/self/mountinfo | while IFS= read -r m; do
+              case $m in /nix/store/*) ;; *) echo "$m" ;; esac
+            done | sort
+          } > "$out"
+        '';
+      };
+    };
+
+    # A sandboxed (non-fixed-output) build: only `lo`, nothing reachable.
+    sandbox-network = probe {
+      drv = mk {
+        name = "difftest-sandbox-network";
+        script = ''
+          {
+            echo "interfaces:"; tail -n +3 /proc/net/dev | cut -d: -f1 | tr -d ' '
+            # Only coreutils on PATH: bash's /dev/tcp, message without prefix.
+            for to in 192.0.2.1/80 127.0.0.1/1; do
+              e=$( (exec 3<>"/dev/tcp/$to") 2>&1 ) || true
+              echo "$to: ''${e##*: }"
+            done
+          } > "$out"
+        '';
+      };
+    };
+
+    # A fixed-output build shares the host network (`fod-network = host`,
+    # Decision 27) and gets the host's resolver files; its output is fixed,
+    # so the view goes to the log, which is compared.
+    sandbox-fod-network = probe {
+      drv = mk {
+        name = "difftest-sandbox-fod-network";
+        outputHashMode = "flat";
+        outputHashAlgo = "sha256";
+        outputHash = builtins.hashString "sha256" fixedContents;
+        script = ''
+          echo "interfaces: $(tail -n +3 /proc/net/dev | cut -d: -f1 | tr -d ' ' | sort | tr '\n' ' ')"
+          echo "/etc: $(ls -1A /etc | tr '\n' ' ')"
+          echo "hostname: $(cat /proc/sys/kernel/hostname)"
+          echo "fixed output" > "$out"
+        '';
+      };
+      compareLog = true;
+    };
+
+    # The seccomp filter: setuid/setgid bits are refused.
+    sandbox-seccomp = probe {
+      drv = mk {
+        name = "difftest-sandbox-seccomp";
+        script = ''
+          {
+            touch f; mkdir d
+            chmod u+s f 2>&1 || echo "suid: $?"
+            chmod g+s f 2>&1 || echo "sgid: $?"
+            chmod g+s d 2>&1 || echo "dir sgid: $?"
+            chmod 1755 d && echo "sticky: ok"
+            stat -c '%n %a' f d
+          } > "$out"
+        '';
+      };
+    };
+
+    # `sandbox-build-dir` set by the (trusted) client.
+    sandbox-build-dir = probe {
+      drv = mk {
+        name = "difftest-sandbox-build-dir";
+        script = ''
+          {
+            echo "pwd: $PWD top: $NIX_BUILD_TOP tmp: $TMPDIR"
+            echo "/:"; ls -1A /
+          } > "$out"
+        '';
+      };
+      settings.sandbox-build-dir = "/build-elsewhere";
+    };
+  };
 
   probes = {
     # One output, no references.
@@ -254,8 +381,9 @@ let
       };
     };
   };
+  allProbes = probes // (if sandbox then sandboxProbes else { });
 in
 {
-  inherit probes;
-  manifest = builtins.mapAttrs (_: p: removeAttrs p [ "drv" ]) probes;
+  probes = allProbes;
+  manifest = builtins.mapAttrs (_: p: removeAttrs p [ "drv" ]) allProbes;
 }

@@ -1,11 +1,17 @@
 //! The isolation seam: the namespace sandbox (§4.2).
 //!
 //! Each stage calls one hook. For [`Isolation::None`] both are no-ops. For
-//! [`Isolation::Namespaces`], [`enter`] (stage 1) creates the user, PID,
-//! IPC, UTS and (optionally) network and cgroup namespaces and maps the
-//! daemon's uid/gid to 1000/100, and [`prepare_root`] (stage 2, PID 1) does
-//! upstream's `enterChroot` (`nix:src/libstore/linux/build/linux-derivation-builder.cc`)
-//! in its own mount namespace.
+//! [`Isolation::Namespaces`], [`enter`] (stage 1) creates the user, mount,
+//! PID, IPC, UTS and (optionally) network and cgroup namespaces, maps the
+//! daemon's uid/gid to 1000/100 and sets up the chroot's mounts, the first
+//! half of upstream's `enterChroot`
+//! (`nix:src/libstore/linux/build/linux-derivation-builder.cc`). Stage 1
+//! stays in that mount namespace for the whole build: it is upstream's
+//! `sandboxMountNamespace`, where the chroot's store is a shared mount, so
+//! [`add_path`] (recursive Nix's `addDependency`, requested over the control
+//! channel) can bind a path into the running sandbox without `setns`.
+//! [`prepare_root`] (stage 2, PID 1 of the new PID namespace) mounts `/proc`,
+//! unshares a second mount namespace and `pivot_root`s into the chroot.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -29,6 +35,7 @@ pub(super) fn enter(isolation: &Isolation) -> Result<(), String> {
         Isolation::None => Ok(()),
         Isolation::Namespaces(ns) => {
             let mut flags = UnshareFlags::NEWUSER
+                | UnshareFlags::NEWNS
                 | UnshareFlags::NEWPID
                 | UnshareFlags::NEWIPC
                 | UnshareFlags::NEWUTS;
@@ -38,17 +45,11 @@ pub(super) fn enter(isolation: &Isolation) -> Result<(), String> {
             if ns.cgroup_namespace {
                 flags |= UnshareFlags::NEWCGROUP;
             }
-            enter_user_namespace(flags)
+            unshare_and_map(flags)?;
+            setup_mounts(ns)?;
+            raise_ambient_capabilities()
         }
     }
-}
-
-/// `unshare(flags)` (which must include `NEWUSER`), map uid 1000/gid 100
-/// onto our own uid/gid, and make the new namespace's capabilities survive
-/// the `exec` of the next stage.
-pub(super) fn enter_user_namespace(flags: UnshareFlags) -> Result<(), String> {
-    unshare_and_map(flags)?;
-    raise_ambient_capabilities()
 }
 
 /// `unshare(flags)` (which must include `NEWUSER`) and write the id maps.
@@ -110,10 +111,22 @@ pub(super) fn prepare_root(isolation: &Isolation) -> Result<(), String> {
     match isolation {
         Isolation::None => Ok(()),
         Isolation::Namespaces(ns) => {
-            enter_chroot(ns)?;
+            pivot_into_chroot(ns)?;
             // The builder's `execve` (as uid 1000) then drops everything.
             rustix::thread::clear_ambient_capability_set()
-                .map_err(|e| format!("clearing the ambient capabilities: {e}"))
+                .map_err(|e| format!("clearing the ambient capabilities: {e}"))?;
+            // And the inheritable set raised for that: upstream's builder
+            // has none (`CapInh: 0`, the difftest's `sandbox-proc` probe).
+            let caps = rustix::thread::capabilities(None).map_err(|e| format!("capget: {e}"))?;
+            rustix::thread::set_capabilities(
+                None,
+                CapabilitySets {
+                    effective: caps.effective,
+                    permitted: caps.permitted,
+                    inheritable: CapabilitySet::empty(),
+                },
+            )
+            .map_err(|e| format!("clearing the inheritable capabilities: {e}"))
         }
     }
 }
@@ -127,12 +140,9 @@ fn log(msg: &str) {
     let _ = std::io::stderr().write_all(format!("{msg}\n").as_bytes());
 }
 
-fn enter_chroot(ns: &NamespaceSpec) -> Result<(), String> {
-    // Our own mount namespace: stage 1 shares the one it was in, and the
-    // `pivot_root` below would move its root too.
-    ekabuild_sys::sandbox::unshare(UnshareFlags::NEWNS)
-        .map_err(|e| format!("unsharing mount namespace: {e}"))?;
-
+/// Stage 1, in its new namespaces: everything of `enterChroot` up to the
+/// `/proc` mount, which needs a process in the new PID namespace.
+fn setup_mounts(ns: &NamespaceSpec) -> Result<(), String> {
     if ns.private_network {
         netlink::loopback_up().map_err(|e| format!("cannot set loopback interface flags: {e}"))?;
     }
@@ -150,8 +160,8 @@ fn enter_chroot(ns: &NamespaceSpec) -> Result<(), String> {
     // A mount point of its own, as `pivot_root` needs.
     rustix::mount::mount_bind(root, root)
         .map_err(sys(|| format!("unable to bind mount {}", root.display())))?;
-    // Shared, so later bind mounts in this namespace could propagate into
-    // the builder's (upstream's `addDependency`, recursive Nix).
+    // Shared, so later bind mounts in this namespace propagate into the
+    // builder's ([`add_path`]: upstream's `addDependency`, recursive Nix).
     let chroot_store = root.join(ns.store_dir.strip_prefix("/").unwrap_or(&ns.store_dir));
     rustix::mount::mount_bind(&chroot_store, &chroot_store).map_err(sys(|| {
         format!(
@@ -249,12 +259,6 @@ fn enter_chroot(ns: &NamespaceSpec) -> Result<(), String> {
         mounts::bind(source, &root_fd, root, target, *optional, in_store)?;
     }
 
-    // A fresh procfs for the new PID namespace.
-    let proc = root.join("proc");
-    fs::create_dir_all(&proc).map_err(|e| format!("creating {}: {e}", proc.display()))?;
-    rustix::mount::mount("none", &proc, "proc", MountFlags::empty(), None)
-        .map_err(sys(|| "mounting /proc".into()))?;
-
     // A private /dev/shm, cleaned up with the namespace.
     if Path::new("/dev/shm").exists() {
         let opts = std::ffi::CString::new(format!("size={}", ns.dev_shm_size))
@@ -315,9 +319,50 @@ fn enter_chroot(ns: &NamespaceSpec) -> Result<(), String> {
     // Make /etc unwritable.
     fs::set_permissions(root.join("etc"), fs::Permissions::from_mode(0o555))
         .map_err(|e| format!("making /etc read-only: {e}"))?;
+    Ok(())
+}
 
-    // As upstream: a second mount namespace whose root is pivoted, keeping
-    // the pre-pivot one (with the shared store) for adding paths later.
+/// Stage 1, during the build: make the store path `source` (host) visible
+/// at `target` (its logical path) in the running sandbox, read-only and
+/// `nosuid` (upstream `ChrootLinuxDerivationBuilder::addDependency`, which
+/// enters this mount namespace with `setns` from a forked child; stage 1 is
+/// already in it). The mount propagates through the shared store mount into
+/// the builder's mount namespace.
+pub(super) fn add_path(ns: &NamespaceSpec, source: &Path, target: &Path) -> Result<(), String> {
+    let name = target
+        .strip_prefix(&ns.store_dir)
+        .ok()
+        .filter(|rel| rel.components().count() == 1)
+        .and_then(|rel| rel.file_name())
+        .filter(|n| !n.as_encoded_bytes().starts_with(b"."))
+        .ok_or_else(|| format!("'{}' is not a store path", target.display()))?;
+    let store = ns
+        .root
+        .join(ns.store_dir.strip_prefix("/").unwrap_or(&ns.store_dir));
+    let staging = ns
+        .root
+        .parent()
+        .ok_or_else(|| "the sandbox root has no parent".to_owned())?;
+    mounts::bind_into_shared(source, staging, &store, name).map_err(|e| {
+        format!(
+            "making '{}' available in the sandbox: {e}",
+            target.display()
+        )
+    })
+}
+
+/// Stage 2 (PID 1): a fresh `/proc`, then a second mount namespace whose
+/// root is pivoted into the chroot. Stage 1 keeps the first one, with the
+/// shared store mount, for [`add_path`].
+fn pivot_into_chroot(ns: &NamespaceSpec) -> Result<(), String> {
+    let root = &ns.root;
+    // A fresh procfs for the new PID namespace.
+    let proc = root.join("proc");
+    fs::create_dir_all(&proc).map_err(|e| format!("creating {}: {e}", proc.display()))?;
+    rustix::mount::mount("none", &proc, "proc", MountFlags::empty(), None)
+        .map_err(sys(|| "mounting /proc".into()))?;
+
+    // As upstream: a second mount namespace whose root is pivoted.
     ekabuild_sys::sandbox::unshare(UnshareFlags::NEWNS)
         .map_err(|e| format!("unsharing mount namespace: {e}"))?;
 

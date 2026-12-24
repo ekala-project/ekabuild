@@ -35,7 +35,8 @@ compares BuildResults and output path infos.
   --work DIR            work directory (default: a new temporary directory)
   --keep                keep the run directories
   --json FILE           write the full report as JSON
-  --sandbox             sandbox = true in both daemons (M3b)
+  --sandbox             sandbox = true in both daemons (no fallback), plus
+                        the sandbox probes of the corpus
   --strict              count unsupported probes as failures
 ";
 
@@ -139,6 +140,7 @@ fn run(args: Args) -> Result<ExitCode, Error> {
             None => parent(&which("ls")?, 2)?,
         },
         only: args.probes,
+        sandbox: args.sandbox,
     };
     let tools = Tools { nix_bin, ekabuildd };
 

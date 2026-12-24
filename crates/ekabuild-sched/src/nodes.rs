@@ -96,10 +96,14 @@ impl Joined {
 /// `Goal::join`: wait for all `deps`; without `keep_going`, stop at the
 /// first failure that is not `NoSubstituters` and drop the rest (they are
 /// cancelled if nothing else wants them). Results of dependencies that
-/// had already finished are kept.
+/// had already finished are kept, except other stopping failures: upstream
+/// handles one finished goal at a time and stops at the first failure, so
+/// a sibling that failed at the same moment counts as cancelled (with
+/// `-j1`-like expectations such as `build.sh`'s "only x1 fails").
 async fn join(deps: Vec<Dep>, keep_going: bool) -> Joined {
     let mut results: Vec<Option<Shared>> = vec![None; deps.len()];
     let mut error = None;
+    let mut stopped = false;
     {
         let mut pending: FuturesUnordered<_> = deps
             .iter()
@@ -118,13 +122,14 @@ async fn join(deps: Vec<Dep>, keep_going: bool) -> Joined {
             }
             results[i] = r;
             if stop && !keep_going {
+                stopped = true;
                 break;
             }
         }
     }
     for (i, d) in deps.iter().enumerate() {
         if results[i].is_none() {
-            results[i] = d.peek();
+            results[i] = d.peek().filter(|r| !(stopped && stops(r)));
         }
     }
     drop(deps);
@@ -1156,14 +1161,22 @@ async fn resolve(
                 timings: r.timings,
             }
         }
-        BuildOutcome::Failure(_) => BuildResult {
-            outcome: BuildOutcome::Failure(BuildFailure {
-                status: BuildFailureStatus::DependencyFailed,
-                msg: msg::resolved_failed(sd, &path_resolved),
-                is_non_deterministic: false,
-            }),
-            timings: r.timings,
-        },
+        BuildOutcome::Failure(f) => {
+            // Upstream's resolved `DerivationGoal` does not preserve its
+            // failure for this goal, so it logs it (`Goal::finish`), e.g.
+            // "Cannot build '…-x4.drv'. Reason: 1 dependency failed.".
+            if f.status != BuildFailureStatus::NoSubstituters {
+                graph::with_state(&cx.graph, |st| st.log_error(cx.id, &f.msg));
+            }
+            BuildResult {
+                outcome: BuildOutcome::Failure(BuildFailure {
+                    status: BuildFailureStatus::DependencyFailed,
+                    msg: msg::resolved_failed(sd, &path_resolved),
+                    is_non_deterministic: false,
+                }),
+                timings: r.timings,
+            }
+        }
     })
 }
 

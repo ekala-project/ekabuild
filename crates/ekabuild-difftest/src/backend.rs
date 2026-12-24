@@ -77,7 +77,15 @@ impl RunDir {
     /// substituters, every user trusted, plus `ca-derivations` and the
     /// daemon-wide `max-jobs = 2` that docs/m3-design.md §8 item 3 asks of
     /// test daemons.
-    pub fn create(&self, sandbox: bool) -> Result<(), Error> {
+    ///
+    /// With `sandbox`, both daemons get the same sandbox configuration:
+    /// `sandbox = true` without fallback (a host without the sandbox fails
+    /// loudly instead of silently comparing unsandboxed builds), and
+    /// `sandbox-paths` binding `/bin/sh` to `shell` and the host's
+    /// `/nix/store` (where the builders' bash and coreutils live; upstream's
+    /// functional tests do the same for a separate test store) instead of
+    /// each daemon's own default `/bin/sh`.
+    pub fn create(&self, sandbox: Option<&Path>) -> Result<(), Error> {
         for d in [
             self.store(),
             self.state(),
@@ -88,16 +96,24 @@ impl RunDir {
         ] {
             fs::create_dir_all(&d).map_err(|e| io(&d, e))?;
         }
+        let sandbox_conf = match sandbox {
+            None => "sandbox = false\n".to_owned(),
+            Some(shell) => format!(
+                "sandbox = true\n\
+                 sandbox-fallback = false\n\
+                 sandbox-paths = /bin/sh={} /nix/store\n",
+                shell.display()
+            ),
+        };
         let conf = format!(
             "build-users-group =\n\
-             sandbox = {}\n\
+             {sandbox_conf}\
              substituters =\n\
              trusted-users = *\n\
              experimental-features = nix-command ca-derivations\n\
              max-jobs = 2\n\
              cores = 1\n\
-             fsync-metadata = false\n",
-            if sandbox { "true" } else { "false" }
+             fsync-metadata = false\n"
         );
         let path = self.conf_dir().join("nix.conf");
         fs::write(&path, conf).map_err(|e| io(&path, e))

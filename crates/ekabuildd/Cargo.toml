@@ -34,6 +34,7 @@ serde_json.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 ekabuild-build.workspace = true
+ekabuild-sandbox.workspace = true
 ekabuild-sched.workspace = true
 futures.workspace = true
 

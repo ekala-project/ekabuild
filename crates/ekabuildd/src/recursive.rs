@@ -204,8 +204,16 @@ impl RestrictedSession {
         self.daemon().print(p)
     }
 
+    /// `addDependency`. In the namespace sandbox this waits for the
+    /// helper to bind the path into the chroot (a blocking round trip over
+    /// its control channel, served by tasks of this runtime), so the
+    /// worker thread is handed over first.
     fn add_dependency(&self, p: &StorePath) -> OpResult<()> {
-        self.ctx.add_dependency(p).map_err(OpError::new)
+        let call = || self.ctx.add_dependency(p).map_err(OpError::new);
+        match tokio::runtime::Handle::try_current().map(|h| h.runtime_flavor()) {
+            Ok(tokio::runtime::RuntimeFlavor::MultiThread) => tokio::task::block_in_place(call),
+            _ => call(),
+        }
     }
 
     /// `RestrictedBuilder::buildPathsWithResults`

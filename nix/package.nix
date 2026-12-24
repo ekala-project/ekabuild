@@ -8,6 +8,9 @@
   lib,
   rustPlatform,
   pkg-config,
+  # Upstream's `SANDBOX_SHELL`: the default `sandbox-paths` entry
+  # `/bin/sh=<this>` (overridable at run time with EKABUILD_SANDBOX_SHELL).
+  busybox-sandbox-shell,
 }:
 
 let
@@ -29,6 +32,8 @@ rustPlatform.buildRustPackage {
   cargoLock.lockFile = ../Cargo.lock;
 
   nativeBuildInputs = [ pkg-config ];
+
+  env.EKABUILD_SANDBOX_SHELL = "${busybox-sandbox-shell}/bin/busybox";
 
   doCheck = false;
 

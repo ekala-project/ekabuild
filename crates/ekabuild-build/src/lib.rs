@@ -7,9 +7,11 @@
 //! - `recursive`: recursive Nix and `builder-rpc-v0` (WP10)
 
 pub mod builddir;
+pub mod elfdeps;
 pub mod env;
 pub mod hooks;
 pub mod local;
 pub mod log;
 pub mod recursive;
 pub mod register;
+pub mod sandbox;

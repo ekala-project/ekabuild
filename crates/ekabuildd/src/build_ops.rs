@@ -19,6 +19,7 @@ use ekabuild_build::local::{
 };
 use ekabuild_build::log::{BuildLogParser, LogFileSettings, LogLine};
 use ekabuild_build::register::Signer;
+use ekabuild_build::sandbox::SandboxSupport;
 use ekabuild_config::DaemonSettings;
 use ekabuild_core::derivation::{
     BasicDerivation, Derivation, DerivationError, DerivationOutput, ExperimentalFeatures, Masker,
@@ -231,6 +232,44 @@ fn hook_env(daemon: &Daemon) -> Vec<(String, String)> {
     }
 }
 
+/// The startup kernel probe (§4.4): whether the namespace sandbox works
+/// here, logged loudly when it does not (Decision 27).
+fn probe_sandbox(helper: &std::path::Path, s: &DaemonSettings) -> SandboxSupport {
+    let probe = ekabuild_sandbox::probe::KernelProbe::run(helper);
+    let support = SandboxSupport::from_probe(&probe);
+    let wanted = s.sandbox.as_str() != "false";
+    if support.available {
+        tracing::info!(
+            "namespace sandbox available (landlock: {}, cgroup delegation: {})",
+            match probe.landlock {
+                Some(true) => "active",
+                Some(false) => "inactive",
+                None => "unknown",
+            },
+            probe.cgroup.delegated
+        );
+        for p in &support.problems {
+            tracing::info!("sandbox: {p}");
+        }
+    } else {
+        let fallback = other_bool(s, "sandbox-fallback", true);
+        let what = if !wanted {
+            "builds are unsandboxed anyway ('sandbox = false')"
+        } else if fallback {
+            "sandboxed builds will run WITHOUT a sandbox ('sandbox-fallback = true'); \
+             set 'sandbox-fallback = false' to make them fail instead"
+        } else {
+            "sandboxed builds will fail ('sandbox-fallback = false')"
+        };
+        eprintln!(
+            "warning: the namespace sandbox is NOT available on this host: {what}. Problems: {}{}",
+            support.problems.join("; "),
+            ekabuild_sandbox::probe::userns_hint()
+        );
+    }
+    support
+}
+
 /// Create the scheduler and the executor of `daemon`.
 pub(crate) fn init(daemon: &Arc<Daemon>) -> Builds {
     let s = &daemon.settings;
@@ -260,7 +299,11 @@ pub(crate) fn init(daemon: &Arc<Daemon>) -> Builds {
             BTreeSet::new()
         }
     });
+    let helper = helper_binary("EKABUILD_SANDBOX_HELPER", "ekabuild-sandbox");
+    let sandbox_support = probe_sandbox(&helper, s);
     let config = LocalConfig {
+        sandbox_support,
+        builtins_host_paths: Vec::new(),
         store_dir: daemon.store_dir().clone(),
         real_store_dir: daemon.store_dir_path.clone(),
         default_build_dir: daemon.paths.state_dir.join("builds"),
@@ -269,7 +312,7 @@ pub(crate) fn init(daemon: &Arc<Daemon>) -> Builds {
             keep_log: s.keep_build_log,
             compress: s.compress_build_log,
         },
-        helper: helper_binary("EKABUILD_SANDBOX_HELPER", "ekabuild-sandbox"),
+        helper,
         builtins: helper_binary("EKABUILD_BUILTINS", "ekabuild-builtins"),
         system,
         extra_platforms,
@@ -604,7 +647,24 @@ fn job_settings(cx: &RequestCx<'_>) -> JobSettings {
         .flatten()
         .filter(|p| !p.as_os_str().is_empty());
     let num = |name: &str| other(s, name).and_then(|v| v.trim().parse::<u64>().ok());
+    let non_empty = |name: &str| {
+        other(s, name)
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_owned)
+    };
     JobSettings {
+        sandbox_paths: ekabuild_build::sandbox::parse_paths_in_chroot(
+            other(s, "sandbox-paths").unwrap_or(""),
+        ),
+        allowed_impure_host_deps: other(s, "allowed-impure-host-deps")
+            .unwrap_or("")
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect(),
+        sandbox_build_dir: non_empty("sandbox-build-dir").map(PathBuf::from),
+        sandbox_dev_shm_size: non_empty("sandbox-dev-shm-size"),
+        pre_build_hook: non_empty("pre-build-hook").unwrap_or_default(),
         cores: s.cores,
         keep_failed: s.keep_failed,
         build_dir: other(s, "build-dir")
@@ -1188,6 +1248,9 @@ pub(crate) fn active_builds_json(d: &Arc<Daemon>) -> String {
                 "cgroup": serde_json::Value::Null,
                 "startTime": a.start_time,
                 "derivation": d.print(&a.drv_path),
+                // ekabuild: how the build is isolated (namespaces, disabled
+                // or fallback), and the host's verdict.
+                "sandbox": a.sandbox.map(|s| s.as_str()),
                 "utime": serde_json::Value::Null,
                 "stime": serde_json::Value::Null,
                 "rss": serde_json::Value::Null,

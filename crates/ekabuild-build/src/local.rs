@@ -30,12 +30,19 @@
 //! `stop` with executor-local ids. They are *trusted*: the daemon honours
 //! every action, unlike `@nix` lines in the builder's own log.
 //!
-//! **Sandbox.** M3a runs every build without namespaces
-//! ([`Isolation::None`]), as upstream does with `sandbox = false`, still
-//! applying the [`Hardening`]. With `sandbox = true` (or `relaxed` for
-//! sandboxable derivations) the build falls back to that, with a warning,
-//! when `sandbox-fallback` is set, and fails otherwise; the namespace
-//! sandbox is M3b.
+//! **Sandbox** (M3b, upstream's `makeDerivationBuilder` table): `sandbox =
+//! true` (or `relaxed` for a sandboxable derivation without `__noChroot`),
+//! and always for a relocated store, runs the builder in the namespace
+//! sandbox ([`Isolation::Namespaces`]): a chroot in
+//! `<real store>/<drv>.chroot` holding the input closure (read-only),
+//! `sandbox-paths` with the closure of their store paths, the build
+//! directory at `sandbox-build-dir`, allowed impure host deps and the
+//! `pre-build-hook`'s paths ([`crate::sandbox::paths_in_chroot`]); outputs
+//! are built at their final paths inside it and renamed out at
+//! registration. Without namespaces (`sandbox = false`, `relaxed`, or when
+//! the startup [kernel probe](crate::sandbox::SandboxSupport) failed and
+//! `sandbox-fallback` is set, with a warning per build) the builder runs
+//! as the daemon uid with only the [`Hardening`] (BE §3.10).
 //!
 //! **Build uids** come from a [`UidBroker`] (Decision 26). The only one is
 //! [`SingleUid`]: every build runs as the daemon's own uid.
@@ -47,10 +54,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use ekabuild_core::derivation::{
@@ -68,7 +75,7 @@ use ekabuild_sched::{
 };
 use ekabuild_store::Store;
 use futures::future::BoxFuture;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 
 use crate::builddir::BuildDir;
@@ -85,6 +92,10 @@ use crate::recursive::{
 use crate::register::{
     BuildMode as RegMode, CanonOptions, InitialOutput, RegisterError, RegisterRequest, Signer,
     magenta, path_fmt, register_outputs,
+};
+use crate::sandbox::{
+    ChrootInputs, HelperControl, PathsInChroot, SandboxStatus, SandboxSupport, paths_in_chroot,
+    run_pre_build_hook,
 };
 
 /// The context file of a builtin builder, in its build directory.
@@ -179,6 +190,16 @@ pub struct JobSettings {
     pub impure_env: BTreeMap<String, String>,
     pub filter_syscalls: bool,
     pub allow_new_privileges: bool,
+    /// `sandbox-paths` (with `extra-sandbox-paths`), parsed.
+    pub sandbox_paths: PathsInChroot,
+    /// `allowed-impure-host-deps`.
+    pub allowed_impure_host_deps: Vec<String>,
+    /// `sandbox-build-dir`; `None`: `/build`.
+    pub sandbox_build_dir: Option<PathBuf>,
+    /// `sandbox-dev-shm-size`; `None`: `50%`.
+    pub sandbox_dev_shm_size: Option<String>,
+    /// `pre-build-hook`; empty for none.
+    pub pre_build_hook: String,
     /// `NIX_CONFIG` for the post-build hook.
     pub nix_config: String,
     pub builtins: BuiltinSettings,
@@ -252,6 +273,12 @@ pub struct LocalConfig {
     /// `nix` in the hook open the store directly: ekabuild's store is not
     /// the C++ local store, so such a hook would not see its outputs.
     pub hook_env: Vec<(String, String)>,
+    /// Whether the namespace sandbox works here (the startup kernel probe).
+    pub sandbox_support: SandboxSupport,
+    /// Host paths to bind (read-only) into a builtin derivation's sandbox:
+    /// the `ekabuild-builtins` binary and its libraries
+    /// ([`crate::elfdeps`]). Empty: computed on first use.
+    pub builtins_host_paths: Vec<PathBuf>,
 }
 
 /// The local machine as an [`Executor`].
@@ -265,7 +292,6 @@ struct Inner {
     host: Arc<dyn BuildHost>,
     uids: Arc<dyn UidBroker>,
     pool: TokenPool,
-    warned_sandbox: AtomicBool,
     active: parking_lot::Mutex<BTreeMap<u64, ActiveBuild>>,
     recursive: OnceLock<Arc<dyn RecursiveDaemon>>,
 }
@@ -278,6 +304,8 @@ pub struct ActiveBuild {
     pub start_time: i64,
     /// The sandbox helper's pid.
     pub pid: Option<u32>,
+    /// How it is isolated; `None` while it is being prepared.
+    pub sandbox: Option<SandboxStatus>,
 }
 
 /// Removes an [`ActiveBuild`] entry on drop.
@@ -313,7 +341,6 @@ impl LocalExecutor {
                 host,
                 uids,
                 pool,
-                warned_sandbox: AtomicBool::new(false),
                 active: parking_lot::Mutex::new(BTreeMap::new()),
                 recursive: OnceLock::new(),
             }),
@@ -525,6 +552,13 @@ struct Prepared {
     uid: BuildUid,
     /// The recursive daemon's context and socket.
     recursive: Option<(Arc<RestrictionContext>, std::os::unix::net::UnixListener)>,
+    sandbox_status: SandboxStatus,
+    /// The chroot (`<real store>/<drv>.chroot`), deleted after the build.
+    chroot: Option<PathBuf>,
+    /// Where each output is built on the host, if not in the store dir.
+    output_locations: BTreeMap<String, PathBuf>,
+    /// The helper's control channel (namespace sandbox only).
+    control: Option<Arc<HelperControl>>,
 }
 
 /// Steps 1–2 (blocking).
@@ -543,9 +577,9 @@ fn prepare(
     let drv_type = drv.drv_type().map_err(|e| misc(e.to_string()))?;
     let pdrv = sd.display(&job.drv_path);
 
-    // Sandboxing (`DerivationBuilderImpl` constructor, BE §3.1).
+    // Sandboxing (`makeDerivationBuilder`, BE §3.1).
     let no_chroot = options.no_chroot;
-    let use_chroot = match settings.sandbox {
+    let mut use_chroot = match settings.sandbox {
         SandboxMode::Enabled => {
             if no_chroot {
                 return Err(misc(format!(
@@ -558,24 +592,48 @@ fn prepare(
         SandboxMode::Relaxed => drv_type.is_sandboxed() && !no_chroot,
         SandboxMode::Disabled => false,
     };
-    if use_chroot {
+    let relocated = Path::new(sd.as_str()) != c.real_store_dir;
+    if relocated {
+        use_chroot = true;
+    }
+    let mut sandbox_status = if use_chroot {
+        SandboxStatus::Namespaces
+    } else {
+        SandboxStatus::Disabled
+    };
+    if use_chroot && !c.sandbox_support.available {
         if !settings.sandbox_fallback {
             return Err(misc(
-                "this system does not support the kind of sandboxing that is required \
-                 (ekabuild: the namespace sandbox is not available until M3b; \
-                 set 'sandbox = false' or 'sandbox-fallback = true')",
+                "this system does not support the kernel namespaces that are required for \
+                 sandboxing; use '--no-sandbox' to disable sandboxing",
             ));
         }
-        if !inner.warned_sandbox.swap(true, Ordering::Relaxed) {
-            send_msg(
-                events,
-                LVL_WARN,
-                &format!(
-                    "{}building without a sandbox: ekabuild's namespace sandbox is not available yet (M3b)",
-                    "\x1b[35;1mwarning:\x1b[0m "
-                ),
-            );
+        if relocated {
+            return Err(misc(
+                "this system does not support the kernel namespaces that are required for \
+                 sandboxing, which is required for building in a diverted store",
+            ));
         }
+        // Decision 27: loud, per build (upstream warns once per process).
+        let why = c.sandbox_support.problems.join("; ");
+        tracing::warn!("building '{pdrv}' without a sandbox (sandbox-fallback): {why}");
+        send_msg(
+            events,
+            LVL_WARN,
+            &format!(
+                "{}auto-disabling sandboxing because the prerequisite namespaces are not \
+                 available and 'sandbox-fallback' is enabled; use '--no-sandbox' or specify \
+                 'sandbox = false' setting to silence this warning ({why})",
+                "\x1b[35;1mwarning:\x1b[0m "
+            ),
+        );
+        use_chroot = false;
+        sandbox_status = SandboxStatus::Fallback;
+    }
+    if !use_chroot && options.use_uid_range(drv_type) {
+        return Err(misc(
+            "feature 'uid-range' is only supported in sandboxed builds",
+        ));
     }
 
     let uid = inner.uids.acquire().map_err(misc)?;
@@ -650,7 +708,28 @@ fn prepare(
         .clone()
         .unwrap_or_else(|| c.default_build_dir.clone());
     let build_dir = BuildDir::create(&build_root).map_err(|e| misc(e.to_string()))?;
-    let layout = BuildDirLayout::unsandboxed(build_dir.top().to_owned());
+    let layout = if use_chroot {
+        let l = BuildDirLayout::sandboxed(
+            build_dir.top().to_owned(),
+            settings
+                .sandbox_build_dir
+                .clone()
+                .unwrap_or_else(|| PathBuf::from(ekabuild_sandbox::DEFAULT_SANDBOX_BUILD_DIR)),
+        );
+        l.check(sd).map_err(env_failure)?;
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&l.tmp_dir)
+            .map_err(|e| {
+                misc(format!(
+                    "creating directory \"{}\": {e}",
+                    l.tmp_dir.display()
+                ))
+            })?;
+        l
+    } else {
+        BuildDirLayout::unsandboxed(build_dir.top().to_owned())
+    };
 
     let scratch = ScratchOutputs::new(
         sd,
@@ -717,6 +796,8 @@ fn prepare(
         )));
     }
 
+    let control = use_chroot.then(|| Arc::new(HelperControl::default()));
+
     // `startDaemon` (`unix-derivation-builder.cc:666-692`).
     let recursive = match recursive_mode {
         None => None,
@@ -751,12 +832,27 @@ fn prepare(
                     layout.tmp_dir.display()
                 ))
             })?;
-            let ctx = RestrictionContext::new(
+            let mut ctx = RestrictionContext::new(
                 sd.clone(),
                 job.drv_path.clone(),
                 mode,
                 input_paths.clone(),
             );
+            if let Some(control) = &control {
+                // `addDependency`: bind the path into the running sandbox.
+                let control = Arc::clone(control);
+                let real = c.real_store_dir.clone();
+                let sd = sd.clone();
+                ctx = ctx.with_add_dependency(Box::new(move |p: &StorePath| {
+                    control.request(
+                        &ekabuild_sandbox::ControlRequest::AddPath {
+                            source: real.join(p.base_name()),
+                            target: PathBuf::from(sd.display(p)),
+                        },
+                        std::time::Duration::from_secs(60),
+                    )
+                }));
+            }
             Some((Arc::new(ctx), listener))
         }
     };
@@ -800,13 +896,108 @@ fn prepare(
         }
     }
     let system = bytes_to_string(&drv.platform);
+
+    // The chroot (`ChrootDerivationBuilder::prepareSandbox`).
+    let mut chroot = None;
+    let mut output_locations = BTreeMap::new();
+    let isolation = if use_chroot {
+        let parent = c
+            .real_store_dir
+            .join(format!("{}.chroot", job.drv_path.base_name()));
+        let root =
+            ekabuild_sandbox::chroot::prepare_chroot(&ekabuild_sandbox::chroot::ChrootParams {
+                chroot_parent: &parent,
+                store_dir: Path::new(sd.as_str()),
+                sandboxed: drv_type.is_sandboxed(),
+                sandbox_build_dir: &layout.tmp_dir_in_sandbox,
+            })
+            .map_err(|e| {
+                misc(format!(
+                    "setting up chroot environment in '{}': {e}",
+                    parent.display()
+                ))
+            })?;
+        chroot = Some(parent);
+        let hook_paths = if settings.pre_build_hook.is_empty() {
+            PathsInChroot::new()
+        } else {
+            run_pre_build_hook(&settings.pre_build_hook, &pdrv, &root).map_err(misc)?
+        };
+        let closure_of = |p: &StorePath| {
+            let mut set = BTreeSet::from([p.clone()]);
+            if let Ok(cl) = closure(store, &BTreeSet::from([p.clone()]), sd) {
+                set.extend(cl);
+            }
+            set
+        };
+        let outputs: BTreeSet<StorePath> = job.outputs.values().flatten().cloned().collect();
+        let mut paths = paths_in_chroot(&ChrootInputs {
+            store_dir: sd,
+            real_store_dir: &c.real_store_dir,
+            drv_shown: &pdrv,
+            sandbox_paths: &settings.sandbox_paths,
+            closure: &closure_of,
+            tmp_dir_in_sandbox: &layout.tmp_dir_in_sandbox,
+            tmp_dir: &layout.tmp_dir,
+            impure_host_deps: &options.impure_host_deps,
+            allowed_impure_host_prefixes: &settings.allowed_impure_host_deps,
+            pre_build_hook_paths: &hook_paths,
+            inputs: &input_paths,
+            outputs: &outputs,
+        })
+        .map_err(misc)?;
+        if drv.is_builtin() {
+            // Upstream runs builtins in its own process; ours is a binary
+            // that must be reachable in the chroot.
+            for p in builtins_host_paths(c) {
+                paths
+                    .entry(p.clone())
+                    .or_insert(crate::sandbox::ChrootPath {
+                        source: p,
+                        optional: false,
+                    });
+            }
+        }
+        for (name, p) in &scratch.scratch {
+            let shown = sd.display(p);
+            output_locations.insert(name.clone(), root.join(shown.trim_start_matches('/')));
+        }
+        let mut ns = ekabuild_sandbox::NamespaceSpec::new(
+            root,
+            PathBuf::from(sd.as_str()),
+            drv_type.is_sandboxed(),
+        );
+        ns.paths = paths
+            .into_iter()
+            .map(|(target, cp)| ekabuild_sandbox::SandboxPath {
+                target,
+                source: cp.source,
+                optional: cp.optional,
+            })
+            .collect();
+        if let Some(size) = &settings.sandbox_dev_shm_size {
+            ns.dev_shm_size.clone_from(size);
+        }
+        ns.kvm = c.system_features.contains("kvm");
+        ns.ca_file = Some(
+            settings
+                .builtins
+                .ssl_cert_file
+                .clone()
+                .unwrap_or_else(|| PathBuf::from("/etc/ssl/certs/ca-certificates.crt")),
+        );
+        Isolation::Namespaces(ns)
+    } else {
+        Isolation::None
+    };
+
     let spec = SandboxSpec {
         version: SPEC_VERSION,
         builder,
         args,
         env,
         cwd: layout.tmp_dir_in_sandbox.clone(),
-        isolation: Isolation::None,
+        isolation,
         hardening: Hardening {
             no_new_privs: !settings.allow_new_privileges,
             filter_syscalls: settings.filter_syscalls
@@ -816,6 +1007,7 @@ fn prepare(
         },
         timeout_secs: None,
         lifeline: true,
+        control: control.is_some(),
     };
 
     let log = LogFile::create(&c.log, &job.drv_path).map_err(|e| misc(e.to_string()))?;
@@ -831,7 +1023,37 @@ fn prepare(
         drv_type,
         uid,
         recursive,
+        sandbox_status,
+        chroot,
+        output_locations,
+        control,
     })
+}
+
+/// [`LocalConfig::builtins_host_paths`], or computed from the binary.
+fn builtins_host_paths(c: &LocalConfig) -> Vec<PathBuf> {
+    if !c.builtins_host_paths.is_empty() {
+        return c.builtins_host_paths.clone();
+    }
+    static CACHE: OnceLock<parking_lot::Mutex<BTreeMap<PathBuf, Vec<PathBuf>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    cache
+        .lock()
+        .entry(c.builtins.clone())
+        .or_insert_with(|| {
+            let files = crate::elfdeps::runtime_files(&c.builtins);
+            let mut v: Vec<PathBuf> =
+                crate::elfdeps::bind_roots(&files, &[Path::new("/nix/store")])
+                    .into_iter()
+                    .collect();
+            // The program at the path it is exec'd by, unless a bound
+            // directory holds it already.
+            if !v.iter().any(|r| c.builtins.starts_with(r)) {
+                v.push(c.builtins.clone());
+            }
+            v
+        })
+        .clone()
 }
 
 fn env_failure(e: EnvError) -> RunFailure {
@@ -970,16 +1192,31 @@ fn open_pty() -> std::io::Result<(std::fs::File, std::os::fd::OwnedFd)> {
 /// deletes the build directory.
 struct Running {
     child: Option<tokio::process::Child>,
-    lifeline: Option<tokio::process::ChildStdin>,
+    /// Writes the helper's stdin (the spec, then control requests); the
+    /// lifeline closes when every sender is gone.
+    lifeline: Option<mpsc::UnboundedSender<Vec<u8>>>,
+    control: Option<Arc<HelperControl>>,
     build_dir: Option<BuildDir>,
+    chroot: Option<PathBuf>,
+}
+
+impl Running {
+    /// Close the lifeline (the helper then kills the tree if it still runs).
+    fn close_lifeline(&mut self) {
+        self.lifeline = None;
+        if let Some(c) = &self.control {
+            c.close();
+        }
+    }
 }
 
 impl Drop for Running {
     fn drop(&mut self) {
-        self.lifeline = None;
+        self.close_lifeline();
         let child = self.child.take();
         let dir = self.build_dir.take();
-        if child.is_none() && dir.is_none() {
+        let chroot = self.chroot.take();
+        if child.is_none() && dir.is_none() && chroot.is_none() {
             return;
         }
         if let Ok(h) = tokio::runtime::Handle::try_current() {
@@ -987,9 +1224,15 @@ impl Drop for Running {
                 if let Some(mut c) = child {
                     let _ = c.wait().await;
                 }
-                if let Some(d) = dir {
-                    let _ = tokio::task::spawn_blocking(move || d.cleanup()).await;
-                }
+                let _ = tokio::task::spawn_blocking(move || {
+                    if let Some(d) = dir {
+                        let _ = d.cleanup();
+                    }
+                    if let Some(c) = chroot {
+                        let _ = ekabuild_sandbox::chroot::remove_chroot(&c);
+                    }
+                })
+                .await;
             });
         }
     }
@@ -1012,6 +1255,7 @@ async fn run(inner: Arc<Inner>, job: BuildJob, grant: Grant, events: EventSink) 
             drv_path: job.drv_path.clone(),
             start_time: start,
             pid: None,
+            sandbox: None,
         },
     );
     let _active = ActiveGuard {
@@ -1045,7 +1289,14 @@ async fn run(inner: Arc<Inner>, job: BuildJob, grant: Grant, events: EventSink) 
         drv_type,
         uid,
         recursive,
+        sandbox_status,
+        chroot,
+        output_locations,
+        control,
     } = prep;
+    if let Some(a) = inner.active.lock().get_mut(&active_id) {
+        a.sandbox = Some(sandbox_status);
+    }
 
     // The build's daemon runs from before the builder starts until it
     // exits; dropping the handle (a cancelled build) kills it.
@@ -1107,21 +1358,31 @@ async fn run(inner: Arc<Inner>, job: BuildJob, grant: Grant, events: EventSink) 
     if let Some(a) = inner.active.lock().get_mut(&active_id) {
         a.pid = child.id();
     }
-    let lifeline = child.stdin.take();
+    let stdin = child.stdin.take();
     let mut stdout = child.stdout.take();
+    // The stdin writer: the spec first, then control requests. Ends (and
+    // closes the lifeline) when every sender is dropped.
+    let (lifeline_tx, mut lifeline_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let _ = lifeline_tx.send(spec.to_line());
+    if let Some(mut stdin) = stdin {
+        tokio::spawn(async move {
+            while let Some(line) = lifeline_rx.recv().await {
+                if stdin.write_all(&line).await.is_err() {
+                    break;
+                }
+            }
+        });
+    }
+    if let Some(c) = &control {
+        c.attach(lifeline_tx.clone());
+    }
     let mut running = Running {
         child: Some(child),
-        lifeline,
+        lifeline: Some(lifeline_tx),
+        control: control.clone(),
         build_dir: Some(build_dir),
+        chroot,
     };
-    if let Some(l) = running.lifeline.as_mut()
-        && let Err(e) = l.write_all(&spec.to_line()).await
-    {
-        return RunOutcome::Failed(
-            misc(format!("sending the sandbox spec: {e}")),
-            timings(start),
-        );
-    }
     let (tx, mut rx) = mpsc::unbounded_channel();
     let reader = std::thread::Builder::new()
         .name("build-log".into())
@@ -1132,9 +1393,26 @@ async fn run(inner: Arc<Inner>, job: BuildJob, grant: Grant, events: EventSink) 
 
     let mut setup_error: Option<String> = None;
     let mut report_bytes = Vec::new();
+    // The helper's stdout: control replies, then the report.
     let read_report = async {
         if let Some(s) = stdout.as_mut() {
-            let _ = s.read_to_end(&mut report_bytes).await;
+            let mut r = tokio::io::BufReader::new(s);
+            let mut line = Vec::new();
+            loop {
+                line.clear();
+                match r.read_until(b'\n', &mut line).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+                match ekabuild_sandbox::HelperLine::parse(line.trim_ascii_end()) {
+                    Ok(ekabuild_sandbox::HelperLine::Reply(reply)) => {
+                        if let Some(c) = &control {
+                            c.reply(reply);
+                        }
+                    }
+                    _ => report_bytes.clone_from(&line),
+                }
+            }
         }
     };
     let pump = async {
@@ -1154,7 +1432,7 @@ async fn run(inner: Arc<Inner>, job: BuildJob, grant: Grant, events: EventSink) 
         None => None,
     };
     running.child = None;
-    running.lifeline = None;
+    running.close_lifeline();
     // `stopDaemon`: the builder is gone, so are its connections.
     if let Some(h) = recursive_handle.take() {
         h.stop().await;
@@ -1176,6 +1454,7 @@ async fn run(inner: Arc<Inner>, job: BuildJob, grant: Grant, events: EventSink) 
     let setup_error = setup_error.or_else(|| report.as_ref().and_then(|r| r.setup_error.clone()));
 
     let build_dir = running.build_dir.take();
+    let chroot = running.chroot.take();
     let c = &inner.config;
     let is_builtin = job.drv.is_builtin();
 
@@ -1186,8 +1465,13 @@ async fn run(inner: Arc<Inner>, job: BuildJob, grant: Grant, events: EventSink) 
         let store_paths: Vec<StorePath> = scratch.scratch.values().cloned().collect();
         let real = c.real_store_dir.clone();
         let host = Arc::clone(&inner.host);
+        let chroot = chroot.clone();
         async move {
             let _ = tokio::task::spawn_blocking(move || {
+                // Partial outputs inside the chroot go with it.
+                if let Some(c) = chroot {
+                    let _ = ekabuild_sandbox::chroot::remove_chroot(&c);
+                }
                 if let Some(d) = dir {
                     if keep {
                         let kept = d.keep(&tmp);
@@ -1313,7 +1597,7 @@ async fn run(inner: Arc<Inner>, job: BuildJob, grant: Grant, events: EventSink) 
                 initial_outputs: &initial,
                 input_paths: &input_paths,
                 added_paths: &added_paths,
-                output_locations: &BTreeMap::new(),
+                output_locations: &output_locations,
                 canon: CanonOptions {
                     uid_range: inner.uids.uid_range(uid),
                     ignored_acls: c.ignored_acls.clone(),
@@ -1382,9 +1666,13 @@ async fn run(inner: Arc<Inner>, job: BuildJob, grant: Grant, events: EventSink) 
         let host = Arc::clone(&inner.host);
         let real = c.real_store_dir.clone();
         let redirected: Vec<StorePath> = scratch.redirected.values().cloned().collect();
+        let chroot = chroot.clone();
         let _ = tokio::task::spawn_blocking(move || {
             if let Some(d) = build_dir {
                 let _ = d.cleanup();
+            }
+            if let Some(c) = chroot {
+                let _ = ekabuild_sandbox::chroot::remove_chroot(&c);
             }
             for p in redirected {
                 if matches!(is_valid(host.store(), &p), Ok(false)) {

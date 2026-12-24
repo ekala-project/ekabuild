@@ -667,6 +667,7 @@ dependencies = [
  "ekabuild-db",
  "ekabuild-gc",
  "ekabuild-nar",
+ "ekabuild-sandbox",
  "ekabuild-sched",
  "ekabuild-store",
  "ekabuild-subst",

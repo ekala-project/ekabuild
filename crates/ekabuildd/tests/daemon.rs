@@ -377,3 +377,48 @@ async fn stdio_session_serves_directly() {
     let st = child.wait().unwrap();
     assert!(st.success(), "{st}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stdio_serves_a_relocated_store() {
+    // `--stdio --store /root?k=v` (upstream's chroot store, the ssh-ng
+    // remote side of a remote builder): logical store dir /nix/store, real
+    // store and state under the root, query parameters as settings.
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    std::fs::create_dir_all(base.join("etc")).unwrap();
+    let remote = base.join("remote");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ekabuildd"))
+        .args(["--coexistence", "isolated", "--stdio", "--store"])
+        .arg(format!("{}?system-features=foo%20bar", remote.display()))
+        .env_clear()
+        .env("NIX_CONF_DIR", base.join("etc"))
+        .env("NIX_STATE_DIR", base.join("main-state"))
+        .env("EKABUILD_STATE_DIR", base.join("main-ekabuild"))
+        .env("NIX_USER_CONF_FILES", "")
+        .env("NIX_DAEMON_SOCKET_PATH", base.join("no-socket"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    let mut out = Vec::new();
+    write_u64(&mut out, WORKER_MAGIC_1).unwrap();
+    write_u64(&mut out, VersionNumber::new(1, 37).to_wire()).unwrap();
+    write_u64(&mut out, 0).unwrap();
+    write_u64(&mut out, 0).unwrap();
+    stdin.write_all(&out).unwrap();
+    let mut buf = [0u8; 16];
+    stdout.read_exact(&mut buf).unwrap();
+    assert_eq!(
+        u64::from_le_bytes(buf[..8].try_into().unwrap()),
+        WORKER_MAGIC_2
+    );
+    drop(stdin);
+    let st = child.wait().unwrap();
+    assert!(st.success(), "{st}");
+    assert!(remote.join("nix/store").is_dir());
+    assert!(remote.join("nix/var/nix/ekabuild/db").is_dir());
+    assert!(remote.join("nix/var/log/nix/drvs").is_dir());
+    assert!(!base.join("main-ekabuild").exists());
+}

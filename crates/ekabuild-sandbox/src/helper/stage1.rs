@@ -79,13 +79,19 @@ fn supervise() -> Result<Report, String> {
     if line.last() != Some(&b'\n') {
         return Err("reading the sandbox spec: no complete line on stdin".into());
     }
-    // Input after the spec line already counts as a cancellation.
-    let lifeline_input = !reader.get_ref().buffer().is_empty();
+    // Input after the spec line already counts as a cancellation, or as
+    // control requests.
+    let early_input = reader.get_ref().buffer().to_vec();
     let lifeline = reader.into_inner().into_inner();
 
     let spec: SandboxSpec =
         serde_json::from_slice(&line).map_err(|e| format!("parsing the sandbox spec: {e}"))?;
     spec.validate().map_err(|e| e.to_string())?;
+    let mut control = (spec.lifeline && spec.control).then(|| Control {
+        isolation: spec.isolation.clone(),
+        pending: Vec::new(),
+    });
+    let lifeline_input = !early_input.is_empty() && control.is_none();
 
     let leaked = procs::inheritable_fds().map_err(|e| format!("listing open fds: {e}"))?;
     if !leaked.is_empty() {
@@ -129,9 +135,19 @@ fn supervise() -> Result<Report, String> {
         let _ = out.read_to_end(&mut status_line);
     }
 
+    let early_ok = match control.as_mut() {
+        Some(c) => c.feed(&early_input),
+        None => true,
+    };
     let event = match &pidfd {
         _ if lifeline_input && spec.lifeline => Event::Cancelled,
-        Ok(pidfd) => wait_for(pidfd, spec.lifeline.then(|| lifeline.as_fd()), deadline),
+        _ if !early_ok => Event::Cancelled,
+        Ok(pidfd) => wait_for(
+            pidfd,
+            spec.lifeline.then(|| lifeline.as_fd()),
+            deadline,
+            control.as_mut(),
+        ),
         Err(_) => Event::Exited,
     };
     match event {
@@ -200,8 +216,54 @@ enum Event {
     Cancelled,
 }
 
-/// Wait until the child exits, the deadline passes or the lifeline fires.
-fn wait_for(pidfd: &OwnedFd, lifeline: Option<BorrowedFd<'_>>, deadline: Option<Instant>) -> Event {
+/// The control channel ([`SandboxSpec::control`]).
+struct Control {
+    isolation: crate::Isolation,
+    /// Bytes of an incomplete request line.
+    pending: Vec<u8>,
+}
+
+impl Control {
+    /// Handle the complete request lines in `data`; `false` if a line is
+    /// not a request (which cancels the build, as any lifeline input
+    /// without the control channel).
+    fn feed(&mut self, data: &[u8]) -> bool {
+        self.pending.extend_from_slice(data);
+        while let Some(i) = self.pending.iter().position(|&b| b == b'\n') {
+            let line: Vec<u8> = self.pending.drain(..=i).collect();
+            let Ok(req) = serde_json::from_slice::<crate::ControlRequest>(&line) else {
+                return false;
+            };
+            let result = self.handle(&req);
+            let mut out =
+                serde_json::to_vec(&crate::ControlReply { control: result }).unwrap_or_default();
+            out.push(b'\n');
+            let mut stdout = std::io::stdout();
+            let _ = stdout.write_all(&out);
+            let _ = stdout.flush();
+        }
+        true
+    }
+
+    fn handle(&self, req: &crate::ControlRequest) -> Result<(), String> {
+        match (req, &self.isolation) {
+            (crate::ControlRequest::AddPath { .. }, crate::Isolation::None) => Ok(()),
+            (
+                crate::ControlRequest::AddPath { source, target },
+                crate::Isolation::Namespaces(ns),
+            ) => isolation::add_path(ns, source, target),
+        }
+    }
+}
+
+/// Wait until the child exits, the deadline passes or the lifeline fires
+/// (EOF, or input that is not a control request).
+fn wait_for(
+    pidfd: &OwnedFd,
+    lifeline: Option<BorrowedFd<'_>>,
+    deadline: Option<Instant>,
+    mut control: Option<&mut Control>,
+) -> Event {
     loop {
         let timeout = match deadline {
             None => None,
@@ -225,9 +287,23 @@ fn wait_for(pidfd: &OwnedFd, lifeline: Option<BorrowedFd<'_>>, deadline: Option<
                 if !fds[0].revents().is_empty() {
                     return Event::Exited;
                 }
-                // Readable, HUP or ERR: data or EOF, both cancel.
+                // Readable, HUP or ERR: data or EOF, both cancel, unless
+                // the data are control requests.
                 if fds.get(1).is_some_and(|l| !l.revents().is_empty()) {
-                    return Event::Cancelled;
+                    let (Some(c), Some(l)) = (control.as_deref_mut(), lifeline) else {
+                        return Event::Cancelled;
+                    };
+                    let mut buf = [0u8; 4096];
+                    match rustix::io::read(l, &mut buf) {
+                        Ok(0) => return Event::Cancelled,
+                        Ok(n) => {
+                            if !c.feed(&buf[..n]) {
+                                return Event::Cancelled;
+                            }
+                        }
+                        Err(Errno::INTR | Errno::AGAIN) => {}
+                        Err(_) => return Event::Cancelled,
+                    }
                 }
             }
             Err(Errno::INTR) => {}

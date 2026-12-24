@@ -44,6 +44,8 @@
         {
           module = pkgs.callPackage ./nix/tests/module.nix args;
           m3-builds = pkgs.callPackage ./nix/tests/m3-builds.nix args;
+          # Needs the network: run its driver outside the build sandbox.
+          dogfood = pkgs.callPackage ./nix/tests/dogfood.nix args;
         };
 
       # The generated units of an owner-mode system with nix.enable.
@@ -165,6 +167,7 @@
             inherit backend tests;
             upstream = nix-upstream.packages.${system};
             ekabuild = self.packages.${system}.ekabuild;
+            sandboxShell = nix-upstream.inputs.nixpkgs.legacyPackages.${system}.busybox-sandbox-shell;
           };
       };
 
@@ -197,9 +200,16 @@
           # C++ daemons must agree and meet the corpus expectations.
           difftest-control = (difftestFor pkgs).check { };
 
-          # The C++ daemon vs ekabuildd. Passes while every probe is
-          # "unsupported" (M3 stub); becomes the M3b gate.
+          # The C++ daemon vs ekabuildd, unsandboxed.
           difftest-ekabuild = (difftestFor pkgs).check { candidate = "ekabuild"; };
+
+          # The same with `sandbox = true` in both daemons (no fallback) and
+          # the sandbox probes (M3b gate: every probe the same).
+          difftest-control-sandbox = (difftestFor pkgs).check { sandbox = true; };
+          difftest-ekabuild-sandbox = (difftestFor pkgs).check {
+            candidate = "ekabuild";
+            sandbox = true;
+          };
 
           # Boots services.ekabuild (isolated) and drives it with the C++
           # client: add, path-info, gc. Needs KVM.
@@ -209,8 +219,10 @@
           # masked, socket taken over, fd store) without booting.
           module-owner-units = moduleOwnerUnits pkgs;
 
-          # M3 VM test skeleton: only the driver is built until M3a.
-          vm-m3-builds-driver = vm.m3-builds.driver;
+          # Builds through the socket with the namespace sandbox on (no
+          # fallback): sandboxed, fixed-output and failing derivations, then
+          # `nix-store --verify --check-contents`. Needs KVM.
+          vm-m3-builds = vm.m3-builds;
         }
       );
     };

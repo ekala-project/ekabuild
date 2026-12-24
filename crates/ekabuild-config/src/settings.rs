@@ -270,6 +270,18 @@ pub enum ValueError {
     MaxJobs(String),
 }
 
+/// Upstream's `SANDBOX_SHELL`, the default `sandbox-paths` entry
+/// `/bin/sh=<shell>` (`nix:src/libstore/globals.cc`): the daemon's
+/// `EKABUILD_SANDBOX_SHELL` environment variable, else the value of that
+/// variable when ekabuild was built (`nix/package.nix` sets a static
+/// busybox), else none.
+pub fn default_sandbox_shell() -> Option<String> {
+    std::env::var("EKABUILD_SANDBOX_SHELL")
+        .ok()
+        .or_else(|| option_env!("EKABUILD_SANDBOX_SHELL").map(str::to_owned))
+        .filter(|s| !s.is_empty())
+}
+
 /// The `sandbox` setting (`SandboxMode`, `nix:src/libstore/globals.cc`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SandboxMode {
@@ -444,7 +456,10 @@ impl DaemonSettings {
             cas_retention_max_size: 4 << 30,
             cas_compaction_dead_percent: 50,
             cas_compact_on_gc: true,
-            other: BTreeMap::new(),
+            other: default_sandbox_shell()
+                .map(|sh| ("sandbox-paths".to_owned(), format!("/bin/sh={sh}")))
+                .into_iter()
+                .collect(),
         }
     }
 

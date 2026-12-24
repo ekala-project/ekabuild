@@ -40,6 +40,7 @@ pub fn sh_spec(script: &str, cwd: &Path) -> SandboxSpec {
         hardening: Hardening::available(),
         timeout_secs: None,
         lifeline: false,
+        control: false,
     }
 }
 
