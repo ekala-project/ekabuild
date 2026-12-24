@@ -24,7 +24,13 @@
 //! one-shot `add_nar(reader)` API, as long as it registers only after
 //! consuming the complete NAR.
 
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use bytes::Bytes;
 use ekabuild_core::{Hash, StorePath, ValidPathInfo};
+use ekacas::pack::{ObjectKind, RecordHeader};
+use ekacas::{Digest, Node};
 
 use crate::error::{SinkError, SubstError};
 
@@ -66,6 +72,13 @@ pub trait NarSink: Send + Sync + 'static {
     /// substitution finished first): nothing is downloaded then. The sink
     /// is responsible for locking the path against concurrent writers.
     fn begin(&self, info: &ValidPathInfo) -> Result<Option<Box<dyn NarIngest>>, SinkError>;
+
+    /// The same store as a [`CasSink`], if it can ingest CAS objects
+    /// (chunk-level substitution, `docs/m4-design.md` §5). The default is
+    /// `None`: only NARs are substituted.
+    fn as_cas_sink(self: Arc<Self>) -> Option<Arc<dyn CasSink>> {
+        None
+    }
 }
 
 /// One NAR being received; see the [module docs](self) for the protocol.
@@ -77,5 +90,145 @@ pub trait NarIngest: Send {
     fn commit(self: Box<Self>, verified: &VerifiedNar) -> Result<(), SinkError>;
 
     /// The transfer or a check failed: discard everything written so far.
+    fn abort(self: Box<Self>, reason: &SubstError);
+}
+
+// --- CAS substitution ----------------------------------------------------
+
+/// An object key: `(kind, digest)`, as in the local index and in pack
+/// records.
+pub type ObjectKey = (ObjectKind, Digest);
+
+/// One pack record (`EKOB`, `crates/ekacas/FORMATS.md` §2) fetched from a
+/// cache and **verified**: it parsed strictly, its payload decompressed
+/// within `raw_len`, BLAKE3 matched its digest (or the blob-index `check`),
+/// and its kind and digest are those that were requested. Only this crate
+/// creates them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedRecord {
+    header: RecordHeader,
+    bytes: Bytes,
+}
+
+impl VerifiedRecord {
+    pub(crate) fn new(header: RecordHeader, bytes: Bytes) -> Self {
+        Self { header, bytes }
+    }
+
+    /// The parsed record header.
+    pub fn header(&self) -> &RecordHeader {
+        &self.header
+    }
+
+    /// The object key.
+    pub fn key(&self) -> ObjectKey {
+        (self.header.kind, self.header.digest)
+    }
+
+    /// The whole record (header and stored data), to be appended verbatim.
+    pub fn bytes(&self) -> &Bytes {
+        &self.bytes
+    }
+}
+
+/// What a CAS-substituted path registers: the signed statement as path
+/// info, the root of its tree, and its `CASSig`s (kept so the store can
+/// re-serve them, `path_cas_sigs`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CasPathInfo {
+    /// As for [`NarSink::begin`]: `ultimate` false, `registration_time` 0.
+    pub info: ValidPathInfo,
+    /// The root of the path's Merkle tree.
+    pub root: Node,
+    /// `CASSig`s in text form (`<key name>:<base64>`).
+    pub cas_sigs: BTreeSet<String>,
+}
+
+/// The NAR a [`TreeAdopt::prepare`] rendered from the CAS.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenderedNar {
+    /// SHA-256 of the rendered NAR.
+    pub nar_hash: Hash,
+    /// Its size.
+    pub nar_size: u64,
+}
+
+/// What was verified before [`TreeAdopt::commit`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedTree {
+    /// The signed narHash, equal to the rendered one.
+    pub nar_hash: Hash,
+    /// The signed narSize, equal to the rendered one.
+    pub nar_size: u64,
+    /// Whether a `nar:sha256` content address was checked (its hash is the
+    /// narHash). `false` for paths without CA and for other CA methods,
+    /// which are only substituted by CAS when signed.
+    pub ca_verified: bool,
+}
+
+/// A local store that can be substituted into object by object
+/// (`docs/m4-design.md` §5.2–5.3). Methods are called from blocking
+/// threads, never on the async runtime.
+///
+/// # Protocol
+///
+/// 1. [`CasSink::cas_session`] opens a session. While it lives, every
+///    object that [`CasSession::contains`] reported present (including
+///    objects only pending, and dead objects still retained) is pinned:
+///    compaction must not drop it (`IngestLease`).
+/// 2. [`CasSession::ingest_records`] appends verified records verbatim and
+///    leaves them pending. It must be idempotent: a record already present
+///    (committed, or pending from any session) is skipped. Records of one
+///    path may arrive through another path's session (fetches are
+///    de-duplicated daemon-wide); they belong to the store, not to the
+///    session.
+/// 3. [`CasSession::begin_adopt`] starts committing a path whose objects
+///    are all present; then [`TreeAdopt::prepare`] materialises the tree
+///    into staging while rendering its NAR into SHA-256, and returns the
+///    hash and size. The substituter compares them with the signed
+///    statement; meanwhile it substitutes the path's references.
+/// 4. [`TreeAdopt::commit`] publishes the path (rename, registration,
+///    durable write, and every object of the tree committed, whichever
+///    session ingested it) once the references are valid. **The sink must
+///    itself refuse to commit unless the hash and size it rendered equal
+///    `info.nar_hash`/`nar_size`**; the substituter never commits after a
+///    mismatch, but the check belongs to the store (§2.7 step 4).
+/// 5. On any failure [`TreeAdopt::abort`] is called instead: staging is
+///    dropped and nothing is registered. Objects ingested so far stay (they
+///    are content-addressed).
+pub trait CasSink: NarSink {
+    /// Open a session (an ingest lease).
+    fn cas_session(&self) -> Result<Arc<dyn CasSession>, SinkError>;
+}
+
+/// One CAS substitution session; see [`CasSink`]. Dropping it releases the
+/// lease.
+pub trait CasSession: Send + Sync {
+    /// For each key, whether the object is present locally (committed or
+    /// pending). Present objects are pinned until the session is dropped.
+    fn contains(&self, keys: &[ObjectKey]) -> Result<Vec<bool>, SinkError>;
+
+    /// Append verified records verbatim, pending (idempotent).
+    fn ingest_records(&self, records: &[VerifiedRecord]) -> Result<(), SinkError>;
+
+    /// Start adopting `path`. `Ok(None)` if the path is already valid. The
+    /// sink locks the path against concurrent writers.
+    fn begin_adopt(&self, path: &CasPathInfo) -> Result<Option<Box<dyn TreeAdopt>>, SinkError>;
+}
+
+/// One path being adopted from the CAS; see [`CasSink`].
+pub trait TreeAdopt: Send {
+    /// Materialise the tree into staging while rendering its NAR; return
+    /// the rendered hash (SHA-256) and size. Must not make the path
+    /// visible. A missing object is an error.
+    fn prepare(&mut self) -> Result<RenderedNar, SinkError>;
+
+    /// The rendered NAR matched and the references are valid: make the
+    /// path valid. Must fail without registering anything if what
+    /// [`prepare`](Self::prepare) rendered differs from `verified` or
+    /// from the path info given to [`CasSession::begin_adopt`].
+    fn commit(self: Box<Self>, verified: &VerifiedTree) -> Result<(), SinkError>;
+
+    /// Drop staging; register nothing.
     fn abort(self: Box<Self>, reason: &SubstError);
 }

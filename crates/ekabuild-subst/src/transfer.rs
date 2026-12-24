@@ -545,6 +545,134 @@ impl Transfer {
     }
 }
 
+/// The answer to [`Transfer::get_range`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RangeBody {
+    /// `206` with exactly the requested range (checked against
+    /// `Content-Range`).
+    Partial(Bytes),
+    /// `200`: the server ignored `Range` and sent the whole file, which was
+    /// at most the `max_full` bytes the caller accepts.
+    Full(Bytes),
+    /// `200` with a body larger than `max_full`; the body was not read.
+    Unranged,
+}
+
+/// Parse `Content-Range: bytes <first>-<last>/<total|*>`.
+fn parse_content_range(v: &str) -> Option<(u64, u64)> {
+    let rest = v.trim().strip_prefix("bytes ")?;
+    let (range, _total) = rest.split_once('/')?;
+    let (a, b) = range.split_once('-')?;
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit());
+    if !digits(a) || !digits(b) {
+        return None;
+    }
+    Some((a.parse().ok()?, b.parse().ok()?))
+}
+
+impl Transfer {
+    /// GET `len` bytes of `url` from `start` with a single `Range` request
+    /// (the ekacas pack fetch of `docs/m4-design.md` §2.4), retrying like
+    /// [`Transfer::get`]. A `206` must carry exactly the requested
+    /// `Content-Range` and length; a `200` is accepted only if its body is at
+    /// most `max_full` bytes ([`RangeBody::Unranged`] otherwise). A
+    /// `Content-Encoding` other than identity is an error.
+    pub async fn get_range(
+        &self,
+        url: &Url,
+        o: &RetryOverrides,
+        start: u64,
+        len: u64,
+        max_full: u64,
+    ) -> Result<RangeBody, TransferError> {
+        self.retrying(
+            o,
+            || true,
+            || self.get_range_once(url, start, len, max_full),
+        )
+        .await
+    }
+
+    async fn get_range_once(
+        &self,
+        url: &Url,
+        start: u64,
+        len: u64,
+        max_full: u64,
+    ) -> Result<RangeBody, Failure> {
+        let misc = |m: &str| -> Failure {
+            TransferError::new(
+                TransferErrorKind::Misc,
+                url.as_str(),
+                format!("unable to download '{url}': {m}"),
+            )
+            .into()
+        };
+        if len == 0 {
+            return Err(misc("empty range requested"));
+        }
+        let last = start
+            .checked_add(len - 1)
+            .ok_or_else(|| misc("range overflows"))?;
+        let _slot = self.slot().await;
+        let req = self
+            .client
+            .get(url.clone())
+            .header(header::ACCEPT_ENCODING, "identity")
+            .header(header::RANGE, format!("bytes={start}-{last}"));
+        let mut resp = self.send(url, req).await?;
+        if let Some(ce) = resp.headers().get(header::CONTENT_ENCODING)
+            && Compression::from_content_encoding(ce.to_str().unwrap_or("?"))
+                != Some(Compression::None)
+        {
+            return Err(misc(&format!("unexpected Content-Encoding {ce:?}")));
+        }
+        let (cap, partial) = match resp.status() {
+            StatusCode::PARTIAL_CONTENT => {
+                let cr = resp
+                    .headers()
+                    .get(header::CONTENT_RANGE)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(parse_content_range);
+                if cr != Some((start, last)) {
+                    return Err(misc("Content-Range does not match the requested range"));
+                }
+                (len, true)
+            }
+            StatusCode::OK => {
+                if resp.content_length().is_some_and(|l| l > max_full) {
+                    return Ok(RangeBody::Unranged);
+                }
+                (max_full, false)
+            }
+            s => return Err(misc(&format!("unexpected HTTP status {}", s.as_u16()))),
+        };
+        let mut body = Vec::new();
+        while let Some(c) = self.next_chunk(url, &mut resp).await? {
+            if (body.len() + c.len()) as u64 > cap {
+                if partial {
+                    return Err(misc("range response is longer than requested"));
+                }
+                return Ok(RangeBody::Unranged);
+            }
+            body.extend_from_slice(&c);
+        }
+        if partial {
+            if body.len() as u64 != len {
+                return Err(TransferError::new(
+                    TransferErrorKind::Transient,
+                    url.as_str(),
+                    format!("unable to download '{url}': range response is truncated"),
+                )
+                .into());
+            }
+            Ok(RangeBody::Partial(Bytes::from(body)))
+        } else {
+            Ok(RangeBody::Full(Bytes::from(body)))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -570,6 +698,21 @@ mod tests {
             (503, Transient),
         ] {
             assert_eq!(classify_status(s), k, "{s}");
+        }
+    }
+
+    #[test]
+    fn content_range() {
+        assert_eq!(parse_content_range("bytes 0-9/100"), Some((0, 9)));
+        assert_eq!(parse_content_range("bytes 5-5/*"), Some((5, 5)));
+        for bad in [
+            "bytes 0-9",
+            "bytes -9/10",
+            "bytes 0-/10",
+            "items 0-9/10",
+            "bytes +1-2/3",
+        ] {
+            assert_eq!(parse_content_range(bad), None, "{bad}");
         }
     }
 

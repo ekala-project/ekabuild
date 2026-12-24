@@ -13,11 +13,13 @@
 //!   substitution with signature checks, fallback and verification before
 //!   anything is committed to a [`NarSink`].
 //!
-//! The chunked (ekacas) protocol of `research/substitution-protocol.md` is
-//! later work; see [`substituter`] for the seam.
+//! - [`cas`]: chunk-level substitution from ekacas cache v1 caches
+//!   (`docs/m4-design.md`), into a [`CasSink`], with per-path fallback to
+//!   the NAR.
 
 pub mod cache;
 pub mod cache_info;
+pub mod cas;
 pub mod compression;
 pub mod config;
 pub mod error;
@@ -32,12 +34,16 @@ pub mod transfer;
 
 pub use cache::BinaryCache;
 pub use cache_info::CacheInfo;
+pub use cas::{CasConfig, CasError, CasStats};
 pub use compression::Compression;
 pub use config::SubstConfig;
 pub use error::{SinkError, SubstError};
 pub use narinfo::NarInfo;
 pub use signing::{PublicKey, PublicKeys, SecretKey, TrustPolicy};
-pub use sink::{NarIngest, NarSink, VerifiedNar};
+pub use sink::{
+    CasPathInfo, CasSession, CasSink, NarIngest, NarSink, ObjectKey, RenderedNar, TreeAdopt,
+    VerifiedNar, VerifiedRecord, VerifiedTree,
+};
 pub use substituter::{
     RealisationSearch, SubstShared, SubstitutablePathInfo, SubstituteOutcome, Substituted,
     Substituter,

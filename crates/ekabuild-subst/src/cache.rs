@@ -40,7 +40,7 @@ use crate::narinfo::{NarInfo, narinfo_file_for};
 pub fn realisation_file_for(id: &DrvOutput) -> String {
     format!("build-trace-v2/{}/{}.doi", id.drv_path, id.output_name)
 }
-use crate::transfer::{RetryOverrides, Transfer, TransferError, TransferErrorKind};
+use crate::transfer::{RangeBody, RetryOverrides, Transfer, TransferError, TransferErrorKind};
 
 /// Largest narinfo / `nix-cache-info` accepted.
 pub const MAX_METADATA_SIZE: u64 = 16 << 20;
@@ -273,15 +273,21 @@ impl BinaryCache {
 
     /// GET a small file; `Ok(None)` if it is missing.
     async fn get_small(&self, rel: &str) -> Result<Option<Vec<u8>>, SubstError> {
+        self.get_capped(rel, MAX_METADATA_SIZE).await
+    }
+
+    /// GET a file of at most `max_size` bytes (after any
+    /// `Content-Encoding`); `Ok(None)` if it is missing.
+    pub(crate) async fn get_capped(
+        &self,
+        rel: &str,
+        max_size: u64,
+    ) -> Result<Option<Vec<u8>>, SubstError> {
         self.check_enabled()?;
         match &self.backend {
             Backend::Http { base } => {
                 let url = self.http_url(base, rel)?;
-                match self
-                    .transfer
-                    .get(&url, &self.params.retry, MAX_METADATA_SIZE)
-                    .await
-                {
+                match self.transfer.get(&url, &self.params.retry, max_size).await {
                     Ok(b) => Ok(Some(b)),
                     Err(e) if e.is_missing() => Ok(None),
                     Err(e) => {
@@ -293,7 +299,7 @@ impl BinaryCache {
             Backend::File { root } => {
                 let path = self.file_path(root, rel)?;
                 match tokio::fs::read(&path).await {
-                    Ok(b) if b.len() as u64 > MAX_METADATA_SIZE => Err(TransferError::new(
+                    Ok(b) if b.len() as u64 > max_size => Err(TransferError::new(
                         TransferErrorKind::Misc,
                         path.display().to_string(),
                         format!("'{}' is too large", path.display()),
@@ -391,6 +397,85 @@ impl BinaryCache {
                 key: id.to_string(),
                 reason: e.to_string(),
             })
+    }
+
+    /// Whether the cache's `nix-cache-info` advertises the ekacas cache v1
+    /// layout (`CASLayout: v1`, `docs/m4-design.md` §2.4). Only meaningful
+    /// after [`BinaryCache::ensure_init`].
+    pub fn is_cas(&self) -> bool {
+        self.info().is_some_and(|i| {
+            i.fields
+                .get(ekacas::layout::CAS_LAYOUT_KEY)
+                .map(String::as_str)
+                == Some(ekacas::layout::CAS_LAYOUT_V1)
+        })
+    }
+
+    /// The key that per-host connection limits are counted under.
+    pub(crate) fn host_key(&self) -> String {
+        match &self.backend {
+            Backend::Http { base } => format!(
+                "{}://{}:{}",
+                base.scheme(),
+                base.host_str().unwrap_or(""),
+                base.port_or_known_default().unwrap_or(0)
+            ),
+            Backend::File { .. } => "file".to_owned(),
+        }
+    }
+
+    /// `len` bytes of the file at `rel` from offset `start`: one `Range`
+    /// GET for HTTP (see [`Transfer::get_range`]), a positioned read for
+    /// `file://`. A missing file is [`SubstError::Gone`]. Errors here do
+    /// not disable the cache (the caller demotes CAS sources itself).
+    pub(crate) async fn get_range(
+        &self,
+        rel: &str,
+        start: u64,
+        len: u64,
+        max_full: u64,
+    ) -> Result<RangeBody, SubstError> {
+        self.check_enabled()?;
+        let gone = || SubstError::Gone {
+            file: rel.to_owned(),
+            cache: self.uri.to_string(),
+        };
+        match &self.backend {
+            Backend::Http { base } => {
+                let url = self.http_url(base, rel)?;
+                match self
+                    .transfer
+                    .get_range(&url, &self.params.retry, start, len, max_full)
+                    .await
+                {
+                    Ok(b) => Ok(b),
+                    Err(e) if e.is_missing() => Err(gone()),
+                    Err(e) => Err(e.into()),
+                }
+            }
+            Backend::File { root } => {
+                use tokio::io::AsyncSeekExt as _;
+                let path = self.file_path(root, rel)?;
+                let io_err = |e: io::Error| {
+                    SubstError::from(TransferError::new(
+                        TransferErrorKind::Misc,
+                        path.display().to_string(),
+                        format!("reading '{}': {e}", path.display()),
+                    ))
+                };
+                let mut f = match tokio::fs::File::open(&path).await {
+                    Ok(f) => f,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(gone()),
+                    Err(e) => return Err(io_err(e)),
+                };
+                let n =
+                    usize::try_from(len).map_err(|_| io_err(io::ErrorKind::InvalidInput.into()))?;
+                f.seek(io::SeekFrom::Start(start)).await.map_err(io_err)?;
+                let mut buf = vec![0u8; n];
+                f.read_exact(&mut buf).await.map_err(io_err)?;
+                Ok(RangeBody::Partial(Bytes::from(buf)))
+            }
+        }
     }
 
     /// Stream the file at `rel` (a narinfo `URL`) into `tx`. Returns the

@@ -26,10 +26,11 @@
 //! - the signature is checked before the NAR is downloaded (#13339), and
 //!   `FileHash`/`FileSize` are verified (upstream ignores them).
 //!
-//! Seam for chunked (ekacas) substitution: [`NarInfo::extra`] keeps the
-//! `CAS*` narinfo fields and [`CacheInfo::fields`](crate::CacheInfo) keeps
-//! `CASLayout`; a CAS fetch plan would replace [`Substituter::fetch_into`]
-//! per path, falling back to it.
+//! Chunked (ekacas) substitution ([`crate::cas`]): when the sink is a
+//! [`CasSink`] (see [`NarSink::as_cas_sink`]), a cache advertising
+//! `CASLayout: v1` is asked for the path's manifest instead of its narinfo.
+//! A trusted manifest replaces [`Substituter::fetch_into`] for that path;
+//! any failure of the chunked fetch falls back to the same cache's NAR.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
@@ -42,6 +43,7 @@ use ekabuild_core::{
     ContentAddress, ContentAddressMethod, DrvOutput, StoreDir, StorePath, UnkeyedRealisation,
     ValidPathInfo,
 };
+use ekacas::PathManifest;
 use futures::future::{BoxFuture, FutureExt as _, Shared, join_all};
 use futures::stream::{self, StreamExt as _};
 use parking_lot::Mutex;
@@ -49,6 +51,9 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tracing::{debug, error, info, warn};
 
 use crate::cache::BinaryCache;
+use crate::cas::plan::{self, PlanCtx, Prepared, Ready};
+use crate::cas::trust::{self, Assessed};
+use crate::cas::{CasConfig, CasState, CasStats};
 use crate::compression::CompressionError;
 use crate::config::SubstConfig;
 use crate::error::SubstError;
@@ -56,7 +61,7 @@ use crate::narinfo::NarInfo;
 use crate::narinfo_cache::{Lookup, NarInfoCache};
 use crate::pipeline::{self, ChannelReader, Expected};
 use crate::signing::{PublicKeys, TrustPolicy, is_content_addressed};
-use crate::sink::{NarIngest, NarSink, VerifiedNar};
+use crate::sink::{CasSink, NarIngest, NarSink, VerifiedNar};
 use crate::transfer::Transfer;
 
 /// Paths whose narinfos are looked up at once by the batch queries.
@@ -83,7 +88,8 @@ pub struct Substituted {
     pub cache: String,
     /// The metadata handed to the sink.
     pub info: ValidPathInfo,
-    /// What was verified.
+    /// What was verified. For a path substituted chunk by chunk,
+    /// `file_hash` is the narHash and `file_size` the record bytes fetched.
     pub verified: VerifiedNar,
 }
 
@@ -121,16 +127,24 @@ pub struct SubstShared {
     transfer: Arc<Transfer>,
     jobs: Arc<Semaphore>,
     narinfos: Arc<NarInfoCache>,
+    cas: Arc<CasState>,
 }
 
 impl SubstShared {
     /// From the daemon-wide settings in `config` (transfer settings, job
-    /// limit, narinfo TTLs).
+    /// limit, narinfo TTLs), with default CAS settings.
     pub fn new(config: &SubstConfig) -> Result<Self, SubstError> {
+        Self::with_cas(config, CasConfig::default())
+    }
+
+    /// Like [`SubstShared::new`], with the daemon-wide CAS settings `cas`
+    /// (the object fetcher and manifest cache are shared too).
+    pub fn with_cas(config: &SubstConfig, cas: CasConfig) -> Result<Self, SubstError> {
         Ok(Self {
             transfer: Arc::new(Transfer::new(config.transfer.clone())?),
             jobs: Arc::new(Semaphore::new(config.max_substitution_jobs.max(1))),
             narinfos: Arc::new(narinfo_cache(config)),
+            cas: Arc::new(CasState::new(cas)),
         })
     }
 }
@@ -145,6 +159,7 @@ struct Inner {
     meta_ttl: Duration,
     jobs: Arc<Semaphore>,
     narinfos: Arc<NarInfoCache>,
+    cas: Arc<CasState>,
     flights: Mutex<HashMap<StorePath, Flight>>,
 }
 
@@ -219,6 +234,7 @@ impl Substituter {
             policy,
             shared.jobs.clone(),
             shared.narinfos.clone(),
+            shared.cas.clone(),
         )
     }
 
@@ -234,6 +250,7 @@ impl Substituter {
             policy,
             Arc::new(Semaphore::new(config.max_substitution_jobs.max(1))),
             Arc::new(narinfo_cache(config)),
+            Arc::new(CasState::new(CasConfig::default())),
         )
     }
 
@@ -243,6 +260,7 @@ impl Substituter {
         policy: TrustPolicy,
         jobs: Arc<Semaphore>,
         narinfos: Arc<NarInfoCache>,
+        cas: Arc<CasState>,
     ) -> Self {
         Self {
             inner: Arc::new(Inner {
@@ -253,6 +271,7 @@ impl Substituter {
                 meta_ttl: config.narinfo_cache_meta_ttl,
                 jobs,
                 narinfos,
+                cas,
                 flights: Mutex::new(HashMap::new()),
             }),
         }
@@ -274,6 +293,25 @@ impl Substituter {
     /// The narinfo lookup cache (e.g. to forget a cache on `--refresh`).
     pub fn narinfo_cache(&self) -> &NarInfoCache {
         &self.inner.narinfos
+    }
+
+    /// The daemon-wide CAS state (fetcher, manifest cache).
+    pub fn cas(&self) -> &Arc<CasState> {
+        &self.inner.cas
+    }
+
+    /// Counters of the CAS object fetcher.
+    pub fn cas_stats(&self) -> CasStats {
+        self.inner.cas.fetcher().stats()
+    }
+
+    /// `sink` as a [`CasSink`], if chunked substitution is enabled and the
+    /// sink supports it.
+    fn cas_sink(&self, sink: &Arc<dyn NarSink>) -> Option<Arc<dyn CasSink>> {
+        if !self.inner.cas.config().enabled {
+            return None;
+        }
+        sink.clone().as_cas_sink()
     }
 
     /// The caches that are usable now, by priority (stable).
@@ -600,6 +638,13 @@ impl Substituter {
         ca: Option<ContentAddress>,
         sink: Arc<dyn NarSink>,
     ) -> Result<SubstituteOutcome, SubstError> {
+        if let Some(cs) = self.cas_sink(&sink) {
+            let (s, p) = (sink.clone(), path.clone());
+            if !blocking(move || s.is_valid(&p).map_err(SubstError::Sink)).await? {
+                let caches = self.active_caches().await;
+                plan::prefetch_closure(self.plan_ctx(&caches), path, cs).await;
+            }
+        }
         self.substitute_shared(path.clone(), ca, sink, Arc::new(Vec::new()))
             .await
     }
@@ -683,9 +728,12 @@ impl Substituter {
                 }
             })
             .collect();
+        let cas_sink = self.cas_sink(&sink);
+        let (with_cas, own) = (cas_sink.is_some(), &path);
         let lookups = join_all(caches.iter().zip(&sub_paths).map(|(c, p)| async move {
             match p {
-                Some(p) => self.lookup(c, p).await,
+                // Chunked substitution only for our store dir.
+                Some(p) => self.lookup_found(c, p, with_cas && p == own).await,
                 None => Ok(None),
             }
         }))
@@ -701,8 +749,8 @@ impl Substituter {
             if let Some(e) = last_err.take() {
                 error!("{e}");
             }
-            let ni = match r {
-                Ok(Some(ni)) => ni,
+            let found = match r {
+                Ok(Some(f)) => f,
                 Ok(None) => continue,
                 Err(e) => {
                     some_failed = true;
@@ -710,7 +758,37 @@ impl Substituter {
                     continue;
                 }
             };
-            let mut info = ni.to_path_info();
+            let cand = match found {
+                Found::NarInfo(ni) => Cand::Nar(ni),
+                Found::Manifest(m) => {
+                    let assessed =
+                        trust::assess(&inner.store_dir, &inner.policy, cache.is_trusted(), &m);
+                    match (assessed, &cas_sink) {
+                        (Ok(a), Some(cs)) => Cand::Cas(m, Box::new(a), cs.clone()),
+                        (r, _) => {
+                            if let Err(e) = r {
+                                warn!(
+                                    "not using the manifest of '{shown}' from '{}': {e}",
+                                    cache.uri()
+                                );
+                            }
+                            match self.lookup(cache, &path).await {
+                                Ok(Some(ni)) => Cand::Nar(ni),
+                                Ok(None) => continue,
+                                Err(e) => {
+                                    some_failed = true;
+                                    last_err = Some(e);
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+            let mut info = match &cand {
+                Cand::Nar(ni) => ni.to_path_info(),
+                Cand::Cas(_, a, _) => a.path.info.clone(),
+            };
             if info.path != path {
                 // Another store dir: only a content-addressed object
                 // without references is the same object here.
@@ -785,8 +863,16 @@ impl Substituter {
                     .await
                     .map_err(|_| SubstError::Cancelled)?;
                 info!("copying path '{shown}' from '{}'", cache.uri());
-                self.fetch_into(cache, &ni, info, &sink, Some((job, gate_rx)))
-                    .await
+                match &cand {
+                    Cand::Nar(ni) => {
+                        self.fetch_into(cache, ni, info, &sink, Some((job, gate_rx)))
+                            .await
+                    }
+                    Cand::Cas(m, a, cs) => {
+                        self.fetch_cas(&caches, cache, m, a, cs, &sink, job, gate_rx)
+                            .await
+                    }
+                }
             };
             let (refs_res, fetched) = tokio::join!(refs_done, fetch);
             match refs_res {
@@ -834,6 +920,234 @@ impl Substituter {
         } else {
             Err(SubstError::NoSubstituters(shown))
         }
+    }
+
+    fn plan_ctx<'a>(&'a self, caches: &'a [Arc<BinaryCache>]) -> PlanCtx<'a> {
+        PlanCtx {
+            state: &self.inner.cas,
+            store_dir: &self.inner.store_dir,
+            caches,
+        }
+    }
+
+    /// The narinfo of `path` in `cache` or, with `cas` and a cache that
+    /// is a usable CAS source, its manifest (a missing or invalid manifest
+    /// falls back to the narinfo).
+    async fn lookup_found(
+        &self,
+        cache: &Arc<BinaryCache>,
+        path: &StorePath,
+        cas: bool,
+    ) -> Result<Option<Found>, SubstError> {
+        let inner = &self.inner;
+        if cas && inner.cas.usable(cache, &inner.store_dir) {
+            match inner
+                .cas
+                .manifest(cache, &inner.store_dir, path, false)
+                .await
+            {
+                Ok(Some(m)) => return Ok(Some(Found::Manifest(m))),
+                Ok(None) => {}
+                Err(e) => warn!("{e}"),
+            }
+        }
+        Ok(self.lookup(cache, path).await?.map(Found::NarInfo))
+    }
+
+    /// [`Substituter::query_path_infos`] for a daemon whose store is a
+    /// [`CasSink`] (otherwise the same): CAS caches are asked for manifests
+    /// first, and the `download_size` of a path found through a manifest
+    /// is the **deduplicated** record bytes it would fetch (D11): chunks
+    /// the local CAS has, or that a path earlier in store-path order
+    /// already counts, cost nothing. Paths from stock caches report
+    /// `FileSize` as before.
+    pub async fn query_path_infos_cas(
+        &self,
+        paths: impl IntoIterator<Item = StorePath>,
+        sink: Arc<dyn NarSink>,
+    ) -> Result<BTreeMap<StorePath, SubstitutablePathInfo>, SubstError> {
+        let Some(cs) = self.cas_sink(&sink) else {
+            return self.query_path_infos(paths).await;
+        };
+        let caches = self.active_caches().await;
+        let caches = &caches;
+        let results: Vec<_> = stream::iter(paths)
+            .map(|p| async move {
+                let lookups = join_all(caches.iter().map(|c| self.lookup_found(c, &p, true))).await;
+                let mut last_err = None;
+                let mut found = None;
+                for r in lookups {
+                    if let Some(e) = last_err.take() {
+                        error!("{e}");
+                    }
+                    match r {
+                        Ok(Some(f)) => {
+                            found = Some(f);
+                            break;
+                        }
+                        Ok(None) => {}
+                        Err(e) => last_err = Some(e),
+                    }
+                }
+                (p, last_err, found)
+            })
+            .buffer_unordered(QUERY_CONCURRENCY)
+            .collect()
+            .await;
+        let mut out = BTreeMap::new();
+        let mut cas_paths = Vec::new();
+        for (p, err, found) in results {
+            match found {
+                None => self.settle(err)?,
+                Some(Found::NarInfo(ni)) => {
+                    out.insert(
+                        p,
+                        SubstitutablePathInfo {
+                            deriver: ni.deriver.clone(),
+                            references: ni.references.clone(),
+                            download_size: ni.file_size,
+                            nar_size: ni.nar_size,
+                        },
+                    );
+                }
+                Some(Found::Manifest(m)) => {
+                    match trust::statement_info(&self.inner.store_dir, &m) {
+                        Ok(info) => {
+                            out.insert(
+                                p.clone(),
+                                SubstitutablePathInfo {
+                                    deriver: info.info.deriver,
+                                    references: info.info.references,
+                                    download_size: info.info.nar_size,
+                                    nar_size: info.info.nar_size,
+                                },
+                            );
+                            cas_paths.push((p, m));
+                        }
+                        Err(e) => warn!("{e}"),
+                    }
+                }
+            }
+        }
+        cas_paths.sort_by(|a, b| a.0.cmp(&b.0));
+        match plan::download_sizes(cs, &cas_paths).await {
+            Ok(sizes) => {
+                for (p, size) in sizes {
+                    if let Some(i) = out.get_mut(&p) {
+                        i.download_size = size;
+                    }
+                }
+            }
+            Err(e) => warn!("cannot compute download sizes: {e}"),
+        }
+        Ok(out)
+    }
+
+    /// Substitute a path through its manifest; on failure, fall back to the
+    /// same cache's NAR. `job` is the path's download slot and `gate` the
+    /// references' outcome, as for [`Substituter::fetch_into`].
+    #[allow(clippy::too_many_arguments)]
+    async fn fetch_cas(
+        &self,
+        caches: &[Arc<BinaryCache>],
+        cache: &Arc<BinaryCache>,
+        manifest: &Arc<PathManifest>,
+        assessed: &Assessed,
+        cas_sink: &Arc<dyn CasSink>,
+        sink: &Arc<dyn NarSink>,
+        job: OwnedSemaphorePermit,
+        gate: oneshot::Receiver<bool>,
+    ) -> Result<SubstituteOutcome, SubstError> {
+        let inner = &self.inner;
+        let info = &assessed.path.info;
+        let shown = inner.store_dir.display(&info.path);
+        let res = plan::prepare(
+            self.plan_ctx(caches),
+            cache,
+            manifest.clone(),
+            assessed,
+            cas_sink.clone(),
+            job,
+        )
+        .await;
+        let e = match res {
+            Ok(Prepared::AlreadyValid) => return Ok(SubstituteOutcome::AlreadyValid),
+            Ok(Prepared::Ready(r)) => return self.commit_cas(cache, r, info.clone(), gate).await,
+            Err(e) => e,
+        };
+        warn!(
+            "chunked substitution of '{shown}' from '{}' failed: {e}; falling back to its NAR",
+            cache.uri()
+        );
+        let Some(ni) = self.lookup(cache, &info.path).await? else {
+            return Err(SubstError::Gone {
+                file: crate::narinfo::narinfo_file_for(&info.path),
+                cache: cache.uri().to_owned(),
+            });
+        };
+        let ni_info = ni.to_path_info();
+        // The references being substituted are the manifest's: the
+        // narinfo must describe the same object.
+        if ni_info.info.nar_hash != info.info.nar_hash
+            || ni_info.info.nar_size != info.info.nar_size
+            || ni_info.info.references != info.info.references
+        {
+            return Err(SubstError::HashMismatch {
+                stream: crate::error::Stream::Nar,
+                path: format!("{shown} (narinfo versus manifest)"),
+                expected: info.info.nar_hash.clone(),
+                got: ni_info.info.nar_hash,
+            });
+        }
+        if !cache.is_trusted() && inner.policy.is_untrusted(&inner.store_dir, &ni_info) {
+            return Err(SubstError::Untrusted(shown));
+        }
+        let job = Arc::clone(&inner.jobs)
+            .acquire_owned()
+            .await
+            .map_err(|_| SubstError::Cancelled)?;
+        self.fetch_into(cache, &ni, ni_info, sink, Some((job, gate)))
+            .await
+    }
+
+    /// Commit a prepared CAS path once the references are valid.
+    async fn commit_cas(
+        &self,
+        cache: &BinaryCache,
+        ready: Ready,
+        info: ValidPathInfo,
+        gate: oneshot::Receiver<bool>,
+    ) -> Result<SubstituteOutcome, SubstError> {
+        let go = gate.await.unwrap_or(false);
+        let Ready {
+            adopt,
+            verified,
+            fetched_bytes,
+            session,
+        } = ready;
+        let v = verified.clone();
+        blocking(move || {
+            let _lease = session;
+            if go {
+                adopt.commit(&v).map_err(SubstError::Sink)
+            } else {
+                let reason = SubstError::Sink("a reference was not substituted".into());
+                adopt.abort(&reason);
+                Err(reason)
+            }
+        })
+        .await?;
+        Ok(SubstituteOutcome::Substituted(Box::new(Substituted {
+            cache: cache.uri().to_owned(),
+            info,
+            verified: VerifiedNar {
+                nar_hash: verified.nar_hash.clone(),
+                nar_size: verified.nar_size,
+                file_hash: verified.nar_hash,
+                file_size: fetched_bytes,
+                ca_verified: verified.ca_verified,
+            },
+        })))
     }
 
     /// Download the NAR of `ni` from `cache`, verify it and hand it to
@@ -925,6 +1239,18 @@ impl Substituter {
             verified,
         })))
     }
+}
+
+/// What a cache has for a path.
+enum Found {
+    NarInfo(Arc<NarInfo>),
+    Manifest(Arc<PathManifest>),
+}
+
+/// How a path is fetched from a cache.
+enum Cand {
+    Nar(Arc<NarInfo>),
+    Cas(Arc<PathManifest>, Box<Assessed>, Arc<dyn CasSink>),
 }
 
 /// What substituting a path's references found.
