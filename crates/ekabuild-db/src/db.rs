@@ -400,6 +400,36 @@ impl Db {
         })
     }
 
+    /// Open an existing DB for reading only (another process may be
+    /// writing it): no migrations, no writer thread, `readers` read-only
+    /// connections. Every write fails with [`DbError::WriterGone`]. Used by
+    /// the `ekacas+file://` substituter, which reads another store's state
+    /// (`docs/m4-design.md` §5.5).
+    pub fn open_read_only(path: impl AsRef<Path>, readers: usize) -> Result<Self, DbError> {
+        let path = path.as_ref().to_path_buf();
+        if !path.is_file() {
+            return Err(DbError::Io {
+                path,
+                source: std::io::ErrorKind::NotFound.into(),
+            });
+        }
+        let busy = DbOptions::default().busy_timeout;
+        let mut conns = Vec::with_capacity(readers.max(1));
+        for _ in 0..readers.max(1) {
+            conns.push(open_reader(&path, busy)?);
+        }
+        Ok(Self {
+            path,
+            tx: None,
+            writer: None,
+            readers: Pool {
+                conns: Mutex::new(conns),
+                available: Condvar::new(),
+            },
+            counters: Arc::new(Counters::default()),
+        })
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }

@@ -1,0 +1,35 @@
+[package]
+name = "ekabuild-cli"
+description = "The `ekabuild` command line: `ekabuild push` (M4)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "ekabuild"
+path = "src/main.rs"
+
+[dependencies]
+ekabuild-core.workspace = true
+ekabuild-nar.workspace = true
+ekabuild-store.workspace = true
+ekabuild-subst.workspace = true
+ekabuild-wire.workspace = true
+ekacas.workspace = true
+blake3.workspace = true
+clap.workspace = true
+reqwest.workspace = true
+rusqlite.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+zstd.workspace = true
+
+[dev-dependencies]
+rustix.workspace = true
+
+[lints]
+workspace = true

@@ -37,9 +37,15 @@ ekabuild-build.workspace = true
 ekabuild-sandbox.workspace = true
 ekabuild-sched.workspace = true
 futures.workspace = true
+bytes.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+parking_lot.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+reqwest.workspace = true
 
 [lints]
 workspace = true

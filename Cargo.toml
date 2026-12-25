@@ -63,6 +63,11 @@ ed25519-dalek = { version = "2.2", default-features = false, features = ["std", 
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 lzma-rust2 = { version = "0.26", default-features = false, features = ["std", "xz"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "stream", "http2"] }
+# The opt-in HTTP cache endpoint of ekabuildd (M4 WP6): the hyper that
+# reqwest already pulls in, with its HTTP/1 server.
+http-body-util = "0.1.5"
+hyper = { version = "1.13", features = ["http1", "server"] }
+hyper-util = { version = "0.1.21", features = ["tokio"] }
 
 # dev
 tempfile = "3.27"

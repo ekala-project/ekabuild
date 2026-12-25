@@ -26,6 +26,7 @@
 //! narHash mismatch (which also marks the manifest bad for an hour).
 
 pub mod fetch;
+pub mod local;
 pub mod plan;
 pub mod ranges;
 pub mod trust;

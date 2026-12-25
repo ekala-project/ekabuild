@@ -11,7 +11,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::{self, Write};
 
 use ekabuild_core::{StoreDir, StorePath};
-use ekabuild_db::PathState;
+use ekabuild_db::{Db, PathState};
 use ekabuild_nar::NarWriter;
 use ekacas::chunking::is_chunked;
 use ekacas::{
@@ -224,49 +224,7 @@ impl Store {
         store_dir: &StoreDir,
         path: &StorePath,
     ) -> Result<PathManifest, StoreError> {
-        let rec = self
-            .path_record(path)?
-            .ok_or_else(|| StoreError::NotRegistered(path.to_string()))?;
-        if rec.state != PathState::Materialised {
-            return Err(StoreError::Other(format!("path '{path}' is not valid")));
-        }
-        let root = node_from_root(
-            rec.root
-                .as_ref()
-                .ok_or_else(|| StoreError::NoContent(path.to_string()))?,
-        )?;
-        let info = &rec.info.info;
-        let nar_hash: [u8; 32] = info.nar_hash.digest().try_into().map_err(|_| {
-            StoreError::Other(format!("narHash of '{path}' is not a SHA-256 digest"))
-        })?;
-        let statement = Statement {
-            store_path: store_dir.display(path),
-            nar_hash,
-            nar_size: info.nar_size,
-            references: info
-                .references
-                .iter()
-                .map(|r| store_dir.display(r))
-                .collect(),
-            deriver: info.deriver.as_ref().map(|d| store_dir.display(d)),
-            ca: info.ca.as_ref().map(|c| c.to_string()),
-            root: root.clone(),
-        };
-        let sigs = info
-            .sigs
-            .iter()
-            .filter_map(|s| canonical_sig(&s.to_string()))
-            .collect();
-        let m = PathManifest {
-            statement,
-            sigs,
-            cas_sigs: self.path_cas_sigs(path)?,
-            tree: tree_of(self.objects(), &root)?,
-            layout: Layout::new(),
-        };
-        m.validate()
-            .map_err(|e| StoreError::Other(format!("manifest of '{path}': {e}")))?;
-        Ok(m)
+        path_manifest_in(self.db(), self.objects(), store_dir, path)
     }
 
     /// The `CASSig`s recorded for the registered path `path` (empty if
@@ -275,23 +233,87 @@ impl Store {
         &self,
         path: &StorePath,
     ) -> Result<BTreeSet<ekacas::Signature>, StoreError> {
-        let texts: Vec<String> = self.db().read(|r| {
-            let mut stmt = r.conn().prepare_cached(
-                "select s.sig from path_cas_sigs s join paths p on p.id = s.path_id \
-                 where p.base_name = ?1",
-            )?;
-            let rows = stmt.query_map([path.base_name()], |row| row.get::<_, String>(0))?;
-            Ok(rows.collect::<Result<Vec<_>, _>>()?)
-        })?;
-        texts
-            .iter()
-            .map(|t| {
-                ekacas::Signature::parse(t)
-                    .map_err(|e| StoreError::Other(format!("bad CASSig '{t}' in DB: {e}")))
-            })
-            .collect()
+        path_cas_sigs_in(self.db(), path)
     }
+}
 
+/// [`Store::path_manifest`] over any store's DB and objects (e.g. a
+/// [`ReadOnlyStore`](crate::ReadOnlyStore)).
+pub fn path_manifest_in(
+    db: &Db,
+    objects: &ObjectStore,
+    store_dir: &StoreDir,
+    path: &StorePath,
+) -> Result<PathManifest, StoreError> {
+    let rec = db
+        .path_info(path)?
+        .ok_or_else(|| StoreError::NotRegistered(path.to_string()))?;
+    if rec.state != PathState::Materialised {
+        return Err(StoreError::Other(format!("path '{path}' is not valid")));
+    }
+    let root = node_from_root(
+        rec.root
+            .as_ref()
+            .ok_or_else(|| StoreError::NoContent(path.to_string()))?,
+    )?;
+    let info = &rec.info.info;
+    let nar_hash: [u8; 32] =
+        info.nar_hash.digest().try_into().map_err(|_| {
+            StoreError::Other(format!("narHash of '{path}' is not a SHA-256 digest"))
+        })?;
+    let statement = Statement {
+        store_path: store_dir.display(path),
+        nar_hash,
+        nar_size: info.nar_size,
+        references: info
+            .references
+            .iter()
+            .map(|r| store_dir.display(r))
+            .collect(),
+        deriver: info.deriver.as_ref().map(|d| store_dir.display(d)),
+        ca: info.ca.as_ref().map(|c| c.to_string()),
+        root: root.clone(),
+    };
+    let sigs = info
+        .sigs
+        .iter()
+        .filter_map(|s| canonical_sig(&s.to_string()))
+        .collect();
+    let m = PathManifest {
+        statement,
+        sigs,
+        cas_sigs: path_cas_sigs_in(db, path)?,
+        tree: tree_of(objects, &root)?,
+        layout: Layout::new(),
+    };
+    m.validate()
+        .map_err(|e| StoreError::Other(format!("manifest of '{path}': {e}")))?;
+    Ok(m)
+}
+
+/// [`Store::path_cas_sigs`] over any store's DB.
+pub fn path_cas_sigs_in(
+    db: &Db,
+    path: &StorePath,
+) -> Result<BTreeSet<ekacas::Signature>, StoreError> {
+    let texts: Vec<String> = db.read(|r| {
+        let mut stmt = r.conn().prepare_cached(
+            "select s.sig from path_cas_sigs s join paths p on p.id = s.path_id \
+             where p.base_name = ?1",
+        )?;
+        let rows = stmt.query_map([path.base_name()], |row| row.get::<_, String>(0))?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    })?;
+    texts
+        .iter()
+        .map(|t| {
+            ekacas::Signature::parse(t)
+                .map_err(|e| StoreError::Other(format!("bad CASSig '{t}' in DB: {e}")))
+        })
+        .collect()
+}
+
+impl Store {
     /// Adds `sigs` to the `CASSig`s of the registered path `path` (merged
     /// with those already recorded). Fails if it is not registered.
     pub fn add_path_cas_sigs(

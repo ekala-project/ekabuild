@@ -43,6 +43,7 @@ pub mod objects;
 pub mod optimise;
 mod pipeline;
 pub mod powerloss;
+mod read_only;
 pub mod recovery;
 mod render;
 mod store;
@@ -64,6 +65,9 @@ pub use import::{ImportFailure, ImportOptions, ImportProgress, ImportReport};
 pub use index_db::{IngestFailureRecord, STORE_DOMAIN, STORE_MIGRATIONS, SqliteIndex};
 pub use ingest::{AddNar, AddOutcome, IngestedNar, OutputCommit, Registration};
 pub use materialise::{MaterialiseFailure, MaterialiseReport};
+pub use read_only::{
+    ReadOnlyStore, RecordLocation, StoreRead, locate_records, pack_file, parse_pack_file_name,
+};
 pub use store::CasRepair;
 pub use store::{Store, StoreConfig};
 pub use tmpdir::StoreTmpDir;

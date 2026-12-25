@@ -243,6 +243,11 @@ pub static KNOWN_SETTINGS: &[SettingInfo] = &[
     o("cas-prefer-chunked", &[], false),
     o("cas-fetch-connections", &[], false),
     o("cas-min-free", &[], false),
+    // ekabuild's own: the opt-in HTTP cache endpoint (docs/m4-design.md
+    // §5.5, WP6). Daemon-wide.
+    o("cas-serve-listen", &[], false),
+    o("cas-serve-secret-key-file", &[], false),
+    o("cas-serve-push-token-file", &[], false),
     // ekabuild: `memory.max` of each build's cgroup (with `use-cgroups`).
     o("build-memory-max", &[], false),
 ];
@@ -433,6 +438,20 @@ pub struct DaemonSettings {
     /// NARs instead of object by object. Suffixes as for `min-free`.
     /// Daemon-wide.
     pub cas_min_free: u64,
+    /// `cas-serve-listen` (ekabuild; default empty: off): `HOST:PORT` on
+    /// which ekabuildd serves its store as an ekacas cache v1 over HTTP
+    /// (narinfos, manifests, packs by range, NARs), so that other machines
+    /// can use it as a substituter (`docs/m4-design.md` §5.5). Anyone who
+    /// can connect can read every valid path. Daemon-wide.
+    pub cas_serve_listen: String,
+    /// `cas-serve-secret-key-file` (ekabuild; default empty): a secret key
+    /// (as `secret-key-files`) with which the endpoint signs narinfos and
+    /// manifests on serve (`Sig` and `CASSig`). Daemon-wide.
+    pub cas_serve_secret_key_file: String,
+    /// `cas-serve-push-token-file` (ekabuild; default empty: no push): a
+    /// file holding the `Bearer` token that `ekabuild push` must present to
+    /// the endpoint's push routes (`cas/v1/push/*`). Daemon-wide.
+    pub cas_serve_push_token_file: String,
     /// Other known settings, by canonical name, as written.
     pub other: BTreeMap<String, String>,
 }
@@ -497,6 +516,9 @@ impl DaemonSettings {
             cas_prefer_chunked: true,
             cas_fetch_connections: 32,
             cas_min_free: 1 << 30,
+            cas_serve_listen: String::new(),
+            cas_serve_secret_key_file: String::new(),
+            cas_serve_push_token_file: String::new(),
             other: default_sandbox_shell()
                 .map(|sh| ("sandbox-paths".to_owned(), format!("/bin/sh={sh}")))
                 .into_iter()
@@ -591,6 +613,9 @@ impl DaemonSettings {
                     .ok_or_else(|| ValueError::Int(n.to_owned(), value.to_owned()))?;
             }
             "cas-min-free" => self.cas_min_free = parse_int(n, value)?,
+            "cas-serve-listen" => self.cas_serve_listen = value.trim().to_owned(),
+            "cas-serve-secret-key-file" => self.cas_serve_secret_key_file = value.trim().to_owned(),
+            "cas-serve-push-token-file" => self.cas_serve_push_token_file = value.trim().to_owned(),
             _ => {
                 let joined = tokens(value).collect::<Vec<_>>().join(" ");
                 let entry = self.other.entry(n.to_owned()).or_default();
@@ -842,6 +867,15 @@ mod tests {
         d.set("cas-min-free", "0").unwrap();
         assert_eq!(d.cas_min_free, 0);
         assert!(d.set("cas-min-free", "lots").is_err());
+        assert!(d.cas_serve_listen.is_empty() && d.cas_serve_push_token_file.is_empty());
+        d.set("cas-serve-listen", " 127.0.0.1:8081 ").unwrap();
+        d.set("cas-serve-push-token-file", "/etc/ekabuild/push-token")
+            .unwrap();
+        d.set("cas-serve-secret-key-file", "/etc/nix/cache.sec")
+            .unwrap();
+        assert_eq!(d.cas_serve_listen, "127.0.0.1:8081");
+        assert_eq!(d.cas_serve_push_token_file, "/etc/ekabuild/push-token");
+        assert_eq!(d.cas_serve_secret_key_file, "/etc/nix/cache.sec");
         // Session-overridable by trusted clients only; the rest daemon-wide.
         for (name, scope) in [
             ("cas-substitution", Scope::Store),
@@ -849,6 +883,9 @@ mod tests {
             ("cas-prefer-chunked", Scope::Other),
             ("cas-fetch-connections", Scope::Other),
             ("cas-min-free", Scope::Other),
+            ("cas-serve-listen", Scope::Other),
+            ("cas-serve-secret-key-file", Scope::Other),
+            ("cas-serve-push-token-file", Scope::Other),
         ] {
             assert_eq!(lookup(name).unwrap().scope, scope, "{name}");
             assert!(!lookup(name).unwrap().appendable);

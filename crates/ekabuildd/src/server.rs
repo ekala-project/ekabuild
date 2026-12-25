@@ -309,6 +309,9 @@ async fn run_socket(
         let force = args.force_trust;
         tasks.push(tokio::spawn(accept_loop(listener, daemon, force)));
     }
+    if let Some(t) = crate::cache_http::start(&daemon).await? {
+        tasks.push(t);
+    }
     eprintln!(
         "ekabuildd {} (nix {NIX_VERSION}) listening on '{}'",
         env!("CARGO_PKG_VERSION"),

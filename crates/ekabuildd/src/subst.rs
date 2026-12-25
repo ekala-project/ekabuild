@@ -318,6 +318,19 @@ impl CasSink for DaemonSink {
     }
 }
 
+/// A CAS session for a push received by the HTTP endpoint
+/// (`cache_http.rs`): the same verified adoption as a CAS substitution
+/// (`begin_adopt`, then `prepare`/`commit` of the tree), with the pushed
+/// path temp-rooted in `roots`.
+pub(crate) fn push_session(daemon: &Arc<Daemon>, roots: Roots) -> Arc<dyn CasSession> {
+    Arc::new(DaemonCasSession {
+        daemon: Arc::clone(daemon),
+        roots,
+        optimise: crate::optimise::auto_optimise(&daemon.settings),
+        _lease: daemon.store.objects().ingest_lease(),
+    })
+}
+
 /// One CAS substitution session: an ingest lease on the object store, so
 /// that compaction keeps every object the session found present.
 struct DaemonCasSession {

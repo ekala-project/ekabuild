@@ -12,6 +12,7 @@
 
 mod add;
 mod build_ops;
+mod cache_http;
 mod cli;
 mod cold;
 mod compactor;

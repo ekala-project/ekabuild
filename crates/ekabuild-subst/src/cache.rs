@@ -1,5 +1,9 @@
-//! One binary cache: `http(s)://` (`HttpBinaryCacheStore`) or `file://`
-//! (`LocalBinaryCacheStore`), read-only.
+//! One binary cache: `http(s)://` (`HttpBinaryCacheStore`), `file://`
+//! (`LocalBinaryCacheStore`), read-only, or ekabuild's
+//! `ekacas+file:///<state dir>`: another ekabuild store on this host, read
+//! through its DB and packs as an ekacas cache v1
+//! ([`LayoutSource`](crate::cas::local::LayoutSource), `docs/m4-design.md`
+//! §5.5).
 //!
 //! Upstream behaviour kept (`nix:src/libstore/http-binary-cache-store.cc`,
 //! `binary-cache-store.cc`):
@@ -32,6 +36,7 @@ use tokio::sync::mpsc;
 use tracing::{debug, error, warn};
 
 use crate::cache_info::{CACHE_INFO_FILE, CacheInfo};
+use crate::cas::local::{Item, LayoutSource, read_range};
 use crate::error::SubstError;
 use crate::narinfo::{NarInfo, narinfo_file_for};
 
@@ -50,9 +55,22 @@ const FILE_CHUNK: usize = 256 * 1024;
 
 #[derive(Debug)]
 enum Backend {
-    Http { base: Url },
-    File { root: PathBuf },
+    Http {
+        base: Url,
+    },
+    File {
+        root: PathBuf,
+    },
+    /// `ekacas+file://`: opened on the first [`BinaryCache::ensure_init`]
+    /// (which knows the store dir).
+    Local {
+        state_dir: PathBuf,
+        source: tokio::sync::OnceCell<Arc<LayoutSource>>,
+    },
 }
+
+/// The scheme prefix of a local ekabuild store used as a cache.
+pub const LOCAL_CAS_SCHEME_PREFIX: &str = "ekacas+";
 
 /// Parameters from the substituter URI's query string.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -105,7 +123,12 @@ impl BinaryCache {
             uri: uri.to_owned(),
             reason: reason.to_owned(),
         };
-        let mut url = Url::parse(uri).map_err(|e| bad(&e.to_string()))?;
+        // `ekacas+file:///state`: parsed as the `file://` URL it wraps.
+        let (local, plain) = match uri.strip_prefix(LOCAL_CAS_SCHEME_PREFIX) {
+            Some(rest) if rest.starts_with("file:") => (true, rest),
+            _ => (false, uri),
+        };
+        let mut url = Url::parse(plain).map_err(|e| bad(&e.to_string()))?;
         let mut params = CacheParams::default();
         for (k, v) in url.query_pairs() {
             let num = |v: &str| v.parse::<u64>().map_err(|_| bad(&format!("invalid {k}")));
@@ -144,8 +167,15 @@ impl BinaryCache {
         }
         url.set_query(None);
         url.set_fragment(None);
-        let display = url.as_str().trim_end_matches('/').to_owned();
+        let mut display = url.as_str().trim_end_matches('/').to_owned();
+        if local {
+            display.insert_str(0, LOCAL_CAS_SCHEME_PREFIX);
+        }
         let backend = match url.scheme() {
+            "file" if local => Backend::Local {
+                state_dir: url.to_file_path().map_err(|()| bad("not a local path"))?,
+                source: tokio::sync::OnceCell::new(),
+            },
             "http" | "https" => {
                 if url.host_str().is_none_or(str::is_empty) {
                     return Err(bad("requires a non-empty authority"));
@@ -296,6 +326,33 @@ impl BinaryCache {
                     }
                 }
             }
+            Backend::Local { .. } => {
+                let src = self.local_source()?;
+                let rel2 = rel.to_owned();
+                let item =
+                    tokio::task::spawn_blocking(move || -> Result<Option<Vec<u8>>, String> {
+                        match src.get(&rel2).map_err(|e| e.to_string())? {
+                            None => Ok(None),
+                            Some(Item::Bytes { data, .. }) => Ok(Some(data)),
+                            Some(Item::Pack { file }) => std::fs::read(&file)
+                                .map(Some)
+                                .map_err(|e| format!("reading '{}': {e}", file.display())),
+                            Some(Item::Nar { path, .. }) => src
+                                .write_nar(&path, Vec::new())
+                                .map(Some)
+                                .map_err(|e| e.to_string()),
+                        }
+                    })
+                    .await
+                    .map_err(|e| self.local_err(rel, e.to_string()))?
+                    .map_err(|e| self.local_err(rel, e))?;
+                match item {
+                    Some(b) if b.len() as u64 > max_size => {
+                        Err(self.local_err(rel, format!("'{rel}' is too large")))
+                    }
+                    r => Ok(r),
+                }
+            }
             Backend::File { root } => {
                 let path = self.file_path(root, rel)?;
                 match tokio::fs::read(&path).await {
@@ -318,6 +375,26 @@ impl BinaryCache {
         }
     }
 
+    /// The opened source of an `ekacas+file://` cache.
+    fn local_source(&self) -> Result<Arc<LayoutSource>, SubstError> {
+        match &self.backend {
+            Backend::Local { source, .. } => source
+                .get()
+                .cloned()
+                .ok_or_else(|| self.local_err("", "not initialised".to_owned())),
+            _ => Err(self.local_err("", "not a local store".to_owned())),
+        }
+    }
+
+    fn local_err(&self, rel: &str, msg: String) -> SubstError {
+        TransferError::new(
+            TransferErrorKind::Misc,
+            format!("{}/{rel}", self.uri),
+            format!("reading '{rel}' from '{}': {msg}", self.uri),
+        )
+        .into()
+    }
+
     /// Fetch (or reuse, within `meta_ttl`) `nix-cache-info` and check it.
     pub async fn ensure_init(
         &self,
@@ -336,6 +413,21 @@ impl BinaryCache {
         if fresh(&self.state.lock()) {
             return Ok(());
         }
+        if let Backend::Local { state_dir, source } = &self.backend {
+            let (dir, sd) = (state_dir.clone(), store_dir.clone());
+            source
+                .get_or_try_init(|| async move {
+                    tokio::task::spawn_blocking(move || {
+                        LayoutSource::open_read_only(&dir, sd)
+                            .map(Arc::new)
+                            .map_err(|e| e.to_string())
+                    })
+                    .await
+                    .map_err(|e| e.to_string())?
+                })
+                .await
+                .map_err(|e| self.local_err(CACHE_INFO_FILE, e))?;
+        }
         let info = match self.get_small(CACHE_INFO_FILE).await? {
             Some(b) => CacheInfo::parse(&String::from_utf8_lossy(&b)).map_err(|source| {
                 SubstError::CacheInfo {
@@ -343,7 +435,7 @@ impl BinaryCache {
                     source,
                 }
             })?,
-            None if matches!(self.backend, Backend::File { .. }) => CacheInfo::default(),
+            None if !matches!(self.backend, Backend::Http { .. }) => CacheInfo::default(),
             None => return Err(SubstError::NotABinaryCache(self.uri.to_string())),
         };
         if let Some(sd) = &info.store_dir
@@ -421,6 +513,7 @@ impl BinaryCache {
                 base.port_or_known_default().unwrap_or(0)
             ),
             Backend::File { .. } => "file".to_owned(),
+            Backend::Local { .. } => "local".to_owned(),
         }
     }
 
@@ -451,6 +544,29 @@ impl BinaryCache {
                     Ok(b) => Ok(b),
                     Err(e) if e.is_missing() => Err(gone()),
                     Err(e) => Err(e.into()),
+                }
+            }
+            Backend::Local { .. } => {
+                let src = self.local_source()?;
+                let rel2 = rel.to_owned();
+                let r = tokio::task::spawn_blocking(move || -> Result<Option<Vec<u8>>, String> {
+                    match src.get(&rel2).map_err(|e| e.to_string())? {
+                        Some(Item::Pack { file }) => read_range(&file, start, len)
+                            .map(Some)
+                            .map_err(|e| format!("reading '{}': {e}", file.display())),
+                        Some(_) => Err(format!("'{rel2}' is not a pack")),
+                        None => Ok(None),
+                    }
+                })
+                .await
+                .map_err(|e| self.local_err(rel, e.to_string()))?
+                .map_err(|e| self.local_err(rel, e))?;
+                match r {
+                    None => Err(gone()),
+                    Some(b) if (b.len() as u64) < len => {
+                        Err(self.local_err(rel, format!("'{rel}' is shorter than the range")))
+                    }
+                    Some(b) => Ok(RangeBody::Partial(Bytes::from(b))),
                 }
             }
             Backend::File { root } => {
@@ -503,6 +619,45 @@ impl BinaryCache {
                     }
                 }
             }
+            Backend::Local { .. } => {
+                let src = self.local_source()?;
+                let rel2 = rel.to_owned();
+                let tx2 = tx.clone();
+                let r = tokio::task::spawn_blocking(move || -> Result<Option<u64>, String> {
+                    let w = std::io::BufWriter::with_capacity(
+                        FILE_CHUNK,
+                        LocalChanWriter { tx: tx2, total: 0 },
+                    );
+                    let w = match src.get(&rel2).map_err(|e| e.to_string())? {
+                        None => return Ok(None),
+                        Some(Item::Nar { path, .. }) => {
+                            src.write_nar(&path, w).map_err(|e| e.to_string())?
+                        }
+                        Some(Item::Pack { file }) => {
+                            let mut w = w;
+                            let mut f = std::fs::File::open(&file)
+                                .map_err(|e| format!("reading '{}': {e}", file.display()))?;
+                            std::io::copy(&mut f, &mut w).map_err(|e| e.to_string())?;
+                            w
+                        }
+                        Some(Item::Bytes { data, .. }) => {
+                            let mut w = w;
+                            std::io::Write::write_all(&mut w, &data).map_err(|e| e.to_string())?;
+                            w
+                        }
+                    };
+                    let w = w.into_inner().map_err(|e| e.error().to_string())?;
+                    Ok(Some(w.total))
+                })
+                .await
+                .map_err(|e| self.local_err(rel, e.to_string()))?;
+                match r {
+                    Ok(Some(n)) => Ok(n),
+                    Ok(None) => Err(gone()),
+                    Err(_) if tx.is_closed() => Err(SubstError::Cancelled),
+                    Err(e) => Err(self.local_err(rel, e)),
+                }
+            }
             Backend::File { root } => {
                 let path = self.file_path(root, rel)?;
                 let io_err = |e: io::Error| {
@@ -532,5 +687,26 @@ impl BinaryCache {
                 }
             }
         }
+    }
+}
+
+/// A `Write` into a channel of `Bytes`, counting what it sent (NARs from
+/// an `ekacas+file://` cache).
+struct LocalChanWriter {
+    tx: mpsc::Sender<io::Result<Bytes>>,
+    total: u64,
+}
+
+impl std::io::Write for LocalChanWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.tx
+            .blocking_send(Ok(Bytes::copy_from_slice(buf)))
+            .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?;
+        self.total += buf.len() as u64;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
     }
 }
