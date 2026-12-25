@@ -233,6 +233,16 @@ pub static KNOWN_SETTINGS: &[SettingInfo] = &[
     o("cas-retention-max-size", &[], false),
     o("cas-compaction-dead-percent", &[], false),
     o("cas-compact-on-gc", &[], false),
+    // ekabuild's own: chunk-level substitution and the cold tier
+    // (docs/m4-design.md §5–6, Decision 30). `cas-substitution` and
+    // `cas-cold-tier` are store settings, so a trusted client may turn
+    // them off for its session (C++ clients cannot send them: they only
+    // forward settings they know); the others are daemon-wide.
+    s("cas-substitution", &[], false),
+    s("cas-cold-tier", &[], false),
+    o("cas-prefer-chunked", &[], false),
+    o("cas-fetch-connections", &[], false),
+    o("cas-min-free", &[], false),
     // ekabuild: `memory.max` of each build's cgroup (with `use-cgroups`).
     o("build-memory-max", &[], false),
 ];
@@ -399,6 +409,30 @@ pub struct DaemonSettings {
     /// NAR bytes deleted since the last run reach
     /// `cas-compaction-dead-percent` of the pack bytes.
     pub cas_compact_on_gc: bool,
+    /// `cas-substitution` (ekabuild; default `true`): substitute from
+    /// ekacas caches (`CASLayout: v1`) object by object; without it every
+    /// cache is used through narinfos and NARs. A trusted client may turn
+    /// it off for its session.
+    pub cas_substitution: bool,
+    /// `cas-cold-tier` (ekabuild; default `true`, D12): a garbage
+    /// collection **by liveness** keeps the metadata of the valid paths it
+    /// deletes while their CAS objects are retained, and clients with
+    /// `substitute = true` get them back with no download, before any
+    /// cache. `nix-store --delete` never feeds it. A trusted client may
+    /// turn it off for its session (also for the GC it runs).
+    pub cas_cold_tier: bool,
+    /// `cas-prefer-chunked` (ekabuild; default `true`, D10): a lower-priority
+    /// CAS cache serves a path when its trusted statement has the same
+    /// narHash as the stock cache that would win. Daemon-wide.
+    pub cas_prefer_chunked: bool,
+    /// `cas-fetch-connections` (ekabuild; default 32, at least 1): range
+    /// requests for CAS objects in flight daemon-wide. Daemon-wide.
+    pub cas_fetch_connections: u32,
+    /// `cas-min-free` (ekabuild; default 1G): below this many free bytes in
+    /// the store dir or the state dir, paths are substituted as streamed
+    /// NARs instead of object by object. Suffixes as for `min-free`.
+    /// Daemon-wide.
+    pub cas_min_free: u64,
     /// Other known settings, by canonical name, as written.
     pub other: BTreeMap<String, String>,
 }
@@ -458,6 +492,11 @@ impl DaemonSettings {
             cas_retention_max_size: 4 << 30,
             cas_compaction_dead_percent: 50,
             cas_compact_on_gc: true,
+            cas_substitution: true,
+            cas_cold_tier: true,
+            cas_prefer_chunked: true,
+            cas_fetch_connections: 32,
+            cas_min_free: 1 << 30,
             other: default_sandbox_shell()
                 .map(|sh| ("sandbox-paths".to_owned(), format!("/bin/sh={sh}")))
                 .into_iter()
@@ -542,6 +581,16 @@ impl DaemonSettings {
                     .ok_or_else(|| ValueError::Int(n.to_owned(), value.to_owned()))?;
             }
             "cas-compact-on-gc" => self.cas_compact_on_gc = b(value)?,
+            "cas-substitution" => self.cas_substitution = b(value)?,
+            "cas-cold-tier" => self.cas_cold_tier = b(value)?,
+            "cas-prefer-chunked" => self.cas_prefer_chunked = b(value)?,
+            "cas-fetch-connections" => {
+                self.cas_fetch_connections = parse_int(n, value)
+                    .ok()
+                    .filter(|c: &u32| *c >= 1)
+                    .ok_or_else(|| ValueError::Int(n.to_owned(), value.to_owned()))?;
+            }
+            "cas-min-free" => self.cas_min_free = parse_int(n, value)?,
             _ => {
                 let joined = tokens(value).collect::<Vec<_>>().join(" ");
                 let entry = self.other.entry(n.to_owned()).or_default();
@@ -766,6 +815,44 @@ mod tests {
         assert!(!d.cas_compact_on_gc);
         // Daemon-wide: not a store setting a client could override.
         assert_eq!(lookup("cas-retention-period").unwrap().scope, Scope::Other);
+    }
+
+    #[test]
+    fn cas_substitution_settings() {
+        let mut d = DaemonSettings::default();
+        assert!(d.cas_substitution && d.cas_cold_tier && d.cas_prefer_chunked);
+        assert_eq!(d.cas_fetch_connections, 32);
+        assert_eq!(d.cas_min_free, 1 << 30);
+        d.set("cas-substitution", "false").unwrap();
+        d.set("cas-cold-tier", "false").unwrap();
+        d.set("cas-prefer-chunked", "false").unwrap();
+        assert!(!d.cas_substitution && !d.cas_cold_tier && !d.cas_prefer_chunked);
+        assert_eq!(
+            d.set("cas-cold-tier", "maybe").unwrap_err().to_string(),
+            "Boolean setting 'cas-cold-tier' has invalid value 'maybe'"
+        );
+        d.set("cas-fetch-connections", "8").unwrap();
+        assert_eq!(d.cas_fetch_connections, 8);
+        assert!(d.set("cas-fetch-connections", "0").is_err());
+        assert!(d.set("cas-fetch-connections", "-1").is_err());
+        assert!(d.set("cas-fetch-connections", "x").is_err());
+        assert_eq!(d.cas_fetch_connections, 8);
+        d.set("cas-min-free", "512M").unwrap();
+        assert_eq!(d.cas_min_free, 512 << 20);
+        d.set("cas-min-free", "0").unwrap();
+        assert_eq!(d.cas_min_free, 0);
+        assert!(d.set("cas-min-free", "lots").is_err());
+        // Session-overridable by trusted clients only; the rest daemon-wide.
+        for (name, scope) in [
+            ("cas-substitution", Scope::Store),
+            ("cas-cold-tier", Scope::Store),
+            ("cas-prefer-chunked", Scope::Other),
+            ("cas-fetch-connections", Scope::Other),
+            ("cas-min-free", Scope::Other),
+        ] {
+            assert_eq!(lookup(name).unwrap().scope, scope, "{name}");
+            assert!(!lookup(name).unwrap().appendable);
+        }
     }
 
     #[test]

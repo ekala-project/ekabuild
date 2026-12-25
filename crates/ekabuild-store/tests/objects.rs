@@ -54,7 +54,7 @@ fn text(len: usize, seed: u64) -> Vec<u8> {
 }
 
 struct Fixture {
-    _tmp: tempfile::TempDir,
+    _tmp: ekabuild_store::testutil::TestDir,
     cas: PathBuf,
     index: Arc<MemoryIndex>,
     store: ObjectStore,
@@ -65,7 +65,7 @@ fn fixture() -> Fixture {
 }
 
 fn fixture_with(opts: StoreOptions) -> Fixture {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = ekabuild_store::testutil::TestDir::new().unwrap();
     let cas = tmp.path().join("cas");
     let index = Arc::new(MemoryIndex::new());
     let store = ObjectStore::open_with(&cas, index.clone(), opts).unwrap();

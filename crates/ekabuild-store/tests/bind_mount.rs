@@ -32,7 +32,7 @@ fn materialises_into_a_self_bind_mounted_store_dir() {
         eprintln!("skipped: `unshare -Urm` is not available here");
         return;
     }
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = ekabuild_store::testutil::TestDir::new().unwrap();
     let exe = std::env::current_exe().unwrap();
     let out = Command::new("unshare")
         .arg("-Urm")
@@ -122,7 +122,7 @@ fn inner_bind_mounted() {
 /// namespaces.
 #[test]
 fn staging_dirs_are_locked_tmp_dirs_in_the_store_dir() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = ekabuild_store::testutil::TestDir::new().unwrap();
     let store_dir = tmp.path();
     let d = StoreTmpDir::new(store_dir).unwrap();
     assert!(d.name().starts_with("tmp-"), "{}", d.name());

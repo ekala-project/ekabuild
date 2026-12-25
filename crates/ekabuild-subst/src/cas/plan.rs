@@ -447,10 +447,15 @@ pub async fn prefetch_closure(ctx: PlanCtx<'_>, path: &StorePath, sink: Arc<dyn 
             let missing = match blocking(move || {
                 check
                     .into_iter()
-                    .filter_map(|p| match sink.is_valid(&p) {
-                        Ok(true) => None,
-                        Ok(false) => Some(Ok(p)),
-                        Err(e) => Some(Err(e)),
+                    .filter_map(|p| {
+                        // Valid, or restored locally (the cold tier) with no
+                        // download: nothing to prefetch.
+                        let local = || sink.local_info(&p).map(|i| i.is_some());
+                        match sink.is_valid(&p).and_then(|v| Ok(v || local()?)) {
+                            Ok(true) => None,
+                            Ok(false) => Some(Ok(p)),
+                            Err(e) => Some(Err(e)),
+                        }
                     })
                     .collect::<Result<Vec<_>, _>>()
             })

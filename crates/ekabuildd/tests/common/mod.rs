@@ -29,14 +29,14 @@ use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 /// A running daemon with its private directories.
 pub struct Daemon {
     pub child: Child,
-    pub dir: tempfile::TempDir,
+    pub dir: ekabuild_store::testutil::TestDir,
     pub socket: PathBuf,
     pub store_dir: StoreDir,
 }
 
 impl Daemon {
     pub fn start(flags: &[&str], conf: &str) -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ekabuild_store::testutil::TestDir::new().unwrap();
         let root = dir.path().canonicalize().unwrap();
         for d in ["store", "var/nix", "var/log/nix/drvs", "etc"] {
             std::fs::create_dir_all(root.join(d)).unwrap();
@@ -106,11 +106,6 @@ impl Drop for Daemon {
             }
             std::thread::sleep(Duration::from_millis(20));
         }
-        // The store dir is read-only after materialisation.
-        let _ = Command::new("chmod")
-            .args(["-R", "u+w"])
-            .arg(self.dir.path())
-            .status();
     }
 }
 

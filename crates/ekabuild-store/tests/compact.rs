@@ -164,7 +164,7 @@ proptest! {
     /// pack bytes.
     #[test]
     fn prop_compaction_preserves_live_paths(ops in proptest::collection::vec(op(), 1..28)) {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = ekabuild_store::testutil::TestDir::new().unwrap();
         let store = Store::open(tmp.path().join("state"), config()).unwrap();
         let mut live: BTreeMap<StorePath, Vec<u8>> = BTreeMap::new();
         for op in ops {
@@ -221,7 +221,7 @@ proptest! {
 /// passed, or when the byte budget is exhausted.
 #[test]
 fn retention_policy() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = ekabuild_store::testutil::TestDir::new().unwrap();
     let store = Store::open(tmp.path().join("state"), config()).unwrap();
     let mut live = BTreeMap::new();
     for v in 0..6 {
@@ -308,7 +308,7 @@ fn retention_policy() {
 /// leaves mostly-live packs alone.
 #[test]
 fn dry_run_and_threshold() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = ekabuild_store::testutil::TestDir::new().unwrap();
     let store = Store::open(tmp.path().join("state"), config()).unwrap();
     let mut live = BTreeMap::new();
     for v in 0..8 {
@@ -342,7 +342,7 @@ fn dry_run_and_threshold() {
 /// content is dead (so ingest revives objects compaction wants to drop).
 #[test]
 fn concurrent_reads_and_ingests() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = ekabuild_store::testutil::TestDir::new().unwrap();
     let store = Arc::new(Store::open(tmp.path().join("state"), config()).unwrap());
     // Stable paths 0..8, read all the time.
     let mut stable = BTreeMap::new();
@@ -426,7 +426,7 @@ fn concurrent_reads_and_ingests() {
 /// ingest deduplicated against.
 #[test]
 fn compaction_waits_for_older_ingests() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = ekabuild_store::testutil::TestDir::new().unwrap();
     let store = Store::open(tmp.path().join("state"), config()).unwrap();
     let n = nar(1, 1);
     add(&store, &sp(1), &n);
@@ -460,7 +460,7 @@ fn compaction_waits_for_older_ingests() {
 /// finishes the job.
 #[test]
 fn cancellation() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = ekabuild_store::testutil::TestDir::new().unwrap();
     let store = Store::open(tmp.path().join("state"), config()).unwrap();
     let mut live = BTreeMap::new();
     for v in 0..12 {

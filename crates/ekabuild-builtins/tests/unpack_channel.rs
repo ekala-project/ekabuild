@@ -14,6 +14,25 @@ struct Fx {
     dir: tempfile::TempDir,
 }
 
+impl Drop for Fx {
+    /// Unpacked trees may be read-only (`0500`): make them writable so
+    /// that the temp dir can be removed (concern 116).
+    fn drop(&mut self) {
+        fn writable(p: &Path) {
+            let Ok(m) = std::fs::symlink_metadata(p) else {
+                return;
+            };
+            if m.is_dir() {
+                let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755));
+                for e in std::fs::read_dir(p).into_iter().flatten().flatten() {
+                    writable(&e.path());
+                }
+            }
+        }
+        writable(self.dir.path());
+    }
+}
+
 impl Fx {
     fn new() -> Self {
         Self {

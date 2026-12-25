@@ -126,7 +126,7 @@ fn packs(store: &Store) -> Vec<(u32, Vec<u8>)> {
 
 #[test]
 fn parallel_ingest_is_byte_identical_to_sequential() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = ekabuild_store::testutil::TestDir::new().unwrap();
     let mut nars = Vec::new();
     for (i, seed) in [1u64, 2, 1].iter().enumerate() {
         let root = tmp.path().join(format!("src{i}"));
@@ -187,7 +187,7 @@ fn parallel_ingest_is_byte_identical_to_sequential() {
 
 #[test]
 fn parallel_ingest_rejects_bad_streams() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = ekabuild_store::testutil::TestDir::new().unwrap();
     let root = tmp.path().join("src");
     build(&root, 7);
     let nar = dump_path(&root, Vec::new()).unwrap();

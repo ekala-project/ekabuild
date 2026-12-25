@@ -19,8 +19,10 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use ekabuild_config::DaemonSettings;
 use ekabuild_core::derived_path::SingleDerivedPath;
@@ -28,10 +30,13 @@ use ekabuild_core::{
     BuildFailureStatus, BuildSuccessStatus, ContentAddress, DerivedPath, DrvOutput, OutputsSpec,
     Realisation, StoreDir, StorePath, UnkeyedRealisation, ValidPathInfo,
 };
-use ekabuild_store::IngestedNar;
+use ekabuild_store::objects::{IngestLease, RawRecord};
+use ekabuild_store::{AdoptPath, IngestedNar, StagedTree};
+use ekabuild_subst::cas::CasConfig;
 use ekabuild_subst::{
-    NarIngest, NarSink, SinkError, SubstConfig, SubstError, SubstShared, SubstitutablePathInfo,
-    SubstituteOutcome, Substituter, VerifiedNar,
+    CasPathInfo, CasSession, CasSink, NarIngest, NarSink, ObjectKey, RenderedNar, SinkError,
+    SubstConfig, SubstError, SubstShared, SubstitutablePathInfo, SubstituteOutcome, Substituter,
+    TreeAdopt, VerifiedNar, VerifiedRecord, VerifiedTree,
 };
 use ekabuild_wire::daemon::{MissingInfo, OpError};
 use tokio::runtime::Handle;
@@ -44,7 +49,9 @@ use crate::session::output_map;
 use crate::state::{Daemon, PathGuard, lock};
 
 /// The key of a substituter: everything of a session's settings that
-/// changes which caches are used and what they are trusted for.
+/// changes which caches are used, what they are trusted for, and which
+/// local sources a substitution may use (the scheduler shares one
+/// substitution of a path between sessions with equal keys).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct Key {
     substituters: Vec<String>,
@@ -52,23 +59,61 @@ struct Key {
     secret_key_files: Vec<String>,
     require_sigs: bool,
     fallback: bool,
+    /// `cas-substitution` of the session.
+    cas: bool,
+    /// `cas-cold-tier` of the session.
+    cold: bool,
+}
+
+impl Key {
+    fn of(settings: &DaemonSettings) -> Self {
+        Self {
+            substituters: settings.substituters.clone(),
+            trusted_public_keys: settings.trusted_public_keys.clone(),
+            secret_key_files: settings.secret_key_files.clone(),
+            require_sigs: settings.require_sigs,
+            fallback: settings.fallback,
+            cas: settings.cas_substitution,
+            cold: settings.cas_cold_tier,
+        }
+    }
 }
 
 /// The daemon's substituters, one per distinct client configuration. All
-/// share one HTTP client, one narinfo cache and the daemon-wide
-/// `max-substitution-jobs` limit (Decision 22).
+/// share one HTTP client, one narinfo cache, the CAS object fetcher and
+/// the daemon-wide `max-substitution-jobs` limit (Decision 22).
 #[derive(Debug)]
 pub(crate) struct SubstPool {
     store_dir: StoreDir,
     shared: Option<SubstShared>,
     subs: Mutex<HashMap<Key, Substituter>>,
+    /// Paths and file bytes restored from the cold tier.
+    cold_paths: AtomicU64,
+    cold_bytes: AtomicU64,
+    /// Paths substituted from caches.
+    substituted: AtomicU64,
+    /// When the counters were last written to the state dir.
+    last_record: Mutex<Option<Instant>>,
+}
+
+/// The daemon-wide CAS substitution settings (`docs/m4-design.md` §5.4).
+fn cas_config(settings: &DaemonSettings) -> CasConfig {
+    let d = CasConfig::default();
+    let conns = settings.cas_fetch_connections.max(1) as usize;
+    CasConfig {
+        enabled: settings.cas_substitution,
+        fetch_connections: conns,
+        per_host_connections: d.per_host_connections.min(conns),
+        prefer_chunked: settings.cas_prefer_chunked,
+        ..d
+    }
 }
 
 impl SubstPool {
     /// From the daemon's own settings.
     pub(crate) fn new(settings: &DaemonSettings, store_dir: StoreDir) -> Self {
         let config = SubstConfig::from_settings(settings, store_dir.clone());
-        let shared = match SubstShared::new(&config) {
+        let shared = match SubstShared::with_cas(&config, cas_config(settings)) {
             Ok(s) => Some(s),
             Err(e) => {
                 eprintln!("warning: substitution is disabled: {e}");
@@ -79,23 +124,22 @@ impl SubstPool {
             store_dir,
             shared,
             subs: Mutex::new(HashMap::new()),
+            cold_paths: AtomicU64::new(0),
+            cold_bytes: AtomicU64::new(0),
+            substituted: AtomicU64::new(0),
+            last_record: Mutex::new(None),
         }
     }
 
     /// The substituter for a session with `settings`, or `None` if it
     /// does not substitute (`substitute = false`, or no substituters).
+    /// Without one, the cold tier is not used either (Decision 31).
     pub(crate) fn get(&self, settings: &DaemonSettings) -> Option<Substituter> {
         if !settings.substitute || settings.substituters.is_empty() {
             return None;
         }
         let shared = self.shared.as_ref()?;
-        let key = Key {
-            substituters: settings.substituters.clone(),
-            trusted_public_keys: settings.trusted_public_keys.clone(),
-            secret_key_files: settings.secret_key_files.clone(),
-            require_sigs: settings.require_sigs,
-            fallback: settings.fallback,
-        };
+        let key = Key::of(settings);
         let mut subs = lock(&self.subs);
         if let Some(s) = subs.get(&key) {
             return Some(s.clone());
@@ -105,21 +149,60 @@ impl SubstPool {
         subs.insert(key, s.clone());
         Some(s)
     }
+
+    /// Counts paths restored from the cold tier.
+    pub(crate) fn note_restored(&self, paths: u64, bytes: u64) {
+        self.cold_paths.fetch_add(paths, Ordering::Relaxed);
+        self.cold_bytes.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    /// Counts a path substituted from a cache.
+    fn note_substituted(&self) {
+        self.substituted.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// One line of counters, for tracing and `ekabuild-store-check stats`.
+    pub(crate) fn stats_line(&self) -> String {
+        let cas = self
+            .shared
+            .as_ref()
+            .map(SubstShared::cas_stats)
+            .unwrap_or_default();
+        format!(
+            "substituted {} paths; fetched {} records, {} bytes in {} range \
+             requests (at most {} in flight); restored {} paths, {} bytes from the cold tier",
+            self.substituted.load(Ordering::Relaxed),
+            cas.records,
+            cas.bytes,
+            cas.ranges,
+            cas.max_in_flight,
+            self.cold_paths.load(Ordering::Relaxed),
+            self.cold_bytes.load(Ordering::Relaxed),
+        )
+    }
+
+    /// Logs the counters and writes them to the state dir
+    /// (`cas/substitution`), at most once per second.
+    pub(crate) fn record(&self, store: &ekabuild_store::Store) {
+        {
+            let mut last = lock(&self.last_record);
+            if last.is_some_and(|t| t.elapsed() < Duration::from_secs(1)) {
+                return;
+            }
+            *last = Some(Instant::now());
+        }
+        let line = self.stats_line();
+        tracing::debug!("CAS substitution: {line}");
+        if let Err(e) = store.record_cas_substitution(&line) {
+            tracing::debug!("recording CAS substitution counters: {e}");
+        }
+    }
 }
 
 /// The identity of the substituters of a session with `settings` (see
 /// [`ekabuild_sched::Substitute::key`]).
 pub(crate) fn subst_key(settings: &DaemonSettings) -> String {
-    format!(
-        "{:?}",
-        Key {
-            substituters: settings.substituters.clone(),
-            trusted_public_keys: settings.trusted_public_keys.clone(),
-            secret_key_files: settings.secret_key_files.clone(),
-            require_sigs: settings.require_sigs,
-            fallback: settings.fallback,
-        }
-    )
+    format!("{:?}", Key::of(settings))
 }
 
 fn sink_err(e: OpError) -> SinkError {
@@ -133,6 +216,38 @@ struct DaemonSink {
     roots: Roots,
     /// The session's `auto-optimise-store`.
     optimise: bool,
+    /// The session's `cas-substitution`.
+    cas: bool,
+    /// The session's `cas-cold-tier`.
+    cold: bool,
+}
+
+/// Free bytes of the file system holding `path` (for unprivileged
+/// users), or `None` if unknown.
+fn free_bytes(path: &std::path::Path) -> Option<u64> {
+    let st = rustix::fs::statvfs(path).ok()?;
+    Some(st.f_bavail.saturating_mul(st.f_frsize))
+}
+
+impl DaemonSink {
+    /// `cas-min-free`: whether both the store dir and the state dir have
+    /// room for object-by-object substitution (which keeps the objects as
+    /// well as the tree); otherwise paths are substituted as NARs.
+    fn room_for_cas(&self) -> bool {
+        let d = &self.daemon;
+        let min = d.settings.cas_min_free;
+        let low = [d.store_dir_path.as_path(), d.store.state_dir()]
+            .into_iter()
+            .find(|p| free_bytes(p).is_some_and(|f| f < min));
+        if let Some(p) = low {
+            tracing::debug!(
+                "less than cas-min-free ({min} bytes) free in '{}': substituting NARs",
+                p.display()
+            );
+            return false;
+        }
+        true
+    }
 }
 
 impl NarSink for DaemonSink {
@@ -166,6 +281,194 @@ impl NarSink for DaemonSink {
             _guard: guard,
             optimise: self.optimise,
         })))
+    }
+
+    fn as_cas_sink(self: Arc<Self>) -> Option<Arc<dyn CasSink>> {
+        (self.cas && self.room_for_cas()).then_some(self as Arc<dyn CasSink>)
+    }
+
+    fn local_info(&self, path: &StorePath) -> Result<Option<ValidPathInfo>, SinkError> {
+        if !self.cold {
+            return Ok(None);
+        }
+        Ok(self
+            .daemon
+            .store
+            .cold_path(path)
+            .map_err(|e| SinkError::from(e.to_string()))?
+            .map(|c| c.info))
+    }
+
+    fn adopt_local(&self, path: &StorePath) -> Result<bool, SinkError> {
+        if !self.cold {
+            return Ok(false);
+        }
+        crate::cold::restore(&self.daemon, &self.roots, self.optimise, path).map_err(sink_err)
+    }
+}
+
+impl CasSink for DaemonSink {
+    fn cas_session(&self) -> Result<Arc<dyn CasSession>, SinkError> {
+        Ok(Arc::new(DaemonCasSession {
+            daemon: Arc::clone(&self.daemon),
+            roots: Arc::clone(&self.roots),
+            optimise: self.optimise,
+            _lease: self.daemon.store.objects().ingest_lease(),
+        }))
+    }
+}
+
+/// One CAS substitution session: an ingest lease on the object store, so
+/// that compaction keeps every object the session found present.
+struct DaemonCasSession {
+    daemon: Arc<Daemon>,
+    roots: Roots,
+    optimise: bool,
+    _lease: IngestLease,
+}
+
+impl CasSession for DaemonCasSession {
+    fn contains(&self, keys: &[ObjectKey]) -> Result<Vec<bool>, SinkError> {
+        let objects = self.daemon.store.objects();
+        keys.iter()
+            .map(|(kind, digest)| {
+                objects
+                    .contains(*digest, *kind)
+                    .map_err(|e| SinkError::from(e.to_string()))
+            })
+            .collect()
+    }
+
+    fn ingest_records(&self, records: &[VerifiedRecord]) -> Result<(), SinkError> {
+        let raw: Vec<RawRecord<'_>> = records.iter().map(|r| RawRecord(r.bytes())).collect();
+        // The objects stay pending: whichever path's adoption needs them
+        // commits them with its tree (`Store::stage_tree` collects every
+        // pending object of the tree, whoever ingested it).
+        self.daemon
+            .store
+            .objects()
+            .ingest_records(&raw)
+            .map(drop)
+            .map_err(|e| SinkError::from(e.to_string()))
+    }
+
+    fn begin_adopt(&self, path: &CasPathInfo) -> Result<Option<Box<dyn TreeAdopt>>, SinkError> {
+        let d = &self.daemon;
+        let guard =
+            match add::prepare_add_unchecked(d, &self.roots, &path.info).map_err(sink_err)? {
+                Prepared::Valid => return Ok(None),
+                Prepared::Go(g) => g,
+            };
+        let mut cas_sigs = BTreeSet::new();
+        for s in &path.cas_sigs {
+            match ekacas::Signature::parse(s) {
+                Ok(sig) => {
+                    cas_sigs.insert(sig);
+                }
+                Err(e) => tracing::debug!("ignoring CASSig '{s}': {e}"),
+            }
+        }
+        let mut item = AdoptPath::new(path.info.clone(), path.root.clone());
+        item.cas_sigs = cas_sigs;
+        Ok(Some(Box::new(DaemonTreeAdopt {
+            daemon: Arc::clone(d),
+            optimise: self.optimise,
+            item: Some(item),
+            staged: None,
+            _guard: guard,
+        })))
+    }
+}
+
+/// One path being adopted from the CAS: staged by `prepare`, published
+/// and registered by `commit`.
+struct DaemonTreeAdopt {
+    daemon: Arc<Daemon>,
+    optimise: bool,
+    item: Option<AdoptPath>,
+    staged: Option<StagedTree>,
+    _guard: PathGuard,
+}
+
+impl TreeAdopt for DaemonTreeAdopt {
+    fn prepare(&mut self) -> Result<RenderedNar, SinkError> {
+        let d = &self.daemon;
+        let Some(mut item) = self.item.take() else {
+            return Err("internal error: the tree is already staged".into());
+        };
+        // A `.drv`'s outputs are read from its (present) objects now; its
+        // invariants are checked at the commit, once its inputs are valid.
+        item.drv_outputs =
+            add::drv_outputs_unchecked(d, &item.info.path, &item.root).map_err(sink_err)?;
+        let staged = d
+            .store
+            .stage_tree(&d.store_dir_path, item)
+            .map_err(|e| SinkError::from(e.to_string()))?;
+        let r = staged.rendered();
+        let out = RenderedNar {
+            nar_hash: r.hash.clone(),
+            nar_size: r.size,
+        };
+        self.staged = Some(staged);
+        Ok(out)
+    }
+
+    fn commit(self: Box<Self>, verified: &VerifiedTree) -> Result<(), SinkError> {
+        let d = &self.daemon;
+        let Some(staged) = self.staged else {
+            return Err("internal error: committing a tree that was not staged".into());
+        };
+        let item = staged.item();
+        let info = &item.info;
+        let p = d.print(&info.path);
+        // The store refuses a mismatch too (`commit_staged`).
+        if !staged.matches()
+            || verified.nar_hash != info.info.nar_hash
+            || verified.nar_size != info.info.nar_size
+        {
+            return Err(format!(
+                "the tree of '{p}' renders to {}, but its statement says {}",
+                staged.rendered(),
+                ekabuild_store::NarDigest {
+                    hash: info.info.nar_hash.clone(),
+                    size: info.info.nar_size,
+                }
+            )
+            .into());
+        }
+        add::check_references(d, info).map_err(sink_err)?;
+        if info.info.ca.is_some() && !verified.ca_verified {
+            let ca = info.info.ca.as_ref().ok_or("no content address")?;
+            add::check_ca_of(d, &item.root, &info.info.nar_hash, info, ca).map_err(sink_err)?;
+        }
+        if info.path.is_derivation() {
+            // `.drv` invariants (its inputs are valid now).
+            add::drv_outputs(d, &info.path, &item.root).map_err(sink_err)?;
+        }
+        let path = info.path.clone();
+        let started = std::time::Instant::now();
+        let report = d
+            .store
+            .commit_staged(vec![staged])
+            .map_err(|e| SinkError::from(e.to_string()))?;
+        if let Some((_, f)) = report.failed.first() {
+            return Err(format!("cannot adopt '{p}': {f}").into());
+        }
+        if report.adopted.contains(&path) {
+            d.subst.note_substituted();
+            crate::optimise::auto_optimise_path(d, self.optimise, &path);
+        }
+        tracing::debug!(
+            "substituted '{p}' from the CAS: commit took {:.1} ms",
+            started.elapsed().as_secs_f64() * 1000.0
+        );
+        Ok(())
+    }
+
+    fn abort(self: Box<Self>, reason: &SubstError) {
+        if let Some(s) = &self.staged {
+            tracing::debug!("not adopting '{}': {reason}", self.daemon.print(s.path()));
+        }
     }
 }
 
@@ -224,6 +527,7 @@ impl NarIngest for DaemonIngest {
         }
         let started = std::time::Instant::now();
         add::finish_add(d, &self.info, ing, self.optimise).map_err(sink_err)?;
+        d.subst.note_substituted();
         tracing::debug!(
             "substituted '{}': commit took {:.1} ms",
             d.print(&self.info.path),
@@ -278,6 +582,8 @@ impl SubstCx {
             daemon: Arc::clone(&self.daemon),
             roots: Arc::clone(&self.roots),
             optimise: crate::optimise::auto_optimise(&self.settings),
+            cas: self.settings.cas_substitution,
+            cold: self.settings.cas_cold_tier,
         })
     }
 
@@ -307,7 +613,10 @@ impl SubstCx {
             self.rt.block_on(sub.substitute_ca(path, ca, self.sink()))
         }) {
             Ok(SubstituteOutcome::AlreadyValid) => Ok(BuildSuccessStatus::AlreadyValid),
-            Ok(SubstituteOutcome::Substituted(_)) => Ok(BuildSuccessStatus::Substituted),
+            Ok(SubstituteOutcome::Substituted(_)) => {
+                self.daemon.subst.record(&self.daemon.store);
+                Ok(BuildSuccessStatus::Substituted)
+            }
             Err(e) => Err(failure(&e)),
         }
     }
@@ -399,7 +708,9 @@ impl SubstCx {
     }
 
     /// [`SubstCx::infos`] with each path's content address, if known
-    /// (`StorePathCAMap`). Blocking.
+    /// (`StorePathCAMap`). Paths in the cold tier are answered locally
+    /// (nothing to download) and the caches are not asked about them; only
+    /// for a session that substitutes at all (Decision 31). Blocking.
     pub(crate) fn infos_ca(
         &self,
         paths: impl IntoIterator<Item = (StorePath, Option<ContentAddress>)>,
@@ -407,20 +718,63 @@ impl SubstCx {
         let Some(sub) = &self.sub else {
             return Ok(BTreeMap::new());
         };
-        capture(&self.log, || {
-            self.rt.block_on(sub.query_path_infos_ca(paths))
+        let mut out = BTreeMap::new();
+        let mut rest = Vec::new();
+        for (p, ca) in paths {
+            match self.cold_info(&p)? {
+                Some(i) => {
+                    out.insert(p, i);
+                }
+                None => rest.push((p, ca)),
+            }
+        }
+        if rest.is_empty() {
+            return Ok(out);
+        }
+        let found = capture(&self.log, || {
+            self.rt.block_on(sub.query_path_infos_ca(rest))
         })
-        .map_err(|e| OpError::new(e.inner().to_string()))
+        .map_err(|e| OpError::new(e.inner().to_string()))?;
+        out.extend(found);
+        Ok(out)
     }
 
-    /// `querySubstitutablePaths`. Blocking.
-    pub(crate) fn substitutable_paths(&self, paths: BTreeSet<StorePath>) -> BTreeSet<StorePath> {
-        match &self.sub {
-            None => BTreeSet::new(),
-            Some(sub) => capture(&self.log, || {
-                self.rt.block_on(sub.query_substitutable_paths(paths))
-            }),
+    /// What the cold tier offers for `path`, if this session substitutes
+    /// (Decision 31) and uses the cold tier. Blocking.
+    fn cold_info(&self, path: &StorePath) -> Result<Option<SubstitutablePathInfo>, OpError> {
+        if self.sub.is_none() || !self.settings.cas_cold_tier {
+            return Ok(None);
         }
+        crate::cold::info(&self.daemon, path)
+    }
+
+    /// `querySubstitutablePaths` (the cold tier included, as for
+    /// [`SubstCx::infos_ca`]). Blocking.
+    pub(crate) fn substitutable_paths(&self, paths: BTreeSet<StorePath>) -> BTreeSet<StorePath> {
+        let Some(sub) = &self.sub else {
+            return BTreeSet::new();
+        };
+        let (mut cold, mut rest) = (BTreeSet::new(), BTreeSet::new());
+        for p in paths {
+            match self.cold_info(&p) {
+                Ok(Some(_)) => {
+                    cold.insert(p);
+                }
+                Ok(None) => {
+                    rest.insert(p);
+                }
+                Err(e) => {
+                    tracing::debug!("cold tier: {}", e.msg);
+                    rest.insert(p);
+                }
+            }
+        }
+        if !rest.is_empty() {
+            cold.extend(capture(&self.log, || {
+                self.rt.block_on(sub.query_substitutable_paths(rest))
+            }));
+        }
+        cold
     }
 
     /// Whether the derivation `drv` allows its outputs to be substituted
@@ -441,6 +795,10 @@ impl SubstCx {
         let mut res = MissingInfo::default();
         let mut todo = targets;
         let mut done: BTreeSet<DerivedPath> = BTreeSet::new();
+        // Each path's download size, and the paths the caches serve (not
+        // the cold tier), for the deduplicated sizes (D11).
+        let mut sizes: BTreeMap<StorePath, u64> = BTreeMap::new();
+        let mut from_caches: Vec<StorePath> = Vec::new();
         while let Some(t) = todo.pop() {
             if !done.insert(t.clone()) {
                 continue;
@@ -450,13 +808,20 @@ impl SubstCx {
                     if d.is_valid(p)? {
                         continue;
                     }
-                    match self.infos([p.clone()])?.remove(p) {
+                    let (info, cold) = match self.cold_info(p)? {
+                        Some(i) => (Some(i), true),
+                        None => (self.infos([p.clone()])?.remove(p), false),
+                    };
+                    match info {
                         None => {
                             res.unknown.insert(p.clone());
                         }
                         Some(info) => {
                             res.will_substitute.insert(p.clone());
-                            res.download_size += info.download_size;
+                            sizes.insert(p.clone(), info.download_size);
+                            if !cold {
+                                from_caches.push(p.clone());
+                            }
                             res.nar_size += info.nar_size;
                             todo.extend(info.references.into_iter().map(DerivedPath::Opaque));
                         }
@@ -538,7 +903,35 @@ impl SubstCx {
                 }
             }
         }
+        self.dedup_download_sizes(&mut sizes, from_caches);
+        res.download_size = sizes.values().sum();
         Ok(res)
+    }
+
+    /// D11: the download sizes of `paths` (served by caches) recomputed
+    /// together, so a chunk that the local CAS has, or that another path
+    /// of the set already fetches, counts once. Paths from stock caches
+    /// keep their `FileSize`. Errors keep the sizes as they are.
+    fn dedup_download_sizes(&self, sizes: &mut BTreeMap<StorePath, u64>, paths: Vec<StorePath>) {
+        let Some(sub) = &self.sub else {
+            return;
+        };
+        if paths.is_empty() || !self.settings.cas_substitution {
+            return;
+        }
+        match capture(&self.log, || {
+            self.rt
+                .block_on(sub.query_path_infos_cas(paths, self.sink()))
+        }) {
+            Ok(found) => {
+                for (p, i) in found {
+                    if let Some(s) = sizes.get_mut(&p) {
+                        *s = i.download_size;
+                    }
+                }
+            }
+            Err(e) => tracing::debug!("deduplicated download sizes: {e}"),
+        }
     }
 }
 

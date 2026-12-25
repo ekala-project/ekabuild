@@ -20,11 +20,11 @@ use ekacas::Node;
 use sha2::Digest as _;
 
 /// A temp dir that can be deleted even with read-only store trees inside.
-struct Tmp(tempfile::TempDir);
+struct Tmp(ekabuild_store::testutil::TestDir);
 
 impl Tmp {
     fn new() -> Self {
-        Self(tempfile::tempdir().unwrap())
+        Self(ekabuild_store::testutil::TestDir::new().unwrap())
     }
     fn path(&self) -> &Path {
         self.0.path()

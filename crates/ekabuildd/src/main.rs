@@ -13,6 +13,7 @@
 mod add;
 mod build_ops;
 mod cli;
+mod cold;
 mod compactor;
 mod drv;
 mod gc;

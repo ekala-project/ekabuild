@@ -175,7 +175,26 @@ fn open_daemon(
     let tmp = state.join("tmp");
     std::fs::create_dir_all(&tmp).map_err(|e| format!("creating '{}': {e}", tmp.display()))?;
     let subst = SubstPool::new(&loaded.settings, paths.store_dir.clone());
+    cold_hint(&store, &loaded.settings);
     Ok(Daemon::new(store, paths, loaded.settings, tmp, subst))
+}
+
+/// At startup: how many paths the cold tier holds, and that they are only
+/// restored for clients that substitute from at least one substituter
+/// (Decision 31).
+fn cold_hint(store: &Store, s: &ekabuild_config::DaemonSettings) {
+    if !s.cas_cold_tier {
+        return;
+    }
+    match store.cold_path_count() {
+        Ok(0) => {}
+        Ok(n) if s.substituters.is_empty() => tracing::info!(
+            "the cold tier holds {n} garbage-collected paths; they are restored only for \
+             clients with `substitute` and at least one substituter (none is configured)"
+        ),
+        Ok(n) => tracing::info!("the cold tier holds {n} garbage-collected paths"),
+        Err(e) => tracing::warn!("reading the cold tier: {e}"),
+    }
 }
 
 /// Owner mode: hand the fence fd to systemd's fd store (`FDSTORE=1`,

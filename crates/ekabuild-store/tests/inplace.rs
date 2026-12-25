@@ -104,7 +104,7 @@ fn open(dir: &Path) -> Store {
 
 #[test]
 fn ingest_in_place_and_commit() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = ekabuild_store::testutil::TestDir::new().unwrap();
     let sd = tmp.path().join("store");
     fs::create_dir(&sd).unwrap();
     let store = open(tmp.path());
@@ -209,7 +209,7 @@ fn ingest_in_place_and_commit() {
 
 #[test]
 fn non_canonical_tree_is_refused() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = ekabuild_store::testutil::TestDir::new().unwrap();
     let sd = tmp.path().join("store");
     fs::create_dir(&sd).unwrap();
     let store = open(tmp.path());
@@ -221,7 +221,7 @@ fn non_canonical_tree_is_refused() {
 
 #[test]
 fn cas_only_row_is_overwritten_and_invalid_paths_removed() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = ekabuild_store::testutil::TestDir::new().unwrap();
     let sd = tmp.path().join("store");
     fs::create_dir(&sd).unwrap();
     let store = open(tmp.path());
@@ -278,7 +278,7 @@ fn cas_only_row_is_overwritten_and_invalid_paths_removed() {
 
 #[test]
 fn repair_from_cas() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = ekabuild_store::testutil::TestDir::new().unwrap();
     let sd = tmp.path().join("store");
     fs::create_dir(&sd).unwrap();
     let store = open(tmp.path());
@@ -408,7 +408,7 @@ fn inplace_powerloss_child() {
 /// narHash, on disk (valid ⇒ materialised), and that the CAS renders it.
 #[test]
 fn inplace_power_loss_loop() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = ekabuild_store::testutil::TestDir::new().unwrap();
     let dir = tmp.path().to_path_buf();
     fs::create_dir_all(dir.join("store")).unwrap();
     let exe = std::env::current_exe().unwrap();
@@ -435,6 +435,7 @@ fn inplace_power_loss_loop() {
             .stdout(Stdio::null())
             .stderr(Stdio::inherit())
             .spawn()
+            .map(ekabuild_store::testutil::KillOnDrop)
             .unwrap();
         let t0 = Instant::now();
         loop {

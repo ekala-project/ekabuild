@@ -211,7 +211,7 @@ fn manifest_round_trip_real_paths() {
         eprintln!("no /nix/store: skipped");
         return;
     }
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = ekabuild_store::testutil::TestDir::new().unwrap();
     let store_dir = tmp.path().join("store");
     fs::create_dir_all(&store_dir).unwrap();
     let store = open(tmp.path());
@@ -259,7 +259,7 @@ fn manifest_round_trip_real_paths() {
 /// corrupt batch writes nothing.
 #[test]
 fn ingest_records_from_published_pack() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = ekabuild_store::testutil::TestDir::new().unwrap();
     let (a_dir, b_dir) = (tmp.path().join("a"), tmp.path().join("b"));
     let store_dir = tmp.path().join("store");
     fs::create_dir_all(&store_dir).unwrap();
@@ -330,7 +330,7 @@ fn ingest_records_from_published_pack() {
 /// two-phase API commits a chain in one batch.
 #[test]
 fn adopt_tree_checks() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = ekabuild_store::testutil::TestDir::new().unwrap();
     let store_dir = tmp.path().join("store");
     fs::create_dir_all(&store_dir).unwrap();
     let src = open(&tmp.path().join("src"));
@@ -463,7 +463,7 @@ fn adopt_tree_checks() {
 /// compaction prunes cold rows with their dead roots.
 #[test]
 fn cold_tier_lifecycle() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = ekabuild_store::testutil::TestDir::new().unwrap();
     let store_dir = tmp.path().join("store");
     fs::create_dir_all(&store_dir).unwrap();
     let store = open(tmp.path());
@@ -614,7 +614,7 @@ fn cold_tier_lifecycle() {
 /// A cold path whose objects are gone fails and leaves the cold tier.
 #[test]
 fn cold_path_with_missing_objects_is_forgotten() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = ekabuild_store::testutil::TestDir::new().unwrap();
     let store_dir = tmp.path().join("store");
     fs::create_dir_all(&store_dir).unwrap();
     let store = open(tmp.path());
@@ -649,7 +649,7 @@ fn cold_path_with_missing_objects_is_forgotten() {
 /// its paths, which can then go cold.
 #[test]
 fn migrates_existing_v2_db() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = ekabuild_store::testutil::TestDir::new().unwrap();
     let state = tmp.path().join("state");
     fs::create_dir_all(state.join("db")).unwrap();
     let a = sp(50);

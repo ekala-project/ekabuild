@@ -83,6 +83,12 @@ pub struct CasConfig {
     pub listings: bool,
     /// Record bytes fetched and ingested per batch of a path (64 MiB).
     pub batch_bytes: u64,
+    /// `cas-prefer-chunked` (D10, default true): when the cache that would
+    /// serve a path by upstream's priority order has only a NAR, a
+    /// lower-priority CAS cache whose trusted statement has **the same
+    /// narHash and narSize** serves it instead (identical content, fewer
+    /// bytes).
+    pub prefer_chunked: bool,
 }
 
 impl Default for CasConfig {
@@ -102,6 +108,7 @@ impl Default for CasConfig {
             demote_for: Duration::from_secs(600),
             listings: true,
             batch_bytes: 64 << 20,
+            prefer_chunked: true,
         }
     }
 }

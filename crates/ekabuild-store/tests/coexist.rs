@@ -80,7 +80,7 @@ fn localstore_lock_after_release(state: &NixStateDir) -> rustix::io::Result<File
 
 #[test]
 fn owner_holds_the_fence_and_excludes_a_second_owner() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = ekabuild_store::testutil::TestDir::new().unwrap();
     let state = fake_nix(tmp.path());
     let owner = Store::open(
         tmp.path().join("ek1"),
@@ -125,7 +125,7 @@ fn owner_holds_the_fence_and_excludes_a_second_owner() {
 
 #[test]
 fn owner_adopts_an_inherited_fence_fd() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = ekabuild_store::testutil::TestDir::new().unwrap();
     let state = fake_nix(tmp.path());
     // A previous incarnation's fence, handed over as an fd (fd store).
     let fd = ekabuild_coexist::Fence::try_acquire(&state)
@@ -200,7 +200,7 @@ fn shared_lock_holder() {
 
 #[test]
 fn foreign_shared_lock_forces_refuse() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = ekabuild_store::testutil::TestDir::new().unwrap();
     let state = fake_nix(tmp.path());
     let holder = spawn_shared_holder(&state);
     let pid = holder.0.id();
@@ -235,7 +235,7 @@ fn foreign_shared_lock_forces_refuse() {
 
 #[test]
 fn guest_never_writes_the_shared_store_dir() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = ekabuild_store::testutil::TestDir::new().unwrap();
     let state = fake_nix(tmp.path());
     // A "nix-daemon" listening on the daemon socket (this process).
     let _listener = std::os::unix::net::UnixListener::bind(state.daemon_socket()).unwrap();
@@ -307,7 +307,7 @@ fn guest_never_writes_the_shared_store_dir() {
 
 #[test]
 fn isolated_store_refuses_the_system_store_dir() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = ekabuild_store::testutil::TestDir::new().unwrap();
     let store = Store::open(tmp.path().join("ek"), StoreConfig::isolated()).unwrap();
     assert_eq!(store.mode(), StoreMode::Isolated);
     // Refused before anything is opened or written.
@@ -326,7 +326,7 @@ fn isolated_store_refuses_the_system_store_dir() {
 /// (`Auto` never opens big-lock; detection is passive).
 #[test]
 fn system_defaults_are_never_owner() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = ekabuild_store::testutil::TestDir::new().unwrap();
     match Store::open(tmp.path().join("ek"), StoreConfig::default()) {
         Ok(store) => {
             assert_eq!(store.mode(), StoreMode::Guest);

@@ -406,6 +406,7 @@ The CAS is a second copy of the store dir (Decision 3). GC deletes a path's row 
 - **Substitution from the cold tier.** Cold rows are answered by `QuerySubstitutablePathInfos`/`QueryMissing` as substitutable, with `downloadSize = 0`. `EnsurePath`/`BuildPaths` realise them through `adopt_tree`: references first (each from the cold tier or a cache), narHash re-verified (this catches CAS rot), then materialise.
   - **No signature check:** the path was valid in this very store before.
   - **The client's `substitute` setting is honoured:** with `substitute = false`, the cold tier is not used.
+  - **Decision 31:** the cold tier is used only when substitution would run anyway: the client allows `substitute` **and** at least one substituter is configured. It is then the highest-priority source. With `substituters = ""`, behaviour is exactly upstream's (a realise after GC rebuilds or fails).
   - If objects are missing (retention ran between the query and the realisation), the path continues through the normal caches. A CAS cache then fetches only the missing objects.
 - **DECISION NEEDED (D12): the cold tier's default.**
   - **on** (recommended), limited to GC by liveness as above;
@@ -423,7 +424,7 @@ The CAS is a second copy of the store dir (Decision 3). GC deletes a path's row 
 | Whole 10.5 GiB closure cold | **0** | **≤ 35 s** durable (measured 10–33 s, writeback-bound) |
 | Beyond retention | only the missing objects, from a CAS cache | as a substitution |
 
-**Measurement.** In the §1 harness: realise R-7d, then R0; drop R-7d's root; `nix-collect-garbage`; realise the R-7d closure with `substituters = ""`. Assert success and 0 fetches, and record the wall time. Then repeat with `cas-retention-max-size` below the delta to exercise the partial path.
+**Measurement.** In the §1 harness: realise R-7d, then R0; drop R-7d's root; `nix-collect-garbage`; realise the R-7d closure with a substituter configured (Decision 31; e.g. one that counts requests). Assert success and 0 fetches, and record the wall time. Then repeat with `cas-retention-max-size` below the delta to exercise the partial path.
 
 **Defaults.** Keep 14d/4G: the weekly compressed delta is 0.9–1.8 GiB, so 4G holds about two weeks. Note in the docs that rollback reach is bounded by `cas-retention-max-size`.
 
@@ -518,7 +519,7 @@ The roadmap puts `zstd --patch-from` and casita slicing in M6 and M7, but the M4
    - verbatim record ingest survives the crash loop (extend `tests/powerloss.rs`);
    - cold rows are created by `DeleteDead` only and are pruned with their dead roots;
    - compaction never drops leased objects.
-5. **Conformance:** the upstream suite against ekabuildd with defaults (cold tier on) must stay at 214/26/4 with no unexpected results, and the control run at 218/26/0. A module VM test covers substitute → GC → realise with no substituters.
+5. **Conformance:** the upstream suite against ekabuildd with defaults (cold tier on) must stay at 214/26/4 with no unexpected results, and the control run at 218/26/0. A module VM test covers substitute → GC → realise with a substituter configured (Decision 31; with none, the realise rebuilds as upstream).
 6. **Interop with ekapkgs-serve,** built offline from `../ekapkgs-cli`. Its `target/debug/ekapkgs-serve` from 2026-12-21 shows the dependencies are cached; to check with `cargo build --offline -p ekapkgs-serve`. The test is `conformance/interop/ekapkgs.sh`:
    - stock NAR substitution from today's castore;
    - after the D4 PR: `ekabuild push` to it, ekabuildd CAS substitution from it, and `migrate-castore` of a seeded store;

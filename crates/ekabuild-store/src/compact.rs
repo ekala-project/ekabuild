@@ -990,7 +990,17 @@ impl Store {
     /// outcome of the latest compaction run, in
     /// [`LAST_COMPACTION_FILE`] under the state dir, replaced atomically.
     pub fn record_last_compaction(&self, line: &str) -> Result<(), StoreError> {
-        let path = self.state_dir().join(LAST_COMPACTION_FILE);
+        self.record_status_line(LAST_COMPACTION_FILE, line)
+    }
+
+    /// Records the daemon's CAS substitution counters (one line) for
+    /// `ekabuild-store-check stats` ([`read_cas_substitution`]).
+    pub fn record_cas_substitution(&self, line: &str) -> Result<(), StoreError> {
+        self.record_status_line(CAS_SUBSTITUTION_FILE, line)
+    }
+
+    fn record_status_line(&self, file: &str, line: &str) -> Result<(), StoreError> {
+        let path = self.state_dir().join(file);
         let tmp = path.with_extension("tmp");
         std::fs::write(&tmp, format!("{} {}\n", unix_now(), line.trim_end()))
             .map_err(StoreError::io("write", &tmp))?;
@@ -1058,7 +1068,27 @@ pub const LAST_COMPACTION_FILE: &str = "cas/last-compaction";
 pub fn read_last_compaction(
     state_dir: &std::path::Path,
 ) -> Result<Option<(i64, String)>, StoreError> {
-    let path = state_dir.join(LAST_COMPACTION_FILE);
+    read_status_line(state_dir, LAST_COMPACTION_FILE)
+}
+
+/// Where [`Store::record_cas_substitution`] keeps the daemon's latest CAS
+/// substitution counters, relative to the state dir: one line,
+/// `<unix seconds> <summary>`.
+pub const CAS_SUBSTITUTION_FILE: &str = "cas/substitution";
+
+/// The CAS substitution counters a daemon recorded under `state_dir`, as
+/// `(unix seconds, summary)`; `None` if none were recorded. Needs no lock.
+pub fn read_cas_substitution(
+    state_dir: &std::path::Path,
+) -> Result<Option<(i64, String)>, StoreError> {
+    read_status_line(state_dir, CAS_SUBSTITUTION_FILE)
+}
+
+fn read_status_line(
+    state_dir: &std::path::Path,
+    file: &str,
+) -> Result<Option<(i64, String)>, StoreError> {
+    let path = state_dir.join(file);
     let text = match std::fs::read_to_string(&path) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),

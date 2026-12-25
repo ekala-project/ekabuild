@@ -61,7 +61,7 @@ use ekabuild_store::objects::list_packs;
 use ekabuild_store::powerloss::simulate_power_loss;
 use ekabuild_store::{
     Coexistence, CompactOptions, ImportOptions, ImportProgress, NarDigest, NixCoexist, Store,
-    StoreConfig, dump_digest, read_last_compaction, remove_tree,
+    StoreConfig, dump_digest, read_cas_substitution, read_last_compaction, remove_tree,
 };
 use parking_lot::Mutex;
 use rayon::prelude::*;
@@ -568,6 +568,14 @@ fn print_stats(store: &Store) -> Res<()> {
         gib(raw),
         db as f64 / (1 << 20) as f64
     );
+    println!(
+        "cold tier: {} paths",
+        store.cold_path_count().map_err(|e| e.to_string())?
+    );
+    match read_cas_substitution(store.state_dir()).map_err(|e| e.to_string())? {
+        Some((time, summary)) => println!("CAS substitution (daemon, at {time}): {summary}"),
+        None => println!("CAS substitution: none recorded"),
+    }
     Ok(())
 }
 

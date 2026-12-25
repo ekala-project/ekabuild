@@ -368,9 +368,9 @@ pub(crate) fn collect_garbage(
     // What running builds need (their inputs, derivations and known
     // outputs) is rooted for the whole run.
     let _builds = scheduler_roots(d);
-    // D12: the cold tier is on, for deletions by liveness only (WP4 adds
-    // the `cas-cold-tier` setting).
-    let view = GcView::new(d).with_cold_tier(action == GcAction::DeleteDead);
+    // D12: deleted valid paths go to the cold tier for deletions by
+    // liveness only, unless the session turned `cas-cold-tier` off.
+    let view = GcView::new(d).with_cold_tier(action == GcAction::DeleteDead && s.cas_cold_tier);
     let gc = GarbageCollector::new(&view, &d.gc_layout, &d.temp_roots, settings);
     let r: GcResults = gc
         .collect_garbage(&GcOptions {

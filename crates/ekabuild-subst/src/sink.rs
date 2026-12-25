@@ -79,7 +79,33 @@ pub trait NarSink: Send + Sync + 'static {
     fn as_cas_sink(self: Arc<Self>) -> Option<Arc<dyn CasSink>> {
         None
     }
+
+    /// A path this store can make valid again **without any download**
+    /// (the daemon's cold tier, `docs/m4-design.md` §6): its metadata, or
+    /// `None`. Such a path is tried before every cache and without a
+    /// signature check (it was valid in this very store before; its
+    /// narHash is re-verified when it is restored). The default is `None`.
+    fn local_info(&self, path: &StorePath) -> Result<Option<ValidPathInfo>, SinkError> {
+        let _ = path;
+        Ok(None)
+    }
+
+    /// Restores a path that [`local_info`](Self::local_info) offered,
+    /// together with those of its references that are local too. Returns
+    /// `false`, registering nothing for `path`, when a reference is
+    /// neither valid nor local, or the local copy is gone or unusable: the
+    /// substituter then substitutes the references and asks again, or
+    /// falls back to the caches. The sink locks and temp-roots what it
+    /// restores.
+    fn adopt_local(&self, path: &StorePath) -> Result<bool, SinkError> {
+        let _ = path;
+        Ok(false)
+    }
 }
+
+/// [`Substituted::cache`](crate::Substituted::cache) of a path restored by
+/// [`NarSink::adopt_local`].
+pub const LOCAL_SOURCE: &str = "local cold tier";
 
 /// One NAR being received; see the [module docs](self) for the protocol.
 pub trait NarIngest: Send {

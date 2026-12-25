@@ -304,7 +304,7 @@ fn powerloss_child() {
 
 #[test]
 fn power_loss_loop() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = ekabuild_store::testutil::TestDir::new().unwrap();
     let dir: PathBuf = tmp.path().to_path_buf();
     fs::create_dir_all(dir.join("store")).unwrap();
     seed_v2_db(&dir.join("state"));
@@ -334,7 +334,7 @@ fn power_loss_loop() {
         if park {
             cmd.env(PARK_ENV, min_paths.to_string());
         }
-        let mut child = cmd.spawn().unwrap();
+        let mut child = ekabuild_store::testutil::KillOnDrop(cmd.spawn().unwrap());
         if park {
             wait_for("the child to park", &mut child, || {
                 parked_file(&dir, seed).exists()
@@ -396,7 +396,7 @@ fn power_loss_loop() {
 /// on open, and every path needing them is reset to "no content".
 #[test]
 fn recovery_drops_rows_past_pack_end() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = ekabuild_store::testutil::TestDir::new().unwrap();
     let state = tmp.path().join("state");
     let target = tmp.path().join("store");
     fs::create_dir_all(&target).unwrap();
@@ -571,7 +571,7 @@ fn compact_powerloss_child() {
 /// the crash left (orphan packs, unlinked-but-not-yet-removed packs).
 #[test]
 fn compaction_crash_loop() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = ekabuild_store::testutil::TestDir::new().unwrap();
     let dir: PathBuf = tmp.path().to_path_buf();
     let exe = std::env::current_exe().unwrap();
     let mut rng = Rng(0xc0ffee);
@@ -628,6 +628,7 @@ fn compaction_crash_loop() {
             .stdout(Stdio::null())
             .stderr(Stdio::inherit())
             .spawn()
+            .map(ekabuild_store::testutil::KillOnDrop)
             .unwrap();
         wait_for("the compaction child to park", &mut child, || {
             parked_file(&dir, seed).exists()

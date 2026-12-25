@@ -342,7 +342,7 @@ async fn unknown_op_closes_the_connection() {
 #[tokio::test(flavor = "multi_thread")]
 async fn stdio_session_serves_directly() {
     // No daemon socket: `--stdio --store auto` serves the store itself.
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ekabuild_store::testutil::TestDir::new().unwrap();
     let root = dir.path().canonicalize().unwrap();
     for d in ["store", "var/nix", "etc"] {
         std::fs::create_dir_all(root.join(d)).unwrap();
@@ -383,7 +383,7 @@ async fn stdio_serves_a_relocated_store() {
     // `--stdio --store /root?k=v` (upstream's chroot store, the ssh-ng
     // remote side of a remote builder): logical store dir /nix/store, real
     // store and state under the root, query parameters as settings.
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ekabuild_store::testutil::TestDir::new().unwrap();
     let base = dir.path().canonicalize().unwrap();
     std::fs::create_dir_all(base.join("etc")).unwrap();
     let remote = base.join("remote");

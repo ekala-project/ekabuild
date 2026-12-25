@@ -229,6 +229,24 @@ impl Store {
             .collect()
     }
 
+    /// How many paths are in the cold tier.
+    pub fn cold_path_count(&self) -> Result<u64, StoreError> {
+        Ok(self.db().read(|r| {
+            Ok(r.conn()
+                .prepare_cached("select count(*) from cold_paths")?
+                .query_row([], |row| row.get::<_, i64>(0))?)
+        })? as u64)
+    }
+
+    /// Whether the cold tier holds any path (cheap: one index probe).
+    pub fn has_cold_paths(&self) -> Result<bool, StoreError> {
+        Ok(self.db().read(|r| {
+            Ok(r.conn()
+                .prepare_cached("select exists (select 1 from cold_paths)")?
+                .query_row([], |row| row.get::<_, bool>(0))?)
+        })?)
+    }
+
     /// Removes `paths` from the cold tier (e.g. once a re-materialisation
     /// found its objects gone or rotten). Returns how many were removed.
     pub fn forget_cold_paths(&self, paths: &[StorePath]) -> Result<u64, StoreError> {

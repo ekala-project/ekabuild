@@ -61,7 +61,7 @@ use crate::narinfo::NarInfo;
 use crate::narinfo_cache::{Lookup, NarInfoCache};
 use crate::pipeline::{self, ChannelReader, Expected};
 use crate::signing::{PublicKeys, TrustPolicy, is_content_addressed};
-use crate::sink::{CasSink, NarIngest, NarSink, VerifiedNar};
+use crate::sink::{CasSink, LOCAL_SOURCE, NarIngest, NarSink, VerifiedNar};
 use crate::transfer::Transfer;
 
 /// Paths whose narinfos are looked up at once by the batch queries.
@@ -147,6 +147,11 @@ impl SubstShared {
             cas: Arc::new(CasState::new(cas)),
         })
     }
+
+    /// Counters of the daemon-wide CAS object fetcher.
+    pub fn cas_stats(&self) -> CasStats {
+        self.cas.fetcher().stats()
+    }
 }
 
 type Flight = Shared<BoxFuture<'static, Result<SubstituteOutcome, Arc<SubstError>>>>;
@@ -160,6 +165,11 @@ struct Inner {
     jobs: Arc<Semaphore>,
     narinfos: Arc<NarInfoCache>,
     cas: Arc<CasState>,
+    /// Whether the sink's local source ([`NarSink::local_info`], the
+    /// daemon's cold tier) is asked first: only when at least one
+    /// substituter is configured (Decision 31), so that with
+    /// `substituters = ""` behaviour is exactly upstream's.
+    local_tier: bool,
     flights: Mutex<HashMap<StorePath, Flight>>,
 }
 
@@ -272,6 +282,7 @@ impl Substituter {
                 jobs,
                 narinfos,
                 cas,
+                local_tier: !config.substituters.is_empty(),
                 flights: Mutex::new(HashMap::new()),
             }),
         }
@@ -640,7 +651,14 @@ impl Substituter {
     ) -> Result<SubstituteOutcome, SubstError> {
         if let Some(cs) = self.cas_sink(&sink) {
             let (s, p) = (sink.clone(), path.clone());
-            if !blocking(move || s.is_valid(&p).map_err(SubstError::Sink)).await? {
+            let local = self.inner.local_tier;
+            // Nothing to prefetch for a valid path, or one the local
+            // source restores (with its closure) without any download.
+            let wanted = move || -> Result<bool, SubstError> {
+                Ok(!s.is_valid(&p).map_err(SubstError::Sink)?
+                    && !(local && s.local_info(&p).map_err(SubstError::Sink)?.is_some()))
+            };
+            if blocking(wanted).await? {
                 let caches = self.active_caches().await;
                 plan::prefetch_closure(self.plan_ctx(&caches), path, cs).await;
             }
@@ -706,6 +724,9 @@ impl Substituter {
                 return Ok(SubstituteOutcome::AlreadyValid);
             }
         }
+        if let Some(o) = self.substitute_local(&path, &sink, &ancestors).await? {
+            return Ok(o);
+        }
 
         let caches = self.active_caches().await;
         // The path as each cache knows it (`subPath`): recomputed in the
@@ -745,7 +766,12 @@ impl Substituter {
         let mut some_failed = false;
         let mut substituter_failed = false;
         let mut last_err: Option<SubstError> = None;
-        for (cache, r) in caches.iter().zip(lookups) {
+        let mut entries: Vec<_> = caches.iter().cloned().zip(lookups).collect();
+        if with_cas {
+            self.preferred_order(&mut entries);
+        }
+        for (cache, r) in entries {
+            let cache = &cache;
             if let Some(e) = last_err.take() {
                 error!("{e}");
             }
@@ -922,11 +948,125 @@ impl Substituter {
         }
     }
 
+    /// The local source first (`docs/m4-design.md` §5.1, Decision 31): a
+    /// path the sink can make valid again without any download (the
+    /// daemon's cold tier) is restored before any cache is asked, with no
+    /// signature check (it was valid in this very store; its narHash is
+    /// re-verified on restore). If the sink cannot restore it yet (a
+    /// reference is neither valid nor local), the references are
+    /// substituted (each from the local source or a cache) and the restore
+    /// is tried once more. `Ok(None)` falls through to the caches. Only
+    /// when at least one substituter is configured.
+    async fn substitute_local(
+        &self,
+        path: &StorePath,
+        sink: &Arc<dyn NarSink>,
+        ancestors: &Arc<Vec<StorePath>>,
+    ) -> Result<Option<SubstituteOutcome>, SubstError> {
+        if !self.inner.local_tier {
+            return Ok(None);
+        }
+        let (s, p) = (sink.clone(), path.clone());
+        let Some(info) = blocking(move || s.local_info(&p).map_err(SubstError::Sink)).await? else {
+            return Ok(None);
+        };
+        let shown = self.inner.store_dir.display(path);
+        let adopt = || {
+            let (s, p) = (sink.clone(), path.clone());
+            blocking(move || s.adopt_local(&p).map_err(SubstError::Sink))
+        };
+        let restored = |info: ValidPathInfo| {
+            debug!("restored '{shown}' from the {LOCAL_SOURCE}");
+            Some(SubstituteOutcome::Substituted(Box::new(Substituted {
+                cache: LOCAL_SOURCE.to_owned(),
+                verified: VerifiedNar {
+                    nar_hash: info.info.nar_hash.clone(),
+                    nar_size: info.info.nar_size,
+                    file_hash: info.info.nar_hash.clone(),
+                    file_size: 0,
+                    ca_verified: false,
+                },
+                info,
+            })))
+        };
+        match adopt().await {
+            Ok(true) => return Ok(restored(info)),
+            Ok(false) => {}
+            Err(e) => {
+                warn!("cannot restore '{shown}' from the {LOCAL_SOURCE}: {e}");
+                return Ok(None);
+            }
+        }
+        // Some reference is neither valid nor local: substitute the
+        // references (from the local source or the caches), then retry.
+        let mut chain = (**ancestors).clone();
+        chain.push(path.clone());
+        let chain = Arc::new(chain);
+        let refs = info.info.references.iter().filter(|r| *r != path);
+        let results = join_all(
+            refs.map(|r| self.substitute_shared(r.clone(), None, sink.clone(), chain.clone())),
+        )
+        .await;
+        if let Some(e) = results.into_iter().find_map(Result::err) {
+            debug!("reference of '{shown}' for the {LOCAL_SOURCE}: {e}");
+            return Ok(None);
+        }
+        match adopt().await {
+            Ok(true) => Ok(restored(info)),
+            Ok(false) => Ok(None),
+            Err(e) => {
+                warn!("cannot restore '{shown}' from the {LOCAL_SOURCE}: {e}");
+                Ok(None)
+            }
+        }
+    }
+
     fn plan_ctx<'a>(&'a self, caches: &'a [Arc<BinaryCache>]) -> PlanCtx<'a> {
         PlanCtx {
             state: &self.inner.cas,
             store_dir: &self.inner.store_dir,
             caches,
+        }
+    }
+
+    /// `cas-prefer-chunked` (D10): if the cache that would serve the path
+    /// by priority has only a narinfo, and a lower-priority cache has a
+    /// **trusted** manifest for the same path with the same narHash and
+    /// narSize (identical content by construction), that CAS cache is
+    /// moved just before it. Everything else keeps upstream's order.
+    fn preferred_order(&self, entries: &mut Vec<(Arc<BinaryCache>, LookupResult)>) {
+        let inner = &self.inner;
+        if !inner.cas.config().prefer_chunked {
+            return;
+        }
+        let Some(win) = entries.iter().position(|(_, r)| matches!(r, Ok(Some(_)))) else {
+            return;
+        };
+        let Ok(Some(Found::NarInfo(ni))) = &entries[win].1 else {
+            return;
+        };
+        let ni = Arc::clone(ni);
+        let same = |c: &BinaryCache, m: &PathManifest| {
+            trust::assess(&inner.store_dir, &inner.policy, c.is_trusted(), m).is_ok_and(|a| {
+                let i = &a.path.info;
+                i.path == ni.path
+                    && i.info.nar_hash == ni.nar_hash
+                    && i.info.nar_size == ni.nar_size
+            })
+        };
+        let better = entries.iter().skip(win + 1).position(|(c, r)| match r {
+            Ok(Some(Found::Manifest(m))) => same(c, m),
+            _ => false,
+        });
+        if let Some(i) = better {
+            let e = entries.remove(win + 1 + i);
+            debug!(
+                "'{}': preferring the CAS cache '{}' over '{}' (same narHash)",
+                inner.store_dir.display(&ni.path),
+                e.0.uri(),
+                entries[win].0.uri()
+            );
+            entries.insert(win, e);
         }
     }
 
@@ -969,14 +1109,24 @@ impl Substituter {
         let Some(cs) = self.cas_sink(&sink) else {
             return self.query_path_infos(paths).await;
         };
-        let caches = self.active_caches().await;
+        // Only caches for our store dir: without content addresses, no
+        // other cache can serve a path (`misc.cc`).
+        let ours = &self.inner.store_dir;
+        let caches: Vec<_> = self
+            .active_caches()
+            .await
+            .into_iter()
+            .filter(|c| c.store_dir(ours) == ours)
+            .collect();
         let caches = &caches;
         let results: Vec<_> = stream::iter(paths)
             .map(|p| async move {
                 let lookups = join_all(caches.iter().map(|c| self.lookup_found(c, &p, true))).await;
+                let mut entries: Vec<_> = caches.iter().cloned().zip(lookups).collect();
+                self.preferred_order(&mut entries);
                 let mut last_err = None;
                 let mut found = None;
-                for r in lookups {
+                for (_, r) in entries {
                     if let Some(e) = last_err.take() {
                         error!("{e}");
                     }
@@ -1028,6 +1178,9 @@ impl Substituter {
                     }
                 }
             }
+        }
+        if cas_paths.is_empty() {
+            return Ok(out);
         }
         cas_paths.sort_by(|a, b| a.0.cmp(&b.0));
         match plan::download_sizes(cs, &cas_paths).await {
@@ -1240,6 +1393,9 @@ impl Substituter {
         })))
     }
 }
+
+/// One cache's answer for a path.
+type LookupResult = Result<Option<Found>, SubstError>;
 
 /// What a cache has for a path.
 enum Found {

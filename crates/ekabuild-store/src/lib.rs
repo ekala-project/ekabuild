@@ -47,6 +47,7 @@ pub mod recovery;
 mod render;
 mod store;
 mod syncfs;
+pub mod testutil;
 pub mod tmpdir;
 mod verify;
 
@@ -54,7 +55,8 @@ pub use adopt::{AdoptFailure, AdoptPath, AdoptReport, StagedTree};
 pub use coexist::{Coexistence, NixCoexist, StoreMode};
 pub use cold::{ColdPath, delete_paths_to_cold};
 pub use compact::{
-    CompactOptions, CompactReport, CompactStep, LAST_COMPACTION_FILE, read_last_compaction,
+    CAS_SUBSTITUTION_FILE, CompactOptions, CompactReport, CompactStep, LAST_COMPACTION_FILE,
+    read_cas_substitution, read_last_compaction,
 };
 pub use error::{NarDigest, StoreError};
 pub use fsutil::{make_tree_writable, remove_tree};

@@ -442,6 +442,40 @@ mod tests {
     }
 
     #[test]
+    fn cas_overrides() {
+        let o = opts(&[
+            ("cas-cold-tier", "false"),
+            ("cas-fetch-connections", "1"),
+            ("cas-min-free", "0"),
+            ("cas-prefer-chunked", "false"),
+            ("cas-substitution", "false"),
+        ]);
+        // Trusted: the two store settings apply, the daemon-wide ones not.
+        let s = apply_client_options(&daemon(), &o, true);
+        let st = &s.settings;
+        assert!(!st.cas_cold_tier && !st.cas_substitution);
+        assert!(st.cas_prefer_chunked);
+        assert_eq!((st.cas_fetch_connections, st.cas_min_free), (32, 1 << 30));
+        assert_eq!(
+            reasons(&s),
+            [
+                ("cas-fetch-connections", &IgnoreReason::NotStoreSetting),
+                ("cas-min-free", &IgnoreReason::NotStoreSetting),
+                ("cas-prefer-chunked", &IgnoreReason::NotStoreSetting),
+            ]
+        );
+        // Untrusted: all restricted.
+        let s = apply_client_options(&daemon(), &o, false);
+        assert!(s.settings.cas_cold_tier && s.settings.cas_substitution);
+        assert!(
+            s.ignored
+                .iter()
+                .all(|i| i.reason == IgnoreReason::Restricted)
+        );
+        assert_eq!(s.ignored.len(), 5);
+    }
+
+    #[test]
     fn untrusted_substituters() {
         let s = apply_client_options(
             &daemon(),

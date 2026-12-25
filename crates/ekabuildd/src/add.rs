@@ -437,6 +437,18 @@ pub(crate) fn check_ca(
     info: &ValidPathInfo,
     ca: &ContentAddress,
 ) -> Result<(), OpError> {
+    check_ca_of(daemon, ing.root(), &ing.nar().hash, info, ca)
+}
+
+/// [`check_ca`] for the tree `root` in the CAS, whose NAR hashes
+/// (SHA-256) to `nar`.
+pub(crate) fn check_ca_of(
+    daemon: &Daemon,
+    root: &Node,
+    nar: &Hash,
+    info: &ValidPathInfo,
+    ca: &ContentAddress,
+) -> Result<(), OpError> {
     let p = daemon.print(&info.path);
     // A self-referencing path is hashed with its own hash part masked
     // (upstream's `HashModuloSink`, with the #15837 positions).
@@ -444,21 +456,14 @@ pub(crate) fn check_ca(
         if info.info.references.contains(&info.path) && ca.method != ContentAddressMethod::Git {
             masked_content_hash(
                 &daemon.store,
-                ing.root(),
+                root,
                 ca.method,
                 ca.hash.algo(),
                 info.path.hash_part(),
                 &p,
             )?
         } else {
-            content_hash(
-                &daemon.store,
-                ing.root(),
-                &ing.nar().hash,
-                ca.method,
-                ca.hash.algo(),
-                &p,
-            )?
+            content_hash(&daemon.store, root, nar, ca.method, ca.hash.algo(), &p)?
         };
     if actual != ca.hash {
         return Err(OpError::new(format!(
@@ -855,13 +860,62 @@ pub(crate) fn unwrap_flat_nar<R: Read>(
 }
 
 /// The derivation outputs to register with a `.drv`, read back from the
-/// CAS.
-fn drv_outputs(
+/// CAS (with the derivation's invariants checked).
+pub(crate) fn drv_outputs(
     daemon: &Daemon,
     path: &StorePath,
     root: &Node,
 ) -> Result<BTreeMap<String, StorePath>, OpError> {
     Ok(drv_outputs_pending(daemon, path, root, &std::collections::HashMap::new())?.0)
+}
+
+/// The text of the `.drv` `path` (tree `root`), read from the CAS.
+fn drv_text(daemon: &Daemon, path: &StorePath, root: &Node) -> Result<Vec<u8>, OpError> {
+    let p = daemon.print(path);
+    let Node::File { digest, .. } = root else {
+        return Err(OpError::new(format!("file '{p}' is not a regular file")));
+    };
+    let mut text = Vec::new();
+    daemon
+        .store
+        .objects()
+        .read_file(*digest)
+        .map_err(op_err)?
+        .read_to_end(&mut text)
+        .map_err(op_err)?;
+    Ok(text)
+}
+
+/// The statically known outputs of the derivation `text`.
+fn parse_drv_outputs(
+    daemon: &Daemon,
+    path: &StorePath,
+    text: &[u8],
+) -> Result<BTreeMap<String, StorePath>, OpError> {
+    let p = daemon.print(path);
+    let s = std::str::from_utf8(text)
+        .map_err(|_| OpError::new(format!("derivation '{p}' is not valid UTF-8")))?;
+    let d = drv::parse(daemon.store_dir(), s)
+        .map_err(|e| OpError::new(format!("error parsing derivation '{p}': {e}")))?;
+    Ok(d.outputs
+        .into_iter()
+        .filter_map(|(name, o)| o.path.map(|op| (name, op)))
+        .collect())
+}
+
+/// [`drv_outputs`] without the invariant check (which needs the input
+/// derivations valid): for a `.drv` this store held valid before (the
+/// cold tier), or to stage one whose invariants are checked at its commit.
+/// Not a derivation: empty.
+pub(crate) fn drv_outputs_unchecked(
+    daemon: &Daemon,
+    path: &StorePath,
+    root: &Node,
+) -> Result<BTreeMap<String, StorePath>, OpError> {
+    if !path.is_derivation() {
+        return Ok(BTreeMap::new());
+    }
+    parse_drv_outputs(daemon, path, &drv_text(daemon, path, root)?)
 }
 
 /// [`drv_outputs`], with the `.drv` files of an [`AddBatch`] not yet in
@@ -875,28 +929,9 @@ fn drv_outputs_pending(
     if !path.is_derivation() {
         return Ok((BTreeMap::new(), Vec::new()));
     }
-    let p = daemon.print(path);
-    let Node::File { digest, .. } = root else {
-        return Err(OpError::new(format!("file '{p}' is not a regular file")));
-    };
-    let mut text = Vec::new();
-    daemon
-        .store
-        .objects()
-        .read_file(*digest)
-        .map_err(op_err)?
-        .read_to_end(&mut text)
-        .map_err(op_err)?;
+    let text = drv_text(daemon, path, root)?;
     crate::build_ops::check_drv_invariants(daemon, path, &text, pending)?;
-    let s = std::str::from_utf8(&text)
-        .map_err(|_| OpError::new(format!("derivation '{p}' is not valid UTF-8")))?;
-    let d = drv::parse(daemon.store_dir(), s)
-        .map_err(|e| OpError::new(format!("error parsing derivation '{p}': {e}")))?;
-    let outs = d
-        .outputs
-        .into_iter()
-        .filter_map(|(name, o)| o.path.map(|op| (name, op)))
-        .collect();
+    let outs = parse_drv_outputs(daemon, path, &text)?;
     Ok((outs, text))
 }
 

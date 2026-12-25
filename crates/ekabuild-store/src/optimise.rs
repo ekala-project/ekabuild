@@ -455,7 +455,7 @@ mod tests {
 
     #[test]
     fn links_identical_files_like_upstream() {
-        let t = tempfile::tempdir().unwrap();
+        let t = crate::testutil::TestDir::new().unwrap();
         let store = t.path();
         create_links_dir(store).unwrap();
         let a = mk_path(
@@ -510,7 +510,7 @@ mod tests {
 
     #[test]
     fn skips_writable_and_replaces_corrupted_links() {
-        let t = tempfile::tempdir().unwrap();
+        let t = crate::testutil::TestDir::new().unwrap();
         let store = t.path();
         create_links_dir(store).unwrap();
         let a = mk_path(store, "a", &[("w", b"data", 0o644), ("f", b"data", 0o444)]);

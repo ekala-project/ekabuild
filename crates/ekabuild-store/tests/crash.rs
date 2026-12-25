@@ -288,7 +288,7 @@ fn verify(dir: &Path) -> (usize, usize, usize) {
 
 #[test]
 fn crash_loop() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = ekabuild_store::testutil::TestDir::new().unwrap();
     let dir: PathBuf = tmp.path().to_path_buf();
     let exe = std::env::current_exe().unwrap();
     let mut rng = Rng(0x5eed);
@@ -303,6 +303,7 @@ fn crash_loop() {
             .stdout(Stdio::null())
             .stderr(Stdio::inherit())
             .spawn()
+            .map(ekabuild_store::testutil::KillOnDrop)
             .unwrap();
         std::thread::sleep(Duration::from_millis(30 + rng.below(250)));
         // `kill` sends SIGKILL on Unix.
