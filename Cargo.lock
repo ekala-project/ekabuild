@@ -510,6 +510,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 
 [[package]]
+name = "ekabuild-bench"
+version = "0.0.0"
+dependencies = [
+ "bytes",
+ "clap",
+ "futures",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "reqwest",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "ekabuild-build"
 version = "0.0.0"
 dependencies = [
@@ -562,6 +578,7 @@ dependencies = [
  "ekabuild-subst",
  "ekabuild-wire",
  "ekacas",
+ "rayon",
  "reqwest",
  "rusqlite",
  "rustix",
@@ -767,6 +784,7 @@ dependencies = [
  "ekabuild-core",
  "proptest",
  "serde_json",
+ "tempfile",
  "thiserror",
  "tokio",
  "tracing",

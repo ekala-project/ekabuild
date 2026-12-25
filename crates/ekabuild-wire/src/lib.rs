@@ -16,6 +16,7 @@
 //!   addresses, derived paths, realisations, build results, path infos).
 //! - [`legacy`]: pre-2.37 hash-modulo realisation encodings.
 //! - [`aio`]: async primitives over tokio, framed streams, raw NARs.
+//! - [`client`]: async worker- and serve-protocol clients.
 //! - [`daemon`]: the async server side of the worker protocol: handshake,
 //!   operation loop, stderr logger, error framing, typed requests and
 //!   responses.
@@ -25,6 +26,7 @@
 //! shape and decoding the buffered bytes.
 
 pub mod aio;
+pub mod client;
 pub mod codec;
 pub mod daemon;
 pub mod error;
