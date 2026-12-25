@@ -2,7 +2,7 @@
 //! and cancellation). Upstream references are to
 //! `nix:src/libstore/build/` at 2.37.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use ekabuild_core::derivation::options::DerivationOptions;
@@ -17,10 +17,13 @@ use ekabuild_core::{
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
 
-use crate::executor::{BuildEvent, BuildJob, BuiltOutputs, JobShape, Rejection, RunFailure};
+use crate::executor::{
+    BuildEvent, BuildJob, BuiltOutputs, EventSink, JobShape, Lost, LostAt, Rejection, RunFailure,
+};
 use crate::graph::{self, Dep, NodeCx, NodeKey, Outcome, Parent, Policy, Profile, Shared};
 use crate::locks::LockKey;
 use crate::monitor::{self, Monitored, Tail};
+use crate::place::{PathMeta, PlaceJob};
 use crate::store::{SubstOutcome, SubstRef};
 use crate::{BuildMode, Inner, RequestResult, RootGuard, Target, msg};
 
@@ -393,23 +396,132 @@ pub(crate) async fn run_targets(
     if let Some(e) = error {
         return Err(e);
     }
+    let mut results = results;
+    if !inner.executors.holders().is_empty() {
+        // Home demand (a): a request's targets are valid at home when it
+        // returns (`docs/m5-design.md` §4.2).
+        for (r, t) in results.iter_mut().zip(targets_by_key(targets, &index)) {
+            let Some(res) = r else { continue };
+            let BuildOutcome::Success(s) = &res.outcome else {
+                continue;
+            };
+            let paths: Vec<StorePath> = match t {
+                Target::Path(ekabuild_core::DerivedPath::Opaque(p)) => vec![p.clone()],
+                _ => s
+                    .built_outputs
+                    .values()
+                    .map(|o| o.out_path.clone())
+                    .collect(),
+            };
+            if let Some(f) = ensure_home(inner, parent, &paths, None).await? {
+                *r = Some(f);
+            }
+        }
+    }
     for i in index {
         out.push(results[i].clone());
     }
     Ok(out)
 }
 
+/// The first target of each distinct key, in key order.
+fn targets_by_key<'a>(targets: &'a [Target], index: &[usize]) -> Vec<&'a Target> {
+    let mut firsts: Vec<Option<&Target>> = vec![None; index.iter().max().map_or(0, |m| m + 1)];
+    for (t, &i) in targets.iter().zip(index) {
+        if firsts[i].is_none() {
+            firsts[i] = Some(t);
+        }
+    }
+    firsts.into_iter().flatten().collect()
+}
+
+/// The profile of a `Rebuild`: build the lost output again, without
+/// substitution.
+fn rebuild_profile() -> Profile {
+    Profile {
+        mode: BuildMode::Normal,
+        keep_going: false,
+        fallback: false,
+        use_substitutes: false,
+        subst: None,
+    }
+}
+
+/// Copy `paths` (and their remote-only references) home. When no holder
+/// can deliver a path, its producer is rebuilt (the `Rebuild`
+/// transition), up to `max_lost_retries` times; then the result is
+/// `TransientFailure`. `Ok(None)` when the paths are home.
+async fn ensure_home(
+    inner: &Arc<Inner>,
+    parent: Parent,
+    paths: &[StorePath],
+    drv_path: Option<&StorePath>,
+) -> Result<Option<BuildResult>, String> {
+    let sd = inner.store_dir();
+    let mut attempts = 0;
+    loop {
+        let lost = match inner.executors.materialise(&inner.store, paths).await {
+            Ok(()) => return Ok(None),
+            Err(crate::place::MaterialiseError::Error(e)) => return Err(e),
+            Err(crate::place::MaterialiseError::Lost(lost)) => lost,
+        };
+        attempts += 1;
+        let what = lost
+            .iter()
+            .map(|(p, _)| format!("'{}'", sd.display(p)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let reason = format!("no remote holder of {what} is reachable");
+        let fail = |reason: &str| {
+            let shown = drv_path.or(lost.first().map(|(p, _)| p));
+            Some(failure(
+                BuildFailureStatus::TransientFailure,
+                shown.map_or_else(|| reason.to_owned(), |d| msg::lost(sd, d, reason)),
+            ))
+        };
+        if attempts > inner.config.max_lost_retries || lost.iter().any(|(_, o)| o.is_none()) {
+            return Ok(fail(&reason));
+        }
+        let mut deps = Vec::new();
+        for (p, o) in &lost {
+            let Some(o) = o else { continue };
+            graph::with_state(&inner.graph, |st| st.reopen(&o.drv_path, p));
+            deps.push(goal_dep(
+                inner,
+                parent,
+                SingleDerivedPath::Opaque(o.drv_path.clone()),
+                OutputsSpec::names([o.output_name.clone()]),
+                rebuild_profile(),
+            ));
+        }
+        let j = join(deps, false).await;
+        if let Some(e) = j.error {
+            return Err(e);
+        }
+        if j.nr_failed() != 0 || j.results.iter().any(Option::is_none) {
+            return Ok(fail(&format!("{reason}, and rebuilding failed")));
+        }
+    }
+}
+
 // ---------------------------------------------------------------------
 // Store helpers
 
+/// Valid at home, or (outside repair) valid on a remote holder
+/// (`AvailableRemote`, Decision 8): fetched home only on home demand.
 async fn valid(inner: &Inner, path: &StorePath, repair: bool) -> Result<bool, String> {
     if !inner.store.is_valid(path).await? {
-        return Ok(false);
+        return Ok(!repair && inner.executors.holders().holds(path));
     }
     if repair {
         return inner.store.contents_good(path).await;
     }
     Ok(true)
+}
+
+/// Valid at home or on a remote holder.
+async fn available(inner: &Inner, path: &StorePath) -> Result<bool, String> {
+    Ok(inner.store.is_valid(path).await? || inner.executors.holders().holds(path))
 }
 
 /// The path of `output`: static, or from the local build trace whether or
@@ -487,7 +599,7 @@ async fn path_node(
     ca: Option<ContentAddress>,
 ) -> Outcome {
     let _root = inner.root(&path);
-    if !repair && inner.store.is_valid(&path).await? {
+    if !repair && available(&inner, &path).await? {
         return Ok(success(BuildSuccessStatus::AlreadyValid, BTreeMap::new()));
     }
     let Some(s) = subst else {
@@ -875,7 +987,7 @@ async fn output_node(
     };
     let mut deps = Vec::new();
     for (p, idrv, o) in &origins {
-        if inner.store.is_valid(p).await? {
+        if available(&inner, p).await? {
             continue;
         }
         deps.push(goal_dep(
@@ -908,7 +1020,7 @@ async fn output_node(
     // `DerivationBuildingGoal::realiseInputs`: substitute missing sources.
     let mut deps = Vec::new();
     for p in &basic.inputs {
-        if inner.store.is_valid(p).await? {
+        if available(&inner, p).await? {
             continue;
         }
         if !profile.use_substitutes {
@@ -960,7 +1072,7 @@ async fn output_node(
         if mode == BuildMode::Check || !s.built_outputs.contains_key(&output) {
             let p = output_path(&inner, &drv_path, &drv, &output).await?;
             match p {
-                Some(p) if inner.store.is_valid(&p).await? => {
+                Some(p) if available(&inner, &p).await? => {
                     s.built_outputs = built_one(&p);
                 }
                 _ => {
@@ -1315,28 +1427,89 @@ async fn build_node(
     }
     let known = known_outputs(&inner, &drv);
 
+    let set = Arc::clone(&inner.executors);
+    let multi = set.len() > 1;
+    // The input closure and its sizes matter only when there is a choice.
+    let mut meta: HashMap<StorePath, PathMeta> = HashMap::new();
+    let closure = if multi {
+        input_closure(&inner, &drv.inputs, &mut meta).await?
+    } else {
+        Vec::new()
+    };
     let shape = JobShape {
         system: String::from_utf8_lossy(&drv.platform).into_owned(),
         required_features: options.get_required_system_features(drv_type),
         prefer_local_build: options.prefer_local_build,
         is_builtin: drv.is_builtin(),
+        is_fod: drv_type.is_fixed(),
+        trusted_only: options.no_chroot
+            || (drv_type.is_fixed() && !options.impure_env_vars.is_empty()),
+        input_closure: Arc::from(closure),
+        est: None,
     };
-    let executor = &inner.executor;
-    let eligible = executor.eligible(&shape);
-    let pool = executor.pool();
+    // Static eligibility: platform, features, trust class (Decision 7).
+    let elig: Vec<Result<(), Rejection>> = (0..set.len())
+        .map(|i| match set.get(i) {
+            Some(e) => e.eligible(&shape).and_then(|()| {
+                if e.class().admits(&shape) {
+                    Ok(())
+                } else {
+                    Err(Rejection::default())
+                }
+            }),
+            None => Err(Rejection::default()),
+        })
+        .collect();
+    let local_pool = set.local().pool();
     let shown = sd.display(&drv_path);
+    // `preferLocalBuild` with local capability never goes remote; a
+    // request with `max-jobs = 0` removes only the local executor.
+    let static_cands = |p: &Policy| -> Vec<usize> {
+        let local_ok = elig[0].is_ok() && p.local_builds && local_pool.limits().0 != 0;
+        if local_ok && shape.prefer_local_build {
+            return vec![0];
+        }
+        let mut c = Vec::new();
+        if local_ok {
+            c.push(0);
+        }
+        c.extend((1..set.len()).filter(|&i| elig[i].is_ok()));
+        c
+    };
     let rejected = |p: &Policy| -> Option<BuildResult> {
-        let zero = !p.local_builds || pool.limits().0 == 0;
-        match (&eligible, zero) {
-            (Ok(()), false) => None,
-            (Ok(()), true) => Some(failure(
-                BuildFailureStatus::InputRejected,
-                msg::reject(&shown, true, &Rejection::default()),
-            )),
-            (Err(r), z) => Some(failure(
-                BuildFailureStatus::InputRejected,
-                msg::reject(&shown, z, r),
-            )),
+        if !static_cands(p).is_empty() {
+            return None;
+        }
+        let zero = !p.local_builds || local_pool.limits().0 == 0;
+        Some(failure(
+            BuildFailureStatus::InputRejected,
+            match &elig[0] {
+                Ok(()) => msg::reject(&shown, true, &Rejection::default()),
+                Err(r) => msg::reject(&shown, zero, r),
+            },
+        ))
+    };
+    // Healthy candidates not excluded for this job; failing that, the
+    // healthy ones; failing that, all (so a job is never stranded).
+    let live = |p: &Policy, excluded: &BTreeSet<usize>| -> Vec<usize> {
+        let all = static_cands(p);
+        let now = tokio::time::Instant::now();
+        let healthy: Vec<usize> = all
+            .iter()
+            .copied()
+            .filter(|&i| set.usable(i, now))
+            .collect();
+        let c: Vec<usize> = healthy
+            .iter()
+            .copied()
+            .filter(|i| !excluded.contains(i))
+            .collect();
+        if !c.is_empty() {
+            c
+        } else if !healthy.is_empty() {
+            healthy
+        } else {
+            all
         }
     };
     if let Some(r) = rejected(&policy.borrow()) {
@@ -1382,31 +1555,151 @@ async fn build_node(
         }
     }
 
-    let ticket = pool.ticket();
-    pool.set_rank(ticket, cx.rank.clone());
+    let ticket = local_pool.ticket();
+    local_pool.set_rank(ticket, cx.rank.clone());
+    let entry = multi.then(|| {
+        set.queue().enter(
+            ticket,
+            policy.borrow().priority,
+            cx.rank.clone(),
+            shape.est.unwrap_or(set.config().default_est),
+        )
+    });
+    let mut ticks = set.subscribe();
+    let mut excluded: BTreeSet<usize> = BTreeSet::new();
+    let mut home_missing: BTreeSet<StorePath> = BTreeSet::new();
     let mut lost = 0;
+    let lost_msg = |l: &Lost| msg::lost(sd, &drv_path, &l.reason);
     loop {
-        // Admission; re-evaluated when the interested requests change.
-        let grant = loop {
+        if multi {
+            home_missing = missing_at_home(&inner, &shape.input_closure).await?;
+        }
+        // Placement and admission; re-evaluated when the interested
+        // requests change and, with a choice, on every tick.
+        let (idx, grant) = 'admit: loop {
             let p = policy.borrow_and_update().clone();
             if let Some(r) = rejected(&p) {
                 return Ok(r);
             }
-            if p.nested {
-                break pool.acquire_nested(p.cores);
+            let cands = live(&p, &excluded);
+            if p.nested && cands.contains(&0) {
+                break 'admit (0, local_pool.acquire_nested(p.cores));
+            }
+            if multi {
+                set.probe(&cands, &shape.input_closure).await;
+            }
+            let pj = PlaceJob {
+                drv: &shown,
+                shape: &shape,
+                meta: &meta,
+                home_missing: &home_missing,
+                seq: ticket.seq(),
+                waiting_in: None,
+            };
+            let idx = set.decide(&pj, &cands, true);
+            let Some(exec) = set.get(idx).cloned() else {
+                return Err("internal error: placement chose no executor".to_owned());
+            };
+            let pool = exec.pool();
+            let mut stage = None;
+            if multi {
+                if let Some(e) = &entry {
+                    e.assign(idx);
+                }
+                pool.set_rank(ticket, cx.rank.clone());
+                if exec.remote().is_none() && !home_missing.is_empty() {
+                    // Home demand (b): a consumer placed at home.
+                    let paths: Vec<StorePath> = home_missing.iter().cloned().collect();
+                    if let Some(f) =
+                        ensure_home(&inner, Parent::Node(cx.id), &paths, Some(&drv_path)).await?
+                    {
+                        return Ok(f);
+                    }
+                    home_missing = missing_at_home(&inner, &shape.input_closure).await?;
+                    continue 'admit;
+                }
+                // Stage while waiting for a slot: `max(W, S)`.
+                if let Some(r) = exec.remote()
+                    && pool.wait_reason().is_some()
+                {
+                    let plan = set.plan(&pj, idx);
+                    if !plan.missing.is_empty() {
+                        stage = Some(r.stage(plan, EventSink::channel().0));
+                    }
+                }
             }
             if let Some(reason) = pool.wait_reason() {
                 cx.emit(&BuildEvent::Waiting(reason.to_owned()));
             }
-            tokio::select! {
-                g = pool.acquire(ticket, p.priority, p.cores) => break g,
-                r = policy.changed() => {
-                    if r.is_err() {
-                        break pool.acquire(ticket, p.priority, p.cores).await;
+            let acq = pool.acquire(ticket, p.priority, p.cores);
+            tokio::pin!(acq);
+            loop {
+                tokio::select! {
+                    g = &mut acq => break 'admit (idx, g),
+                    r = policy.changed() => {
+                        if r.is_err() {
+                            break 'admit (idx, (&mut acq).await);
+                        }
+                        continue 'admit;
+                    }
+                    _ = ticks.changed(), if multi => {
+                        tokio::time::sleep(set.config().debounce).await;
+                        let p = policy.borrow().clone();
+                        let cands = live(&p, &excluded);
+                        let pj = PlaceJob {
+                            drv: &shown,
+                            shape: &shape,
+                            meta: &meta,
+                            home_missing: &home_missing,
+                            seq: ticket.seq(),
+                            waiting_in: Some(idx),
+                        };
+                        if set.decide(&pj, &cands, false) != idx {
+                            continue 'admit;
+                        }
+                    }
+                    r = async {
+                        match stage.as_mut() {
+                            Some(f) => f.await,
+                            None => futures::future::pending().await,
+                        }
+                    } => {
+                        stage = None;
+                        if let Err(l) = r {
+                            set.lost(idx);
+                            lost += 1;
+                            if lost > inner.config.max_lost_retries {
+                                return Ok(failure(
+                                    BuildFailureStatus::TransientFailure,
+                                    lost_msg(&l),
+                                ));
+                            }
+                            cx.warn(&format!("{}; retrying", lost_msg(&l)));
+                            continue 'admit;
+                        }
                     }
                 }
             }
         };
+        let Some(exec) = set.get(idx).cloned() else {
+            return Err("internal error: placement chose no executor".to_owned());
+        };
+        let staging = exec.remote().map(|_| {
+            let pj = PlaceJob {
+                drv: &shown,
+                shape: &shape,
+                meta: &meta,
+                home_missing: &home_missing,
+                seq: ticket.seq(),
+                waiting_in: None,
+            };
+            let plan = set.plan(&pj, idx);
+            set.staged(idx, &plan);
+            plan
+        });
+        if let Some(e) = &entry {
+            e.start(idx, tokio::time::Instant::now());
+        }
         let job = BuildJob {
             drv_path: drv_path.clone(),
             drv: Arc::clone(&drv),
@@ -1415,19 +1708,68 @@ async fn build_node(
             outputs: outputs.clone(),
             context: policy.borrow().context.clone(),
             path_locks: crate::locks::PathLocks::new(Arc::clone(&inner.locks)),
+            staging,
         };
         let mut tail = Tail::default();
-        let res = monitor::run(&inner, &cx, &mut policy, job, grant, &mut tail).await;
+        let started = tokio::time::Instant::now();
+        let res = monitor::run(
+            &inner,
+            exec.as_ref(),
+            &cx,
+            &mut policy,
+            job,
+            grant,
+            &mut tail,
+        )
+        .await;
+        if let Some(e) = &entry {
+            e.requeue();
+        }
         let log_lines = policy.borrow().log_lines;
         return Ok(match res {
-            Monitored::Done(crate::RunOutcome::Registered(outs, timings)) => BuildResult {
-                outcome: BuildOutcome::Success(BuildSuccess {
-                    status: BuildSuccessStatus::Built,
-                    built_outputs: outs,
-                }),
-                timings,
-            },
+            Monitored::Done(crate::RunOutcome::Registered(outs, timings)) => {
+                set.ran(idx, shape.est, Some(started.elapsed()));
+                BuildResult {
+                    outcome: BuildOutcome::Success(BuildSuccess {
+                        status: BuildSuccessStatus::Built,
+                        built_outputs: outs,
+                    }),
+                    timings,
+                }
+            }
+            Monitored::Done(crate::RunOutcome::BuiltRemote(outs, timings)) => {
+                set.ran(idx, shape.est, Some(started.elapsed()));
+                set.built_remote(idx, &drv_path, &outs);
+                let mut built = BTreeMap::new();
+                for (name, o) in &outs {
+                    // A floating output's path is a claim of the remote,
+                    // recorded only from trusted executors (§5.2).
+                    if outputs.get(name).is_some_and(Option::is_none)
+                        && exec.class() == crate::TrustClass::Trusted
+                    {
+                        let id = DrvOutput {
+                            drv_path: drv_path.clone(),
+                            output_name: name.clone(),
+                        };
+                        inner.store.register_trace_entry(&id, &o.path).await?;
+                    }
+                    built.insert(
+                        name.clone(),
+                        o.realisation
+                            .clone()
+                            .unwrap_or_else(|| UnkeyedRealisation::new(o.path.clone())),
+                    );
+                }
+                BuildResult {
+                    outcome: BuildOutcome::Success(BuildSuccess {
+                        status: BuildSuccessStatus::Built,
+                        built_outputs: built,
+                    }),
+                    timings,
+                }
+            }
             Monitored::Done(crate::RunOutcome::Failed(f, timings)) => {
+                set.ran(idx, None, None);
                 let f = match f {
                     RunFailure::Builder {
                         status,
@@ -1453,15 +1795,18 @@ async fn build_node(
                     timings,
                 }
             }
-            Monitored::Done(crate::RunOutcome::Lost(reason)) => {
+            Monitored::Done(crate::RunOutcome::Lost(l)) => {
+                // Re-placed with the executor penalised (§6); a failed
+                // connect excludes it for this job.
+                set.lost(idx);
+                if l.at == LostAt::Connect {
+                    excluded.insert(idx);
+                }
                 lost += 1;
                 if lost > inner.config.max_lost_retries {
-                    failure(
-                        BuildFailureStatus::TransientFailure,
-                        msg::lost(sd, &drv_path, &reason),
-                    )
+                    failure(BuildFailureStatus::TransientFailure, lost_msg(&l))
                 } else {
-                    cx.warn(&format!("{}; retrying", msg::lost(sd, &drv_path, &reason)));
+                    cx.warn(&format!("{}; retrying", lost_msg(&l)));
                     continue;
                 }
             }
@@ -1483,4 +1828,46 @@ async fn build_node(
             },
         });
     }
+}
+
+/// The closure of `inputs`, as far as the store (and the holders) know
+/// references; fills `meta` with what is known of each path.
+async fn input_closure(
+    inner: &Inner,
+    inputs: &BTreeSet<StorePath>,
+    meta: &mut HashMap<StorePath, PathMeta>,
+) -> Result<Vec<StorePath>, String> {
+    let mut seen: BTreeSet<StorePath> = BTreeSet::new();
+    let mut stack: Vec<StorePath> = inputs.iter().cloned().collect();
+    while let Some(p) = stack.pop() {
+        if !seen.insert(p.clone()) {
+            continue;
+        }
+        let m = match inner.store.path_meta(&p).await? {
+            Some(m) => Some(m),
+            None => inner.executors.holders().get(&p).map(|h| h.meta),
+        };
+        if let Some(m) = m {
+            stack.extend(m.references.iter().filter(|r| !seen.contains(*r)).cloned());
+            meta.insert(p, m);
+        }
+    }
+    Ok(seen.into_iter().collect())
+}
+
+/// The paths of `closure` that are only on remote holders.
+async fn missing_at_home(
+    inner: &Inner,
+    closure: &[StorePath],
+) -> Result<BTreeSet<StorePath>, String> {
+    let mut out = BTreeSet::new();
+    if inner.executors.holders().is_empty() {
+        return Ok(out);
+    }
+    for p in closure {
+        if inner.executors.holders().holds(p) && !inner.store.is_valid(p).await? {
+            out.insert(p.clone());
+        }
+    }
+    Ok(out)
 }

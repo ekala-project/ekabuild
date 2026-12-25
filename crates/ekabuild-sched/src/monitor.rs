@@ -15,7 +15,7 @@ use ekabuild_core::BuildTimings;
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
-use crate::executor::{BuildEvent, EventSink, RunOutcome};
+use crate::executor::{BuildEvent, EventSink, Executor, RunOutcome};
 use crate::graph::{NodeCx, Policy};
 use crate::pool::Grant;
 use crate::{BuildJob, Inner};
@@ -104,9 +104,10 @@ fn deadline(p: &Policy, started: Instant, last_output: Instant) -> Option<(Insta
     }
 }
 
-/// Run `job` on the executor and watch it.
+/// Run `job` on `executor` and watch it.
 pub(crate) async fn run(
     inner: &Inner,
+    executor: &dyn Executor,
     cx: &NodeCx,
     policy: &mut watch::Receiver<Policy>,
     job: BuildJob,
@@ -121,7 +122,7 @@ pub(crate) async fn run(
         start_time: inner.clock.now(),
         ..BuildTimings::default()
     };
-    let mut fut = inner.executor.run(job, grant, EventSink(tx));
+    let mut fut = executor.run(job, grant, EventSink(tx));
     let mut events_open = true;
     let mut policy_open = true;
     loop {

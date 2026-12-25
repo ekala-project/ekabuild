@@ -2,9 +2,11 @@
 //! §4.4, §5).
 //!
 //! An [`Executor`] runs one build of a resolved derivation whose inputs are
-//! valid locally. In M3 the only executor is `ekabuild-build`'s
-//! `LocalExecutor`; in M5 remote machines (stock `ssh-ng` daemons, ekabuild
-//! peers, leases) become executors too, and placement picks one.
+//! valid at home or at a holder named in the job's [`StagingPlan`]. The
+//! local executor is `ekabuild-build`'s `LocalExecutor`; remote machines
+//! (stock `ssh-ng`/`ssh` daemons, ekabuild peers) implement
+//! [`RemoteExecutor`] too, and placement ([`crate::place`]) picks one per
+//! job (`docs/m5-design.md` §2.1).
 //!
 //! The scheduler, not the executor, owns the log sink, `max-silent-time`,
 //! `timeout`, `max-build-log-size` and the `log-lines` tail: it watches the
@@ -14,25 +16,53 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::Bytes;
 use ekabuild_core::derivation::{BasicDerivation, DerivationOptions};
 use ekabuild_core::{
     BuildFailure, BuildFailureStatus, BuildTimings, StorePath, UnkeyedRealisation,
+    UnkeyedValidPathInfo,
 };
 use futures::future::BoxFuture;
+use futures::stream::BoxStream;
 use tokio::sync::mpsc;
 
 use crate::BuildMode;
 use crate::locks::PathLocks;
+use crate::place::{ExecStats, PathInventory, StagingPlan};
 use crate::pool::{Grant, TokenPool};
 
 /// Identifies an executor in logs and in placement decisions.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ExecutorId(pub String);
 
+/// An executor's trust class (Decision 7, `docs/m5-design.md` §5.1).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum TrustClass {
+    /// All jobs; imports need a machine signature or a verified CA.
+    #[default]
+    Trusted,
+    /// Jobs that are not `trusted_only`; outputs need a second executor's
+    /// agreement before they are used.
+    Verified,
+    /// Fixed-output derivations only.
+    Untrusted,
+}
+
+impl TrustClass {
+    /// Whether an executor of this class may run `job` (§5.1).
+    pub fn admits(self, job: &JobShape) -> bool {
+        match self {
+            Self::Trusted => true,
+            Self::Verified => !job.trusted_only,
+            Self::Untrusted => job.is_fod && !job.trusted_only,
+        }
+    }
+}
+
 /// What placement looks at (OR §6 (a)): system, features, locality
-/// preference. Trust needs and closure size join in M5.
+/// preference, trust needs, the input closure and the expected duration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JobShape {
     /// The derivation's `system`.
@@ -43,6 +73,33 @@ pub struct JobShape {
     pub prefer_local_build: bool,
     /// `builtin:` builders run on any platform.
     pub is_builtin: bool,
+    /// A fixed-output derivation (the only jobs `untrusted` executors take).
+    pub is_fod: bool,
+    /// Must stay on `trusted` executors (§5.1: FODs with `impureEnvVars`,
+    /// `__noChroot`, `remote-trusted-only`).
+    pub trusted_only: bool,
+    /// The inputs' closure, as far as the store knows the references
+    /// (computed only when there is more than one executor; empty
+    /// otherwise).
+    pub input_closure: Arc<[StorePath]>,
+    /// Expected duration from build history, if any.
+    pub est: Option<Duration>,
+}
+
+impl JobShape {
+    /// A shape with only system and features (tests, simple callers).
+    pub fn new(system: impl Into<String>, required_features: BTreeSet<String>) -> Self {
+        Self {
+            system: system.into(),
+            required_features,
+            prefer_local_build: false,
+            is_builtin: false,
+            is_fod: false,
+            trusted_only: false,
+            input_closure: Arc::from(Vec::new()),
+            est: None,
+        }
+    }
 }
 
 /// Why an executor cannot run a job: upstream's `WrongLocalStore`
@@ -105,6 +162,10 @@ pub struct BuildJob {
     /// The scheduler's output locks, for an output that ends up at a path
     /// the job did not lock.
     pub path_locks: PathLocks,
+    /// What a remote executor must make present before it builds (from
+    /// placement, §3.3). `None` for the local executor, whose inputs are
+    /// valid at home.
+    pub staging: Option<StagingPlan>,
 }
 
 /// A structured `@nix` log line or activity (`LogJson` in the design);
@@ -175,36 +236,151 @@ pub enum RunFailure {
 /// The outputs a build registered, by output name.
 pub type BuiltOutputs = BTreeMap<String, UnkeyedRealisation>;
 
+/// An output valid on a remote executor but not (yet) at home
+/// (Decision 8, lazy copy-back).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteOutput {
+    pub path: StorePath,
+    /// The remote's path info: narHash, narSize, references, CA, sigs.
+    pub info: UnkeyedValidPathInfo,
+    /// For floating CA outputs, the build-trace entry the remote claims.
+    pub realisation: Option<UnkeyedRealisation>,
+}
+
+/// A remote build's outputs, by output name.
+pub type RemoteOutputs = BTreeMap<String, RemoteOutput>;
+
+/// Where a run was lost (`docs/m5-design.md` §6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LostAt {
+    /// Connecting or handshaking failed: re-placed without this executor.
+    Connect,
+    /// Making the inputs present failed.
+    Staging,
+    /// The connection went while the builder ran.
+    Running,
+    /// The outputs were built but could not be fetched.
+    AfterBuild,
+}
+
+/// A run lost without a verdict (machine gone, connection dropped).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Lost {
+    pub at: LostAt,
+    /// For the warning and, after the last retry, the failure message.
+    pub reason: String,
+}
+
+impl Lost {
+    pub fn new(at: LostAt, reason: impl Into<String>) -> Self {
+        Self {
+            at,
+            reason: reason.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for Lost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.reason)
+    }
+}
+
 /// The end of a run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RunOutcome {
-    /// The outputs are registered and valid (a remote executor's come from
-    /// signature-checked copy-back). In check mode nothing is registered
-    /// and the map may be empty.
+    /// The outputs are registered and valid at home. In check mode nothing
+    /// is registered and the map may be empty.
     Registered(BuiltOutputs, BuildTimings),
+    /// The outputs are valid on the executor, not at home: they are
+    /// fetched when there is home demand (§4.2).
+    BuiltRemote(RemoteOutputs, BuildTimings),
     Failed(RunFailure, BuildTimings),
-    /// The run was lost (machine gone, connection dropped) without a
-    /// verdict. Retried; never reaches clients.
-    Lost(String),
+    /// The run was lost without a verdict. Re-placed; never reaches
+    /// clients unless retries are exhausted.
+    Lost(Lost),
 }
 
-/// A place builds run: the local machine now, remote machines in M5.
+/// A place builds run: the local machine, or a remote one.
 pub trait Executor: Send + Sync + 'static {
     fn id(&self) -> ExecutorId;
 
-    /// System, feature and (M5) trust-class eligibility (Decision 7).
+    /// The trust class (the local executor is [`TrustClass::Trusted`]).
+    fn class(&self) -> TrustClass;
+
+    /// System and feature eligibility (`canBuildLocally`, or upstream's
+    /// `Machine` predicates for a remote). Trust class and health are
+    /// checked by the scheduler.
     fn eligible(&self, job: &JobShape) -> Result<(), Rejection>;
 
-    /// This executor's slots: local `max-jobs`/`build-cpus`, or a remote
-    /// machine's capacity.
+    /// This executor's slots: local `max-jobs`/`build-cpus` (Decision
+    /// 22), or a remote machine's `maxJobs`.
     fn pool(&self) -> &TokenPool;
 
-    /// Run `job`. Inputs are valid locally; a remote executor stages them.
-    /// The executor drops `grant` when the builder exits, so that output
-    /// registration and the post-build hook do not hold a slot. It
-    /// registers the outputs, runs the post-build hook and deletes
-    /// present-but-invalid outputs first, as upstream's local builder does.
-    /// Dropping the future kills the build.
+    /// The remote side, `None` for the local executor.
+    fn remote(&self) -> Option<&dyn RemoteExecutor> {
+        None
+    }
+
+    /// Run `job`. Its inputs are valid at home, or (remote executors) at
+    /// a holder named in `job.staging`, which the executor makes present
+    /// first. The executor drops `grant` when the builder exits, so that
+    /// output registration and the post-build hook do not hold a slot.
+    /// The local executor registers the outputs, runs the post-build hook
+    /// and deletes present-but-invalid outputs first, as upstream's local
+    /// builder does. Dropping the future kills the build.
     fn run(&self, job: BuildJob, grant: Grant, events: EventSink)
     -> BoxFuture<'static, RunOutcome>;
+}
+
+/// Why a fetch from a remote failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FetchError {
+    /// The connection or the remote path went away.
+    Lost(Lost),
+    /// The import check refused it (§5.2): the machine is quarantined.
+    Rejected(String),
+}
+
+/// Where fetched paths go: the daemon's import path (`NarIngest`, with
+/// the trust check of §5 before anything becomes valid).
+pub trait ImportSink: Send + Sync + 'static {
+    /// Import one path, whose references are already valid at home.
+    fn import(
+        &self,
+        from: &ExecutorId,
+        class: TrustClass,
+        path: &StorePath,
+        info: &UnkeyedValidPathInfo,
+        nar: BoxStream<'static, std::io::Result<Bytes>>,
+    ) -> BoxFuture<'static, Result<(), FetchError>>;
+}
+
+/// The remote half of an executor (`docs/m5-design.md` §2.1). All
+/// transfers are the executor's; the scheduler decides only what moves.
+pub trait RemoteExecutor: Send + Sync {
+    /// What the remote is known to hold (§3.1).
+    fn inventory(&self) -> &PathInventory;
+
+    /// Which of `paths` are valid on the remote (`QueryValidPaths`
+    /// without substitution). Updates the inventory.
+    fn probe(&self, paths: Vec<StorePath>)
+    -> BoxFuture<'static, Result<BTreeSet<StorePath>, Lost>>;
+
+    /// Make the plan's paths present on the remote (idempotent: staging
+    /// always re-queries).
+    fn stage(&self, plan: StagingPlan, events: EventSink) -> BoxFuture<'static, Result<(), Lost>>;
+
+    /// Copy `paths` (references first) home through `sink`.
+    fn fetch(
+        &self,
+        paths: Vec<StorePath>,
+        sink: Arc<dyn ImportSink>,
+    ) -> BoxFuture<'static, Result<(), FetchError>>;
+
+    /// Keep `paths` alive on the remote while there is demand (§4.3).
+    fn pin(&self, paths: &[StorePath]);
+
+    /// The transfer calibration for the cost model.
+    fn stats(&self) -> ExecStats;
 }

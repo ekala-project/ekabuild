@@ -15,10 +15,12 @@ use ekabuild_core::{
     BuildFailureStatus, BuildResult, BuildTimings, DerivedPath, OutputsSpec, StoreDir, StorePath,
     UnkeyedRealisation,
 };
+use ekabuild_sched::place::PathMeta;
 use ekabuild_sched::{
     BuildEvent, BuildJob, BuildMode, BuildRequest, Clock, EventSink, Executor, ExecutorId, Grant,
-    JobShape, Rejection, RequestOptions, RunFailure, RunOutcome, SchedConfig, Scheduler,
-    StoreResult, StoreView, SubstFailure, SubstOutcome, Substitute, Target, TokenPool,
+    JobShape, Lost, LostAt, Rejection, RequestOptions, RunFailure, RunOutcome, SchedConfig,
+    Scheduler, StoreResult, StoreView, SubstFailure, SubstOutcome, Substitute, Target, TokenPool,
+    TrustClass,
 };
 use futures::FutureExt;
 use futures::future::BoxFuture;
@@ -67,6 +69,8 @@ pub struct FakeStore {
     pub written: Mutex<Vec<StorePath>>,
     /// Build trace: `(drv, output)` to path.
     pub realisations: Mutex<BTreeMap<(StorePath, String), StorePath>>,
+    /// Sizes and references, for placement.
+    pub meta: Mutex<HashMap<StorePath, PathMeta>>,
 }
 
 impl FakeStore {
@@ -196,6 +200,10 @@ impl StoreView for FakeStore {
             .lock()
             .get(&(drv_path.clone(), output.to_owned()))
             .cloned()))
+    }
+
+    fn path_meta(&self, path: &StorePath) -> BoxFuture<'static, StoreResult<Option<PathMeta>>> {
+        ready(Ok(self.meta.lock().get(path).cloned()))
     }
 
     fn write_derivation(
@@ -406,6 +414,10 @@ impl Executor for FakeExecutor {
         ExecutorId("fake".into())
     }
 
+    fn class(&self) -> TrustClass {
+        TrustClass::Trusted
+    }
+
     fn eligible(&self, job: &JobShape) -> Result<(), Rejection> {
         let mut r = Rejection::default();
         if job.system != SYSTEM && !job.is_builtin {
@@ -525,7 +537,7 @@ impl Executor for FakeExecutor {
                 Behaviour::Lost(times) => {
                     tokio::time::sleep(Duration::from_secs(1)).await;
                     if lost_before < times {
-                        RunOutcome::Lost("connection reset".into())
+                        RunOutcome::Lost(Lost::new(LostAt::Running, "connection reset"))
                     } else {
                         RunOutcome::Registered(register(), timings)
                     }

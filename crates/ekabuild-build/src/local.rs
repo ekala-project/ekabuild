@@ -372,6 +372,10 @@ impl Executor for LocalExecutor {
         ExecutorId("local".to_owned())
     }
 
+    fn class(&self) -> ekabuild_sched::TrustClass {
+        ekabuild_sched::TrustClass::Trusted
+    }
+
     /// `canBuildLocally` (`derivation-building-goal.cc:590-620`): the
     /// platform is `system` or one of `extra-platforms` (any for
     /// builtins), and every required feature is in `system-features`.

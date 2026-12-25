@@ -66,6 +66,17 @@ pub trait StoreView: Send + Sync + 'static {
         Box::pin(futures::future::ready(Ok(())))
     }
 
+    /// NAR size and references of a valid path, for placement (input
+    /// closures and the shipping cost). `None` when unknown; the default
+    /// knows nothing, which makes closures their roots only.
+    fn path_meta(
+        &self,
+        path: &StorePath,
+    ) -> BoxFuture<'static, StoreResult<Option<crate::place::PathMeta>>> {
+        let _ = path;
+        Box::pin(futures::future::ready(Ok(None)))
+    }
+
     /// `writeDerivation` of a resolved derivation, before it is built
     /// (`nix:src/libstore/build/derivation-goal.cc:322-338`).
     fn write_derivation(&self, drv: &BasicDerivation)

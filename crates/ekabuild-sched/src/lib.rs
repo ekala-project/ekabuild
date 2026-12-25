@@ -49,9 +49,18 @@
 //! # Not here
 //!
 //! No I/O: the store, substituters, executors and the clock are traits
-//! ([`StoreView`], [`Substitute`], [`Executor`], [`Clock`]). The build hook
-//! and `builders` are unsupported until M5 (Decision 27): a request with
-//! `builders` set gets a warning and builds locally.
+//! ([`StoreView`], [`Substitute`], [`Executor`], [`Clock`]).
+//!
+//! # Placement
+//!
+//! The scheduler holds an [`ExecutorSet`]: the local executor plus remote
+//! machines (M5, `docs/m5-design.md` §2–3). Each build is placed by
+//! [`place`]'s cost model and admitted by the chosen executor's pool; a
+//! lost run is placed again. Outputs built remotely stay there
+//! (`AvailableRemote`) until there is home demand; when every holder is
+//! gone, their producer is rebuilt. Until the daemon configures machines
+//! (M5 WP6) the set holds only the local executor, and a request with
+//! `builders` set gets a warning and builds locally (Decision 27).
 
 mod graph;
 mod locks;
@@ -60,6 +69,7 @@ mod msg;
 mod nodes;
 
 pub mod executor;
+pub mod place;
 pub mod pool;
 pub mod store;
 
@@ -76,10 +86,12 @@ use parking_lot::Mutex;
 use tokio::sync::{Semaphore, mpsc};
 
 pub use executor::{
-    BuildEvent, BuildJob, BuiltOutputs, EventSink, Executor, ExecutorId, JobContext, JobShape,
-    LogJson, Rejection, RunFailure, RunOutcome,
+    BuildEvent, BuildJob, BuiltOutputs, EventSink, Executor, ExecutorId, FetchError, ImportSink,
+    JobContext, JobShape, LogJson, Lost, LostAt, Rejection, RemoteExecutor, RemoteOutput,
+    RemoteOutputs, RunFailure, RunOutcome, TrustClass,
 };
 pub use locks::{PathLockGuard, PathLocks};
+pub use place::{ExecutorSet, MachineSpec, PlaceConfig, StagingPlan};
 pub use pool::{Grant, Priority, Ticket, TokenPool};
 pub use store::{
     Clock, StoreResult, StoreView, SubstFailure, SubstOutcome, Substitute, SystemClock,
@@ -245,7 +257,7 @@ impl SchedConfig {
 pub(crate) struct Inner {
     pub(crate) config: SchedConfig,
     pub(crate) store: Arc<dyn StoreView>,
-    pub(crate) executor: Arc<dyn Executor>,
+    pub(crate) executors: Arc<ExecutorSet>,
     pub(crate) clock: Arc<dyn Clock>,
     pub(crate) graph: Arc<Graph>,
     pub(crate) roots: Mutex<BTreeMap<StorePath, usize>>,
@@ -258,7 +270,7 @@ impl std::fmt::Debug for Inner {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Inner")
             .field("config", &self.config)
-            .field("executor", &self.executor.id())
+            .field("executors", &self.executors)
             .finish_non_exhaustive()
     }
 }
@@ -303,10 +315,21 @@ pub struct Scheduler {
 }
 
 impl Scheduler {
+    /// A scheduler with only the local executor.
     pub fn new(
         config: SchedConfig,
         store: Arc<dyn StoreView>,
         executor: Arc<dyn Executor>,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
+        Self::with_executors(config, store, Arc::new(ExecutorSet::new(executor)), clock)
+    }
+
+    /// A scheduler placing builds on `executors`.
+    pub fn with_executors(
+        config: SchedConfig,
+        store: Arc<dyn StoreView>,
+        executors: Arc<ExecutorSet>,
         clock: Arc<dyn Clock>,
     ) -> Self {
         let subst_jobs = config.max_substitution_jobs.map(Semaphore::new);
@@ -314,7 +337,7 @@ impl Scheduler {
             inner: Arc::new(Inner {
                 config,
                 store,
-                executor,
+                executors,
                 clock,
                 graph: Arc::new(Graph::default()),
                 roots: Mutex::new(BTreeMap::new()),
@@ -354,9 +377,14 @@ impl Scheduler {
         self.inner.roots.lock().keys().cloned().collect()
     }
 
-    /// The executor's pool.
+    /// The local executor's pool (Decision 22's daemon-wide pool).
     pub fn pool(&self) -> &TokenPool {
-        self.inner.executor.pool()
+        self.inner.executors.local().pool()
+    }
+
+    /// The executors builds are placed on.
+    pub fn executors(&self) -> &Arc<ExecutorSet> {
+        &self.inner.executors
     }
 
     /// Unfinished goals in the graph (diagnostics).

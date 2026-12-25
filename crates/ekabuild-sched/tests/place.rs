@@ -1,0 +1,705 @@
+//! Placement over a fake remote executor (`docs/m5-design.md` §3, §6,
+//! §8.4): affinity, wait + ship + run, the shared pools, lost runs,
+//! machine features, lazy copy-back and rebuilds, and the property that
+//! no pool is ever over-committed and every ready job is placed.
+
+#![allow(clippy::unwrap_used)]
+
+mod common;
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use bytes::Bytes;
+use common::*;
+use ekabuild_core::{
+    BuildStatus, BuildSuccessStatus, BuildTimings, Hash, HashAlgo, StorePath, UnkeyedValidPathInfo,
+};
+use ekabuild_sched::place::{
+    ExecStats, MachineSpec, PathInventory, PathMeta, PlaceConfig, StageSource, StagingPlan,
+};
+use ekabuild_sched::{
+    BuildEvent, BuildJob, EventSink, Executor, ExecutorId, ExecutorSet, FetchError, Grant,
+    ImportSink, JobShape, Lost, LostAt, Rejection, RemoteExecutor, RemoteOutput, RequestOptions,
+    RunOutcome, SchedConfig, Scheduler, StoreView, TokenPool, TrustClass,
+};
+use futures::FutureExt;
+use futures::future::BoxFuture;
+use futures::stream::BoxStream;
+use parking_lot::Mutex;
+use proptest::prelude::*;
+
+fn rt() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .start_paused(true)
+        .build()
+        .unwrap()
+}
+
+/// Imports into the fake home store.
+#[derive(Debug)]
+struct HomeSink {
+    store: Arc<FakeStore>,
+    imported: Mutex<Vec<StorePath>>,
+}
+
+impl ImportSink for HomeSink {
+    fn import(
+        &self,
+        _from: &ExecutorId,
+        _class: TrustClass,
+        path: &StorePath,
+        _info: &UnkeyedValidPathInfo,
+        _nar: BoxStream<'static, std::io::Result<Bytes>>,
+    ) -> BoxFuture<'static, Result<(), FetchError>> {
+        self.store.add_valid(path);
+        self.imported.lock().push(path.clone());
+        futures::future::ready(Ok(())).boxed()
+    }
+}
+
+/// A remote machine: holds its own valid set, stages what the plan says,
+/// leaves outputs remote (`BuiltRemote`).
+struct FakeRemote {
+    this: std::sync::Weak<FakeRemote>,
+    name: String,
+    spec: MachineSpec,
+    pool: TokenPool,
+    inventory: PathInventory,
+    valid: Mutex<BTreeSet<StorePath>>,
+    durations: Mutex<HashMap<String, Duration>>,
+    /// Runs left to lose, and where.
+    lose: Mutex<Vec<LostAt>>,
+    /// Fetches left to fail.
+    fetch_failures: AtomicUsize,
+    staged_bytes: AtomicUsize,
+    running: AtomicUsize,
+    peak: AtomicUsize,
+    built: Mutex<Vec<String>>,
+}
+
+impl FakeRemote {
+    fn new(name: &str, max_jobs: u32, speed: f64) -> Arc<Self> {
+        Self::with_features(name, max_jobs, speed, &[], &[])
+    }
+
+    fn with_features(
+        name: &str,
+        max_jobs: u32,
+        speed: f64,
+        supported: &[&str],
+        mandatory: &[&str],
+    ) -> Arc<Self> {
+        let set = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect();
+        Arc::new_cyclic(|this| Self {
+            this: this.clone(),
+            name: name.into(),
+            spec: MachineSpec {
+                systems: BTreeSet::from([SYSTEM.to_owned()]),
+                supported_features: set(supported),
+                mandatory_features: set(mandatory),
+                max_jobs,
+                speed_factor: speed,
+                class: TrustClass::Trusted,
+            },
+            pool: TokenPool::new(max_jobs, max_jobs),
+            inventory: PathInventory::new(),
+            valid: Mutex::new(BTreeSet::new()),
+            durations: Mutex::new(HashMap::new()),
+            lose: Mutex::new(Vec::new()),
+            fetch_failures: AtomicUsize::new(0),
+            staged_bytes: AtomicUsize::new(0),
+            running: AtomicUsize::new(0),
+            peak: AtomicUsize::new(0),
+            built: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn holds(&self, p: &StorePath) -> bool {
+        self.valid.lock().contains(p)
+    }
+
+    fn built(&self, name: &str) -> usize {
+        self.built.lock().iter().filter(|n| *n == name).count()
+    }
+
+    fn stage_now(&self, plan: &StagingPlan) {
+        let mut v = self.valid.lock();
+        for m in &plan.missing {
+            if v.insert(m.path.clone()) {
+                self.staged_bytes
+                    .fetch_add(usize::try_from(m.nar_size).unwrap(), Ordering::SeqCst);
+            }
+        }
+    }
+}
+
+struct Running(Arc<FakeRemote>);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.0.running.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+fn info(size: u64) -> UnkeyedValidPathInfo {
+    let mut i = UnkeyedValidPathInfo::new(Hash::compute(HashAlgo::Sha256, b""));
+    i.nar_size = size;
+    i
+}
+
+impl Executor for FakeRemote {
+    fn id(&self) -> ExecutorId {
+        ExecutorId(self.name.clone())
+    }
+
+    fn class(&self) -> TrustClass {
+        self.spec.class
+    }
+
+    fn eligible(&self, job: &JobShape) -> Result<(), Rejection> {
+        self.spec.eligible(job)
+    }
+
+    fn pool(&self) -> &TokenPool {
+        &self.pool
+    }
+
+    fn remote(&self) -> Option<&dyn RemoteExecutor> {
+        Some(self)
+    }
+
+    fn run(
+        &self,
+        job: BuildJob,
+        grant: Grant,
+        events: EventSink,
+    ) -> BoxFuture<'static, RunOutcome> {
+        let me = self.this.upgrade().unwrap();
+        async move {
+            let _grant = grant;
+            let n = me.running.fetch_add(1, Ordering::SeqCst) + 1;
+            me.peak.fetch_max(n, Ordering::SeqCst);
+            let _r = Running(Arc::clone(&me));
+            let lose = me.lose.lock().pop();
+            if lose == Some(LostAt::Connect) {
+                return RunOutcome::Lost(Lost::new(LostAt::Connect, "connection refused"));
+            }
+            let plan = job.staging.clone().unwrap();
+            me.stage_now(&plan);
+            // Every input must be there now.
+            for p in &plan.closure {
+                assert!(me.holds(p), "{} lacks input {p:?}", me.name);
+            }
+            events.send(BuildEvent::Started {
+                machine: me.name.clone(),
+            });
+            let d = me
+                .durations
+                .lock()
+                .get(&job.drv.name)
+                .copied()
+                .unwrap_or(Duration::from_secs(1));
+            tokio::time::sleep(d).await;
+            if let Some(at) = lose {
+                return RunOutcome::Lost(Lost::new(at, "connection reset"));
+            }
+            let mut outs = BTreeMap::new();
+            for (o, p) in &job.outputs {
+                let p = p.clone().unwrap();
+                me.valid.lock().insert(p.clone());
+                outs.insert(
+                    o.clone(),
+                    RemoteOutput {
+                        path: p,
+                        info: info(1000),
+                        realisation: None,
+                    },
+                );
+            }
+            me.built.lock().push(job.drv.name.clone());
+            RunOutcome::BuiltRemote(outs, BuildTimings::default())
+        }
+        .boxed()
+    }
+}
+
+impl RemoteExecutor for FakeRemote {
+    fn inventory(&self) -> &PathInventory {
+        &self.inventory
+    }
+
+    fn probe(
+        &self,
+        paths: Vec<StorePath>,
+    ) -> BoxFuture<'static, Result<BTreeSet<StorePath>, Lost>> {
+        let v = self.valid.lock();
+        let r = paths.into_iter().filter(|p| v.contains(p)).collect();
+        futures::future::ready(Ok(r)).boxed()
+    }
+
+    fn stage(&self, plan: StagingPlan, _events: EventSink) -> BoxFuture<'static, Result<(), Lost>> {
+        self.stage_now(&plan);
+        futures::future::ready(Ok(())).boxed()
+    }
+
+    fn fetch(
+        &self,
+        paths: Vec<StorePath>,
+        sink: Arc<dyn ImportSink>,
+    ) -> BoxFuture<'static, Result<(), FetchError>> {
+        let fail = self
+            .fetch_failures
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok();
+        let id = self.id();
+        let have: Vec<bool> = paths.iter().map(|p| self.holds(p)).collect();
+        async move {
+            if fail {
+                return Err(FetchError::Lost(Lost::new(LostAt::AfterBuild, "reset")));
+            }
+            for (p, h) in paths.iter().zip(have) {
+                if !h {
+                    return Err(FetchError::Lost(Lost::new(LostAt::AfterBuild, "gone")));
+                }
+                sink.import(
+                    &id,
+                    TrustClass::Trusted,
+                    p,
+                    &info(1000),
+                    Box::pin(futures::stream::empty()),
+                )
+                .await?;
+            }
+            Ok(())
+        }
+        .boxed()
+    }
+
+    fn pin(&self, _paths: &[StorePath]) {}
+
+    fn stats(&self) -> ExecStats {
+        ExecStats::default()
+    }
+}
+
+/// A scheduler over the local fake executor and fake remotes.
+struct Fleet {
+    store: Arc<FakeStore>,
+    local: Arc<FakeExecutor>,
+    remotes: Vec<Arc<FakeRemote>>,
+    sink: Arc<HomeSink>,
+    sched: Scheduler,
+}
+
+impl Fleet {
+    fn new(local_slots: u32, remotes: Vec<Arc<FakeRemote>>, store: Arc<FakeStore>) -> Self {
+        let local = FakeExecutor::new(&store, local_slots, local_slots);
+        let sink = Arc::new(HomeSink {
+            store: Arc::clone(&store),
+            imported: Mutex::new(Vec::new()),
+        });
+        let mut set = ExecutorSet::new(Arc::clone(&local) as Arc<dyn Executor>)
+            .with_import_sink(Arc::clone(&sink) as Arc<dyn ImportSink>)
+            .with_config(PlaceConfig::default());
+        for r in &remotes {
+            set = set.with_remote(Arc::clone(r) as Arc<dyn Executor>, r.spec.speed_factor);
+        }
+        let sched = Scheduler::with_executors(
+            SchedConfig::new(store_dir()),
+            Arc::clone(&store) as Arc<dyn StoreView>,
+            Arc::new(set),
+            Arc::new(FixedClock),
+        );
+        Self {
+            store,
+            local,
+            remotes,
+            sink,
+            sched,
+        }
+    }
+
+    async fn build(&self, drvs: &[&StorePath], opts: RequestOptions) -> Vec<BuildStatus> {
+        let targets = drvs.iter().map(|d| built(d)).collect();
+        let res = self
+            .sched
+            .submit(request(targets, opts))
+            .finish()
+            .await
+            .unwrap();
+        res.into_iter().map(|r| r.unwrap().status()).collect()
+    }
+}
+
+fn no_local() -> RequestOptions {
+    RequestOptions {
+        max_jobs: 0,
+        ..RequestOptions::default()
+    }
+}
+
+const BUILT: BuildStatus = BuildStatus::Success(BuildSuccessStatus::Built);
+
+/// A source of `size` bytes, valid at home.
+fn source(store: &FakeStore, name: &str, size: u64) -> StorePath {
+    let p = sp(name);
+    store.add_valid(&p);
+    store.meta.lock().insert(
+        p.clone(),
+        PathMeta {
+            nar_size: size,
+            references: BTreeSet::new(),
+        },
+    );
+    p
+}
+
+#[tokio::test(start_paused = true)]
+async fn affinity_follows_the_inputs() {
+    let store = Arc::new(FakeStore::default());
+    let big = source(&store, "big", 1_000_000_000);
+    let r1 = FakeRemote::new("r1", 1, 1.0);
+    let r2 = FakeRemote::new("r2", 1, 1.0);
+    r2.valid.lock().insert(big.clone());
+    let f = Fleet::new(1, vec![r1, r2], store);
+    let x = f.store.drv("x", &[], &[&big]);
+    assert_eq!(f.build(&[&x], no_local()).await, vec![BUILT]);
+    assert_eq!(f.remotes[1].built("x"), 1);
+    assert_eq!(f.remotes[0].staged_bytes.load(Ordering::SeqCst), 0);
+    // Copied home: it is a target.
+    assert!(f.store.is_valid_now(&out_path("x", "out")));
+    let d = f.sched.executors().decisions();
+    let line = d.last().unwrap().to_string();
+    assert!(line.starts_with("place ") && line.contains(" -> r2 ") && line.contains("alt=r1"));
+}
+
+/// The affine machine is busy: wait for it when shipping costs more than
+/// the wait (plus its bounded-load penalty), ship to the free one
+/// otherwise (`max(W, S) + R + Π`).
+#[tokio::test(start_paused = true)]
+async fn wait_ship_run() {
+    for (size, expect) in [(2_000_000_000u64, 0usize), (100_000_000, 1)] {
+        let store = Arc::new(FakeStore::default());
+        let src = source(&store, "src", size);
+        let r1 = FakeRemote::new("r1", 1, 1.0);
+        let r2 = FakeRemote::new("r2", 1, 1.0);
+        r1.valid.lock().insert(src.clone());
+        r1.durations
+            .lock()
+            .insert("busy".into(), Duration::from_secs(30));
+        let f = Fleet::new(1, vec![r1, r2], store);
+        let busy = f.store.drv("busy", &[], &[&src]);
+        let x = f.store.drv("x", &[], &[&src]);
+        let h = f.sched.submit(request(vec![built(&busy)], no_local()));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(f.remotes[0].running.load(Ordering::SeqCst), 1);
+        assert_eq!(f.build(&[&x], no_local()).await, vec![BUILT]);
+        h.finish().await.unwrap();
+        let log: Vec<String> = f
+            .sched
+            .executors()
+            .decisions()
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(f.remotes[expect].built("x"), 1, "size {size}: {log:#?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn faster_machines_win() {
+    let store = Arc::new(FakeStore::default());
+    let slow = FakeRemote::new("slow", 1, 1.0);
+    let fast = FakeRemote::new("fast", 1, 4.0);
+    let f = Fleet::new(1, vec![slow, fast], store);
+    let x = f.store.drv("x", &[], &[]);
+    // Local (speed 1) and both remotes are free; the fast one wins.
+    assert_eq!(f.build(&[&x], RequestOptions::default()).await, vec![BUILT]);
+    assert_eq!(f.remotes[1].built("x"), 1);
+    assert_eq!(f.local.stats.completed("x"), 0);
+}
+
+/// Decision 22: each machine has its own pool, local is the daemon-wide
+/// one, and `max-jobs = 0` removes only local.
+#[tokio::test(start_paused = true)]
+async fn shared_pools() {
+    let store = Arc::new(FakeStore::default());
+    let r1 = FakeRemote::new("r1", 1, 1.0);
+    let r2 = FakeRemote::new("r2", 2, 1.0);
+    let f = Fleet::new(2, vec![r1, r2], store);
+    let mut handles = Vec::new();
+    for k in 0..3 {
+        let drvs: Vec<StorePath> = (0..6)
+            .map(|i| f.store.drv(&format!("j{k}-{i}"), &[], &[]))
+            .collect();
+        let opts = if k == 2 {
+            no_local()
+        } else {
+            RequestOptions::default()
+        };
+        handles.push(
+            f.sched
+                .submit(request(drvs.iter().map(built).collect(), opts)),
+        );
+    }
+    for h in handles {
+        for r in h.finish().await.unwrap() {
+            assert_eq!(r.unwrap().status(), BUILT);
+        }
+    }
+    assert!(f.local.stats.peak.load(Ordering::SeqCst) <= 2);
+    assert!(f.remotes[0].peak.load(Ordering::SeqCst) <= 1);
+    assert!(f.remotes[1].peak.load(Ordering::SeqCst) <= 2);
+    for i in 0..6 {
+        assert_eq!(f.local.stats.completed(&format!("j2-{i}")), 0);
+    }
+    let remote: usize = f.remotes.iter().map(|r| r.built.lock().len()).sum();
+    assert!(remote > 0);
+    assert_eq!(
+        remote + f.local.stats.completed.lock().values().sum::<usize>(),
+        18
+    );
+    assert_eq!(f.sched.pool().in_use(), (0, 0));
+}
+
+/// A lost run is placed again, elsewhere when the connect failed.
+#[tokio::test(start_paused = true)]
+async fn lost_runs_move() {
+    let store = Arc::new(FakeStore::default());
+    let flaky = FakeRemote::new("flaky", 1, 4.0);
+    flaky.lose.lock().push(LostAt::Connect);
+    let steady = FakeRemote::new("steady", 1, 1.0);
+    let f = Fleet::new(1, vec![flaky, steady], store);
+    let x = f.store.drv("x", &[], &[]);
+    let (res, events) = f
+        .sched
+        .submit(request(vec![built(&x)], no_local()))
+        .finish_with_events()
+        .await;
+    assert_eq!(res.unwrap()[0].as_ref().unwrap().status(), BUILT);
+    assert_eq!(f.remotes[0].built("x"), 0);
+    assert_eq!(f.remotes[1].built("x"), 1);
+    let warned = events
+        .iter()
+        .filter(|e| matches!(e, ekabuild_sched::RequestEvent::Warning(w) if w.contains("connection refused; retrying")))
+        .count();
+    assert_eq!(warned, 1);
+    let h = f.sched.executors().health(1).unwrap();
+    assert_eq!(h.consecutive_failures, 1);
+    assert!(h.p_success.get() < 1.0);
+
+    // Lost while running on the only machine: retried there, then
+    // `TransientFailure` once retries are exhausted.
+    let store = Arc::new(FakeStore::default());
+    let only = FakeRemote::new("only", 1, 1.0);
+    only.lose.lock().extend([LostAt::Running; 5]);
+    let f = Fleet::new(1, vec![only], store);
+    let x = f.store.drv("x", &[], &[]);
+    assert_eq!(
+        f.build(&[&x], no_local()).await,
+        vec![BuildStatus::Failure(
+            ekabuild_core::BuildFailureStatus::TransientFailure
+        )]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn machine_features() {
+    let store = Arc::new(FakeStore::default());
+    let kvm = FakeRemote::with_features("kvm", 1, 1.0, &["kvm"], &[]);
+    let bench = FakeRemote::with_features("bench", 1, 8.0, &[], &["benchmark"]);
+    let f = Fleet::new(1, vec![kvm, bench], store);
+    let needs_kvm = f.store.drv("needs-kvm", &[], &[]);
+    f.store.set_env(&needs_kvm, "requiredSystemFeatures", "kvm");
+    let plain = f.store.drv("plain", &[], &[]);
+    let benchmark = f.store.drv("benchmark", &[], &[]);
+    f.store
+        .set_env(&benchmark, "requiredSystemFeatures", "benchmark");
+    assert_eq!(
+        f.build(&[&needs_kvm, &plain, &benchmark], no_local()).await,
+        vec![BUILT; 3]
+    );
+    assert_eq!(f.remotes[0].built("needs-kvm"), 1);
+    // `mandatoryMet`: the fast bench machine takes only benchmark jobs.
+    assert_eq!(f.remotes[0].built("plain"), 1);
+    assert_eq!(f.remotes[1].built("benchmark"), 1);
+    assert_eq!(f.remotes[1].built.lock().len(), 1);
+
+    // Nothing eligible: upstream's `InputRejected` text, as before.
+    let gpu = f.store.drv("gpu", &[], &[]);
+    f.store.set_env(&gpu, "requiredSystemFeatures", "gpu");
+    assert_eq!(
+        f.build(&[&gpu], RequestOptions::default()).await,
+        vec![BuildStatus::Failure(
+            ekabuild_core::BuildFailureStatus::InputRejected
+        )]
+    );
+}
+
+/// Intermediates stay remote (Decision 8); a consumer placed at home
+/// fetches them; a lost holder makes the producer rebuild.
+#[tokio::test(start_paused = true)]
+async fn lazy_copy_back_and_rebuild() {
+    let store = Arc::new(FakeStore::default());
+    let r1 = FakeRemote::new("r1", 1, 4.0);
+    let f = Fleet::new(1, vec![r1], store);
+    let x = f.store.drv("x", &[], &[]);
+    let y = f.store.drv("y", &[&x], &[]);
+    assert_eq!(f.build(&[&y], no_local()).await, vec![BUILT]);
+    assert_eq!(f.remotes[0].built("x"), 1);
+    assert_eq!(f.remotes[0].built("y"), 1);
+    assert!(f.store.is_valid_now(&out_path("y", "out")));
+    assert!(!f.store.is_valid_now(&out_path("x", "out")));
+    assert_eq!(*f.sink.imported.lock(), vec![out_path("y", "out")]);
+
+    // A consumer only home can build: x is fetched; the first holder
+    // fails three times, so x is rebuilt (on r1 again) and then fetched.
+    let z = f.store.drv("z", &[&x], &[]);
+    f.store
+        .set_env(&z, "requiredSystemFeatures", "ca-derivations");
+    f.remotes[0].fetch_failures.store(3, Ordering::SeqCst);
+    assert_eq!(f.build(&[&z], RequestOptions::default()).await, vec![BUILT]);
+    assert_eq!(f.local.stats.completed("z"), 1);
+    assert_eq!(f.remotes[0].built("x"), 2);
+    assert!(f.store.is_valid_now(&out_path("x", "out")));
+}
+
+/// The staging plan lists what the remote lacks, with its source.
+#[tokio::test(start_paused = true)]
+async fn staging_plan_sources() {
+    let store = Arc::new(FakeStore::default());
+    let a = source(&store, "a", 10);
+    let b = source(&store, "b", 20);
+    let r1 = FakeRemote::new("r1", 1, 1.0);
+    r1.valid.lock().insert(a.clone());
+    let f = Fleet::new(0, vec![r1], store);
+    let x = f.store.drv("x", &[], &[&a, &b]);
+    assert_eq!(f.build(&[&x], RequestOptions::default()).await, vec![BUILT]);
+    // Only b was shipped.
+    assert_eq!(f.remotes[0].staged_bytes.load(Ordering::SeqCst), 20);
+    let _ = StageSource::Home;
+}
+
+// ---------------------------------------------------------------------
+// Properties
+
+#[derive(Debug, Clone)]
+struct Case {
+    local: u32,
+    /// `(maxJobs, speed)` per machine.
+    machines: Vec<(u32, u32)>,
+    /// Per node: dependencies (earlier nodes) and duration.
+    nodes: Vec<(Vec<usize>, u64)>,
+    requests: Vec<(Vec<usize>, bool)>,
+    lost: Vec<usize>,
+}
+
+fn case() -> impl Strategy<Value = Case> {
+    (
+        0u32..3,
+        prop::collection::vec((1u32..4, 1u32..5), 1..4),
+        1usize..10,
+    )
+        .prop_flat_map(|(local, machines, n)| {
+            let nodes = (0..n)
+                .map(|i| {
+                    (
+                        prop::collection::btree_set(0..i.max(1), 0..=i.min(3)),
+                        1u64..20,
+                    )
+                        .prop_map(move |(deps, d)| {
+                            (deps.into_iter().filter(|&j| j < i).collect(), d)
+                        })
+                })
+                .collect::<Vec<_>>();
+            let requests =
+                prop::collection::vec((prop::collection::vec(0..n, 1..4), any::<bool>()), 1..4);
+            let lost = prop::collection::vec(0..machines.len(), 0..3);
+            (Just(local), Just(machines), nodes, requests, lost)
+        })
+        .prop_map(|(local, machines, nodes, requests, lost)| Case {
+            local,
+            machines,
+            nodes,
+            requests,
+            lost,
+        })
+}
+
+fn run_case(c: &Case) -> Result<(), TestCaseError> {
+    rt().block_on(async {
+        let store = Arc::new(FakeStore::default());
+        let remotes: Vec<_> = c
+            .machines
+            .iter()
+            .enumerate()
+            .map(|(i, (jobs, speed))| FakeRemote::new(&format!("m{i}"), *jobs, f64::from(*speed)))
+            .collect();
+        for &m in &c.lost {
+            remotes[m].lose.lock().push(LostAt::Running);
+        }
+        let f = Fleet::new(c.local, remotes, store);
+        let mut drvs = Vec::new();
+        for (i, (deps, d)) in c.nodes.iter().enumerate() {
+            let name = format!("n{i}");
+            let ds: Vec<_> = deps.iter().map(|&j| &drvs[j]).collect();
+            let p = f.store.drv(&name, &ds, &[]);
+            for r in &f.remotes {
+                r.durations
+                    .lock()
+                    .insert(name.clone(), Duration::from_secs(*d));
+            }
+            f.local
+                .set(&name, Behaviour::Ok(Duration::from_secs(*d), vec![]));
+            drvs.push(p);
+        }
+        let mut handles = Vec::new();
+        for (r, local) in &c.requests {
+            let targets = r.iter().map(|&i| built(&drvs[i])).collect();
+            let opts = RequestOptions {
+                max_jobs: u32::from(*local),
+                keep_going: true,
+                ..RequestOptions::default()
+            };
+            handles.push(f.sched.submit(request(targets, opts)));
+        }
+        for h in handles {
+            let res = h.finish().await.map_err(TestCaseError::fail)?;
+            for r in res {
+                let r = r.ok_or_else(|| TestCaseError::fail("cancelled goal"))?;
+                prop_assert_eq!(r.status(), BUILT);
+            }
+        }
+        // Never over-commit a machine's `maxJobs` or the daemon pool.
+        prop_assert!(f.local.stats.peak.load(Ordering::SeqCst) <= c.local as usize);
+        for (r, (jobs, _)) in f.remotes.iter().zip(&c.machines) {
+            prop_assert!(r.peak.load(Ordering::SeqCst) <= *jobs as usize);
+            prop_assert_eq!(r.pool.in_use(), (0, 0));
+        }
+        prop_assert_eq!(f.sched.pool().in_use(), (0, 0));
+        prop_assert_eq!(f.sched.live_goals(), 0);
+        prop_assert!(f.sched.executors().queue().is_empty());
+        // Every wanted target is home.
+        for (r, _) in &c.requests {
+            for &i in r {
+                let out = out_path(&format!("n{i}"), "out");
+                prop_assert!(f.store.is_valid_now(&out));
+            }
+        }
+        Ok(())
+    })
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(48))]
+
+    /// Every ready job is eventually placed, and no pool is over-committed.
+    #[test]
+    fn placement_is_bounded_and_live(c in case()) {
+        run_case(&c)?;
+    }
+}

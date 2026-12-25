@@ -23,11 +23,32 @@
 //! them back).
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use parking_lot::Mutex;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use tokio::time::Instant;
+
+/// Ticket numbers are global, so that a ticket keeps its FIFO position in
+/// whichever executor's pool placement sends it to (`docs/m5-design.md`
+/// §3.3: one ready-queue order).
+static NEXT_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// The admission order: priority class after aging, then rank, then FIFO.
+/// Shared by every pool and by placement's ready queue
+/// ([`crate::place::ReadyQueue`]), so the order is defined once.
+pub(crate) fn order_key(
+    class: Priority,
+    since: Instant,
+    rank: &[u64],
+    seq: u64,
+    now: Instant,
+    aging: Duration,
+) -> (u8, &[u64], u64) {
+    let waited = now.saturating_duration_since(since).as_secs() / aging.as_secs().max(1);
+    (class.promoted(waited), rank, seq)
+}
 
 /// Admission priority class. Lower is served first.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -66,11 +87,20 @@ struct PoolState {
     used_slots: u32,
     used_cpus: u32,
     queue: Vec<Waiter>,
-    next_seq: u64,
     aging: Duration,
     /// Admission order within a class, by ticket (`set_rank`).
     ranks: std::collections::HashMap<u64, Vec<u64>>,
     settle: Duration,
+    /// Told when a slot is released or the limits change (placement ticks).
+    listeners: Vec<Arc<watch::Sender<u64>>>,
+}
+
+impl PoolState {
+    fn notify(&self) {
+        for l in &self.listeners {
+            l.send_modify(|n| *n = n.wrapping_add(1));
+        }
+    }
 }
 
 /// A pool of build slots and CPU tokens. Cloning shares the pool.
@@ -86,6 +116,30 @@ pub struct TokenPool {
 pub struct Ticket {
     seq: u64,
     since: Instant,
+}
+
+impl Ticket {
+    /// A new place at the back of every pool's queue.
+    pub fn new() -> Self {
+        Self {
+            seq: NEXT_SEQ.fetch_add(1, Ordering::Relaxed) + 1,
+            since: Instant::now(),
+        }
+    }
+
+    pub(crate) fn seq(&self) -> u64 {
+        self.seq
+    }
+
+    pub(crate) fn since(&self) -> Instant {
+        self.since
+    }
+}
+
+impl Default for Ticket {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// An admitted build: one slot and [`Grant::cores`] CPU tokens. Dropping
@@ -115,6 +169,7 @@ impl Drop for Grant {
         st.used_slots -= 1;
         st.used_cpus -= self.cores;
         dispatch(&pool, &mut st);
+        st.notify();
     }
 }
 
@@ -122,15 +177,13 @@ impl Drop for Grant {
 fn dispatch(pool: &Arc<Mutex<PoolState>>, st: &mut PoolState) {
     while st.used_slots < st.slots && !st.queue.is_empty() {
         let now = Instant::now();
-        let aging = st.aging.as_secs().max(1);
         let Some(best) = st
             .queue
             .iter()
             .enumerate()
             .min_by_key(|(_, w)| {
-                let waited = now.saturating_duration_since(w.since).as_secs() / aging;
                 let rank = st.ranks.get(&w.seq).map_or(&[u64::MAX][..], Vec::as_slice);
-                (w.class.promoted(waited), rank, w.seq)
+                order_key(w.class, w.since, rank, w.seq, now, st.aging)
             })
             .map(|(i, _)| i)
         else {
@@ -184,10 +237,10 @@ impl TokenPool {
                 used_slots: 0,
                 used_cpus: 0,
                 queue: Vec::new(),
-                next_seq: 0,
                 aging: DEFAULT_AGING,
                 ranks: std::collections::HashMap::new(),
                 settle: Duration::ZERO,
+                listeners: Vec::new(),
             })),
         }
     }
@@ -213,6 +266,11 @@ impl TokenPool {
         self.state.lock().ranks.insert(ticket.seq, rank);
     }
 
+    /// Bump `tick` whenever a slot is released or the limits change.
+    pub fn add_listener(&self, tick: Arc<watch::Sender<u64>>) {
+        self.state.lock().listeners.push(tick);
+    }
+
     /// Change the limits (a settings reload). Running builds keep their
     /// grants; admission follows the new limits.
     pub fn set_limits(&self, slots: u32, cpus: u32) {
@@ -220,6 +278,7 @@ impl TokenPool {
         st.slots = slots;
         st.cpus = cpus.max(slots);
         dispatch(&self.state, &mut st);
+        st.notify();
     }
 
     /// `(slots, cpus)`.
@@ -239,14 +298,15 @@ impl TokenPool {
         self.state.lock().queue.len()
     }
 
-    /// A new place at the back of the queue.
+    /// A new place at the back of the queue (of every pool: ticket
+    /// numbers are global).
     pub fn ticket(&self) -> Ticket {
-        let mut st = self.state.lock();
-        st.next_seq += 1;
-        Ticket {
-            seq: st.next_seq,
-            since: Instant::now(),
-        }
+        Ticket::new()
+    }
+
+    /// Whether `ticket` is waiting in this pool.
+    pub fn is_waiting(&self, ticket: Ticket) -> bool {
+        self.state.lock().queue.iter().any(|w| w.seq == ticket.seq)
     }
 
     /// Why a build would not be admitted right now (`actBuildWaiting`

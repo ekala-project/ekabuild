@@ -1,0 +1,438 @@
+//! The cost model (`docs/m5-design.md` §3.2; OR §3.4 restricted to M5's
+//! signals) and the selection rule (§3.3). Seconds throughout; plain
+//! arithmetic, no I/O.
+
+use std::time::Duration;
+
+use crate::executor::ExecutorId;
+
+/// Placement tunables. The daemon fills these from `ekabuild-config`
+/// (WP2/WP6); the defaults are the design's.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlaceConfig {
+    /// `remote-inventory-ttl`.
+    pub inventory_ttl: Duration,
+    /// Near-ties within this fraction of the best go to a power-of-two
+    /// choice weighted by free slots.
+    pub tie: f64,
+    /// `remote-max-delay`: the absolute part of the delay cap.
+    pub max_delay: Duration,
+    /// Bounded-load slack `ε` and weight `λ`.
+    pub epsilon: f64,
+    pub lambda: f64,
+    /// Expected duration of a job without history.
+    pub default_est: Duration,
+    /// Placement re-evaluation debounce (a tick).
+    pub debounce: Duration,
+    /// Expected output size of a job without history, for `B`.
+    pub out_bytes_prior: u64,
+    /// Probability that an unknown inventory entry is present.
+    pub unknown_present: f64,
+    /// Circuit breaker: `disabled_until = now + base · 2^n`, capped.
+    pub backoff_base: Duration,
+    pub backoff_cap: Duration,
+    /// `remote-quarantine` after a failed import check.
+    pub quarantine: Duration,
+}
+
+impl Default for PlaceConfig {
+    fn default() -> Self {
+        Self {
+            inventory_ttl: Duration::from_secs(600),
+            tie: 0.05,
+            max_delay: Duration::from_secs(600),
+            epsilon: 0.25,
+            lambda: 1.0,
+            default_est: Duration::from_secs(60),
+            debounce: Duration::from_millis(50),
+            out_bytes_prior: 16 << 20,
+            unknown_present: 0.5,
+            backoff_base: Duration::from_secs(15),
+            backoff_cap: Duration::from_secs(600),
+            quarantine: Duration::from_secs(3600),
+        }
+    }
+}
+
+/// An exponentially weighted moving average with a prior.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Ewma {
+    value: f64,
+    alpha: f64,
+    samples: u32,
+}
+
+impl Ewma {
+    pub fn new(prior: f64, alpha: f64) -> Self {
+        Self {
+            value: prior,
+            alpha,
+            samples: 0,
+        }
+    }
+
+    pub fn update(&mut self, x: f64) {
+        if x.is_finite() {
+            self.value += self.alpha * (x - self.value);
+            self.samples = self.samples.saturating_add(1);
+        }
+    }
+
+    pub fn get(&self) -> f64 {
+        self.value
+    }
+
+    pub fn samples(&self) -> u32 {
+        self.samples
+    }
+}
+
+/// Transfer calibration of one executor (learnt by the executor from its
+/// stagings and copy-backs, §3.2 "Calibration").
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ExecStats {
+    /// Fixed cost of a staging round, seconds (prior 0.3 s).
+    pub c_fixed: f64,
+    /// Per missing path, seconds (prior 10 ms; 5 ms for `ssh-ng` batches).
+    pub c_path: f64,
+    /// Home → executor, bytes per second (prior 100 Mbit/s).
+    pub bw_in: f64,
+    /// Executor → home, bytes per second.
+    pub bw_out: f64,
+    /// NAR bytes per byte on the wire (stock remotes).
+    pub link_compression: f64,
+    /// `ρ(e)`: measured CAS dedup on past stagings (ekabuildd remotes; 0
+    /// for stock ones).
+    pub dedup: f64,
+}
+
+impl Default for ExecStats {
+    fn default() -> Self {
+        Self {
+            c_fixed: 0.3,
+            c_path: 0.010,
+            bw_in: 12.5e6,
+            bw_out: 12.5e6,
+            link_compression: 1.0,
+            dedup: 0.0,
+        }
+    }
+}
+
+/// What `T(j, e)` is computed from, for one candidate.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CostInput {
+    /// `e` can admit the job now.
+    pub free_slot: bool,
+    /// Until the earliest running job on `e` is expected to end, seconds.
+    pub earliest_end: f64,
+    /// Placed but not started work ahead of the job on `e`, seconds.
+    pub queued_work: f64,
+    pub slots: u32,
+    /// Expected missing paths and NAR bytes (unknown entries weighted by
+    /// [`PlaceConfig::unknown_present`]).
+    pub missing_paths: f64,
+    pub missing_bytes: f64,
+    pub stats: ExecStats,
+    /// `est(j)`, seconds.
+    pub est: f64,
+    /// `speed(e)`: the measured ratio est/actual (speedFactor as prior).
+    pub speed: f64,
+    /// Charged cores over cores, at least 1.
+    pub crowding: f64,
+    /// Output bytes to copy home on the critical path (0 at home).
+    pub copy_back_bytes: f64,
+    /// Probability that a run on `e` is not lost.
+    pub p_success: f64,
+    /// `e`'s share of the placed work among the eligible executors.
+    pub share: f64,
+    pub n_eligible: usize,
+}
+
+/// The terms of `T(j, e)`, seconds.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Cost {
+    pub w: f64,
+    pub s: f64,
+    pub r: f64,
+    pub b: f64,
+    pub pi: f64,
+}
+
+impl Cost {
+    /// `max(W, S) + R + B + Π`.
+    pub fn total(&self) -> f64 {
+        self.w.max(self.s) + self.r + self.b + self.pi
+    }
+}
+
+/// `T(j, e)` (§3.2).
+pub fn cost(i: &CostInput, cfg: &PlaceConfig) -> Cost {
+    let w = if i.free_slot {
+        0.0
+    } else {
+        i.earliest_end.max(0.0) + i.queued_work.max(0.0) / f64::from(i.slots.max(1))
+    };
+    let s = if i.missing_paths <= 0.0 && i.missing_bytes <= 0.0 {
+        0.0
+    } else {
+        let bytes = i.missing_bytes.max(0.0) * (1.0 - i.stats.dedup.clamp(0.0, 1.0))
+            / i.stats.link_compression.max(f64::MIN_POSITIVE);
+        i.stats.c_fixed + i.missing_paths.max(0.0) * i.stats.c_path + bytes / i.stats.bw_in.max(1.0)
+    };
+    let r = i.est.max(0.0) / i.speed.max(1e-3) * i.crowding.max(1.0);
+    let b = i.copy_back_bytes.max(0.0) / i.stats.bw_out.max(1.0);
+    let n = i.n_eligible.max(1) as f64;
+    let p = i.p_success.clamp(0.01, 1.0);
+    let pi = (1.0 / p - 1.0) * r + cfg.lambda * (i.share - (1.0 + cfg.epsilon) / n).max(0.0) * r;
+    Cost { w, s, r, b, pi }
+}
+
+/// One candidate of a selection.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Scored {
+    pub exec: ExecutorId,
+    pub cost: Cost,
+    pub free_slots: u32,
+}
+
+/// The outcome of a selection: indexes into the candidates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Choice {
+    pub chosen: usize,
+    pub runner_up: Option<usize>,
+}
+
+/// §3.3 steps 2 and 4: argmin `T`; near-ties go to a power-of-two choice
+/// weighted by free slots (`salt` makes it reproducible); delay cap: if
+/// the chosen `W` exceeds `max_delay` and the runner-up waits less, the
+/// runner-up. (The design's `max(2 × T(runner-up), max_delay)` could never
+/// fire, since `T ≥ W` for the argmin: concern.)
+pub fn choose(cands: &[Scored], cfg: &PlaceConfig, salt: u64) -> Option<Choice> {
+    if cands.is_empty() {
+        return None;
+    }
+    let mut order: Vec<usize> = (0..cands.len()).collect();
+    order.sort_by(|&a, &b| {
+        cands[a]
+            .cost
+            .total()
+            .total_cmp(&cands[b].cost.total())
+            .then(a.cmp(&b))
+    });
+    let best = cands[order[0]].cost.total();
+    let ties: Vec<usize> = order
+        .iter()
+        .copied()
+        .take_while(|&i| cands[i].cost.total() <= best + best.abs() * cfg.tie)
+        .collect();
+    let mut chosen = order[0];
+    if ties.len() > 1 {
+        let h1 = mix(salt);
+        let h2 = mix(h1);
+        let n = ties.len() as u64;
+        let a = ties[usize::try_from(h1 % n).unwrap_or(0)];
+        let mut b = ties[usize::try_from(h2 % n).unwrap_or(0)];
+        if a == b {
+            b = ties[usize::try_from((h2 + 1) % n).unwrap_or(0)];
+        }
+        chosen = match cands[a].free_slots.cmp(&cands[b].free_slots) {
+            std::cmp::Ordering::Greater => a,
+            std::cmp::Ordering::Less => b,
+            std::cmp::Ordering::Equal => {
+                if cands[b].cost.total() < cands[a].cost.total() {
+                    b
+                } else {
+                    a
+                }
+            }
+        };
+    }
+    let runner_up = order.iter().copied().find(|&i| i != chosen);
+    if let Some(r) = runner_up {
+        let w = cands[chosen].cost.w;
+        if w > cfg.max_delay.as_secs_f64() && cands[r].cost.w < w {
+            return Some(Choice {
+                chosen: r,
+                runner_up: Some(chosen),
+            });
+        }
+    }
+    Some(Choice { chosen, runner_up })
+}
+
+/// SplitMix64.
+fn mix(x: u64) -> u64 {
+    let mut z = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn input() -> CostInput {
+        CostInput {
+            free_slot: true,
+            earliest_end: 0.0,
+            queued_work: 0.0,
+            slots: 1,
+            missing_paths: 0.0,
+            missing_bytes: 0.0,
+            stats: ExecStats::default(),
+            est: 60.0,
+            speed: 1.0,
+            crowding: 1.0,
+            copy_back_bytes: 0.0,
+            p_success: 1.0,
+            share: 0.0,
+            n_eligible: 2,
+        }
+    }
+
+    fn scored(name: &str, i: &CostInput, free: u32) -> Scored {
+        Scored {
+            exec: ExecutorId(name.into()),
+            cost: cost(i, &PlaceConfig::default()),
+            free_slots: free,
+        }
+    }
+
+    #[test]
+    fn affinity_bytes_vs_load_vs_speed() {
+        let cfg = PlaceConfig::default();
+        // A has the inputs; B must receive 1 GB (80 s at 100 Mbit/s).
+        let a = input();
+        let b = CostInput {
+            missing_paths: 100.0,
+            missing_bytes: 1e9,
+            ..input()
+        };
+        let c = choose(&[scored("a", &a, 1), scored("b", &b, 1)], &cfg, 0).unwrap();
+        assert_eq!(c.chosen, 0);
+        // A busy for 5 minutes: shipping to B wins.
+        let a_busy = CostInput {
+            free_slot: false,
+            earliest_end: 300.0,
+            ..input()
+        };
+        let c = choose(&[scored("a", &a_busy, 0), scored("b", &b, 1)], &cfg, 0).unwrap();
+        assert_eq!(c.chosen, 1);
+        // B four times as fast: worth the shipping for a 10-minute job.
+        let a_long = CostInput {
+            est: 600.0,
+            ..input()
+        };
+        let b_fast = CostInput {
+            est: 600.0,
+            speed: 4.0,
+            ..b.clone()
+        };
+        let c = choose(&[scored("a", &a_long, 1), scored("b", &b_fast, 1)], &cfg, 0).unwrap();
+        assert_eq!(c.chosen, 1);
+    }
+
+    #[test]
+    fn wait_and_ship_overlap() {
+        let cfg = PlaceConfig::default();
+        // Staging (80 s) during a 60 s wait costs max(W, S), not the sum.
+        let i = CostInput {
+            free_slot: false,
+            earliest_end: 60.0,
+            missing_paths: 1.0,
+            missing_bytes: 1e9 - 0.31 * 12.5e6,
+            ..input()
+        };
+        let c = cost(&i, &cfg);
+        assert!((c.w - 60.0).abs() < 1e-9);
+        assert!((c.total() - (c.s + 60.0)).abs() < 1e-9);
+        assert!(c.s > c.w);
+    }
+
+    #[test]
+    fn delay_cap_takes_runner_up() {
+        let cfg = PlaceConfig {
+            max_delay: Duration::from_secs(10),
+            ..PlaceConfig::default()
+        };
+        // a: wait 20 s, then a 1 s run (T = 21); b: free, 30 s (T = 30).
+        let busy = CostInput {
+            free_slot: false,
+            earliest_end: 20.0,
+            est: 1.0,
+            ..input()
+        };
+        let free = CostInput {
+            est: 30.0,
+            ..input()
+        };
+        let c = choose(&[scored("a", &busy, 0), scored("b", &free, 1)], &cfg, 0).unwrap();
+        assert_eq!(
+            c,
+            Choice {
+                chosen: 1,
+                runner_up: Some(0)
+            }
+        );
+        // Under the cap, the argmin stays.
+        let cfg = PlaceConfig::default();
+        let c = choose(&[scored("a", &busy, 0), scored("b", &free, 1)], &cfg, 0).unwrap();
+        assert_eq!(c.chosen, 0);
+    }
+
+    #[test]
+    fn near_ties_prefer_free_slots() {
+        let cfg = PlaceConfig::default();
+        let a = input();
+        let b = CostInput {
+            est: 61.0,
+            ..input()
+        };
+        for salt in 0..32 {
+            let c = choose(&[scored("a", &a, 1), scored("b", &b, 4)], &cfg, salt).unwrap();
+            assert_eq!(c.chosen, 1);
+        }
+    }
+
+    #[test]
+    fn flaky_and_overloaded_cost_more() {
+        let cfg = PlaceConfig::default();
+        let base = cost(&input(), &cfg).total();
+        let flaky = cost(
+            &CostInput {
+                p_success: 0.5,
+                ..input()
+            },
+            &cfg,
+        );
+        assert!(flaky.total() > base);
+        let hot = cost(
+            &CostInput {
+                share: 0.9,
+                ..input()
+            },
+            &cfg,
+        );
+        assert!(hot.total() > base);
+    }
+
+    proptest! {
+        /// §8.4: monotone in W and S.
+        #[test]
+        fn monotone_in_wait_and_ship(
+            end in 0.0f64..1e4, extra in 0.0f64..1e4,
+            bytes in 0.0f64..1e10, more in 0.0f64..1e10, est in 0.0f64..1e4,
+        ) {
+            let cfg = PlaceConfig::default();
+            let i = CostInput { free_slot: false, earliest_end: end, missing_paths: 1.0,
+                missing_bytes: bytes, est, ..input() };
+            let j = CostInput { earliest_end: end + extra, ..i.clone() };
+            let k = CostInput { missing_bytes: bytes + more, ..i.clone() };
+            prop_assert!(cost(&j, &cfg).total() >= cost(&i, &cfg).total());
+            prop_assert!(cost(&k, &cfg).total() >= cost(&i, &cfg).total());
+        }
+    }
+}

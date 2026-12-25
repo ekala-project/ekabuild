@@ -511,6 +511,31 @@ impl GraphState {
         }
     }
 
+    /// The `Rebuild` transition (`docs/m5-design.md` §6): forget the
+    /// finished nodes that realised `drv_path`'s outputs, or obtained
+    /// `path`, so that the next lookup creates fresh ones. Used when every
+    /// holder of a remote-only output is gone. The entries stay for the
+    /// requests that saw them.
+    pub(crate) fn reopen(&mut self, drv_path: &StorePath, path: &StorePath) {
+        let entries = &self.entries;
+        self.by_key.retain(|k, id| {
+            let finished = entries.get(id).is_some_and(|e| e.finished);
+            let hit = match k {
+                NodeKey::Build { drv_path: d, .. }
+                | NodeKey::Output { drv_path: d, .. }
+                | NodeKey::Inline { drv_path: d, .. }
+                | NodeKey::Trace { drv_path: d, .. } => d == drv_path,
+                NodeKey::Goal {
+                    drv: SingleDerivedPath::Opaque(d),
+                    ..
+                } => d == drv_path,
+                NodeKey::Goal { .. } | NodeKey::TraceEntry { .. } => false,
+                NodeKey::Path { path: p, .. } => p == path,
+            };
+            !(finished && hit)
+        });
+    }
+
     pub(crate) fn live_nodes(&self) -> usize {
         self.entries.values().filter(|e| !e.finished).count()
     }
