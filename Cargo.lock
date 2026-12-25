@@ -684,6 +684,20 @@ dependencies = [
 [[package]]
 name = "ekabuild-peer"
 version = "0.0.0"
+dependencies = [
+ "bytes",
+ "ekabuild-config",
+ "ekabuild-core",
+ "ekabuild-sched",
+ "ekabuild-wire",
+ "futures",
+ "parking_lot",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
 
 [[package]]
 name = "ekabuild-privhelper"

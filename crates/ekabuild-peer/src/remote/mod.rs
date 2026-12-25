@@ -1,0 +1,1007 @@
+//! Remote executors (`docs/m5-design.md` §2.2–2.5, §4, §6): build machines
+//! from the `builders` setting, driven with existing protocol operations.
+//!
+//! | Module | Content |
+//! |---|---|
+//! | [`ssh`] | transport: ssh with `ControlMaster`, known hosts and keys; fake ssh for `localhost`; `unix://`; local-store children |
+//! | `pool` | connections (worker or serve client over a transport) and per-machine pools |
+//! | [`WorkerExecutor`] | `ssh-ng://`, `unix://`, local stores: `BuildDerivation` (or, untrusted, `BuildPathsWithResults`) |
+//! | [`ServeExecutor`] | `ssh://`: `nix-store --serve --write` |
+//! | `stage` | inputs over NARs (`AddMultipleToStore`, `ImportPaths`/`AddToStoreNar`), deduplicated per machine |
+//! | `fetch` | copy-back over NARs through the scheduler's [`ImportSink`] |
+//! | `pin` | temp roots on the remote while inputs and outputs are held there (§4.3) |
+//!
+//! Home's store is reached through a [`PathSource`] (the daemon implements
+//! it over its store, WP6), and so are other machines when placement
+//! relays a path from them ([`Relays`]): every remote machine is itself a
+//! [`PathSource`] ([`RemoteMachine::source`]).
+//!
+//! # Failure mapping (§6)
+//!
+//! | Where | Outcome |
+//! |---|---|
+//! | spawning, ssh, the handshake (30 s) | [`LostAt::Connect`] |
+//! | probing or uploading inputs; an input still missing after one re-stage | [`LostAt::Staging`] |
+//! | the connection while building | [`LostAt::Running`] (Determinate's status 16 too) |
+//! | the outputs' path infos after the build | [`LostAt::AfterBuild`] |
+//! | a remote `BuildResult` failure | [`RunOutcome::Failed`], upstream's `build of '…' on '…' failed: …`; Determinate's 15 is `OutputRejected` |
+
+mod fetch;
+mod pin;
+mod pool;
+mod serve;
+pub mod ssh;
+mod stage;
+mod worker;
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::io;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
+use std::time::Duration;
+
+use bytes::Bytes;
+use ekabuild_config::machines::{BuilderPolicy, Machine, MachineTrust};
+use ekabuild_core::build_result::{BuildOutcome, BuildSuccess};
+use ekabuild_core::{
+    BuildFailure, BuildFailureStatus, BuildTimings, StoreDir, StorePath, UnkeyedValidPathInfo,
+};
+use ekabuild_sched::BuildJob;
+use ekabuild_sched::executor::{
+    EventSink, Executor, ExecutorId, Lost, LostAt, RemoteOutput, RemoteOutputs, RunFailure,
+    RunOutcome, TrustClass,
+};
+use ekabuild_sched::place::{Ewma, ExecStats, MachineSpec, PathInventory, StagingPlan};
+use ekabuild_sched::pool::{Grant, TokenPool};
+use ekabuild_wire::worker::TrustedFlag;
+use futures::future::BoxFuture;
+use futures::stream::BoxStream;
+use parking_lot::{Mutex, RwLock};
+use tokio::time::Instant;
+
+pub use self::serve::ServeExecutor;
+pub use self::ssh::{Endpoint, EndpointOptions, Protocol, SshAuthority, SshOptions, Transport};
+pub use self::worker::WorkerExecutor;
+pub use ekabuild_sched::executor::ImportSink;
+
+use self::pin::{PinMode, Pins};
+use self::pool::{Client, Connector, Pool, RemoteConn};
+
+/// A NAR as a stream of chunks.
+pub type NarStream = BoxStream<'static, io::Result<Bytes>>;
+
+/// Where staging reads paths from: home's store (the daemon, WP6) or
+/// another machine (a relay, §4.1).
+pub trait PathSource: Send + Sync {
+    /// For messages.
+    fn name(&self) -> String;
+
+    /// The infos of the valid paths among `paths`.
+    fn path_infos(
+        &self,
+        paths: Vec<StorePath>,
+    ) -> BoxFuture<'static, Result<BTreeMap<StorePath, UnkeyedValidPathInfo>, String>>;
+
+    /// The NAR of a valid path.
+    fn nar(&self, path: StorePath) -> BoxFuture<'static, Result<NarStream, String>>;
+}
+
+/// The machines placement may relay from, by executor id. Shared by every
+/// remote executor of a daemon; WP6 keeps it in sync with the executor
+/// set.
+#[derive(Clone, Default)]
+pub struct Relays(Arc<RwLock<HashMap<ExecutorId, Arc<dyn PathSource>>>>);
+
+impl std::fmt::Debug for Relays {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list().entries(self.0.read().keys()).finish()
+    }
+}
+
+impl Relays {
+    pub fn insert(&self, id: ExecutorId, source: Arc<dyn PathSource>) {
+        self.0.write().insert(id, source);
+    }
+
+    pub fn remove(&self, id: &ExecutorId) {
+        self.0.write().remove(id);
+    }
+
+    pub fn get(&self, id: &ExecutorId) -> Option<Arc<dyn PathSource>> {
+        self.0.read().get(id).cloned()
+    }
+}
+
+/// Timeouts and pool sizes (`docs/m5-design.md` §2.2, §4.3, §6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteSettings {
+    /// Spawning the transport and the protocol handshake.
+    pub connect_timeout: Duration,
+    /// One metadata operation (probe, path infos, temp roots).
+    pub op_timeout: Duration,
+    /// `remote-idle-timeout`: idle connections are closed after this.
+    pub idle_timeout: Duration,
+    /// `remote-transfer-connections`.
+    pub transfer_connections: usize,
+    /// `remote-pin-rotate`.
+    pub pin_rotate: Duration,
+    /// Use one connection for everything (pins included, which then last
+    /// as long as that connection): for remotes that serve one session per
+    /// store at a time, as `ekabuildd --stdio` does. On for local-store
+    /// machines.
+    pub single_session: bool,
+    /// `builders-use-substitutes`: let the remote substitute
+    /// [`StageSource::SelfSubstitute`](ekabuild_sched::place::StageSource)
+    /// paths.
+    pub use_substitutes: bool,
+}
+
+impl Default for RemoteSettings {
+    fn default() -> Self {
+        Self {
+            connect_timeout: Duration::from_secs(30),
+            op_timeout: Duration::from_secs(300),
+            idle_timeout: Duration::from_secs(300),
+            transfer_connections: 2,
+            pin_rotate: Duration::from_secs(30 * 60),
+            single_session: false,
+            use_substitutes: false,
+        }
+    }
+}
+
+/// Everything about one machine.
+#[derive(Debug, Clone)]
+pub struct MachineConfig {
+    pub id: ExecutorId,
+    /// The store URI as messages show it (upstream's `storeUri`).
+    pub uri: String,
+    pub spec: MachineSpec,
+    pub endpoint: Endpoint,
+    /// The remote store's directory (the same as home's, for building).
+    pub store_dir: StoreDir,
+    pub settings: RemoteSettings,
+}
+
+impl MachineConfig {
+    /// The configuration of a `builders` machine, with its trust class
+    /// from `builder-trust`.
+    pub fn from_machine(
+        m: &Machine,
+        policy: &BuilderPolicy,
+        opts: &EndpointOptions,
+        store_dir: StoreDir,
+        mut settings: RemoteSettings,
+    ) -> Result<Self, String> {
+        let endpoint = Endpoint::for_machine(m, opts)?;
+        if m.kind() == Some(ekabuild_config::machines::MachineKind::Local) {
+            settings.single_session = true;
+        }
+        let class = match policy.trust_for(m) {
+            MachineTrust::Trusted | MachineTrust::TrustedUnsigned => TrustClass::Trusted,
+            MachineTrust::Verified => TrustClass::Verified,
+            MachineTrust::Untrusted => TrustClass::Untrusted,
+        };
+        let uri = m.store_uri.render(false);
+        Ok(Self {
+            id: ExecutorId(m.store_uri.render(true)),
+            uri,
+            spec: MachineSpec {
+                systems: m.system_types.clone(),
+                supported_features: m.supported_features.clone(),
+                mandatory_features: m.mandatory_features.clone(),
+                max_jobs: m.max_jobs,
+                speed_factor: f64::from(m.speed_factor),
+                class,
+            },
+            endpoint,
+            store_dir,
+            settings,
+        })
+    }
+}
+
+/// The executor for `config`: a [`WorkerExecutor`] or a [`ServeExecutor`].
+/// Call within a Tokio runtime.
+pub fn executor(
+    config: MachineConfig,
+    home: Arc<dyn PathSource>,
+    relays: Relays,
+) -> (Arc<dyn Executor>, RemoteMachine) {
+    let m = RemoteMachine::new(config, home, relays);
+    let e: Arc<dyn Executor> = match m.0.endpoint.protocol {
+        Protocol::Worker => Arc::new(WorkerExecutor::from_machine(m.clone())),
+        Protocol::Serve => Arc::new(ServeExecutor::from_machine(m.clone())),
+    };
+    (e, m)
+}
+
+/// Bytes and paths moved, and connections opened.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TransferCounters {
+    pub staged_paths: u64,
+    pub staged_bytes: u64,
+    pub fetched_paths: u64,
+    pub fetched_bytes: u64,
+    pub connections: u64,
+}
+
+#[derive(Debug, Default)]
+struct Counters {
+    staged_paths: AtomicU64,
+    staged_bytes: AtomicU64,
+    fetched_paths: AtomicU64,
+    fetched_bytes: AtomicU64,
+    connections: AtomicU64,
+}
+
+/// The cost model's transfer calibration (§3.2).
+#[derive(Debug)]
+struct Calibration {
+    c_fixed: Ewma,
+    c_path: Ewma,
+    bw_in: Ewma,
+    bw_out: Ewma,
+}
+
+impl Calibration {
+    fn new(protocol: Protocol) -> Self {
+        let d = ExecStats::default();
+        let c_path = match protocol {
+            Protocol::Worker => 0.005,
+            Protocol::Serve => d.c_path,
+        };
+        Self {
+            c_fixed: Ewma::new(d.c_fixed, 0.2),
+            c_path: Ewma::new(c_path, 0.2),
+            bw_in: Ewma::new(d.bw_in, 0.2),
+            bw_out: Ewma::new(d.bw_out, 0.2),
+        }
+    }
+
+    /// A transfer of `paths` paths and `bytes` bytes took `secs`.
+    fn transfer(&mut self, inbound: bool, paths: u64, bytes: u64, secs: f64) {
+        let fixed = self.c_fixed.get();
+        let bw = if inbound {
+            &mut self.bw_in
+        } else {
+            &mut self.bw_out
+        };
+        // Large transfers measure bandwidth, small ones the per-path cost.
+        if bytes >= 4 << 20 {
+            let t = (secs - fixed).max(1e-3);
+            bw.update(bytes as f64 / t);
+        } else if paths > 0 {
+            let per = (secs - fixed - bytes as f64 / bw.get()).max(0.0) / paths as f64;
+            self.c_path.update(per);
+        }
+    }
+}
+
+/// Shared state of one machine.
+struct Core {
+    id: ExecutorId,
+    uri: String,
+    spec: MachineSpec,
+    endpoint: Endpoint,
+    store_dir: StoreDir,
+    settings: RemoteSettings,
+    slots: TokenPool,
+    inventory: PathInventory,
+    control: Pool<Lost>,
+    jobs: Pool<Lost>,
+    transfer: Pool<Lost>,
+    pins: Arc<Pins>,
+    home: Arc<dyn PathSource>,
+    relays: Relays,
+    calib: Mutex<Calibration>,
+    counters: Counters,
+    /// Paths being uploaded by a staging, for deduplication.
+    inflight: stage::Inflight,
+    /// Whether the remote trusts us, from the last worker handshake
+    /// (`None`: not known yet; `Some(None)`: not reported, before 1.35).
+    remote_trust: Mutex<Option<Option<TrustedFlag>>>,
+}
+
+/// A handle on a remote machine: what WP6 and the tests need besides the
+/// [`Executor`] traits.
+#[derive(Clone)]
+pub struct RemoteMachine(Arc<Core>);
+
+impl std::fmt::Debug for RemoteMachine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteMachine")
+            .field("id", &self.0.id)
+            .field("endpoint", &self.0.endpoint)
+            .finish_non_exhaustive()
+    }
+}
+
+impl RemoteMachine {
+    fn new(config: MachineConfig, home: Arc<dyn PathSource>, relays: Relays) -> Self {
+        let MachineConfig {
+            id,
+            uri,
+            spec,
+            endpoint,
+            store_dir,
+            settings,
+        } = config;
+        let core = Arc::new_cyclic(|weak: &Weak<Core>| {
+            let connector = |weak: Weak<Core>| -> Connector<Lost> {
+                Arc::new(move || {
+                    let w = weak.clone();
+                    Box::pin(async move {
+                        match w.upgrade() {
+                            Some(c) => c.connect().await,
+                            None => Err(Lost::new(LostAt::Connect, "the machine was removed")),
+                        }
+                    })
+                })
+            };
+            let idle = settings.idle_timeout;
+            let slots = spec.max_jobs.max(1);
+            let (control, jobs, transfer, pins) = if settings.single_session {
+                // One session for everything (a remote that serves one
+                // `--stdio` session per store at a time).
+                let one = Pool::new(1, idle, connector(weak.clone()));
+                let pins = Pins::new(
+                    PinMode::Shared(one.clone()),
+                    settings.pin_rotate,
+                    settings.op_timeout,
+                );
+                (one.clone(), one.clone(), one, pins)
+            } else {
+                (
+                    Pool::new(1, idle, connector(weak.clone())),
+                    Pool::new(slots as usize, idle, connector(weak.clone())),
+                    Pool::new(settings.transfer_connections, idle, connector(weak.clone())),
+                    Pins::new(
+                        PinMode::Dedicated(connector(weak.clone())),
+                        settings.pin_rotate,
+                        settings.op_timeout,
+                    ),
+                )
+            };
+            Core {
+                slots: TokenPool::new(slots, slots),
+                inventory: PathInventory::new(),
+                control,
+                jobs,
+                transfer,
+                pins,
+                remote_trust: Mutex::new(None),
+                calib: Mutex::new(Calibration::new(endpoint.protocol)),
+                counters: Counters::default(),
+                inflight: stage::Inflight::default(),
+                id,
+                uri,
+                spec,
+                endpoint,
+                store_dir,
+                settings,
+                home,
+                relays,
+            }
+        });
+        Self(core)
+    }
+
+    pub fn id(&self) -> &ExecutorId {
+        &self.0.id
+    }
+
+    pub fn uri(&self) -> &str {
+        &self.0.uri
+    }
+
+    /// This machine as a relay source (`NarFromPath` on a transfer
+    /// connection).
+    pub fn source(&self) -> Arc<dyn PathSource> {
+        Arc::new(fetch::MachineSource(Arc::clone(&self.0)))
+    }
+
+    pub fn counters(&self) -> TransferCounters {
+        let c = &self.0.counters;
+        TransferCounters {
+            staged_paths: c.staged_paths.load(Ordering::Relaxed),
+            staged_bytes: c.staged_bytes.load(Ordering::Relaxed),
+            fetched_paths: c.fetched_paths.load(Ordering::Relaxed),
+            fetched_bytes: c.fetched_bytes.load(Ordering::Relaxed),
+            connections: c.connections.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Close idle connections (a removed machine drains; tests). Pins
+    /// stay.
+    pub fn drain_idle(&self) {
+        self.0.control.drain_idle();
+        self.0.jobs.drain_idle();
+        self.0.transfer.drain_idle();
+    }
+
+    /// Idle connections in the pools.
+    pub fn idle_connections(&self) -> usize {
+        self.0.control.idle() + self.0.jobs.idle() + self.0.transfer.idle()
+    }
+
+    /// The paths pinned on the remote now.
+    pub async fn pinned(&self) -> BTreeSet<StorePath> {
+        self.0.pins.pinned().await
+    }
+
+    /// Rotate the pin connection now (normally every `remote-pin-rotate`):
+    /// paths without demand since the previous rotation are unpinned.
+    pub async fn rotate_pins(&self) -> Result<(), Lost> {
+        self.0.pins.rotate().await
+    }
+
+    /// The pid of the pin connection's local child (tests).
+    pub async fn pin_child_pid(&self) -> Option<u32> {
+        self.0.pins.child_pid().await
+    }
+}
+
+impl Core {
+    /// Open and handshake one connection (§6: 30 s, `Lost(Connect)`).
+    async fn connect(&self) -> Result<RemoteConn, Lost> {
+        let attempt = async {
+            let link = self.endpoint.open().await.map_err(|e| e.to_string())?;
+            let ssh::Link { r, w, mut guard } = link;
+            let client = match self.endpoint.protocol {
+                Protocol::Worker => {
+                    let cfg =
+                        ekabuild_wire::client::WorkerClientConfig::new(self.store_dir.clone());
+                    ekabuild_wire::client::WorkerClient::handshake(r, w, cfg)
+                        .await
+                        .map(Client::Worker)
+                }
+                Protocol::Serve => {
+                    let cfg = ekabuild_wire::client::ServeClientConfig::new(self.store_dir.clone());
+                    ekabuild_wire::client::ServeClient::handshake(r, w, cfg)
+                        .await
+                        .map(Client::Serve)
+                }
+            };
+            match client {
+                Ok(c) => {
+                    if let Client::Worker(w) = &c {
+                        *self.remote_trust.lock() = Some(w.remote_trusts_us());
+                    }
+                    Ok(RemoteConn::new(c, guard))
+                }
+                Err(e) => {
+                    // The child's own message (ssh, a missing program).
+                    guard.settle().await;
+                    Err(with_stderr(e.to_string(), &guard.stderr.text()))
+                }
+            }
+        };
+        match tokio::time::timeout(self.settings.connect_timeout, attempt).await {
+            Ok(Ok(c)) => {
+                self.counters.connections.fetch_add(1, Ordering::Relaxed);
+                Ok(c)
+            }
+            Ok(Err(m)) => Err(Lost::new(
+                LostAt::Connect,
+                format!("cannot build on '{}': {m}", self.uri),
+            )),
+            Err(_) => Err(Lost::new(
+                LostAt::Connect,
+                format!(
+                    "cannot build on '{}': no handshake within {} s",
+                    self.uri,
+                    self.settings.connect_timeout.as_secs()
+                ),
+            )),
+        }
+    }
+
+    /// A connection error as a [`Lost`] at `at`, with the remote's stderr.
+    fn lost(
+        &self,
+        at: LostAt,
+        conn: Option<&RemoteConn>,
+        what: &str,
+        e: impl std::fmt::Display,
+    ) -> Lost {
+        let tail = conn.map(RemoteConn::stderr).unwrap_or_default();
+        Lost::new(
+            at,
+            with_stderr(format!("{what} '{}': {e}", self.uri), &tail),
+        )
+    }
+
+    fn class(&self) -> TrustClass {
+        self.spec.class
+    }
+
+    fn stats(&self) -> ExecStats {
+        let c = self.calib.lock();
+        ExecStats {
+            c_fixed: c.c_fixed.get(),
+            c_path: c.c_path.get(),
+            bw_in: c.bw_in.get(),
+            bw_out: c.bw_out.get(),
+            ..ExecStats::default()
+        }
+    }
+
+    /// `QueryValidPaths(substitute = false)` on the control connection.
+    async fn probe(self: Arc<Self>, paths: Vec<StorePath>) -> Result<BTreeSet<StorePath>, Lost> {
+        if paths.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        let mut conn = self.control.get().await?;
+        let set: BTreeSet<StorePath> = paths.iter().cloned().collect();
+        let t0 = Instant::now();
+        let r = tokio::time::timeout(self.settings.op_timeout, conn.query_valid(&set, false)).await;
+        match r {
+            Ok(Ok(valid)) => {
+                conn.release();
+                self.calib.lock().c_fixed.update(t0.elapsed().as_secs_f64());
+                self.inventory.record_probe(&paths, &valid, Instant::now());
+                Ok(valid)
+            }
+            Ok(Err(e)) => Err(self.lost(LostAt::Connect, Some(&conn), "querying", e)),
+            Err(_) => Err(self.lost(LostAt::Connect, Some(&conn), "querying", "timed out")),
+        }
+    }
+
+    /// Run one build (§2.3/§2.5): pin, stage, build, then the outputs'
+    /// path infos.
+    async fn run_job(
+        self: Arc<Self>,
+        job: BuildJob,
+        grant: Grant,
+        events: EventSink,
+    ) -> RunOutcome {
+        let started = now_secs();
+        let plan = job.staging.clone().unwrap_or_default();
+        let mut closure: BTreeSet<StorePath> = plan.closure.iter().cloned().collect();
+        closure.extend(plan.missing.iter().map(|m| m.path.clone()));
+        closure.extend(job.drv.inputs.iter().cloned());
+        let plan = StagingPlan {
+            closure: closure.iter().cloned().collect(),
+            missing: plan.missing,
+        };
+        let pin = match self.pins.hold(&plan.closure).await {
+            Ok(g) => g,
+            Err(l) => return RunOutcome::Lost(l),
+        };
+        if let Err(l) = stage::stage(&self, &plan, &events).await {
+            return RunOutcome::Lost(l);
+        }
+        if self.endpoint.protocol == Protocol::Worker
+            && let Err(l) = worker::prepare(&self, &job, &events).await
+        {
+            return RunOutcome::Lost(l);
+        }
+        let mut grant = Some(grant);
+        let mut restaged = false;
+        let result = loop {
+            let mut conn = match self.jobs.get().await {
+                Ok(c) => c,
+                Err(l) => return RunOutcome::Lost(l),
+            };
+            let r = match self.endpoint.protocol {
+                Protocol::Worker => worker::build(&self, &mut conn, &job, &events).await,
+                Protocol::Serve => serve::build(&self, &mut conn, &job, &events).await,
+            };
+            let res = match r {
+                Ok(res) => {
+                    conn.release();
+                    res
+                }
+                Err(Built::Lost(l)) => return RunOutcome::Lost(l),
+                Err(Built::Failed(f)) => {
+                    conn.release();
+                    return RunOutcome::Failed(f, timings(started, None));
+                }
+            };
+            if matches!(res.outcome, BuildOutcome::Failure(_)) && !restaged && !closure.is_empty() {
+                // An input that vanished on the remote (a GC race without
+                // pins, `ssh://`): re-stage once (§6).
+                let want: Vec<StorePath> = closure.iter().cloned().collect();
+                match Arc::clone(&self).probe(want.clone()).await {
+                    Ok(valid) if valid.len() < want.len() => {
+                        restaged = true;
+                        tracing::warn!(
+                            "inputs of '{}' vanished on '{}'; copying them again",
+                            self.store_dir.display(&job.drv_path),
+                            self.uri
+                        );
+                        if let Err(l) = stage::stage(&self, &plan, &events).await {
+                            return RunOutcome::Lost(l);
+                        }
+                        continue;
+                    }
+                    Ok(_) => {}
+                    Err(l) => return RunOutcome::Lost(l),
+                }
+            } else if matches!(res.outcome, BuildOutcome::Failure(_)) && restaged {
+                let want: Vec<StorePath> = closure.iter().cloned().collect();
+                if let Ok(valid) = Arc::clone(&self).probe(want.clone()).await
+                    && valid.len() < want.len()
+                {
+                    return RunOutcome::Lost(Lost::new(
+                        LostAt::Staging,
+                        format!("inputs keep vanishing on '{}'", self.uri),
+                    ));
+                }
+            }
+            break res;
+        };
+        // The builder has exited.
+        drop(grant.take());
+        let t = timings(started, Some(&result.timings));
+        let success = match result.outcome {
+            BuildOutcome::Failure(f) => {
+                return RunOutcome::Failed(
+                    RunFailure::Other(BuildFailure {
+                        status: f.status,
+                        msg: format!(
+                            "build of '{}' on '{}' failed: {}",
+                            self.store_dir.display(&job.drv_path),
+                            self.uri,
+                            f.msg
+                        ),
+                        is_non_deterministic: f.is_non_deterministic,
+                    }),
+                    t,
+                );
+            }
+            BuildOutcome::Success(s) => s,
+        };
+        match self.outputs(&job, &success).await {
+            Ok(outs) => {
+                self.pins
+                    .pin(&outs.values().map(|o| o.path.clone()).collect::<Vec<_>>());
+                drop(pin);
+                RunOutcome::BuiltRemote(outs, t)
+            }
+            Err(l) => RunOutcome::Lost(l),
+        }
+    }
+
+    /// The outputs of a successful build, with the remote's path infos.
+    async fn outputs(&self, job: &BuildJob, s: &BuildSuccess) -> Result<RemoteOutputs, Lost> {
+        let mut paths = BTreeMap::new();
+        let names: BTreeSet<&String> = if job.outputs.is_empty() {
+            s.built_outputs.keys().collect()
+        } else {
+            job.outputs.keys().collect()
+        };
+        for name in names {
+            let known = job.outputs.get(name).cloned().flatten();
+            let entry = match (known, s.built_outputs.get(name)) {
+                (Some(p), _) => (p, None),
+                (None, Some(r)) => (r.out_path.clone(), Some(r.clone())),
+                (None, None) => {
+                    return Err(Lost::new(
+                        LostAt::AfterBuild,
+                        format!(
+                            "'{}' built on '{}' did not report output '{name}'",
+                            self.store_dir.display(&job.drv_path),
+                            self.uri
+                        ),
+                    ));
+                }
+            };
+            paths.insert(name.clone(), entry);
+        }
+        let want: BTreeSet<StorePath> = paths.values().map(|(p, _)| p.clone()).collect();
+        let mut conn = self.control.get().await.map_err(|mut l| {
+            l.at = LostAt::AfterBuild;
+            l
+        })?;
+        let infos = match tokio::time::timeout(self.settings.op_timeout, conn.query_infos(&want))
+            .await
+        {
+            Ok(Ok(i)) => {
+                conn.release();
+                i
+            }
+            Ok(Err(e)) => {
+                return Err(self.lost(LostAt::AfterBuild, Some(&conn), "querying outputs on", e));
+            }
+            Err(_) => {
+                return Err(self.lost(
+                    LostAt::AfterBuild,
+                    Some(&conn),
+                    "querying outputs on",
+                    "timed out",
+                ));
+            }
+        };
+        let mut outs = RemoteOutputs::new();
+        for (name, (path, realisation)) in paths {
+            let Some(info) = infos.get(&path).cloned() else {
+                return Err(Lost::new(
+                    LostAt::AfterBuild,
+                    format!(
+                        "output '{}' is not valid on '{}' after the build",
+                        self.store_dir.display(&path),
+                        self.uri
+                    ),
+                ));
+            };
+            outs.insert(
+                name,
+                RemoteOutput {
+                    path,
+                    info,
+                    realisation,
+                },
+            );
+        }
+        self.inventory.mark_present(
+            outs.values().map(|o| &o.path),
+            ekabuild_sched::place::ObservedSource::Built,
+            Instant::now(),
+        );
+        Ok(outs)
+    }
+}
+
+/// Why a protocol-specific build did not produce a `BuildResult`.
+enum Built {
+    Lost(Lost),
+    Failed(RunFailure),
+}
+
+/// A failure the remote reported for the build operation itself.
+fn misc_failure(msg: String) -> RunFailure {
+    RunFailure::Other(BuildFailure {
+        status: BuildFailureStatus::MiscFailure,
+        msg,
+        is_non_deterministic: false,
+    })
+}
+
+fn with_stderr(msg: String, tail: &str) -> String {
+    if tail.is_empty() {
+        msg
+    } else {
+        format!("{msg}: {tail}")
+    }
+}
+
+fn now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
+/// The remote's timings, or the local wall clock.
+fn timings(started: i64, remote: Option<&BuildTimings>) -> BuildTimings {
+    match remote {
+        Some(t) if t.start_time != 0 => t.clone(),
+        Some(t) => BuildTimings {
+            start_time: started,
+            stop_time: now_secs(),
+            ..t.clone()
+        },
+        None => BuildTimings {
+            times_built: 0,
+            start_time: started,
+            stop_time: now_secs(),
+            cpu_user: None,
+            cpu_system: None,
+        },
+    }
+}
+
+/// `paths` ordered references first (`topoSortPaths`), by `refs`.
+/// References outside `paths` are ignored.
+fn topo_sort(paths: &[StorePath], refs: impl Fn(&StorePath) -> Vec<StorePath>) -> Vec<StorePath> {
+    let set: BTreeSet<&StorePath> = paths.iter().collect();
+    let mut done: BTreeSet<StorePath> = BTreeSet::new();
+    let mut out = Vec::with_capacity(paths.len());
+    for p in paths {
+        // Iterative DFS (closures can be deep).
+        let mut stack: Vec<(StorePath, bool)> = vec![(p.clone(), false)];
+        while let Some((q, expanded)) = stack.pop() {
+            if done.contains(&q) {
+                continue;
+            }
+            if expanded {
+                done.insert(q.clone());
+                out.push(q);
+                continue;
+            }
+            stack.push((q.clone(), true));
+            for r in refs(&q) {
+                if r != q && set.contains(&r) && !done.contains(&r) {
+                    stack.push((r, false));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The scheduler's [`BuildMode`](ekabuild_sched::BuildMode) on the wire.
+fn wire_mode(m: ekabuild_sched::BuildMode) -> ekabuild_wire::worker::BuildMode {
+    use ekabuild_wire::worker::BuildMode as W;
+    match m {
+        ekabuild_sched::BuildMode::Normal => W::Normal,
+        ekabuild_sched::BuildMode::Repair => W::Repair,
+        ekabuild_sched::BuildMode::Check => W::Check,
+    }
+}
+
+/// A core `BasicDerivation` as the wire's (`derivation::write` of
+/// `BuildDerivation`): outputs as raw fields, structured attributes as
+/// `__json`. Non-UTF-8 bytes in the environment are replaced (the wire
+/// type holds strings).
+fn wire_derivation(
+    store_dir: &StoreDir,
+    drv: &ekabuild_core::derivation::BasicDerivation,
+) -> Result<ekabuild_wire::daemon::BasicDerivation, String> {
+    let mut outputs = BTreeMap::new();
+    for (name, o) in &drv.outputs {
+        let raw = o
+            .to_raw(store_dir, &drv.name, name)
+            .map_err(|e| e.to_string())?;
+        outputs.insert(
+            name.clone(),
+            ekabuild_wire::daemon::DerivationOutputRaw {
+                path: raw.path,
+                hash_algo: raw.hash_algo,
+                hash: raw.hash,
+            },
+        );
+    }
+    let mut env: BTreeMap<String, String> = drv
+        .env
+        .iter()
+        .map(|(k, v)| (k.to_str_lossy().into_owned(), v.to_str_lossy().into_owned()))
+        .collect();
+    if let Some(sa) = &drv.structured_attrs {
+        env.insert("__json".to_owned(), sa.unparse());
+    }
+    Ok(ekabuild_wire::daemon::BasicDerivation {
+        outputs,
+        input_srcs: drv.inputs.clone(),
+        platform: drv.platform.to_str_lossy().into_owned(),
+        builder: drv.builder.to_str_lossy().into_owned(),
+        args: drv
+            .args
+            .iter()
+            .map(|a| a.to_str_lossy().into_owned())
+            .collect(),
+        env,
+    })
+}
+
+/// Shared [`Executor`]/[`RemoteExecutor`] plumbing of both executors.
+macro_rules! remote_executor_impl {
+    ($ty:ty) => {
+        impl ekabuild_sched::executor::Executor for $ty {
+            fn id(&self) -> ekabuild_sched::executor::ExecutorId {
+                self.machine.0.id.clone()
+            }
+
+            fn class(&self) -> ekabuild_sched::executor::TrustClass {
+                self.machine.0.class()
+            }
+
+            fn eligible(
+                &self,
+                job: &ekabuild_sched::executor::JobShape,
+            ) -> Result<(), ekabuild_sched::executor::Rejection> {
+                self.machine.0.spec.eligible(job)
+            }
+
+            fn pool(&self) -> &ekabuild_sched::pool::TokenPool {
+                &self.machine.0.slots
+            }
+
+            fn remote(&self) -> Option<&dyn ekabuild_sched::executor::RemoteExecutor> {
+                Some(self)
+            }
+
+            fn run(
+                &self,
+                job: ekabuild_sched::BuildJob,
+                grant: ekabuild_sched::pool::Grant,
+                events: ekabuild_sched::executor::EventSink,
+            ) -> futures::future::BoxFuture<'static, ekabuild_sched::executor::RunOutcome> {
+                Box::pin(std::sync::Arc::clone(&self.machine.0).run_job(job, grant, events))
+            }
+        }
+
+        impl ekabuild_sched::executor::RemoteExecutor for $ty {
+            fn inventory(&self) -> &ekabuild_sched::place::PathInventory {
+                &self.machine.0.inventory
+            }
+
+            fn probe(
+                &self,
+                paths: Vec<ekabuild_core::StorePath>,
+            ) -> futures::future::BoxFuture<
+                'static,
+                Result<
+                    std::collections::BTreeSet<ekabuild_core::StorePath>,
+                    ekabuild_sched::executor::Lost,
+                >,
+            > {
+                Box::pin(std::sync::Arc::clone(&self.machine.0).probe(paths))
+            }
+
+            fn stage(
+                &self,
+                plan: ekabuild_sched::place::StagingPlan,
+                events: ekabuild_sched::executor::EventSink,
+            ) -> futures::future::BoxFuture<'static, Result<(), ekabuild_sched::executor::Lost>>
+            {
+                let core = std::sync::Arc::clone(&self.machine.0);
+                Box::pin(async move { super::stage::stage(&core, &plan, &events).await })
+            }
+
+            fn fetch(
+                &self,
+                paths: Vec<ekabuild_core::StorePath>,
+                sink: std::sync::Arc<dyn ekabuild_sched::executor::ImportSink>,
+            ) -> futures::future::BoxFuture<'static, Result<(), ekabuild_sched::executor::FetchError>>
+            {
+                let core = std::sync::Arc::clone(&self.machine.0);
+                Box::pin(async move { super::fetch::fetch(&core, paths, sink).await })
+            }
+
+            fn pin(&self, paths: &[ekabuild_core::StorePath]) {
+                self.machine.0.pins.pin(paths);
+            }
+
+            fn stats(&self) -> ekabuild_sched::place::ExecStats {
+                self.machine.0.stats()
+            }
+        }
+    };
+}
+pub(crate) use remote_executor_impl;
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    fn p(n: u8) -> StorePath {
+        StorePath::from_parts(&[n; 20], "x").unwrap()
+    }
+
+    #[test]
+    fn topo_sort_puts_references_first() {
+        let (a, b, c, d) = (p(1), p(2), p(3), p(4));
+        let refs = |q: &StorePath| -> Vec<StorePath> {
+            if *q == a {
+                vec![b.clone(), c.clone(), a.clone()]
+            } else if *q == b {
+                vec![c.clone(), d.clone()]
+            } else {
+                vec![]
+            }
+        };
+        let out = topo_sort(&[a.clone(), b.clone(), c.clone()], refs);
+        assert_eq!(out, [c.clone(), b.clone(), a.clone()]);
+    }
+
+    #[test]
+    fn wire_mode_maps() {
+        assert_eq!(
+            wire_mode(ekabuild_sched::BuildMode::Check),
+            ekabuild_wire::worker::BuildMode::Check
+        );
+    }
+
+    #[allow(dead_code)]
+    fn assert_traits() {
+        fn send_sync<T: Send + Sync>() {}
+        send_sync::<RemoteMachine>();
+        send_sync::<WorkerExecutor>();
+        send_sync::<ServeExecutor>();
+        let _ = ekabuild_sched::executor::FetchError::Rejected(String::new());
+    }
+}
