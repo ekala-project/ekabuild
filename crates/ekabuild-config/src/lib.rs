@@ -11,12 +11,15 @@
 //!   defaults and value parsing.
 //! - [`auth`]: `trusted-users`/`allowed-users` matching on pre-resolved
 //!   names.
+//! - [`machines`]: the `builders` setting and machines files (upstream
+//!   `Machine::parseConfig`), per-machine trust and keys, and reloading.
 //! - [`client`]: per-session settings from `SetOptions`, with upstream's
 //!   trusted/untrusted rules and Decision 22.
 
 pub mod auth;
 pub mod client;
 pub mod load;
+pub mod machines;
 pub mod parse;
 pub mod paths;
 pub mod settings;
@@ -27,6 +30,10 @@ pub use client::{
 };
 pub use load::{
     ConfigError, ConfigLoader, ConfigWarning, LoadOptions, LoadedConfig, load_daemon_config,
+};
+pub use machines::{
+    BuilderPolicy, LoadedMachines, Machine, MachineKind, MachineTrust, MachinesCache,
+    MachinesError, StoreReference, parse_config as parse_machines,
 };
 pub use parse::{ConfigEntry, ParseError, parse_config};
 pub use paths::{NixPaths, PathsError};

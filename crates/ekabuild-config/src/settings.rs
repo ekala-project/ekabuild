@@ -250,6 +250,10 @@ pub static KNOWN_SETTINGS: &[SettingInfo] = &[
     o("cas-serve-push-token-file", &[], false),
     // ekabuild: `memory.max` of each build's cgroup (with `use-cgroups`).
     o("build-memory-max", &[], false),
+    // ekabuild's own: per-machine policy for `builders` (docs/m5-design.md
+    // §5, §7, Decision 33). Daemon-wide, so no client can relax it.
+    o("builder-trust", &[], true),
+    o("builder-keys", &[], true),
 ];
 
 /// Look up a setting by canonical name or alias (exact match, no `extra-`).
@@ -285,6 +289,9 @@ pub enum ValueError {
     /// `MaxBuildJobsSetting::parse`.
     #[error("configuration setting '{0}' should be 'auto' or an integer")]
     MaxJobs(String),
+    /// An ekabuild setting with a structured value.
+    #[error("setting '{0}' has invalid value '{1}': {2}")]
+    Invalid(String, String, String),
 }
 
 /// Upstream's `SANDBOX_SHELL`, the default `sandbox-paths` entry
@@ -452,6 +459,17 @@ pub struct DaemonSettings {
     /// file holding the `Bearer` token that `ekabuild push` must present to
     /// the endpoint's push routes (`cas/v1/push/*`). Daemon-wide.
     pub cas_serve_push_token_file: String,
+    /// `builder-trust` (ekabuild; default empty): `machine=class …`, the
+    /// trust class of build machines (`trusted`, `trusted-unsigned`,
+    /// `verified`, `untrusted`); unnamed machines are `trusted`. A machine
+    /// is named by its store URI or host ([`crate::machines::BuilderPolicy`]).
+    /// Daemon-wide.
+    pub builder_trust: Vec<(String, crate::machines::MachineTrust)>,
+    /// `builder-keys` (ekabuild; default empty): `machine=name:base64 …`,
+    /// the keys whose signatures a machine's input-addressed outputs need;
+    /// without any for a machine, `trusted-public-keys` (Decision 33).
+    /// Daemon-wide.
+    pub builder_keys: Vec<(String, String)>,
     /// Other known settings, by canonical name, as written.
     pub other: BTreeMap<String, String>,
 }
@@ -519,10 +537,20 @@ impl DaemonSettings {
             cas_serve_listen: String::new(),
             cas_serve_secret_key_file: String::new(),
             cas_serve_push_token_file: String::new(),
+            builder_trust: Vec::new(),
+            builder_keys: Vec::new(),
             other: default_sandbox_shell()
                 .map(|sh| ("sandbox-paths".to_owned(), format!("/bin/sh={sh}")))
                 .into_iter()
                 .collect(),
+        }
+    }
+
+    /// The per-machine policy of `builder-trust` and `builder-keys`.
+    pub fn builder_policy(&self) -> crate::machines::BuilderPolicy {
+        crate::machines::BuilderPolicy {
+            trust: self.builder_trust.clone(),
+            keys: self.builder_keys.clone(),
         }
     }
 
@@ -616,6 +644,22 @@ impl DaemonSettings {
             "cas-serve-listen" => self.cas_serve_listen = value.trim().to_owned(),
             "cas-serve-secret-key-file" => self.cas_serve_secret_key_file = value.trim().to_owned(),
             "cas-serve-push-token-file" => self.cas_serve_push_token_file = value.trim().to_owned(),
+            "builder-trust" => {
+                let v = crate::machines::parse_builder_trust(value)
+                    .map_err(|e| ValueError::Invalid(n.to_owned(), value.to_owned(), e))?;
+                if !append {
+                    self.builder_trust.clear();
+                }
+                self.builder_trust.extend(v);
+            }
+            "builder-keys" => {
+                let v = crate::machines::parse_builder_keys(value)
+                    .map_err(|e| ValueError::Invalid(n.to_owned(), value.to_owned(), e))?;
+                if !append {
+                    self.builder_keys.clear();
+                }
+                self.builder_keys.extend(v);
+            }
             _ => {
                 let joined = tokens(value).collect::<Vec<_>>().join(" ");
                 let entry = self.other.entry(n.to_owned()).or_default();

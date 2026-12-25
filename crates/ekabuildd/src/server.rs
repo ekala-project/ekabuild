@@ -320,9 +320,20 @@ async fn run_socket(
 
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut int = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
-    tokio::select! {
-        _ = term.recv() => {}
-        _ = int.recv() => {}
+    // `SIGHUP` re-reads the machines files of `builders` (they are also
+    // re-read whenever one changes; `docs/m5-design.md` §7).
+    let mut hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
+    loop {
+        tokio::select! {
+            _ = term.recv() => break,
+            _ = int.recv() => break,
+            _ = hup.recv() => {
+                if let Some(b) = daemon.builds.get() {
+                    b.machines.invalidate();
+                }
+                eprintln!("ekabuildd: SIGHUP: machines files will be re-read");
+            }
+        }
     }
     for t in &tasks {
         t.abort();

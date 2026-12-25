@@ -20,7 +20,7 @@ use ekabuild_build::local::{
 use ekabuild_build::log::{BuildLogParser, LogFileSettings, LogLine};
 use ekabuild_build::register::Signer;
 use ekabuild_build::sandbox::SandboxSupport;
-use ekabuild_config::DaemonSettings;
+use ekabuild_config::{DaemonSettings, LoadedMachines, MachinesCache};
 use ekabuild_core::derivation::{
     BasicDerivation, Derivation, DerivationError, DerivationOutput, ExperimentalFeatures, Masker,
     StructuredAttrs,
@@ -51,6 +51,8 @@ use crate::subst::{SubstCx, subst_key};
 pub(crate) struct Builds {
     pub(crate) scheduler: Scheduler,
     pub(crate) executor: LocalExecutor,
+    /// The daemon's `builders`, re-read on change and on `SIGHUP`.
+    pub(crate) machines: MachinesCache,
 }
 
 impl std::fmt::Debug for Builds {
@@ -403,6 +405,7 @@ pub(crate) fn init(daemon: &Arc<Daemon>) -> Builds {
     Builds {
         scheduler,
         executor,
+        machines: MachinesCache::new(),
     }
 }
 
@@ -675,22 +678,41 @@ pub(crate) struct RequestCx<'a> {
     pub(crate) nested: bool,
 }
 
-/// `builders`, with an `@file` resolved: empty when the file is missing
-/// or empty (upstream's default `@/etc/nix/machines` usually is).
-fn effective_builders(s: &str) -> String {
-    let s = s.trim();
-    if let Some(f) = s.strip_prefix('@') {
-        return std::fs::read_to_string(f)
-            .map(|t| {
-                t.lines()
-                    .map(|l| l.split('#').next().unwrap_or("").trim())
-                    .filter(|l| !l.is_empty())
-                    .collect::<Vec<_>>()
-                    .join("; ")
-            })
-            .unwrap_or_default();
+/// The machines of the request's `builders` (`docs/m5-design.md` §1.1,
+/// WP2). The session's value is the daemon's unless a trusted client
+/// replaced it (D3; an untrusted client's non-empty value was already
+/// ignored with a warning by `apply_client_options`). The daemon's own
+/// value goes through the reloading cache.
+fn request_machines(cx: &RequestCx<'_>) -> LoadedMachines {
+    let s = cx.settings.as_ref();
+    let systems = BTreeSet::from([other(s, "system")
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(native_system)]);
+    let builds = cx.daemon.builds();
+    if s.builders == cx.daemon.settings.builders {
+        builds.machines.get(&systems, &s.builders)
+    } else {
+        LoadedMachines {
+            machines: Arc::new(ekabuild_config::parse_machines(&systems, &s.builders)),
+            generation: 0,
+        }
     }
-    s.to_owned()
+}
+
+/// What the scheduler gets as `builders` until remote executors exist
+/// (WP4/WP6): empty when there are no machines (so the missing default
+/// `@/etc/nix/machines` stays silent), else non-empty, which keeps
+/// Decision 27's "ignored, building locally" warning.
+fn sched_builders(cx: &RequestCx<'_>) -> String {
+    match request_machines(cx).machines.as_ref() {
+        Ok(ms) => ms
+            .iter()
+            .map(|m| m.store_uri.render(false))
+            .collect::<Vec<_>>()
+            .join("; "),
+        Err(e) => format!("{} ({e})", cx.settings.builders),
+    }
 }
 
 fn job_settings(cx: &RequestCx<'_>) -> JobSettings {
@@ -793,7 +815,7 @@ fn request(cx: &RequestCx<'_>, targets: Vec<Target>, mode: BuildMode) -> BuildRe
         max_log_size: s.max_build_log_size,
         log_lines: usize::try_from(s.log_lines).unwrap_or(usize::MAX),
         priority: Priority::Interactive,
-        builders: effective_builders(&s.builders),
+        builders: sched_builders(cx),
         context: Some(JobContext::new(Arc::new(job_settings(cx)))),
         nested: cx.nested,
     };
