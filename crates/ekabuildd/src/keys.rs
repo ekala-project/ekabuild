@@ -40,6 +40,42 @@ impl PublicKeys {
         Self(keys)
     }
 
+    /// As [`PublicKeys::parse`], but every entry must be `name:base64` of a
+    /// 32-byte ed25519 key: the errors name the entries that are not
+    /// (`builder-keys`, where a skipped key must not widen what a machine
+    /// may sign; concern 135). The valid keys are returned as well.
+    pub(crate) fn parse_strict(entries: &[impl AsRef<str>]) -> (Self, Vec<String>) {
+        let mut keys = BTreeMap::new();
+        let mut errors = Vec::new();
+        for e in entries {
+            let e = e.as_ref();
+            let key = e
+                .split_once(':')
+                .filter(|(n, d)| !n.is_empty() && !d.is_empty())
+                .ok_or("not of the form 'name:base64'")
+                .and_then(|(n, d)| {
+                    let raw = base64_decode_lenient(d).map_err(|_| "invalid base64")?;
+                    let bytes = <[u8; 32]>::try_from(raw.as_slice())
+                        .map_err(|_| "not a 32-byte ed25519 key")?;
+                    let k =
+                        VerifyingKey::from_bytes(&bytes).map_err(|_| "not a valid ed25519 key")?;
+                    Ok((n.to_owned(), k))
+                });
+            match key {
+                Ok((n, k)) => {
+                    keys.insert(n, k);
+                }
+                Err(why) => errors.push(format!("public key '{e}': {why}")),
+            }
+        }
+        (Self(keys), errors)
+    }
+
+    /// Whether there are no keys.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     /// `getDefaultPublicKeys`: `trusted-public-keys` plus the public
     /// halves of `secret-key-files` (unreadable or malformed files are
     /// skipped).
@@ -119,6 +155,17 @@ pub(crate) fn path_info_is_trusted(
     info.info.sigs.iter().any(|s| keys.verify(&fp, s))
 }
 
+/// Whether `info` carries a signature on its fingerprint by one of `keys`
+/// (no content-address shortcut; an empty NAR size never verifies, as in
+/// [`path_info_is_trusted`]).
+pub(crate) fn signed_by(store_dir: &StoreDir, keys: &PublicKeys, info: &ValidPathInfo) -> bool {
+    if info.info.nar_size == 0 || keys.is_empty() {
+        return false;
+    }
+    let fp = fingerprint(store_dir, info);
+    info.info.sigs.iter().any(|s| keys.verify(&fp, s))
+}
+
 /// `UnkeyedRealisation::fingerprint`.
 pub(crate) fn realisation_fingerprint(id: &DrvOutput, r: &UnkeyedRealisation) -> String {
     r.fingerprint(id)
@@ -168,6 +215,24 @@ mod tests {
         }]
         .into();
         assert!(!path_info_is_trusted(&dir, &keys, &info));
+    }
+
+    #[test]
+    fn strict_parse_reports_bad_keys() {
+        let sk = SigningKey::from_bytes(&[7u8; 32]);
+        let pk = data_encoding::BASE64.encode(sk.verifying_key().as_bytes());
+        let short = data_encoding::BASE64.encode(&[1u8; 16]);
+        let (keys, errors) = PublicKeys::parse_strict(&[
+            format!("good-1:{pk}"),
+            format!("short-1:{short}"),
+            "nocolon".to_owned(),
+            "bad-1:!!!".to_owned(),
+        ]);
+        assert!(!keys.is_empty());
+        assert_eq!(keys.0.len(), 1);
+        assert_eq!(errors.len(), 3, "{errors:?}");
+        assert!(errors[0].contains("not a 32-byte ed25519 key"));
+        assert!(PublicKeys::parse_strict(&[] as &[&str]).0.is_empty());
     }
 
     #[test]

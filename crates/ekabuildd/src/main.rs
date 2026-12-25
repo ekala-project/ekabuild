@@ -23,6 +23,7 @@ mod log;
 mod optimise;
 mod peer;
 mod recursive;
+mod remote_import;
 mod roots;
 mod server;
 mod session;
