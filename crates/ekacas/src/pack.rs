@@ -139,10 +139,15 @@ pub const fn header_len(kind: ObjectKind) -> usize {
 /// when one zstd frame at [`ZSTD_LEVEL`] is strictly smaller, otherwise
 /// `(Codec::Raw, None)` and the caller stores `raw` (always for empty input).
 pub fn compress_object(raw: &[u8]) -> io::Result<(Codec, Option<Vec<u8>>)> {
+    compress_object_level(raw, ZSTD_LEVEL)
+}
+
+/// As [`compress_object`] at zstd `level`.
+pub fn compress_object_level(raw: &[u8], level: i32) -> io::Result<(Codec, Option<Vec<u8>>)> {
     if raw.is_empty() {
         return Ok((Codec::Raw, None));
     }
-    let out = frame::compress(raw)?;
+    let out = frame::compress_level(raw, level)?;
     if out.len() < raw.len() {
         Ok((Codec::Zstd, Some(out)))
     } else {
@@ -223,6 +228,18 @@ pub fn prepare_record(
     digest: Digest,
     raw: &[u8],
 ) -> Result<EncodedRecord, PrepareError> {
+    prepare_record_level(kind, digest, raw, ZSTD_LEVEL)
+}
+
+/// As [`prepare_record`] at zstd `level`. Any level gives a valid record
+/// of the same object; `ekabuild push` publishes at a higher level than
+/// the local store writes.
+pub fn prepare_record_level(
+    kind: ObjectKind,
+    digest: Digest,
+    raw: &[u8],
+    level: i32,
+) -> Result<EncodedRecord, PrepareError> {
     let too_large = || PrepareError::TooLarge {
         kind,
         len: raw.len() as u64,
@@ -231,7 +248,7 @@ pub fn prepare_record(
     if kind == ObjectKind::Chunk && raw_len > CHUNK_MAX {
         return Err(too_large());
     }
-    let (codec, compressed) = compress_object(raw).map_err(PrepareError::Compress)?;
+    let (codec, compressed) = compress_object_level(raw, level).map_err(PrepareError::Compress)?;
     let stored = compressed.as_deref().unwrap_or(raw);
     let check = (kind == ObjectKind::BlobIndex).then(|| Digest::of(raw));
     encode_record(kind, digest, codec, raw_len, stored, check).ok_or_else(too_large)

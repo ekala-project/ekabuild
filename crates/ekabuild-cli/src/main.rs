@@ -1,15 +1,19 @@
 //! `ekabuild`: the ekabuild command line.
 //!
 //! ```text
-//! ekabuild push --to <CACHE> [--key FILE]... [--no-nar] [--no-listing] PATH...
+//! ekabuild push --to <CACHE> [--key FILE]... [--no-nar] [--no-listing]
+//!               [--store-root DIR] PATH...
+//! ekabuild machines [--json] [--state-dir DIR]
 //! ```
 //!
-//! See [`push`] and `docs/m4-design.md` §4.
+//! See [`push`] and `docs/m4-design.md` §4; [`machines`] and
+//! `docs/m5-design.md` §7.
 
 mod client;
 mod decompose;
 mod error;
 mod journal;
+mod machines;
 mod push;
 mod target;
 
@@ -36,9 +40,24 @@ endpoint of an ekabuild/ekapkgs-serve cache (`https://host`). For S3 or R2, \
 push to a directory and mirror it, e.g. `aws s3 sync DIR s3://bucket`.
 
 Path metadata comes from the daemon at $NIX_DAEMON_SOCKET_PATH; contents are \
-read from the store directory ($NIX_STORE_DIR, default /nix/store). A rerun \
+read from the store directory ($NIX_STORE_DIR, default /nix/store; under \
+DIR with --store-root). A rerun \
 resumes an interrupted push.")]
     Push(PushArgs),
+    /// Show the daemon's build machines: slots, health, inventory and
+    /// transfers, and the remote-import counters.
+    Machines(MachinesArgs),
+}
+
+#[derive(Debug, clap::Args)]
+struct MachinesArgs {
+    /// Print the status JSON as the daemon wrote it.
+    #[arg(long)]
+    json: bool,
+    /// The daemon's ekabuild state directory (default:
+    /// $EKABUILD_STATE_DIR, else $NIX_STATE_DIR/ekabuild).
+    #[arg(long, value_name = "DIR")]
+    state_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, clap::Args)]
@@ -58,6 +77,15 @@ struct PushArgs {
     /// Bearer token for an HTTP cache.
     #[arg(long, value_name = "FILE")]
     token_file: Option<PathBuf>,
+    /// Read path contents from the store relocated under DIR (as
+    /// `--store local?root=DIR`): `DIR/$NIX_STORE_DIR/<name>`.
+    #[arg(long, value_name = "DIR")]
+    store_root: Option<PathBuf>,
+    /// zstd level of the published records and manifests (1-22; the
+    /// local store's 3 copies records as they are).
+    #[arg(long, value_name = "N", default_value_t = push::PUBLISH_ZSTD_LEVEL,
+          value_parser = clap::value_parser!(i32).range(1..=22))]
+    zstd_level: i32,
     /// Pack size in bytes.
     #[arg(long, hide = true, default_value_t = push::DEFAULT_PACK_SIZE)]
     pack_size: u64,
@@ -75,7 +103,22 @@ fn env_or(name: &str, default: impl FnOnce() -> String) -> String {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    let Command::Push(a) = cli.command;
+    let a = match cli.command {
+        Command::Push(a) => a,
+        Command::Machines(m) => {
+            let dir = m.state_dir.unwrap_or_else(machines::default_state_dir);
+            return match machines::run(&dir, m.json) {
+                Ok(s) => {
+                    print!("{s}");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
+    };
     let store_dir = env_or("NIX_STORE_DIR", || "/nix/store".to_owned());
     let socket = env_or("NIX_DAEMON_SOCKET_PATH", || {
         let state = env_or("NIX_STATE_DIR", || "/nix/var/nix".to_owned());
@@ -88,8 +131,10 @@ fn main() -> ExitCode {
         listing: !a.no_listing,
         socket: socket.into(),
         store_dir: StoreDir::new(store_dir.trim_end_matches('/')),
+        store_root: a.store_root,
         token_file: a.token_file,
         pack_size: a.pack_size,
+        zstd_level: a.zstd_level,
         paths: a.paths,
     };
     let rt = match tokio::runtime::Builder::new_multi_thread()

@@ -633,8 +633,14 @@ impl PathManifest {
     /// The manifest file: [`encode_content`](Self::encode_content) in one
     /// zstd frame.
     pub fn encode(&self) -> Result<Vec<u8>, ManifestError> {
+        self.encode_level(frame::ZSTD_LEVEL)
+    }
+
+    /// As [`PathManifest::encode`] at zstd `level` (the content, and so
+    /// the decoded manifest, is the same at every level).
+    pub fn encode_level(&self, level: i32) -> Result<Vec<u8>, ManifestError> {
         let content = self.encode_content()?;
-        let z = frame::compress(&content)
+        let z = frame::compress_level(&content, level)
             .map_err(|e| ManifestError::Frame(FrameError::Decompress(e.to_string())))?;
         if z.len() > MAX_COMPRESSED_LEN {
             return Err(ManifestError::Frame(FrameError::CompressedTooLarge {

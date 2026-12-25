@@ -58,9 +58,9 @@
 //! [`place`]'s cost model and admitted by the chosen executor's pool; a
 //! lost run is placed again. Outputs built remotely stay there
 //! (`AvailableRemote`) until there is home demand; when every holder is
-//! gone, their producer is rebuilt. Until the daemon configures machines
-//! (M5 WP6) the set holds only the local executor, and a request with
-//! `builders` set gets a warning and builds locally (Decision 27).
+//! gone, their producer is rebuilt. A request uses the daemon's machines
+//! or, for a trusted client's own `builders`, exactly those
+//! ([`Remotes`]); a build shared by several requests may use the union.
 
 mod graph;
 mod locks;
@@ -91,7 +91,7 @@ pub use executor::{
     RemoteOutputs, RunFailure, RunOutcome, TrustClass,
 };
 pub use locks::{PathLockGuard, PathLocks};
-pub use place::{ExecutorSet, MachineSpec, PlaceConfig, StagingPlan};
+pub use place::{ExecutorSet, MachineSpec, PlaceConfig, Remotes, StagingPlan};
 pub use pool::{Grant, Priority, Ticket, TokenPool};
 pub use store::{
     Clock, StoreResult, StoreView, SubstFailure, SubstOutcome, Substitute, SystemClock,
@@ -132,8 +132,9 @@ pub struct RequestOptions {
     /// `log-lines`: the tail shown when a builder fails.
     pub log_lines: usize,
     pub priority: Priority,
-    /// The `builders` setting. Unsupported until M5: a warning if set.
-    pub builders: String,
+    /// The remote executors this request may use: the daemon's machines,
+    /// or a trusted client's own `builders` (`docs/m5-design.md` D3).
+    pub remotes: Remotes,
     /// Executor settings of this request's client (see [`JobContext`]).
     pub context: Option<JobContext>,
     /// The request comes from a running build (recursive Nix), which
@@ -157,7 +158,7 @@ impl Default for RequestOptions {
             max_log_size: 0,
             log_lines: 25,
             priority: Priority::Interactive,
-            builders: String::new(),
+            remotes: Remotes::Daemon,
             context: None,
             nested: false,
         }
@@ -355,9 +356,6 @@ impl Scheduler {
         let inner = &self.inner;
         let id = inner.next_request.fetch_add(1, Ordering::Relaxed) + 1;
         let (tx, rx) = mpsc::unbounded_channel();
-        if !req.options.builders.trim().is_empty() {
-            let _ = tx.send(RequestEvent::Warning(msg::BUILDERS_IGNORED.to_owned()));
-        }
         inner
             .graph
             .state

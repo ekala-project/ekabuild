@@ -24,9 +24,10 @@
 //! `SSHStore::openConnection`) and `<remote-program> --serve --write
 //! [--store <remote-store>]` for `ssh` (`legacy-ssh-store.cc`,
 //! `LegacySSHStore::openConnection`); `remote-program` is split on
-//! whitespace (a `Setting<Strings>`). The design's extra `--option`s are
-//! opt-in ([`EndpointOptions::remote_options`]): ekabuildd does not parse
-//! `--option` yet.
+//! whitespace (a `Setting<Strings>`), followed for `ssh-ng` and local
+//! stores by [`EndpointOptions::remote_options`] as `--option NAME VALUE`
+//! (ekabuildd sets the design's `builders ""` and `substitute`; stock
+//! `nix-daemon` and ekabuildd both accept `--option`).
 
 use std::collections::VecDeque;
 use std::ffi::{OsStr, OsString};
@@ -215,8 +216,9 @@ pub struct EndpointOptions {
     /// The socket of the `daemon` store.
     pub daemon_socket: PathBuf,
     /// `--option name value` pairs appended to `ssh-ng` and local-store
-    /// commands (the design's `builders = ""`, `substitute`, per-job
-    /// limits). Empty by default: the command is then exactly upstream's.
+    /// commands (the daemon sets the design's `builders = ""` and
+    /// `substitute`). Empty by default: the command is then exactly
+    /// upstream's.
     pub remote_options: Vec<(String, String)>,
     /// Extra environment for local children (fake ssh, local stores).
     pub env: Vec<(OsString, OsString)>,

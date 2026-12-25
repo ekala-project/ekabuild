@@ -15,10 +15,6 @@
 //!   without demand is unpinned at the next rotation.
 //!
 //! With nothing live, the pin connection is closed at rotation.
-//!
-//! A single-session machine ([`PinMode::Shared`]) pins on its one pooled
-//! connection: the roots then last as long as that connection, and
-//! rotation only forgets demand.
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Weak};
@@ -28,7 +24,7 @@ use ekabuild_core::StorePath;
 use ekabuild_sched::executor::{Lost, LostAt};
 use tokio::time::Instant;
 
-use super::pool::{Connector, Pool, RemoteConn};
+use super::pool::{Connector, RemoteConn};
 
 struct PinConn {
     conn: Option<RemoteConn>,
@@ -43,16 +39,9 @@ struct Live {
     demand: HashMap<StorePath, Instant>,
 }
 
-/// Where pins live.
-pub(crate) enum PinMode {
-    /// A connection of their own, rotated.
-    Dedicated(Connector<Lost>),
-    /// The machine's only connection (single session).
-    Shared(Pool<Lost>),
-}
-
 pub(crate) struct Pins {
-    mode: PinMode,
+    /// Opens the pins' own connection (rotated).
+    connect: Connector<Lost>,
     rotate_every: Duration,
     op_timeout: Duration,
     conn: tokio::sync::Mutex<PinConn>,
@@ -85,9 +74,13 @@ impl Drop for PinGuard {
 }
 
 impl Pins {
-    pub(crate) fn new(mode: PinMode, rotate_every: Duration, op_timeout: Duration) -> Arc<Self> {
+    pub(crate) fn new(
+        connect: Connector<Lost>,
+        rotate_every: Duration,
+        op_timeout: Duration,
+    ) -> Arc<Self> {
         let pins = Arc::new(Self {
-            mode,
+            connect,
             rotate_every,
             op_timeout,
             conn: tokio::sync::Mutex::new(PinConn {
@@ -175,10 +168,7 @@ impl Pins {
     /// Make sure `paths` are pinned on the current connection (opening
     /// one, with the whole live set, if needed).
     async fn ensure(&self, paths: &[StorePath]) -> Result<(), Lost> {
-        let connect = match &self.mode {
-            PinMode::Dedicated(c) => c,
-            PinMode::Shared(pool) => return self.ensure_shared(pool, paths).await,
-        };
+        let connect = &self.connect;
         let mut st = self.conn.lock().await;
         let fresh = match &st.conn {
             Some(c) => c.is_broken(),
@@ -226,32 +216,6 @@ impl Pins {
         }
     }
 
-    /// [`Self::ensure`] on the shared connection.
-    async fn ensure_shared(&self, pool: &Pool<Lost>, paths: &[StorePath]) -> Result<(), Lost> {
-        let mut st = self.conn.lock().await;
-        let want: BTreeSet<StorePath> = paths
-            .iter()
-            .filter(|p| !st.pinned.contains(*p))
-            .cloned()
-            .collect();
-        if want.is_empty() {
-            return Ok(());
-        }
-        let mut c = pool.get().await?;
-        match tokio::time::timeout(self.op_timeout, c.add_temp_roots(&want)).await {
-            Ok(Ok(())) => {
-                c.release();
-                st.pinned.extend(want);
-                Ok(())
-            }
-            Ok(Err(e)) => Err(Lost::new(
-                LostAt::Connect,
-                super::with_stderr(format!("pinning paths: {e}"), &c.stderr()),
-            )),
-            Err(_) => Err(Lost::new(LostAt::Connect, "pinning paths: timed out")),
-        }
-    }
-
     /// Start a new generation: re-pin the live set on a fresh connection
     /// and close the old one.
     pub(crate) async fn rotate(&self) -> Result<(), Lost> {
@@ -262,16 +226,7 @@ impl Pins {
         // Outputs not pinned since the previous rotation lose their pin.
         self.live.lock().demand.retain(|_, at| *at >= prev);
         let live = self.live_set(prev);
-        let connect = match &self.mode {
-            PinMode::Dedicated(c) => c,
-            PinMode::Shared(_) => {
-                // The roots stay with the connection; only the bookkeeping
-                // of what is wanted changes.
-                let mut st = self.conn.lock().await;
-                st.pinned.retain(|p| live.contains(p));
-                return Ok(());
-            }
-        };
+        let connect = &self.connect;
         if live.is_empty() {
             let mut st = self.conn.lock().await;
             st.conn = None;

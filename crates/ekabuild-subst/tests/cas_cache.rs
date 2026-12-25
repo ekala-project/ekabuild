@@ -37,6 +37,9 @@ struct ServerState {
     files: HashMap<String, Vec<u8>>,
     /// Paths answered with a full `200` even for a `Range` request.
     no_range: HashSet<String>,
+    /// Paths whose `206` replies claim a range shifted by one byte (the
+    /// body is the requested bytes).
+    bad_content_range: HashSet<String>,
     hits: HashMap<String, usize>,
     /// (path, start, len) of every range served.
     ranges: Vec<(String, u64, u64)>,
@@ -121,12 +124,13 @@ impl Server {
                 let (a, b) = v.split_once('-')?;
                 Some((a.parse::<u64>().ok()?, b.parse::<u64>().ok()?))
             });
-        let (body, no_range, delay) = {
+        let (body, no_range, bad_range, delay) = {
             let mut st = self.st.lock();
             *st.hits.entry(path.clone()).or_default() += 1;
             (
                 st.files.get(&path).cloned(),
                 st.no_range.contains(&path),
+                st.bad_content_range.contains(&path),
                 st.delay,
             )
         };
@@ -145,10 +149,16 @@ impl Server {
             (None, _) => head("404 Not Found", 0, ""),
             (Some(b), Some((a, z))) if !no_range && a <= z && (z as usize) < b.len() => {
                 self.st.lock().ranges.push((path.clone(), a, z - a + 1));
+                let shift = u64::from(bad_range);
                 let mut out = head(
                     "206 Partial Content",
                     (z - a + 1) as usize,
-                    &format!("Content-Range: bytes {a}-{z}/{}\r\n", b.len()),
+                    &format!(
+                        "Content-Range: bytes {}-{}/{}\r\n",
+                        a + shift,
+                        z + shift,
+                        b.len()
+                    ),
                 );
                 out.extend_from_slice(&b[a as usize..=z as usize]);
                 out
@@ -773,6 +783,29 @@ async fn server_ignoring_range_large_pack_falls_back_to_nar() {
     substitute(&sub, &q, &sink).await;
     assert_eq!(srv.hits(&pubs[1].manifest_file), 0);
     assert_eq!(sink.0.lock().via_nar, [p, q]);
+}
+
+/// A `206` whose `Content-Range` is not the requested range is rejected
+/// (its bytes are never ingested), and the path falls back to its NAR.
+#[tokio::test(flavor = "multi_thread")]
+async fn wrong_content_range_falls_back_to_nar() {
+    let srv = Server::default();
+    let p = path(1, "badrange");
+    let pubs = publish(&srv, &[PathSpec::new(p.clone(), &[], tree(2))]);
+    srv.st
+        .lock()
+        .bad_content_range
+        .insert(format!("/{}", pubs[0].pack_file));
+    let addr = srv.start().await;
+    let sub = substituter(addr, CasConfig::default());
+    let sink = MemCas::default();
+    substitute(&sub, &p, &sink).await;
+    let st = sink.0.lock();
+    assert_eq!(st.valid[&p], pubs[0].nar);
+    assert_eq!(st.via_nar, std::slice::from_ref(&p));
+    assert!(st.via_cas.is_empty());
+    assert!(!srv.ranges(&pubs[0].pack_file).is_empty());
+    assert_eq!(srv.hits(&pubs[0].nar_file), 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]

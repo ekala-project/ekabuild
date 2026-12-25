@@ -1,0 +1,61 @@
+[17:25:41] daily: client daemon (substituters = http://127.0.0.1:36955)
+[17:25:41] daily: realising A (cold closure)
+[17:26:30] daily: realising B (the update)
+[17:26:33] daily: rollback: root B, GC, realise A again
+== daily: 6 new paths
+  stock (FileSize)      129.7 MiB
+  cas transfer          84 MiB  (pack 82.8, manifest 1.2, narinfo 0, listing 0, nar 0)
+  requests              77 (pack ranges 69, manifests 6, 404s 0)
+  stock / cas           1.54x  (gate >= 1.3x: PASS)
+  data / prediction     0.911  (90.9 MiB; gate <= 1.10: PASS)
+  metadata share        1.5%  (gate <= 3%: PASS)
+  wall time: A 49.14 s (2561.9 MiB), B 2.43 s
+  rollback              0 bytes, 0 requests, 1.10 s median of [1.48,1.11,1.10,1.04,1.07] (budget 2 s: PASS)
+  gc                    6 store paths deleted, 528.7 MiB freed
+  daemon counters       1798161999 substituted 788 paths; fetched 422387 records, 2750644535 bytes in 3726 range requests (at most 16 in flight); restored 30 paths, 2771935390 bytes from the cold tier
+[17:26:42] daily-b: client daemon (substituters = http://127.0.0.1:36955)
+[17:26:43] daily-b: realising A (cold closure)
+[17:27:56] daily-b: realising B (the update)
+[17:28:00] daily-b: rollback: root B, GC, realise A again
+== daily-b: 23 new paths
+  stock (FileSize)      134.1 MiB
+  cas transfer          102.4 MiB  (pack 101.2, manifest 1.2, narinfo 0, listing 0, nar 0)
+  requests              114 (pack ranges 87, manifests 23, 404s 0)
+  stock / cas           1.31x  (gate >= 1.3x: PASS)
+  data / prediction     0.916  (110.5 MiB; gate <= 1.10: PASS)
+  metadata share        1.2%  (gate <= 3%: PASS)
+  wall time: A 73.39 s (2561.8 MiB), B 4.53 s
+  rollback              0 bytes, 0 requests, 1.59 s median of [1.65,1.59,1.36,1.36,2.35] (budget 2 s: PASS)
+  gc                    22 store paths deleted, 480.3 MiB freed
+  daemon counters       1798162090 substituted 805 paths; fetched 424043 records, 2769845370 bytes in 3715 range requests (at most 16 in flight); restored 99 paths, 2037536031 bytes from the cold tier
+[17:28:13] weekly: client daemon (substituters = http://127.0.0.1:36955)
+[17:28:15] weekly: realising A (cold closure)
+[17:29:24] weekly: realising B (the update)
+[17:30:35] weekly: rollback: root B, GC, realise A again
+== weekly: 764 new paths
+  stock (FileSize)      1797.3 MiB
+  cas transfer          821.5 MiB  (pack 800.1, manifest 21.3, narinfo 0, listing 0.1, nar 0)
+  requests              1695 (pack ranges 912, manifests 764, 404s 0)
+  stock / cas           2.19x  (gate >= 2.0x: PASS)
+  data / prediction     0.936  (855.0 MiB; gate <= 1.10: PASS)
+  metadata share        2.6%  (gate <= 3%: PASS)
+  wall time: A 69.31 s (2449.7 MiB), B 70.96 s
+  rollback              0 bytes, 0 requests, 35.74 s median of [35.41,35.74,33.75,41.43,47.98] (budget 35 s: FAIL)
+  gc                    763 store paths deleted, 7.8 GiB freed
+  daemon counters       1798162442 substituted 1545 paths; fetched 522656 records, 3385299277 bytes in 2168 range requests (at most 16 in flight); restored 3815 paths, 41659377450 bytes from the cold tier
+[17:34:06] e1: client daemon (substituters = http://127.0.0.1:34871)
+[17:34:06] e1: realising A (cold closure)
+[17:35:46] e1: realising B (the update)
+[17:35:53] e1: rollback: root B, GC, realise A again
+== e1: 93 new paths
+  stock (FileSize)      185.9 MiB
+  cas transfer          29.7 MiB  (pack 27.9, manifest 1.6, narinfo 0, listing 0.3, nar 0)
+  requests              213 (pack ranges 86, manifests 93, 404s 0)
+  stock / cas           6.25x  (gate >= 5.0x: PASS)
+  data / prediction     0.899  (31.0 MiB; gate <= 1.10: PASS)
+  metadata share        6.2%  (gate <= 3%: FAIL)
+  wall time: A 99.90 s (4282.1 MiB), B 6.68 s
+  rollback              0 bytes, 0 requests, 1.92 s median of [1.92,1.92,1.77,2.67,2.27] (budget 2 s: PASS)
+  gc                    53 store paths deleted, 459.3 MiB freed
+  daemon counters       1798162566 substituted 1815 paths; fetched 613184 records, 4481839972 bytes in 2413 range requests (at most 16 in flight); restored 265 paths, 2395868880 bytes from the cold tier
+[17:36:12] done

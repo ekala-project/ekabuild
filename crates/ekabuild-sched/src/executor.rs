@@ -322,6 +322,13 @@ pub trait Executor: Send + Sync + 'static {
         None
     }
 
+    /// A remote machine's `builders` columns (for upstream's "Failed to
+    /// find a machine" message and the status); `None` for the local
+    /// executor.
+    fn spec(&self) -> Option<&crate::place::MachineSpec> {
+        None
+    }
+
     /// Run `job`. Its inputs are valid at home, or (remote executors) at
     /// a holder named in `job.staging`, which the executor makes present
     /// first. The executor drops `grant` when the builder exits, so that

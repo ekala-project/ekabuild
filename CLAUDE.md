@@ -17,16 +17,19 @@ The workspace builds **offline** from the local cargo cache; do not add dependen
 that are not already cached without asking. Every change must pass:
 
 ```sh
-nix develop /home/jon/projects/ekapkgs-cli --offline -c bash -c '
-  cargo fmt --all &&
-  cargo clippy --offline --workspace --all-targets -- -D warnings &&
-  cargo test --offline --workspace'
+scripts/check.sh   # cargo fmt --check, clippy -D warnings, tests (offline)
 ```
+
+It uses the ekapkgs-cli dev shell when that opens offline, otherwise a stable
+1.98 toolchain and gcc wrapper already in `/nix/store` (the dev shell's nightly
+can be garbage-collected). Run `cargo fmt --all` before it. Agents running in
+parallel should share `target/` rather than per-agent target dirs (disk).
 
 `nix develop` on this repo's own `flake.nix` is not usable offline yet: its nixpkgs pin
 isn't substituted locally and would build the toolchain from source. Outside a dev
-shell, a C compiler for `-sys` crates is at
-`/nix/store/zk145xfmvgslc2525hwixyyagbkl4iz5-gcc-wrapper-15.2.0/bin`.
+shell, use any `/nix/store/*-gcc-wrapper-15*/bin` as the C compiler for `-sys` crates
+(`scripts/check.sh` picks one). If `git` is not on `PATH`, use
+`$(ls -d /nix/store/*-git-2*/bin/git | head -1)`.
 
 ## Upstream functional tests (conformance)
 

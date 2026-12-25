@@ -265,8 +265,34 @@ pub(crate) fn waiting_for_lock(locks: &[String]) -> String {
     format!("waiting for lock on {}", m(joined))
 }
 
-/// Decision 27: the build hook and `builders` are not supported until M5.
-pub(crate) const BUILDERS_IGNORED: &str = "ignoring the 'builders' setting: ekabuild does not support remote builders yet (planned for M5); building locally";
+/// The build hook's message when no machine fits
+/// (`nix:src/nix/build-remote/build-remote.cc:217-243`): `drv` is the
+/// derivation's base name.
+pub(crate) fn no_machine(
+    drv: &str,
+    system: &str,
+    features: &BTreeSet<String>,
+    machines: &[&crate::place::MachineSpec],
+) -> String {
+    let join = |s: &BTreeSet<String>| s.iter().cloned().collect::<Vec<_>>().join(", ");
+    let mut msg = format!(
+        "Failed to find a machine for remote build!\nderivation: {}\nrequired (system, features): ({}, [{}])\n{} available machines:\n(systems, maxjobs, supportedFeatures, mandatoryFeatures)",
+        m(drv),
+        m(system),
+        m(join(features)),
+        m(machines.len()),
+    );
+    for s in machines {
+        msg.push_str(&format!(
+            "\n([{}], {}, [{}], [{}])",
+            m(join(&s.systems)),
+            m(s.max_jobs),
+            m(join(&s.supported_features)),
+            m(join(&s.mandatory_features))
+        ));
+    }
+    msg
+}
 
 /// A run lost more often than [`crate::SchedConfig::max_lost_retries`]
 /// allows (`research/orchestrator.md` §5: infrastructure failures after

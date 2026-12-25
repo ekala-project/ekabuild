@@ -111,9 +111,41 @@ pub(crate) enum NodeKey {
     },
 }
 
+/// The remote executors some interested request allows (the union).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct RemoteScope {
+    /// Some request uses the daemon's machines.
+    pub(crate) daemon: bool,
+    /// Executors named by requests with their own `builders`.
+    pub(crate) only: BTreeSet<usize>,
+}
+
+impl RemoteScope {
+    fn of(r: &crate::Remotes) -> Self {
+        match r {
+            crate::Remotes::Daemon => Self {
+                daemon: true,
+                only: BTreeSet::new(),
+            },
+            crate::Remotes::Only(s) => Self {
+                daemon: false,
+                only: (**s).clone(),
+            },
+        }
+    }
+
+    fn union(mut self, other: Self) -> Self {
+        self.daemon |= other.daemon;
+        self.only.extend(other.only);
+        self
+    }
+}
+
 /// Aggregated options of the requests interested in a build node.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Policy {
+    /// Remote executors some interested request allows.
+    pub(crate) remotes: RemoteScope,
     /// Some interested request allows local builds (`max-jobs` ≠ 0).
     pub(crate) local_builds: bool,
     /// 0 = unlimited; the most permissive wins.
@@ -142,6 +174,7 @@ impl Policy {
         let mut p: Option<Policy> = None;
         for o in opts {
             let q = Policy {
+                remotes: RemoteScope::of(&o.remotes),
                 local_builds: o.max_jobs != 0,
                 max_silent_time: o.max_silent_time,
                 build_timeout: o.build_timeout,
@@ -155,6 +188,7 @@ impl Policy {
             p = Some(match p {
                 None => q,
                 Some(p) => Policy {
+                    remotes: p.remotes.union(q.remotes),
                     local_builds: p.local_builds || q.local_builds,
                     max_silent_time: permissive(p.max_silent_time, q.max_silent_time),
                     build_timeout: permissive(p.build_timeout, q.build_timeout),
@@ -172,6 +206,7 @@ impl Policy {
             });
         }
         p.unwrap_or(Policy {
+            remotes: RemoteScope::default(),
             local_builds: false,
             max_silent_time: 0,
             build_timeout: 0,

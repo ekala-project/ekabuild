@@ -18,6 +18,14 @@
 #   - `auto`: decide at startup (coexistence.md §3.3).
 # - The nix.conf-compatible `settings` go to `<NIX_CONF_DIR>/nix.conf`
 #   (`/etc/ekabuild/nix.conf`), optionally including `/etc/nix/nix.conf`.
+# - Remote builders (docs/m5-design.md §7, Decision 33): `machines` lines go
+#   to `/etc/ekabuild/machines` (the daemon's default `builders`); with
+#   `nix.distributedBuilds`, `nix.buildMachines` (`/etc/nix/machines`) are
+#   used too. ssh runs as the daemon user, not root: its keys, agent and
+#   known hosts are the `ekabuild` user's (home: `ekabuildStateDir`, with
+#   `~/.ssh`). Outputs are imported only when signed by a key in
+#   `builderKeys` (else `trusted-public-keys`), or by explicit
+#   `builderTrust = { host = "trusted-unsigned"; }`.
 #
 # Usage from the flake: `imports = [ ekabuild.nixosModules.default ];`
 # (which sets `package`).
@@ -83,6 +91,22 @@ let
     + lib.concatStringsSep "/" (
       lib.foldl' commonPrefix (splitDir cfg.storeDir) (map splitDir writableDirs)
     );
+
+  # `nix.buildMachines` (rendered by NixOS to /etc/nix/machines).
+  nixMachines =
+    config.nix.enable && config.nix.distributedBuilds && config.nix.buildMachines != [ ];
+  machinesFiles =
+    lib.optional (cfg.machines != [ ]) "@/etc/ekabuild/machines"
+    ++ lib.optional (cfg.useNixBuildMachines && nixMachines) "@/etc/nix/machines";
+  # `machine=value …` for builder-trust / builder-keys.
+  keyed =
+    attrs: lib.concatStringsSep " " (lib.mapAttrsToList (m: v: "${m}=${v}") attrs);
+  keyedLists =
+    attrs:
+    lib.concatStringsSep " " (
+      lib.concatLists (lib.mapAttrsToList (m: ks: map (k: "${m}=${k}") ks) attrs)
+    );
+  hasMachines = machinesFiles != [ ];
 
   stateSubdirs = [
     "gcroots"
@@ -241,6 +265,67 @@ in
       description = "Lines appended to the daemon's nix.conf.";
     };
 
+    machines = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [ ];
+      example = [
+        "ssh-ng://builder@big x86_64-linux,i686-linux /var/lib/ekabuild/.ssh/id_ed25519 8 2 kvm,big-parallel"
+      ];
+      description = ''
+        Build machines in `nix.conf` `builders` syntax (one per entry),
+        written to `/etc/ekabuild/machines`. ssh runs as
+        {option}`services.ekabuild.user`, so `ssh-key` must be readable by
+        that user (not root's key; Decision 23).
+      '';
+    };
+
+    useNixBuildMachines = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = ''
+        With {option}`nix.distributedBuilds`, also use
+        {option}`nix.buildMachines` (`/etc/nix/machines`), so existing
+        configurations work unchanged; their ssh keys must then be readable
+        by the daemon user.
+      '';
+    };
+
+    builderTrust = lib.mkOption {
+      type = lib.types.attrsOf (
+        lib.types.enum [
+          "trusted"
+          "trusted-unsigned"
+          "verified"
+          "untrusted"
+        ]
+      );
+      default = { };
+      example = {
+        "big" = "trusted-unsigned";
+      };
+      description = ''
+        `builder-trust`: the trust class of machines, by store URI or host
+        (docs/m5-design.md §5.1). Unnamed machines are `trusted`: their
+        input-addressed outputs need a signature. `trusted-unsigned`
+        imports unsigned outputs (upstream's build-hook behaviour), with a
+        warning per import.
+      '';
+    };
+
+    builderKeys = lib.mkOption {
+      type = lib.types.attrsOf (lib.types.listOf lib.types.str);
+      default = { };
+      example = {
+        "big" = [ "big-1:AAAA…=" ];
+      };
+      description = ''
+        `builder-keys`: per-machine public keys (`name:base64`) whose
+        signatures a machine's outputs need; machines without any need a key
+        in `trusted-public-keys` (Decision 33). Give builders
+        `secret-key-files` so they sign what they build.
+      '';
+    };
+
     extraArgs = lib.mkOption {
       type = lib.types.listOf lib.types.str;
       default = [ ];
@@ -289,7 +374,14 @@ in
         ];
 
         warnings =
-          lib.optional (writableRoot == "/") ''
+          lib.optional (cfg.useNixBuildMachines && nixMachines) ''
+            services.ekabuild: nix.buildMachines are used as ekabuild's remote builders. ekabuildd is
+            not root: ssh runs as the '${cfg.user}' user, so each sshKey must be readable by it (root's
+            keys are not), and host keys go in publicHostKey or programs.ssh.knownHosts. Outputs are
+            imported only when signed by a key in trusted-public-keys or builderKeys (give builders
+            secret-key-files), unless a machine is marked builderTrust = "trusted-unsigned" (Decision 33).
+          ''
+          ++ lib.optional (writableRoot == "/") ''
             services.ekabuild: storeDir, stateDir, logDir and ekabuildStateDir share no parent
             directory, so the unit gets one ReadWritePaths= bind mount each; ekabuild's rename(2)
             from its state dir into the store then fails with EXDEV. Put them under one directory.
@@ -319,6 +411,15 @@ in
         users.groups = lib.mkIf (cfg.group == "ekabuild") { ekabuild = { }; };
 
         environment.etc."ekabuild/nix.conf".source = "${nixConf}/nix.conf";
+        environment.etc."ekabuild/machines" = lib.mkIf (cfg.machines != [ ]) {
+          text = lib.concatMapStrings (l: l + "\n") cfg.machines;
+        };
+
+        services.ekabuild.settings = {
+          builders = lib.mkIf hasMachines (lib.mkDefault (lib.concatStringsSep " ; " machinesFiles));
+          builder-trust = lib.mkIf (cfg.builderTrust != { }) (lib.mkDefault (keyed cfg.builderTrust));
+          builder-keys = lib.mkIf (cfg.builderKeys != { }) (lib.mkDefault (keyedLists cfg.builderKeys));
+        };
 
         # The daemon user owns everything it writes (privilege-model.md
         # §5.5 steps 3-4). `d` adjusts mode and ownership of existing
@@ -327,6 +428,9 @@ in
           "d ${cfg.storeDir} 1775 ${cfg.user} ${cfg.group} -"
           "d ${cfg.stateDir} 0755 ${cfg.user} ${cfg.group} -"
           "d ${cfg.ekabuildStateDir} 0700 ${cfg.user} ${cfg.group} -"
+          # The daemon user's home: ssh keys, known_hosts and config for
+          # remote builders (ssh runs as this user).
+          "d ${cfg.ekabuildStateDir}/.ssh 0700 ${cfg.user} ${cfg.group} -"
           "d ${cfg.logDir} 0755 ${cfg.user} ${cfg.group} -"
           "d ${cfg.logDir}/drvs 0755 ${cfg.user} ${cfg.group} -"
         ]
@@ -369,6 +473,8 @@ in
             cfg.stateDir
           ];
           restartTriggers = [ nixConf ];
+          # ssh for `ssh://` and `ssh-ng://` machines.
+          path = [ config.programs.ssh.package ];
           environment = {
             NIX_STORE_DIR = cfg.storeDir;
             NIX_STATE_DIR = cfg.stateDir;

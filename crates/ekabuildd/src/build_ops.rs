@@ -29,9 +29,9 @@ use ekabuild_core::{
     BuildFailureStatus, BuildResult, DerivedPath, Realisation, StorePath, ValidPathInfo,
 };
 use ekabuild_sched::{
-    BuildEvent, BuildMode, BuildRequest, JobContext, Priority, RequestEvent, RequestOptions,
-    SchedConfig, Scheduler, StoreResult, StoreView, SubstFailure, SubstOutcome, Substitute,
-    SystemClock, Target, TokenPool,
+    BuildEvent, BuildMode, BuildRequest, JobContext, Priority, Remotes, RequestEvent,
+    RequestOptions, SchedConfig, Scheduler, StoreResult, StoreView, SubstFailure, SubstOutcome,
+    Substitute, SystemClock, Target, TokenPool,
 };
 use ekabuild_store::Store;
 use ekabuild_subst::SecretKey;
@@ -44,15 +44,35 @@ use futures::future::BoxFuture;
 use crate::add::{self, Dump, Roots};
 use crate::keys;
 use crate::log::{self, Captured};
+use crate::remote::RemoteBuilders;
 use crate::state::{Daemon, op_err};
 use crate::subst::{SubstCx, subst_key};
 
-/// The scheduler and the executor, created once per daemon.
+/// The scheduler and the executors, created once per daemon.
 pub(crate) struct Builds {
     pub(crate) scheduler: Scheduler,
     pub(crate) executor: LocalExecutor,
     /// The daemon's `builders`, re-read on change and on `SIGHUP`.
     pub(crate) machines: MachinesCache,
+    /// Remote machines (M5 WP6).
+    pub(crate) remotes: Arc<RemoteBuilders>,
+}
+
+impl Builds {
+    /// The daemon's machines (`builders` as configured), re-read if a
+    /// machines file changed.
+    pub(crate) fn daemon_machines(&self, d: &Daemon) -> LoadedMachines {
+        self.machines
+            .get(&this_system(&d.settings), &d.settings.builders)
+    }
+}
+
+/// `{thisSystem}`, the default systems of a machine (`-` or empty).
+fn this_system(s: &DaemonSettings) -> BTreeSet<String> {
+    BTreeSet::from([other(s, "system")
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(native_system)])
 }
 
 impl std::fmt::Debug for Builds {
@@ -401,12 +421,19 @@ pub(crate) fn init(daemon: &Arc<Daemon>) -> Builds {
     let view = Arc::new(View {
         daemon: Arc::clone(daemon),
     });
-    let scheduler = Scheduler::new(sc, view, Arc::new(executor.clone()), Arc::new(SystemClock));
-    Builds {
+    let remotes = RemoteBuilders::new(daemon, Arc::new(executor.clone()));
+    let scheduler =
+        Scheduler::with_executors(sc, view, Arc::clone(remotes.set()), Arc::new(SystemClock));
+    let builds = Builds {
         scheduler,
         executor,
         machines: MachinesCache::new(),
-    }
+        remotes,
+    };
+    // The daemon's machines, so placement sees them from the start.
+    let loaded = builds.daemon_machines(daemon);
+    builds.remotes.sync_daemon(&loaded);
+    builds
 }
 
 // ---------------------------------------------------------------------
@@ -531,6 +558,21 @@ impl StoreView for View {
                     .register_realisation(r, BTreeSet::new(), ekabuild_db::Durability::Relaxed)
                     .map_err(|e| e.to_string()),
             }
+        })
+    }
+
+    fn path_meta(
+        &self,
+        path: &StorePath,
+    ) -> BoxFuture<'static, StoreResult<Option<ekabuild_sched::place::PathMeta>>> {
+        let p = path.clone();
+        blocking(&self.daemon, move |d| {
+            Ok(d.valid_record(&p)
+                .map_err(|e| e.msg)?
+                .map(|r| ekabuild_sched::place::PathMeta {
+                    nar_size: r.info.info.nar_size,
+                    references: r.info.info.references,
+                }))
         })
     }
 
@@ -678,40 +720,35 @@ pub(crate) struct RequestCx<'a> {
     pub(crate) nested: bool,
 }
 
-/// The machines of the request's `builders` (`docs/m5-design.md` §1.1,
-/// WP2). The session's value is the daemon's unless a trusted client
-/// replaced it (D3; an untrusted client's non-empty value was already
-/// ignored with a warning by `apply_client_options`). The daemon's own
-/// value goes through the reloading cache.
-fn request_machines(cx: &RequestCx<'_>) -> LoadedMachines {
+/// The remote executors of a request (`docs/m5-design.md` §1.1, D3): the
+/// daemon's machines (re-synced if a machines file changed), unless a
+/// trusted client replaced `builders` (an untrusted client's non-empty
+/// value was already ignored with a warning by `apply_client_options`).
+/// Returns warnings for the client: an invalid `builders` (nothing is
+/// offloaded then; upstream's hook fails the build instead) and unusable
+/// machines.
+fn request_remotes(cx: &RequestCx<'_>) -> (Remotes, Vec<String>) {
     let s = cx.settings.as_ref();
-    let systems = BTreeSet::from([other(s, "system")
-        .map(|v| v.trim().to_owned())
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(native_system)]);
     let builds = cx.daemon.builds();
     if s.builders == cx.daemon.settings.builders {
-        builds.machines.get(&systems, &s.builders)
-    } else {
-        LoadedMachines {
-            machines: Arc::new(ekabuild_config::parse_machines(&systems, &s.builders)),
-            generation: 0,
-        }
+        let loaded = builds.daemon_machines(cx.daemon);
+        let warnings = builds
+            .remotes
+            .sync_daemon(&loaded)
+            .map(|e| format!("ignoring the invalid 'builders' setting: {e}"))
+            .into_iter()
+            .collect();
+        return (Remotes::Daemon, warnings);
     }
-}
-
-/// What the scheduler gets as `builders` until remote executors exist
-/// (WP4/WP6): empty when there are no machines (so the missing default
-/// `@/etc/nix/machines` stays silent), else non-empty, which keeps
-/// Decision 27's "ignored, building locally" warning.
-fn sched_builders(cx: &RequestCx<'_>) -> String {
-    match request_machines(cx).machines.as_ref() {
-        Ok(ms) => ms
-            .iter()
-            .map(|m| m.store_uri.render(false))
-            .collect::<Vec<_>>()
-            .join("; "),
-        Err(e) => format!("{} ({e})", cx.settings.builders),
+    match ekabuild_config::parse_machines(&this_system(s), &s.builders) {
+        Ok(ms) => {
+            let (idx, warnings) = builds.remotes.client_set(&ms);
+            (crate::remote::scope(Some(idx)), warnings)
+        }
+        Err(e) => (
+            crate::remote::scope(Some(BTreeSet::new())),
+            vec![format!("ignoring the invalid 'builders' setting: {e}")],
+        ),
     }
 }
 
@@ -796,7 +833,11 @@ fn job_settings(cx: &RequestCx<'_>) -> JobSettings {
     }
 }
 
-fn request(cx: &RequestCx<'_>, targets: Vec<Target>, mode: BuildMode) -> BuildRequest {
+fn request(
+    cx: &RequestCx<'_>,
+    targets: Vec<Target>,
+    mode: BuildMode,
+) -> (BuildRequest, Vec<String>) {
     let s = cx.settings.as_ref();
     let substituter: Option<Arc<dyn Substitute>> = cx.subst.sub.as_ref().map(|_| {
         Arc::new(DaemonSubst {
@@ -804,6 +845,7 @@ fn request(cx: &RequestCx<'_>, targets: Vec<Target>, mode: BuildMode) -> BuildRe
             cx: cx.subst.clone(),
         }) as Arc<dyn Substitute>
     });
+    let (remotes, warnings) = request_remotes(cx);
     let options = RequestOptions {
         keep_going: s.keep_going,
         fallback: s.fallback,
@@ -815,16 +857,19 @@ fn request(cx: &RequestCx<'_>, targets: Vec<Target>, mode: BuildMode) -> BuildRe
         max_log_size: s.max_build_log_size,
         log_lines: usize::try_from(s.log_lines).unwrap_or(usize::MAX),
         priority: Priority::Interactive,
-        builders: sched_builders(cx),
+        remotes,
         context: Some(JobContext::new(Arc::new(job_settings(cx)))),
         nested: cx.nested,
     };
-    BuildRequest {
-        targets,
-        mode,
-        options,
-        substituter,
-    }
+    (
+        BuildRequest {
+            targets,
+            mode,
+            options,
+            substituter,
+        },
+        warnings,
+    )
 }
 
 pub(crate) fn sched_mode(m: WireMode) -> BuildMode {
@@ -1231,7 +1276,10 @@ pub(crate) async fn run(
     mode: BuildMode,
 ) -> Result<Vec<Option<BuildResult>>, OpError> {
     let builds = cx.daemon.builds();
-    let req = request(cx, targets, mode);
+    let (req, warnings) = request(cx, targets, mode);
+    for w in warnings {
+        op.logger.warn(&w).await;
+    }
     let mut handle = builds.scheduler.submit(req);
     let mut acts = Activities::new(&op.logger, mode, cx.daemon.store_dir()).await;
     let mut result = Err("internal error: the request ended without a result".to_owned());
@@ -1317,10 +1365,34 @@ pub(crate) fn basic_derivation(
 }
 
 /// `QueryActiveBuilds` (op 48): Determinate's `ActiveBuildInfo` array,
-/// for the builds running now.
+/// for the builds running now, locally and on remote machines (ekabuild:
+/// `machine`, the store URI, `null` for local builds; a remote build has no
+/// local process: `mainPid` 0). `derivation` is the base name, as
+/// Determinate's `to_json` writes it (`StorePath{…}` on parse). The
+/// per-machine status is not here (Determinate's parser rejects elements
+/// that are not builds): see `remote::STATUS_FILE`.
 pub(crate) fn active_builds_json(d: &Arc<Daemon>) -> String {
     let b = d.builds();
     let uid = rustix::process::geteuid().as_raw();
+    let remote = b.remotes.active_builds().into_iter().map(|a| {
+        serde_json::json!({
+            "type": "build",
+            "nixPid": std::process::id(),
+            "clientPid": serde_json::Value::Null,
+            "clientUid": serde_json::Value::Null,
+            "mainPid": 0,
+            "mainUser": {"uid": uid},
+            "mainUidCount": 1,
+            "cgroup": serde_json::Value::Null,
+            "startTime": a.start_time,
+            "derivation": a.drv_path.to_string(),
+            "machine": a.machine,
+            "utime": serde_json::Value::Null,
+            "stime": serde_json::Value::Null,
+            "rss": serde_json::Value::Null,
+            "processes": [],
+        })
+    });
     let list: Vec<serde_json::Value> = b
         .executor
         .active_builds()
@@ -1344,7 +1416,8 @@ pub(crate) fn active_builds_json(d: &Arc<Daemon>) -> String {
                     )
                 }),
                 "startTime": a.start_time,
-                "derivation": d.print(&a.drv_path),
+                "derivation": a.drv_path.to_string(),
+                "machine": serde_json::Value::Null,
                 // ekabuild: how the build is isolated (namespaces, disabled
                 // or fallback), and the host's verdict.
                 "sandbox": a.sandbox.map(|s| s.as_str()),
@@ -1359,6 +1432,7 @@ pub(crate) fn active_builds_json(d: &Arc<Daemon>) -> String {
                 "memoryPeak": stats.and_then(|s| s.memory_peak),
             })
         })
+        .chain(remote)
         .collect();
     serde_json::Value::Array(list).to_string()
 }

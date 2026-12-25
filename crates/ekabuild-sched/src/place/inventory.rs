@@ -68,6 +68,15 @@ impl PathInventory {
         Self::default()
     }
 
+    /// Paths recorded as present (fresh or not), for the status.
+    pub fn len(&self) -> usize {
+        self.state.read().present.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
     /// What is known about `path`, with entries older than `ttl` unknown.
     pub fn presence(&self, path: &StorePath, ttl: Duration, now: Instant) -> Presence {
         let st = self.state.read();

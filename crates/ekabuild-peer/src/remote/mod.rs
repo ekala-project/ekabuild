@@ -64,7 +64,7 @@ pub use self::ssh::{Endpoint, EndpointOptions, Protocol, SshAuthority, SshOption
 pub use self::worker::WorkerExecutor;
 pub use ekabuild_sched::executor::ImportSink;
 
-use self::pin::{PinMode, Pins};
+use self::pin::Pins;
 use self::pool::{Client, Connector, Pool, RemoteConn};
 
 /// A NAR as a stream of chunks.
@@ -125,11 +125,6 @@ pub struct RemoteSettings {
     pub transfer_connections: usize,
     /// `remote-pin-rotate`.
     pub pin_rotate: Duration,
-    /// Use one connection for everything (pins included, which then last
-    /// as long as that connection): for remotes that serve one session per
-    /// store at a time, as `ekabuildd --stdio` does. On for local-store
-    /// machines.
-    pub single_session: bool,
     /// `builders-use-substitutes`: let the remote substitute
     /// [`StageSource::SelfSubstitute`](ekabuild_sched::place::StageSource)
     /// paths.
@@ -144,7 +139,6 @@ impl Default for RemoteSettings {
             idle_timeout: Duration::from_secs(300),
             transfer_connections: 2,
             pin_rotate: Duration::from_secs(30 * 60),
-            single_session: false,
             use_substitutes: false,
         }
     }
@@ -171,12 +165,9 @@ impl MachineConfig {
         policy: &BuilderPolicy,
         opts: &EndpointOptions,
         store_dir: StoreDir,
-        mut settings: RemoteSettings,
+        settings: RemoteSettings,
     ) -> Result<Self, String> {
         let endpoint = Endpoint::for_machine(m, opts)?;
-        if m.kind() == Some(ekabuild_config::machines::MachineKind::Local) {
-            settings.single_session = true;
-        }
         let class = match policy.trust_for(m) {
             MachineTrust::Trusted | MachineTrust::TrustedUnsigned => TrustClass::Trusted,
             MachineTrust::Verified => TrustClass::Verified,
@@ -341,28 +332,16 @@ impl RemoteMachine {
             };
             let idle = settings.idle_timeout;
             let slots = spec.max_jobs.max(1);
-            let (control, jobs, transfer, pins) = if settings.single_session {
-                // One session for everything (a remote that serves one
-                // `--stdio` session per store at a time).
-                let one = Pool::new(1, idle, connector(weak.clone()));
-                let pins = Pins::new(
-                    PinMode::Shared(one.clone()),
+            let (control, jobs, transfer, pins) = (
+                Pool::new(1, idle, connector(weak.clone())),
+                Pool::new(slots as usize, idle, connector(weak.clone())),
+                Pool::new(settings.transfer_connections, idle, connector(weak.clone())),
+                Pins::new(
+                    connector(weak.clone()),
                     settings.pin_rotate,
                     settings.op_timeout,
-                );
-                (one.clone(), one.clone(), one, pins)
-            } else {
-                (
-                    Pool::new(1, idle, connector(weak.clone())),
-                    Pool::new(slots as usize, idle, connector(weak.clone())),
-                    Pool::new(settings.transfer_connections, idle, connector(weak.clone())),
-                    Pins::new(
-                        PinMode::Dedicated(connector(weak.clone())),
-                        settings.pin_rotate,
-                        settings.op_timeout,
-                    ),
-                )
-            };
+                ),
+            );
             Core {
                 slots: TokenPool::new(slots, slots),
                 inventory: PathInventory::new(),
@@ -901,6 +880,10 @@ macro_rules! remote_executor_impl {
 
             fn remote(&self) -> Option<&dyn ekabuild_sched::executor::RemoteExecutor> {
                 Some(self)
+            }
+
+            fn spec(&self) -> Option<&ekabuild_sched::place::MachineSpec> {
+                Some(&self.machine.0.spec)
             }
 
             fn run(

@@ -68,7 +68,7 @@ fn split_activation(
 /// (`--stdio`).
 pub(crate) fn run(args: Args) -> Result<(), BoxError> {
     // Before any thread exists (`ekabuild-sys` precondition).
-    let (activated, fence_fd) = if args.stdio {
+    let (activated, fence_fd) = if args.stdio || args.stdio_server {
         (Vec::new(), None)
     } else {
         split_activation(ekabuild_sys::listen_fds()?)
@@ -100,6 +100,15 @@ fn open_daemon(
     let mut loaded = load_daemon_config(&paths, LoadOptions::upstream(is_root))?;
     for w in &loaded.warnings {
         eprintln!("warning: {w}");
+    }
+    // `--option NAME VALUE` overrides nix.conf (as upstream's
+    // `nix-daemon --option`); store URI parameters are more specific.
+    for (k, v) in &args.options {
+        match loaded.settings.set(k, v) {
+            Ok(Some(_)) => {}
+            Ok(None) => eprintln!("warning: unknown setting '{k}'"),
+            Err(e) => return Err(format!("setting '{k}': {e}").into()),
+        }
     }
     // Store URI parameters (`--stdio --store URI?k=v`) override nix.conf.
     for (k, v) in store_settings {
@@ -142,14 +151,16 @@ fn open_daemon(
     };
     let state = &paths.ekabuild_state_dir;
     let config = StoreConfig::default().with_coexist(coexist);
-    // A `--stdio` session waits for the previous one on the same store
-    // (several short-lived sessions, e.g. a remote builder's) instead of
-    // failing: upstream's local store has no such exclusive lock.
+    // A `--stdio` session (or the shared server of a relocated store's
+    // sessions, whose predecessor may still be draining) waits for the
+    // store instead of failing: upstream's local store has no such
+    // exclusive lock.
     let waited = std::time::Instant::now();
     let store = loop {
         match Store::open(state, config.clone()) {
             Err(ekabuild_store::StoreError::Locked(_))
-                if args.stdio && waited.elapsed() < Duration::from_secs(300) =>
+                if (args.stdio || args.stdio_server)
+                    && waited.elapsed() < Duration::from_secs(300) =>
             {
                 std::thread::sleep(Duration::from_millis(50));
             }
@@ -247,8 +258,9 @@ async fn open_daemon_async_with(
 // ---------------------------------------------------------------------------
 
 /// Binds the daemon socket: parent directory created, stale socket
-/// removed, mode 0666 (`serveUnixSocket` with `socketMode = 0666`).
-fn bind_socket(path: &Path) -> io::Result<std::os::unix::net::UnixListener> {
+/// removed, mode 0666 (`serveUnixSocket` with `socketMode = 0666`), or
+/// `mode` for a private socket.
+fn bind_socket_mode(path: &Path, mode: u32) -> io::Result<std::os::unix::net::UnixListener> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -257,9 +269,29 @@ fn bind_socket(path: &Path) -> io::Result<std::os::unix::net::UnixListener> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }
-    let l = std::os::unix::net::UnixListener::bind(path)?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o666))?;
+    let l = via_short_path(path, |p| std::os::unix::net::UnixListener::bind(p))?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
     Ok(l)
+}
+
+/// The longest socket path `sockaddr_un` takes, with its NUL.
+const SUN_PATH_MAX: usize = 107;
+
+/// Run `f` on `path`, or, when it is too long for a socket address, on
+/// `/proc/self/fd/<dir>/<name>` with the directory held open (Linux).
+fn via_short_path<T>(path: &Path, f: impl FnOnce(&Path) -> io::Result<T>) -> io::Result<T> {
+    use std::os::fd::AsRawFd;
+    if path.as_os_str().len() <= SUN_PATH_MAX {
+        return f(path);
+    }
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+        return f(path);
+    };
+    let d = std::fs::File::open(dir)?;
+    let short = PathBuf::from(format!("/proc/self/fd/{}", d.as_raw_fd())).join(name);
+    let r = f(&short);
+    drop(d);
+    r
 }
 
 async fn run_socket(
@@ -292,24 +324,41 @@ async fn run_socket(
     }
     let daemon = open_daemon_async_with(args, paths, fence_fd, store_settings).await?;
 
-    let mut owned_socket: Option<PathBuf> = None;
+    let mut owned_socket: Option<(PathBuf, (u64, u64))> = None;
     let std_listeners = if activated.is_empty() {
-        let l = bind_socket(&socket_path)
+        // The `--stdio` server's socket is private: its sessions are
+        // trusted like the `--stdio` sessions they stand for.
+        let mode = if args.stdio_server { 0o600 } else { 0o666 };
+        let l = bind_socket_mode(&socket_path, mode)
             .map_err(|e| format!("binding '{}': {e}", socket_path.display()))?;
-        owned_socket = Some(socket_path.clone());
+        owned_socket = Some((socket_path.clone(), file_id(&socket_path)?));
         vec![l]
     } else {
         activated.into_iter().map(|(_, l)| l).collect()
     };
+    let activity = Activity::new();
     let mut tasks = Vec::new();
     for l in std_listeners {
         l.set_nonblocking(true)?;
         let listener = UnixListener::from_std(l)?;
         let daemon = Arc::clone(&daemon);
-        let force = args.force_trust;
-        tasks.push(tokio::spawn(accept_loop(listener, daemon, force)));
+        // `--stdio` sessions are trusted unless forced (each forwarding
+        // `--stdio --force-untrusted` marks its session untrusted).
+        let force = if args.stdio_server {
+            Some(args.force_trust.unwrap_or(true))
+        } else {
+            args.force_trust
+        };
+        tasks.push(tokio::spawn(accept_loop(
+            listener,
+            daemon,
+            force,
+            Arc::clone(&activity),
+        )));
     }
-    if let Some(t) = crate::cache_http::start(&daemon).await? {
+    if !args.stdio_server
+        && let Some(t) = crate::cache_http::start(&daemon).await?
+    {
         tasks.push(t);
     }
     eprintln!(
@@ -323,10 +372,20 @@ async fn run_socket(
     // `SIGHUP` re-reads the machines files of `builders` (they are also
     // re-read whenever one changes; `docs/m5-design.md` §7).
     let mut hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
+    let idle = async {
+        loop {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            if activity.idle_for().is_some_and(|d| d >= STDIO_SERVER_IDLE) {
+                return;
+            }
+        }
+    };
+    tokio::pin!(idle);
     loop {
         tokio::select! {
             _ = term.recv() => break,
             _ = int.recv() => break,
+            _ = &mut idle, if args.stdio_server => break,
             _ = hup.recv() => {
                 if let Some(b) = daemon.builds.get() {
                     b.machines.invalidate();
@@ -335,16 +394,43 @@ async fn run_socket(
             }
         }
     }
+    // The socket goes first, so that no new client finds it (a new
+    // `--stdio` session then starts the next server, which waits for this
+    // one's store lock); connections already in the backlog are still
+    // accepted for a moment. Only our own socket is removed: after the
+    // store was deleted and re-created, the path may be another server's.
+    if let Some((p, id)) = &owned_socket
+        && file_id(p).ok() == Some(*id)
+    {
+        let _ = std::fs::remove_file(p);
+    }
+    if args.stdio_server {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
     for t in &tasks {
         t.abort();
     }
-    if let Some(p) = owned_socket {
-        let _ = std::fs::remove_file(p);
+    if args.stdio_server {
+        // Sessions in flight finish (they stand for `--stdio` processes).
+        while activity.open() > 0 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
     // A CAS compaction in flight stops at its next step; one that does not
     // in time is cut short by the exit, which it survives like a crash.
-    stop_compactor(&daemon, true).await;
+    stop_compactor(&daemon, !args.stdio_server).await;
     Ok(())
+}
+
+/// How long the shared `--stdio` server of a relocated store stays up
+/// without sessions.
+const STDIO_SERVER_IDLE: Duration = Duration::from_secs(3);
+
+/// Device and inode of `p`.
+fn file_id(p: &Path) -> io::Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::symlink_metadata(p)?;
+    Ok((m.dev(), m.ino()))
 }
 
 /// Closes the CAS compactor at exit: with `cancel`, the run in flight is
@@ -361,7 +447,52 @@ async fn stop_compactor(daemon: &Arc<Daemon>, cancel: bool) {
     }
 }
 
-async fn accept_loop(listener: UnixListener, daemon: Arc<Daemon>, force: Option<bool>) {
+/// Open connections and when the last one ended (the `--stdio` server's
+/// idle exit).
+#[derive(Debug)]
+struct Activity {
+    open: std::sync::atomic::AtomicUsize,
+    last: std::sync::Mutex<std::time::Instant>,
+}
+
+impl Activity {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            open: std::sync::atomic::AtomicUsize::new(0),
+            last: std::sync::Mutex::new(std::time::Instant::now()),
+        })
+    }
+
+    fn open(&self) -> usize {
+        self.open.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn idle_for(&self) -> Option<Duration> {
+        if self.open() > 0 {
+            return None;
+        }
+        Some(crate::state::lock(&self.last).elapsed())
+    }
+}
+
+/// A counted connection; the count drops when it ends.
+struct Counted(Arc<Activity>);
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        *crate::state::lock(&self.0.last) = std::time::Instant::now();
+        self.0
+            .open
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+async fn accept_loop(
+    listener: UnixListener,
+    daemon: Arc<Daemon>,
+    force: Option<bool>,
+    activity: Arc<Activity>,
+) {
     loop {
         let stream = match listener.accept().await {
             Ok((s, _)) => s,
@@ -371,8 +502,15 @@ async fn accept_loop(listener: UnixListener, daemon: Arc<Daemon>, force: Option<
                 continue;
             }
         };
+        // Counted before the next await, so an idle exit never drops an
+        // accepted connection.
+        activity
+            .open
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let counted = Counted(Arc::clone(&activity));
         let daemon = Arc::clone(&daemon);
         tokio::spawn(async move {
+            let _counted = counted;
             if let Err(e) = handle_connection(stream, daemon, force).await {
                 eprintln!("error processing connection: {e}");
             }
@@ -509,13 +647,17 @@ fn parse_stdio_store(uri: &str) -> Result<StdioStore, String> {
     }
 }
 
-/// What the `--stdio` session should serve.
-async fn stdio_target(args: &Args, paths: &NixPaths) -> Result<StdioStore, BoxError> {
-    let uri = args
-        .store
+/// The store a `--stdio` session serves, as given.
+fn stdio_uri(args: &Args, paths: &NixPaths) -> String {
+    args.store
         .clone()
         .or_else(|| paths.nix_remote.clone().filter(|s| !s.is_empty()))
-        .unwrap_or_else(|| "auto".to_owned());
+        .unwrap_or_else(|| "auto".to_owned())
+}
+
+/// What the `--stdio` session should serve.
+async fn stdio_target(args: &Args, paths: &NixPaths) -> Result<StdioStore, BoxError> {
+    let uri = stdio_uri(args, paths);
     if uri.split('?').next() == Some("auto") {
         let s = &paths.daemon_socket;
         return Ok(if UnixStream::connect(s).await.is_ok() {
@@ -562,20 +704,29 @@ fn relocate_local(
 }
 
 async fn run_stdio(args: &Args, mut paths: NixPaths) -> Result<(), BoxError> {
-    let mut store_settings = Vec::new();
-    let target = match stdio_target(args, &paths).await? {
-        StdioStore::Forward(socket) => Some(socket),
+    // `--process-ops` without `--force-untrusted` gives the same
+    // observable trust as forwarding; see docs/concerns.md.
+    let untrusted = args.force_trust == Some(false);
+    let store_settings = match stdio_target(args, &paths).await? {
+        StdioStore::Forward(socket) => {
+            let sock = UnixStream::connect(&socket)
+                .await
+                .map_err(|e| format!("cannot connect to daemon at '{}': {e}", socket.display()))?;
+            return forward_stdio(sock, untrusted).await;
+        }
         StdioStore::Local { root, params } => {
-            store_settings = relocate_local(&mut paths, root, params)?;
-            None
+            let relocated = root.is_some();
+            let store_settings = relocate_local(&mut paths, root, params)?;
+            if relocated {
+                // Concurrent sessions on one relocated store share one
+                // daemon (concern 87), as upstream's processes share the
+                // SQLite store.
+                let sock = shared_server(args, &paths).await?;
+                return forward_stdio(sock, untrusted).await;
+            }
+            store_settings
         }
     };
-    if let Some(socket) = target {
-        // `--process-ops` without `--force-untrusted` gives the same
-        // observable trust as forwarding; see docs/concerns.md.
-        let untrusted = args.force_trust == Some(false);
-        return forward_stdio(&socket, untrusted).await;
-    }
     let daemon = open_daemon_async_with(args, paths, None, store_settings).await?;
     // Nobody to authenticate on a pipe: trusted unless forced
     // (`processStdioConnection(store, forceTrustClientOpt.value_or(Trusted))`).
@@ -618,14 +769,117 @@ fn put_string(out: &mut Vec<u8>, s: &[u8]) {
     out.resize(out.len().div_ceil(8) * 8, 0);
 }
 
+/// The shared server of `--stdio` sessions on this relocated store
+/// (`paths` relocated), started if none runs: a connection to it.
+///
+/// Upstream opens a chroot store in each `nix-daemon --stdio` process, and
+/// SQLite lets them share it. ekabuildd's store is opened by one process
+/// at a time, so the first session spawns `ekabuildd --stdio-server` on a
+/// private socket in the store's ekabuild state dir and every session
+/// forwards to it, as `--stdio` does to a daemon socket. The server
+/// exits when it has had no session for a few seconds. One server serves
+/// each distinct store URI and option set (its settings are the store's).
+async fn shared_server(args: &Args, paths: &NixPaths) -> Result<UnixStream, BoxError> {
+    let uri = stdio_uri(args, paths);
+    let key = {
+        let mut h = blake3::Hasher::new();
+        h.update(uri.as_bytes());
+        h.update(format!("\0{:?}\0{:?}", args.coexistence, args.options).as_bytes());
+        h.finalize().to_hex()[..16].to_owned()
+    };
+    let dir = paths.ekabuild_state_dir.clone();
+    std::fs::create_dir_all(&dir).map_err(|e| format!("creating '{}': {e}", dir.display()))?;
+    let socket = dir.join(format!("stdio-{key}.sock"));
+    let connect = |socket: &Path| -> io::Result<UnixStream> {
+        let s = via_short_path(socket, |p| std::os::unix::net::UnixStream::connect(p))?;
+        s.set_nonblocking(true)?;
+        UnixStream::from_std(s)
+    };
+    if let Ok(s) = connect(&socket) {
+        return Ok(s);
+    }
+    // One session starts the server; the others wait for it.
+    let lock_path = dir.join(format!("stdio-{key}.lock"));
+    let _lock = tokio::task::spawn_blocking(move || -> io::Result<std::fs::File> {
+        let f = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&lock_path)?;
+        rustix::fs::flock(&f, rustix::fs::FlockOperation::LockExclusive)?;
+        Ok(f)
+    })
+    .await??;
+    if let Ok(s) = connect(&socket) {
+        return Ok(s);
+    }
+    let log_path = dir.join("stdio-server.log");
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .map_err(|e| format!("opening '{}': {e}", log_path.display()))?;
+    let exe = std::env::current_exe()?;
+    let mut cmd = tokio::process::Command::new(&exe);
+    cmd.arg("--stdio-server")
+        .args(["--store", &uri])
+        .arg("--socket-path")
+        .arg(&socket)
+        .arg("--coexistence")
+        .arg(match args.coexistence {
+            CoexistenceArg::Auto => "auto",
+            CoexistenceArg::Guest => "guest",
+            CoexistenceArg::Owner => "owner",
+            CoexistenceArg::Isolated => "isolated",
+        });
+    for (k, v) in &args.options {
+        cmd.args(["--option", k, v]);
+    }
+    // Detached from the session: its own process group, no stdio of
+    // ours (an ssh session waits for those to close).
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(log)
+        .process_group(0)
+        .kill_on_drop(false);
+    for v in [
+        "LISTEN_FDS",
+        "LISTEN_PID",
+        "LISTEN_FDNAMES",
+        "NOTIFY_SOCKET",
+    ] {
+        cmd.env_remove(v);
+    }
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("starting '{}': {e}", exe.display()))?;
+    let started = std::time::Instant::now();
+    loop {
+        if let Ok(s) = connect(&socket) {
+            return Ok(s);
+        }
+        if let Some(status) = child.try_wait()? {
+            let tail = std::fs::read_to_string(&log_path).unwrap_or_default();
+            let tail: Vec<&str> = tail.lines().rev().take(5).collect();
+            let tail: Vec<&str> = tail.into_iter().rev().collect();
+            return Err(format!(
+                "the store server for '{uri}' exited ({status}): {}",
+                tail.join("\n")
+            )
+            .into());
+        }
+        if started.elapsed() > Duration::from_secs(330) {
+            return Err(format!("timed out starting the store server for '{uri}'").into());
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 /// `forwardStdioConnection`: ferries bytes between stdio and the daemon
 /// socket until standard input closes. With `untrusted`, the client's
 /// feature list (≥ 1.38) gains [`FEATURE_EKABUILD_FORCE_UNTRUSTED`] so the
 /// daemon distrusts the session, in place of upstream's in-process proxy.
-async fn forward_stdio(socket: &Path, untrusted: bool) -> Result<(), BoxError> {
-    let sock = UnixStream::connect(socket)
-        .await
-        .map_err(|e| format!("cannot connect to daemon at '{}': {e}", socket.display()))?;
+async fn forward_stdio(sock: UnixStream, untrusted: bool) -> Result<(), BoxError> {
     let (mut from, mut to) = sock.into_split();
     let mut stdin = tokio::io::stdin();
     let mut stdout = tokio::io::stdout();

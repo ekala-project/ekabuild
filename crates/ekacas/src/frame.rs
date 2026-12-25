@@ -16,6 +16,10 @@ pub const ZSTD_LEVEL: i32 = 3;
 thread_local! {
     static COMPRESSOR: RefCell<Option<zstd::bulk::Compressor<'static>>> =
         const { RefCell::new(None) };
+    /// A compressor at another level ([`compress_level`]), kept per thread
+    /// with its level.
+    static LEVEL_COMPRESSOR: RefCell<Option<(i32, zstd::bulk::Compressor<'static>)>> =
+        const { RefCell::new(None) };
     static DECOMPRESSOR: RefCell<Option<zstd::bulk::Decompressor<'static>>> =
         const { RefCell::new(None) };
 }
@@ -68,6 +72,27 @@ pub(crate) fn compress(raw: &[u8]) -> io::Result<Vec<u8>> {
             }
         };
         comp.compress(raw)
+    })
+}
+
+/// As [`compress`] at zstd `level` (a publisher spending more CPU once for
+/// fewer bytes on the wire; readers do not care which level was used).
+pub(crate) fn compress_level(raw: &[u8], level: i32) -> io::Result<Vec<u8>> {
+    if level == ZSTD_LEVEL {
+        return compress(raw);
+    }
+    LEVEL_COMPRESSOR.with(|c| -> io::Result<Vec<u8>> {
+        let mut c = c.borrow_mut();
+        if c.as_ref().is_none_or(|(l, _)| *l != level) {
+            let mut comp = zstd::bulk::Compressor::new(level)?;
+            comp.set_parameter(zstd::zstd_safe::CParameter::ContentSizeFlag(true))?;
+            comp.set_parameter(zstd::zstd_safe::CParameter::ChecksumFlag(false))?;
+            *c = Some((level, comp));
+        }
+        match c.as_mut() {
+            Some((_, comp)) => comp.compress(raw),
+            None => Err(io::Error::other("no compressor")),
+        }
     })
 }
 
@@ -149,6 +174,15 @@ pub(crate) fn decompress_bounded(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn other_levels_decode_alike() {
+        let raw = b"0123456789abcdef".repeat(4096);
+        for level in [1, 3, 19] {
+            let z = compress_level(&raw, level).unwrap();
+            assert_eq!(decompress_exact(&z, raw.len() as u32).unwrap(), raw);
+        }
+    }
 
     #[test]
     fn round_trip_and_rejections() {

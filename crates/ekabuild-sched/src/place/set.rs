@@ -4,10 +4,11 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use ekabuild_core::{DrvOutput, StorePath};
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use tokio::sync::watch;
 use tokio::time::Instant;
 
@@ -27,12 +28,42 @@ const DECISIONS_KEPT: usize = 1024;
 struct Member {
     exec: Arc<dyn Executor>,
     health: Mutex<Health>,
+    /// Removed from the configuration: no new placements; still a
+    /// holder that outputs can be fetched from, and its running jobs
+    /// finish (the machine drains).
+    retired: AtomicBool,
+}
+
+impl Member {
+    fn new(exec: Arc<dyn Executor>, speed_factor: f64) -> Arc<Self> {
+        Arc::new(Self {
+            exec,
+            health: Mutex::new(Health::new(speed_factor)),
+            retired: AtomicBool::new(false),
+        })
+    }
+}
+
+/// Which remote executors a request may use (`docs/m5-design.md` D3).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Remotes {
+    /// The daemon's machines ([`ExecutorSet::set_default_remotes`]), as
+    /// they are when a job is placed (a reload applies to waiting jobs).
+    #[default]
+    Daemon,
+    /// Exactly these executors (a trusted client's own `builders`; empty
+    /// for `builders = ""`: local builds only).
+    Only(Arc<BTreeSet<usize>>),
 }
 
 /// The local executor plus remote ones. Index 0 is always the local
-/// executor.
+/// executor. Members are only ever appended, so indices are stable; a
+/// machine removed by a reload is retired, not removed.
 pub struct ExecutorSet {
-    members: Vec<Member>,
+    local: Arc<dyn Executor>,
+    members: RwLock<Vec<Arc<Member>>>,
+    /// The daemon's machines: what [`Remotes::Daemon`] means.
+    default_remotes: RwLock<Arc<BTreeSet<usize>>>,
     holders: Holders,
     queue: ReadyQueue,
     config: PlaceConfig,
@@ -46,7 +77,12 @@ impl std::fmt::Debug for ExecutorSet {
         f.debug_struct("ExecutorSet")
             .field(
                 "members",
-                &self.members.iter().map(|m| m.exec.id()).collect::<Vec<_>>(),
+                &self
+                    .members
+                    .read()
+                    .iter()
+                    .map(|m| m.exec.id())
+                    .collect::<Vec<_>>(),
             )
             .finish_non_exhaustive()
     }
@@ -79,10 +115,9 @@ impl ExecutorSet {
         let tick = Arc::new(watch::Sender::new(0));
         local.pool().add_listener(Arc::clone(&tick));
         Self {
-            members: vec![Member {
-                exec: local,
-                health: Mutex::new(Health::new(1.0)),
-            }],
+            members: RwLock::new(vec![Member::new(Arc::clone(&local), 1.0)]),
+            local,
+            default_remotes: RwLock::default(),
             holders: Holders::default(),
             queue: ReadyQueue::default(),
             config: PlaceConfig::default(),
@@ -92,14 +127,113 @@ impl ExecutorSet {
         }
     }
 
-    /// Add a remote executor; `speed_factor` is the prior for its speed.
-    pub fn with_remote(mut self, exec: Arc<dyn Executor>, speed_factor: f64) -> Self {
-        exec.pool().add_listener(Arc::clone(&self.tick));
-        self.members.push(Member {
-            exec,
-            health: Mutex::new(Health::new(speed_factor)),
-        });
+    /// Add a remote executor among the daemon's machines; `speed_factor`
+    /// is the prior for its speed.
+    pub fn with_remote(self, exec: Arc<dyn Executor>, speed_factor: f64) -> Self {
+        let i = self.add_remote(exec, speed_factor);
+        let mut d = (**self.default_remotes.read()).clone();
+        d.insert(i);
+        self.set_default_remotes(d);
         self
+    }
+
+    /// Add a remote executor, used only by requests that name it (see
+    /// [`ExecutorSet::set_default_remotes`]). Returns its index.
+    pub fn add_remote(&self, exec: Arc<dyn Executor>, speed_factor: f64) -> usize {
+        exec.pool().add_listener(Arc::clone(&self.tick));
+        let mut m = self.members.write();
+        m.push(Member::new(exec, speed_factor));
+        let i = m.len() - 1;
+        drop(m);
+        self.poke();
+        i
+    }
+
+    /// Set the daemon's machines ([`Remotes::Daemon`]). Indices that are
+    /// not remote members are ignored.
+    pub fn set_default_remotes(&self, remotes: BTreeSet<usize>) {
+        let n = self.len();
+        let r: BTreeSet<usize> = remotes.into_iter().filter(|&i| i > 0 && i < n).collect();
+        *self.default_remotes.write() = Arc::new(r);
+        self.poke();
+    }
+
+    /// The daemon's machines.
+    pub fn default_remotes(&self) -> Arc<BTreeSet<usize>> {
+        Arc::clone(&self.default_remotes.read())
+    }
+
+    /// Retire remote `i`: no new placements (it leaves the daemon's
+    /// machines); running jobs finish, and outputs it holds can still be
+    /// fetched.
+    pub fn retire(&self, i: usize) {
+        if i == 0 {
+            return;
+        }
+        if let Some(m) = self.member(i) {
+            m.retired.store(true, Ordering::Relaxed);
+        }
+        let mut d = (**self.default_remotes.read()).clone();
+        if d.remove(&i) {
+            self.set_default_remotes(d);
+        } else {
+            self.poke();
+        }
+    }
+
+    /// Whether remote `i` was retired.
+    pub fn is_retired(&self, i: usize) -> bool {
+        self.member(i)
+            .is_some_and(|m| m.retired.load(Ordering::Relaxed))
+    }
+
+    /// The remote executors `remotes` names that may take new jobs.
+    pub fn remotes(&self, remotes: &Remotes) -> BTreeSet<usize> {
+        let set = match remotes {
+            Remotes::Daemon => self.default_remotes(),
+            Remotes::Only(s) => Arc::clone(s),
+        };
+        set.iter()
+            .copied()
+            .filter(|&i| {
+                i > 0
+                    && self
+                        .member(i)
+                        .is_some_and(|m| !m.retired.load(Ordering::Relaxed))
+            })
+            .collect()
+    }
+
+    /// The live remotes of the daemon's machines (if `daemon`) and of
+    /// `only`.
+    pub(crate) fn live_remotes(&self, daemon: bool, only: &BTreeSet<usize>) -> BTreeSet<usize> {
+        let mut r: BTreeSet<usize> = if daemon {
+            (*self.default_remotes()).clone()
+        } else {
+            BTreeSet::new()
+        };
+        r.extend(only.iter().copied());
+        r.retain(|&i| {
+            i > 0
+                && self
+                    .member(i)
+                    .is_some_and(|m| !m.retired.load(Ordering::Relaxed))
+        });
+        r
+    }
+
+    fn member(&self, i: usize) -> Option<Arc<Member>> {
+        self.members.read().get(i).cloned()
+    }
+
+    /// Member `i`, which must exist (indices come from this set).
+    fn m(&self, i: usize) -> Arc<Member> {
+        match self.member(i) {
+            Some(m) => m,
+            None => self
+                .member(0)
+                .unwrap_or_else(|| Member::new(Arc::clone(&self.local), 1.0)),
+        }
     }
 
     pub fn with_config(mut self, config: PlaceConfig) -> Self {
@@ -114,11 +248,12 @@ impl ExecutorSet {
     }
 
     pub fn local(&self) -> &Arc<dyn Executor> {
-        &self.members[0].exec
+        &self.local
     }
 
+    /// Members, retired ones included.
     pub fn len(&self) -> usize {
-        self.members.len()
+        self.members.read().len()
     }
 
     /// Never: the local executor is always there.
@@ -126,12 +261,14 @@ impl ExecutorSet {
         false
     }
 
-    pub fn get(&self, i: usize) -> Option<&Arc<dyn Executor>> {
-        self.members.get(i).map(|m| &m.exec)
+    pub fn get(&self, i: usize) -> Option<Arc<dyn Executor>> {
+        self.member(i).map(|m| Arc::clone(&m.exec))
     }
 
+    /// The newest member with this id (a reloaded machine replaces a
+    /// retired one of the same URI).
     pub fn index_of(&self, id: &ExecutorId) -> Option<usize> {
-        self.members.iter().position(|m| m.exec.id() == *id)
+        self.members.read().iter().rposition(|m| m.exec.id() == *id)
     }
 
     pub fn holders(&self) -> &Holders {
@@ -148,7 +285,7 @@ impl ExecutorSet {
 
     /// A copy of executor `i`'s health.
     pub fn health(&self, i: usize) -> Option<Health> {
-        self.members.get(i).map(|m| m.health.lock().clone())
+        self.member(i).map(|m| m.health.lock().clone())
     }
 
     /// The most recent placement decisions, oldest first.
@@ -169,13 +306,14 @@ impl ExecutorSet {
     /// Whether executor `i` can take jobs now (not backing off or
     /// quarantined). The local executor always can.
     pub(crate) fn usable(&self, i: usize, now: Instant) -> bool {
-        i == 0 || self.members[i].health.lock().usable(now)
+        i == 0 || self.m(i).health.lock().usable(now)
     }
 
     /// A run on `i` ended with a verdict that took `took` (est known:
     /// learn the speed).
     pub(crate) fn ran(&self, i: usize, est: Option<Duration>, took: Option<Duration>) {
-        let mut h = self.members[i].health.lock();
+        let m = self.m(i);
+        let mut h = m.health.lock();
         h.success();
         if let (Some(est), Some(took)) = (est, took)
             && took > Duration::ZERO
@@ -189,10 +327,10 @@ impl ExecutorSet {
         if i == 0 {
             return;
         }
-        if let Some(r) = self.members[i].exec.remote() {
+        if let Some(r) = self.m(i).exec.remote() {
             r.inventory().invalidate(Instant::now());
         }
-        self.members[i]
+        self.m(i)
             .health
             .lock()
             .failure(Instant::now(), &self.config);
@@ -200,7 +338,7 @@ impl ExecutorSet {
 
     /// Outputs built on `i` that stay there (`AvailableRemote`).
     pub(crate) fn built_remote(&self, i: usize, drv_path: &StorePath, outs: &RemoteOutputs) {
-        let id = self.members[i].exec.id();
+        let id = self.m(i).exec.id();
         for (name, o) in outs {
             self.holders.add(
                 &o.path,
@@ -215,7 +353,7 @@ impl ExecutorSet {
                 }),
             );
         }
-        if let Some(r) = self.members[i].exec.remote() {
+        if let Some(r) = self.m(i).exec.remote() {
             r.inventory().mark_present(
                 outs.values().map(|o| &o.path),
                 super::inventory::ObservedSource::Built,
@@ -227,7 +365,7 @@ impl ExecutorSet {
 
     /// Optimistic inventory update: `plan` was staged on `i`.
     pub(crate) fn staged(&self, i: usize, plan: &StagingPlan) {
-        if let Some(r) = self.members[i].exec.remote() {
+        if let Some(r) = self.m(i).exec.remote() {
             r.inventory().mark_present(
                 plan.closure.iter(),
                 super::inventory::ObservedSource::Staged,
@@ -243,7 +381,8 @@ impl ExecutorSet {
         let ttl = self.config.inventory_ttl;
         let mut probes = Vec::new();
         for &i in cands {
-            let Some(r) = self.members[i].exec.remote() else {
+            let m = self.m(i);
+            let Some(r) = m.exec.remote() else {
                 continue;
             };
             let ask = r.inventory().to_probe(closure.iter(), ttl, now);
@@ -254,18 +393,18 @@ impl ExecutorSet {
             probes.push(async move { (i, ask, fut.await) });
         }
         for (i, ask, res) in futures::future::join_all(probes).await {
-            if let (Ok(valid), Some(r)) = (res, self.members[i].exec.remote()) {
+            if let (Ok(valid), Some(r)) = (res, self.m(i).exec.remote()) {
                 r.inventory().record_probe(&ask, &valid, Instant::now());
             }
         }
     }
 
     fn present_on(&self, i: usize, p: &StorePath, now: Instant) -> Presence {
-        let id = self.members[i].exec.id();
+        let id = self.m(i).exec.id();
         if self.holders.get(p).is_some_and(|h| h.holders.contains(&id)) {
             return Presence::Present;
         }
-        match self.members[i].exec.remote() {
+        match self.m(i).exec.remote() {
             Some(r) => r.inventory().presence(p, self.config.inventory_ttl, now),
             None => Presence::Unknown,
         }
@@ -288,7 +427,7 @@ impl ExecutorSet {
         placed: &[usize],
         now: Instant,
     ) -> (CostInput, u32) {
-        let m = &self.members[i];
+        let m = &self.m(i);
         let pool = m.exec.pool();
         let (slots, cpus) = pool.limits();
         let (used, used_cpus) = pool.in_use();
@@ -376,7 +515,7 @@ impl ExecutorSet {
             .map(|&i| {
                 let (input, free_slots) = self.cost_input(job, i, cands, &placed, now);
                 Scored {
-                    exec: self.members[i].exec.id(),
+                    exec: self.m(i).exec.id(),
                     cost: cost(&input, &self.config),
                     free_slots,
                 }
@@ -408,7 +547,7 @@ impl ExecutorSet {
     /// The staging plan for running `job` on remote `i`.
     pub(crate) fn plan(&self, job: &PlaceJob<'_>, i: usize) -> StagingPlan {
         let now = Instant::now();
-        let me = self.members[i].exec.id();
+        let me = self.m(i).exec.id();
         let missing = job
             .shape
             .input_closure
@@ -498,10 +637,11 @@ impl ExecutorSet {
                 let Some(i) = self.index_of(h) else {
                     continue;
                 };
-                let Some(r) = self.members[i].exec.remote() else {
+                let m = self.m(i);
+                let Some(r) = m.exec.remote() else {
                     continue;
                 };
-                if self.members[i].health.lock().quarantined(Instant::now()) {
+                if self.m(i).health.lock().quarantined(Instant::now()) {
                     continue;
                 }
                 let attempts = if k == 0 { 3 } else { 1 };
@@ -512,7 +652,7 @@ impl ExecutorSet {
                             break;
                         }
                         Err(FetchError::Rejected(_)) => {
-                            self.members[i]
+                            self.m(i)
                                 .health
                                 .lock()
                                 .quarantine(Instant::now(), &self.config);

@@ -26,6 +26,7 @@ ekabuild-gc = { path = "crates/ekabuild-gc" }
 ekabuild-build = { path = "crates/ekabuild-build" }
 ekabuild-subst = { path = "crates/ekabuild-subst" }
 ekabuild-sched = { path = "crates/ekabuild-sched" }
+ekabuild-peer = { path = "crates/ekabuild-peer" }
 ekabuild-sandbox = { path = "crates/ekabuild-sandbox" }
 
 # external

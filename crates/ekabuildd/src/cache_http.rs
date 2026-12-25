@@ -14,11 +14,18 @@
 //! - **Readers are not authenticated.** Like `nix-serve`, anyone who can
 //!   connect may `GET`/`HEAD` the static layout synthesised by
 //!   [`LayoutSource`]: `nix-cache-info`, `cas/v1/config.json`, the
-//!   narinfo, manifest and NAR of every **valid** path, and the store's
-//!   pack files (by `Range`). The packs also hold objects of no valid path
-//!   (retained objects of deleted paths, in-flight ingests), so serving a
-//!   store exposes its recent CAS too (concern log). Bind to loopback or a
-//!   trusted network.
+//!   narinfo, manifest and NAR of every **valid** path, and the records
+//!   of valid paths in the store's packs, by `Range`
+//!   ([`PackScope::PerPath`]). A manifest names its path's packs as
+//!   `cas/v1/local/<epoch>/<hashpart>/pack-NNNNNNNNNN.ekp`; a range of such
+//!   a URL is served only if the path is still valid and the range starts
+//!   and ends on its records in that pack, and every other byte of the
+//!   range (the gaps of a coalesced run) is zeroed. So objects of no valid
+//!   path (retained objects of deleted paths, the cold tier, pending
+//!   ingests) are never served, as with `nix-serve`. `epoch` is the
+//!   daemon's start time: after a restart (which may reuse a pack id) old
+//!   URLs get a 404, and the client re-fetches the manifest. Bind to
+//!   loopback or a trusted network all the same: readers are anonymous.
 //! - **Push needs the token**, including `push/missing` (it reveals which
 //!   objects the store has, §8 "Privacy"). With no token file configured
 //!   the push routes answer 403. A pushed path is committed only through
@@ -29,9 +36,10 @@
 //!   references must already be valid.
 //!
 //! HTTP/1.1 only (hyper's server, already in the tree through reqwest).
-//! Packs honour a single `bytes=` range (`206` with an exact
-//! `Content-Range`, `416` past the end); a multi-range request gets the
-//! whole file, as RFC 9110 allows.
+//! A pack URL answers only a single `bytes=a-b` range of whole records of
+//! its path (`206` with an exact `Content-Range`); anything else (no range,
+//! several, one not starting and ending on the path's records, past the
+//! end) is a `404`, as for a stale manifest.
 
 // Handlers return an error *response*; its size does not matter here.
 #![allow(clippy::result_large_err)]
@@ -39,13 +47,13 @@
 use std::convert::Infallible;
 use std::io::{self, Read, Seek, Write};
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use bytes::Bytes;
 use ekabuild_store::StoreRead;
 use ekabuild_store::objects::RawRecord;
-use ekabuild_subst::cas::local::{Item, LayoutSource};
+use ekabuild_subst::cas::local::{Item, LOCAL_PACK_PREFIX, LayoutSource, PackScope, PathPack};
 use ekabuild_subst::cas::trust;
 use ekabuild_subst::{PublicKeys, SecretKey, TrustPolicy, VerifiedTree};
 use ekacas::pack::{ObjectKind, PackRecords};
@@ -132,12 +140,18 @@ pub(crate) async fn start(
         .await
         .map_err(|e| format!("binding cas-serve-listen '{}': {e}", s.cas_serve_listen))?;
     let addr = listener.local_addr().map_err(|e| e.to_string())?;
+    // Differs between runs (concern 122): nanoseconds since the epoch.
+    let epoch = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or_default();
     let source = LayoutSource::new(
         Arc::new(DaemonStore(Arc::clone(daemon))),
         daemon.store_dir().clone(),
         Some(daemon.store_dir_path.clone()),
         keys,
-    );
+    )
+    .with_pack_scope(PackScope::PerPath { epoch });
     let server = Arc::new(Server {
         daemon: Arc::clone(daemon),
         source,
@@ -299,6 +313,15 @@ fn parse_range(value: &str, size: u64) -> Option<Result<(u64, u64), ()>> {
 
 async fn serve(server: &Arc<Server>, req: Request<Incoming>, path: String) -> Response<Body> {
     let head = req.method() == Method::HEAD;
+    if path.starts_with(LOCAL_PACK_PREFIX) {
+        let s = Arc::clone(server);
+        return match tokio::task::spawn_blocking(move || s.source.path_pack(&path)).await {
+            Ok(Ok(Some(pack))) => serve_pack(req, pack, head).await,
+            Ok(Ok(None)) => status(StatusCode::NOT_FOUND, "not found"),
+            Ok(Err(e)) => internal(e),
+            Err(e) => internal(e),
+        };
+    }
     let s = Arc::clone(server);
     let item = match tokio::task::spawn_blocking(move || s.source.get(&path)).await {
         Ok(Ok(i)) => i,
@@ -324,7 +347,8 @@ async fn serve(server: &Arc<Server>, req: Request<Incoming>, path: String) -> Re
             }
             r
         }
-        Item::Pack { file } => serve_pack(req, &file, head).await,
+        // Not under `PackScope::PerPath` (handled above).
+        Item::Pack { .. } => status(StatusCode::NOT_FOUND, "not found"),
         Item::Nar { path, size } => {
             let mut r = if head {
                 Response::new(empty())
@@ -357,7 +381,10 @@ async fn serve(server: &Arc<Server>, req: Request<Incoming>, path: String) -> Re
     }
 }
 
-async fn serve_pack(req: Request<Incoming>, file: &Path, head: bool) -> Response<Body> {
+/// A range of a pack URL: only whole records of its path
+/// ([`PathPack::covers`]), with the bytes between them zeroed.
+async fn serve_pack(req: Request<Incoming>, pack: PathPack, head: bool) -> Response<Body> {
+    let file = &pack.file;
     let size = match std::fs::metadata(file) {
         Ok(m) => m.len(),
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -370,17 +397,17 @@ async fn serve_pack(req: Request<Incoming>, file: &Path, head: bool) -> Response
         .get(header::RANGE)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| parse_range(v, size));
-    let (code, start, len) = match range {
-        None => (StatusCode::OK, 0, size),
-        Some(Ok((start, len))) => (StatusCode::PARTIAL_CONTENT, start, len),
-        Some(Err(())) => {
-            let mut r = status(StatusCode::RANGE_NOT_SATISFIABLE, "range not satisfiable");
-            if let Ok(v) = HeaderValue::from_str(&format!("bytes */{size}")) {
-                r.headers_mut().insert(header::CONTENT_RANGE, v);
-            }
-            return r;
+    // `covers` also refuses a range clipped at the end of the file.
+    let (start, len) = match range {
+        Some(Ok((start, len))) if pack.covers(start, len).is_some() => (start, len),
+        _ => {
+            return status(
+                StatusCode::NOT_FOUND,
+                "no records of this path in that range",
+            );
         }
     };
+    let code = StatusCode::PARTIAL_CONTENT;
     let body = if head {
         empty()
     } else {
@@ -398,6 +425,7 @@ async fn serve_pack(req: Request<Incoming>, file: &Path, head: bool) -> Response
                     if n == 0 {
                         break;
                     }
+                    pack.redact(start + sent, &mut buf[..n]);
                     w.write_all(&buf[..n])?;
                     sent += n as u64;
                 }
@@ -425,12 +453,10 @@ async fn serve_pack(req: Request<Incoming>, file: &Path, head: bool) -> Response
     );
     h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
     h.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
-    if code == StatusCode::PARTIAL_CONTENT
-        && let Ok(v) = HeaderValue::from_str(&format!(
-            "bytes {start}-{}/{size}",
-            start + len.saturating_sub(1)
-        ))
-    {
+    if let Ok(v) = HeaderValue::from_str(&format!(
+        "bytes {start}-{}/{size}",
+        start + len.saturating_sub(1)
+    )) {
         h.insert(header::CONTENT_RANGE, v);
     }
     r

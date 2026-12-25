@@ -12,7 +12,10 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use common::{Daemon, PAUSE_ENV, PushSummary, key, seeded, write_key};
+use common::{
+    Daemon, PAUSE_ENV, PushSummary, app_nar, info, key, lib_nar, noise, seeded, store_path,
+    write_key,
+};
 use ekabuild_core::{HashAlgo, StoreDir, StorePath};
 use ekabuild_store::manifest::{object_keys, render_manifest};
 use ekabuild_store::objects::{MemoryIndex, ObjectKey, ObjectStore, RawRecord};
@@ -473,4 +476,152 @@ async fn pushes_to_an_ekabuildd_endpoint() {
     for (p, nar) in &paths {
         assert_eq!(&c.nar_from_path(p).await, nar);
     }
+}
+
+/// `--store-root`: a relocated store (`local?root=DIR`, as the
+/// update-delta benchmark's fixture daemon) is read under DIR while the
+/// published paths keep the logical store dir.
+#[tokio::test(flavor = "multi_thread")]
+async fn pushes_from_a_relocated_store() {
+    let logical = StoreDir::new("/ekabuild-test-nonexistent/store");
+    let d = Daemon::start_relocated(&logical, "");
+    let lib = store_path(1, "lib-1.0");
+    let app = store_path(2, "app-1.0");
+    let lib_nar = lib_nar(&noise(200 << 10, 7));
+    let app_nar = app_nar(&logical.display(&lib));
+    let mut c = d.connect().await;
+    c.add(info(&lib, &lib_nar, &[]), &lib_nar).await;
+    c.add(info(&app, &app_nar, &[&lib]), &app_nar).await;
+    drop(c);
+    let paths = vec![(lib.clone(), lib_nar), (app.clone(), app_nar)];
+
+    let home = TestDir::new().unwrap();
+    let cache = home.path().join("cache");
+    let to = format!("file://{}", cache.display());
+    let key_file = write_key(home.path());
+    let app_full = logical.display(&app);
+    let args = ["--to", &to, "--key", key_file.to_str().unwrap(), &app_full];
+
+    // Without it the contents are looked for at the logical store dir.
+    let out = d.push_cmd(home.path(), &args).output().unwrap();
+    assert!(!out.status.success());
+
+    let root = d.root().join("chroot");
+    let mut with_root = vec!["--store-root", root.to_str().unwrap()];
+    with_root.extend(args);
+    let s = d.push(home.path(), &with_root);
+    assert_eq!((s.pushed, s.closure), (2, 2));
+    verify_cache(&cache, &logical, &paths, &[&app]);
+}
+
+/// A `--no-nar` cache has manifests but no narinfos: `QueryMissing` must
+/// still report its paths as substitutable (by manifest), as `EnsurePath`
+/// substitutes them, with the deduplicated download size (D11).
+#[tokio::test(flavor = "multi_thread")]
+async fn query_missing_sees_a_manifest_only_cache() {
+    use ekabuild_core::DerivedPath;
+    use ekabuild_wire::daemon::Response;
+
+    let (mut d, paths) = seeded(300 << 10).await;
+    let home = TestDir::new().unwrap();
+    let cache = home.path().join("cache");
+    let key_file = write_key(home.path());
+    let (lib, app) = (&paths[0].0, &paths[1].0);
+    let to = format!("file://{}", cache.display());
+    let app_full = d.store_dir.display(app);
+    d.push(
+        home.path(),
+        &[
+            "--to",
+            &to,
+            "--key",
+            key_file.to_str().unwrap(),
+            "--no-nar",
+            &app_full,
+        ],
+    );
+    assert!(!cache.join(narinfo_path(app.hash_part()).unwrap()).exists());
+
+    d.wipe_and_restart();
+    let mut c = d.connect().await;
+    let pk = key().to_public_key().unwrap().to_string_repr();
+    c.call(&settings(&[
+        ("substituters", &to),
+        ("trusted-public-keys", &pk),
+    ]))
+    .await
+    .unwrap();
+    let Response::Missing(m) = c
+        .call(&Request::QueryMissing(vec![DerivedPath::Opaque(
+            app.clone(),
+        )]))
+        .await
+        .unwrap()
+    else {
+        panic!("not a QueryMissing response")
+    };
+    assert_eq!(
+        m.will_substitute,
+        BTreeSet::from([lib.clone(), app.clone()])
+    );
+    assert!(m.unknown.is_empty(), "{m:?}");
+    assert_eq!(m.nar_size, (paths[0].1.len() + paths[1].1.len()) as u64);
+    assert!(m.download_size > 0 && m.download_size < m.nar_size, "{m:?}");
+    c.call(&Request::EnsurePath(app.clone())).await.unwrap();
+    assert_eq!(c.nar_from_path(app).await, paths[1].1);
+}
+
+/// Total bytes of the cache's packs and manifests.
+fn published_bytes(cache: &Path) -> u64 {
+    ["cas/v1/p", "cas/v1/m"]
+        .iter()
+        .flat_map(|d| std::fs::read_dir(cache.join(d)).unwrap())
+        .map(|e| e.unwrap().metadata().unwrap().len())
+        .sum()
+}
+
+/// Records and manifests are published at `--zstd-level` (19 by default):
+/// the same objects and statements as at the store's level 3, fewer bytes.
+#[tokio::test(flavor = "multi_thread")]
+async fn publishes_at_a_higher_zstd_level() {
+    let d = Daemon::start("");
+    // Compressible content: text-like lines, large enough to be chunked.
+    let text: Vec<u8> = (0..60_000u32)
+        .flat_map(|i| format!("line {i}: the quick brown fox {}\n", i % 97).into_bytes())
+        .collect();
+    let lib = store_path(1, "lib-1.0");
+    let app = store_path(2, "app-1.0");
+    let lib_nar = lib_nar(&text);
+    let app_nar = app_nar(&d.store_dir.display(&lib));
+    let mut c = d.connect().await;
+    c.add(info(&lib, &lib_nar, &[]), &lib_nar).await;
+    c.add(info(&app, &app_nar, &[&lib]), &app_nar).await;
+    drop(c);
+    let paths = vec![(lib.clone(), lib_nar), (app.clone(), app_nar)];
+
+    let home = TestDir::new().unwrap();
+    let key_file = write_key(home.path());
+    let app_full = d.store_dir.display(&app);
+    let mut sizes = Vec::new();
+    for level in [None, Some("3")] {
+        let cache = home
+            .path()
+            .join(format!("cache-{}", level.unwrap_or("default")));
+        let to = format!("file://{}", cache.display());
+        let mut args = vec!["--to", &to, "--key", key_file.to_str().unwrap()];
+        if let Some(l) = level {
+            args.extend(["--zstd-level", l]);
+        }
+        args.push(&app_full);
+        let s = d.push(home.path(), &args);
+        assert_eq!(s.pushed, 2);
+        verify_cache(&cache, &d.store_dir, &paths, &[&app]);
+        sizes.push(published_bytes(&cache));
+    }
+    assert!(
+        sizes[0] < sizes[1],
+        "level 19 {} vs level 3 {}",
+        sizes[0],
+        sizes[1]
+    );
 }

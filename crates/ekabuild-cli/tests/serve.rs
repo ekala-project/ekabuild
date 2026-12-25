@@ -131,8 +131,13 @@ async fn serves_the_static_layout_with_ranges() {
         1
     );
     assert!(m.layout.len() > 5);
+    let scoped = format!("/{hp}/pack-");
     for ((kind, digest), loc) in m.layout.locations() {
-        assert!(loc.pack.starts_with("cas/v1/local/pack-"), "{}", loc.pack);
+        assert!(
+            loc.pack.starts_with("cas/v1/local/") && loc.pack.contains(&scoped),
+            "{}",
+            loc.pack
+        );
         let end = loc.offset + u64::from(loc.record_len) - 1;
         let r = get(loc.pack.to_string())
             .header(RANGE, format!("bytes={}-{end}", loc.offset))
@@ -151,41 +156,65 @@ async fn serves_the_static_layout_with_ranges() {
         assert_eq!((h.kind, h.digest, n), (*kind, *digest, rec.len()));
     }
 
-    // Range edge cases on a pack: suffix, open-ended, past the end, none.
-    let pack = m.layout.pack_urls().into_iter().next().unwrap().to_string();
-    let whole = get(pack.clone()).send().await.unwrap();
-    assert_eq!(whole.status(), StatusCode::OK);
-    assert_eq!(whole.headers()["accept-ranges"], "bytes");
-    let whole = whole.bytes().await.unwrap();
-    let size = whole.len();
-    let tail = get(pack.clone())
-        .header(RANGE, "bytes=-10")
+    // A run of the path's records (as a client coalesces them): served,
+    // with its records intact. Anything not starting and ending on the
+    // path's records is a 404: no range, a suffix, the pack header, half a
+    // record, past the end.
+    let (pack, first, last) = {
+        let mut by_pack: std::collections::BTreeMap<&str, Vec<(u64, u64)>> = Default::default();
+        for loc in m.layout.locations().values() {
+            by_pack
+                .entry(&loc.pack)
+                .or_default()
+                .push((loc.offset, u64::from(loc.record_len)));
+        }
+        let (pack, mut recs) = by_pack.into_iter().max_by_key(|(_, v)| v.len()).unwrap();
+        recs.sort_unstable();
+        (pack.to_owned(), recs[0], recs[recs.len() - 1])
+    };
+    let run_end = last.0 + last.1 - 1;
+    let run = get(pack.clone())
+        .header(RANGE, format!("bytes={}-{run_end}", first.0))
         .send()
         .await
         .unwrap();
-    assert_eq!(tail.status(), StatusCode::PARTIAL_CONTENT);
-    assert_eq!(
-        tail.headers()[CONTENT_RANGE],
-        format!("bytes {}-{}/{size}", size - 10, size - 1).as_str()
-    );
-    assert_eq!(tail.bytes().await.unwrap(), whole[size - 10..]);
-    let open = get(pack.clone())
-        .header(RANGE, "bytes=8-")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(open.status(), StatusCode::PARTIAL_CONTENT);
-    assert_eq!(open.bytes().await.unwrap(), whole[8..]);
-    let past = get(pack.clone())
-        .header(RANGE, format!("bytes={size}-"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(past.status(), StatusCode::RANGE_NOT_SATISFIABLE);
-    assert_eq!(
-        past.headers()[CONTENT_RANGE],
-        format!("bytes */{size}").as_str()
-    );
+    assert_eq!(run.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(run.headers()["accept-ranges"], "bytes");
+    let run = run.bytes().await.unwrap();
+    assert_eq!(run.len() as u64, run_end + 1 - first.0);
+    let (h, n, _) = parse_record_raw(&run).unwrap();
+    assert_eq!(n as u64, first.1);
+    assert!(m.layout.locations().contains_key(&(h.kind, h.digest)));
+    for range in [
+        None,
+        Some("bytes=-10".to_owned()),
+        Some("bytes=0-15".to_owned()),
+        Some(format!("bytes={}-{}", first.0, first.0 + first.1 - 2)),
+        Some(format!("bytes={}-{}", first.0 + 1, first.0 + first.1 - 1)),
+        Some(format!("bytes={}-", run_end + 1 + (1 << 30))),
+    ] {
+        let mut req = get(pack.clone());
+        if let Some(r) = &range {
+            req = req.header(RANGE, r);
+        }
+        let r = req.send().await.unwrap();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND, "{range:?}");
+    }
+    // The raw pack names and other epochs are not served.
+    let name = pack.rsplit('/').next().unwrap();
+    let epoch = pack.split('/').nth(3).unwrap();
+    for rel in [
+        format!("cas/v1/local/{name}"),
+        format!("cas/v1/local/0000000000000000/{hp}/{name}"),
+        format!("cas/v1/local/{epoch}/{}/{name}", paths[1].0.hash_part()),
+    ] {
+        let r = get(rel.clone())
+            .header(RANGE, format!("bytes={}-{run_end}", first.0))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND, "{rel}");
+    }
 
     // HEAD, absent files, and paths outside the layout.
     let head = http
@@ -309,4 +338,259 @@ async fn substitutes_from_a_local_state_dir() {
     assert_eq!(c.nar_from_path(app).await, paths[1].1);
     assert_eq!(c.nar_from_path(lib).await, paths[0].1);
     assert!(range_requests(&b) > 0);
+}
+
+/// A serving daemon with a closure: `n` libs whose `big.bin` is
+/// `noise(len, seed(i))`, and an app referencing all of them.
+async fn closure_daemon(
+    conf: &str,
+    n: u8,
+    len: usize,
+    seed: impl Fn(u8) -> u64,
+) -> (Daemon, Vec<StorePath>, StorePath) {
+    let d = Daemon::start(conf);
+    let mut c = d.connect().await;
+    let mut libs = Vec::new();
+    for i in 0..n {
+        let lib = common::store_path(3 + i, &format!("lib{i}-1.0"));
+        let nar = common::lib_nar(&common::noise(len, seed(i)));
+        c.add(common::info(&lib, &nar, &[]), &nar).await;
+        libs.push(lib);
+    }
+    let app = common::store_path(3 + n, "app-1.0");
+    let nar = common::app_nar(&d.store_dir.display(&libs[0]));
+    let refs: Vec<&StorePath> = libs.iter().collect();
+    c.add(common::info(&app, &nar, &refs), &nar).await;
+    (d, libs, app)
+}
+
+/// Substitutes `app`'s closure from `url` into a fresh daemon; returns it
+/// and the time taken.
+async fn substitute_closure(
+    store_dir: &ekabuild_core::StoreDir,
+    url: &str,
+    app: &StorePath,
+) -> (Daemon, std::time::Duration) {
+    let pk = key().to_public_key().unwrap().to_string_repr();
+    let b = Daemon::start_relocated(store_dir, "");
+    let mut c = b.connect().await;
+    c.set_options(&[("substituters", url), ("trusted-public-keys", &pk)])
+        .await;
+    let t = std::time::Instant::now();
+    c.call(&Request::EnsurePath(app.clone())).await.unwrap();
+    let dt = t.elapsed();
+    assert!(c.is_valid(app).await);
+    (b, dt)
+}
+
+/// Closure substitution through the endpoint, timed (run with
+/// `--ignored --nocapture`; `EKABUILD_PERF_MIB` sets the size per lib).
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "benchmark"]
+async fn perf_closure_substitution() {
+    let mib: usize = std::env::var("EKABUILD_PERF_MIB")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(4);
+    let home = TestDir::new().unwrap();
+    let (a, _, app) = closure_daemon(&serving_conf(home.path(), None), 24, mib << 20, |i| {
+        u64::from(i) + 100
+    })
+    .await;
+    let url = a.cache_url.clone().unwrap();
+    for _ in 0..3 {
+        let (b, dt) = substitute_closure(&a.store_dir, &url, &app).await;
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        let line = ekabuild_store::read_cas_substitution(&b.ekabuild_state())
+            .unwrap()
+            .map(|(_, l)| l)
+            .unwrap_or_default();
+        eprintln!("PERF 24 x {mib} MiB: {dt:?}: {line}");
+    }
+}
+
+/// The `bytes` counter of a daemon's CAS substitutions.
+fn fetched_bytes(d: &Daemon) -> u64 {
+    let (_, line) = ekabuild_store::read_cas_substitution(&d.ekabuild_state())
+        .unwrap()
+        .expect("CAS substitution counters");
+    let n = line
+        .split(" bytes in ")
+        .next()
+        .and_then(|s| s.rsplit(' ').next())
+        .unwrap_or_else(|| panic!("no byte count in '{line}'"));
+    n.parse().unwrap()
+}
+
+/// A manifest's locations as `(kind, digest) -> (pack url, offset, len)`.
+type Locs =
+    std::collections::BTreeMap<(ekacas::pack::ObjectKind, ekacas::Digest), (String, u64, u64)>;
+
+async fn locations(http: &reqwest::Client, url: &str, p: &StorePath) -> Locs {
+    let r = http
+        .get(format!("{url}/{}", manifest_path(p.hash_part()).unwrap()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let m = PathManifest::decode(&r.bytes().await.unwrap()).unwrap();
+    m.layout
+        .locations()
+        .iter()
+        .map(|((k, d), l)| {
+            (
+                (*k, *d),
+                (l.pack.to_string(), l.offset, u64::from(l.record_len)),
+            )
+        })
+        .collect()
+}
+
+async fn range(
+    http: &reqwest::Client,
+    url: &str,
+    pack: &str,
+    from: u64,
+    to: u64,
+) -> reqwest::Response {
+    http.get(format!("{url}/{pack}"))
+        .header(RANGE, format!("bytes={from}-{to}"))
+        .send()
+        .await
+        .unwrap()
+}
+
+/// Only records of valid paths are served (concern 123): once a path is
+/// deleted, its objects (still in the packs, retained) are refused under
+/// any path's URL and zeroed inside another path's runs; substitution of
+/// valid paths still works, coalesces across the dead bytes, and dedups.
+#[tokio::test(flavor = "multi_thread")]
+async fn serves_only_records_of_valid_paths() {
+    let home = TestDir::new().unwrap();
+    let a = Daemon::start(&serving_conf(home.path(), None));
+    let url = a.cache_url.clone().unwrap();
+    // lib2's file extends lib0's: it shares lib0's chunks and has new ones
+    // after lib1's (small) records.
+    let libs: Vec<(StorePath, Vec<u8>)> = [(300 << 10, 200), (20 << 10, 202), (600 << 10, 200)]
+        .into_iter()
+        .enumerate()
+        .map(|(i, (len, seed))| {
+            let p = common::store_path(3 + i as u8, &format!("lib{i}-1.0"));
+            (p, common::lib_nar(&common::noise(len, seed)))
+        })
+        .collect();
+    {
+        let mut c = a.connect().await;
+        for (p, nar) in &libs {
+            c.add(common::info(p, nar, &[]), nar).await;
+        }
+    }
+    let http = reqwest::Client::new();
+    let (l0, l1, l2) = (
+        locations(&http, &url, &libs[0].0).await,
+        locations(&http, &url, &libs[1].0).await,
+        locations(&http, &url, &libs[2].0).await,
+    );
+    // A record of lib1 alone, readable while lib1 is valid.
+    let (dead_key, (dead_url, dead_off, dead_len)) = l1
+        .iter()
+        .find(|(k, _)| !l0.contains_key(k) && !l2.contains_key(k))
+        .map(|(k, v)| (*k, v.clone()))
+        .unwrap();
+    let r = range(&http, &url, &dead_url, dead_off, dead_off + dead_len - 1).await;
+    assert_eq!(r.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        parse_record_raw(&r.bytes().await.unwrap())
+            .unwrap()
+            .0
+            .digest,
+        dead_key.1
+    );
+
+    // Delete lib1 (its objects stay in the pack, retained).
+    {
+        let mut c = a.connect().await;
+        c.call(&Request::CollectGarbage(ekabuild_wire::daemon::GcOptions {
+            action: ekabuild_wire::worker::GcAction::DeleteSpecific,
+            paths: ekabuild_wire::daemon::GcPaths::Specific {
+                paths: [libs[1].0.clone()].into(),
+                delete_referrers: false,
+            },
+            ignore_liveness: false,
+            max_freed: u64::MAX,
+        }))
+        .await
+        .unwrap();
+        assert!(!c.is_valid(&libs[1].0).await);
+    }
+    let pack_name = dead_url.rsplit('/').next().unwrap().to_owned();
+    let raw = std::fs::read(a.ekabuild_state().join("cas/packs").join(&pack_name)).unwrap();
+    let dead = (dead_off as usize)..(dead_off + dead_len) as usize;
+    assert!(raw[dead.clone()].iter().any(|b| *b != 0), "retained");
+
+    // Refused under its own URL and any other path's.
+    let get = |rel: String| http.get(format!("{url}/{rel}"));
+    for rel in [
+        narinfo_path(libs[1].0.hash_part()).unwrap(),
+        manifest_path(libs[1].0.hash_part()).unwrap(),
+    ] {
+        assert_eq!(
+            get(rel).send().await.unwrap().status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+    let mut urls = vec![dead_url.clone()];
+    for p in [&libs[0].0, &libs[2].0] {
+        urls.push(dead_url.replace(libs[1].0.hash_part(), p.hash_part()));
+    }
+    for u in &urls {
+        let r = range(&http, &url, u, dead_off, dead_off + dead_len - 1).await;
+        assert_eq!(r.status(), StatusCode::NOT_FOUND, "{u}");
+    }
+
+    // A run of lib2's records around them: served, the dead bytes zeroed.
+    let mut recs: Vec<(u64, u64)> = l2
+        .values()
+        .filter(|(u, ..)| u.ends_with(&pack_name))
+        .map(|(_, o, l)| (*o, *l))
+        .collect();
+    recs.sort_unstable();
+    let (first, last) = (recs[0], recs[recs.len() - 1]);
+    assert!(
+        first.0 < dead_off && dead_off < last.0,
+        "{recs:?} {dead_off}"
+    );
+    let u2 = &urls[2];
+    let r = range(&http, &url, u2, first.0, last.0 + last.1 - 1).await;
+    assert_eq!(r.status(), StatusCode::PARTIAL_CONTENT);
+    let body = r.bytes().await.unwrap();
+    let at = |o: u64| (o - first.0) as usize;
+    assert!(
+        body[at(dead_off)..at(dead_off + dead_len)]
+            .iter()
+            .all(|b| *b == 0)
+    );
+    for (o, l) in &recs {
+        assert_eq!(body[at(*o)..at(o + l)], raw[*o as usize..(o + l) as usize]);
+    }
+
+    // Substitution: lib2 (coalescing across the dead bytes), then lib0,
+    // which dedups against lib2.
+    let (b, _) = substitute_closure(&a.store_dir, &url, &libs[2].0).await;
+    let mut c = b.connect().await;
+    assert_eq!(c.nar_from_path(&libs[2].0).await, libs[2].1);
+    let pk = key().to_public_key().unwrap().to_string_repr();
+    c.set_options(&[("substituters", &url), ("trusted-public-keys", &pk)])
+        .await;
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    let before = fetched_bytes(&b);
+    c.call(&Request::EnsurePath(libs[0].0.clone()))
+        .await
+        .unwrap();
+    assert_eq!(c.nar_from_path(&libs[0].0).await, libs[0].1);
+    let delta = fetched_bytes(&b) - before;
+    assert!(
+        delta * 4 < before,
+        "lib0 fetched {delta} bytes after lib2's {before}"
+    );
 }

@@ -19,34 +19,45 @@
 //! | `cas/v1/config.json` | [`layout::config_json`] |
 //! | `<hashpart>.narinfo` | the path's info; `URL: nar/<hashpart>.nar`, `Compression: none`; `CASRoot`/`CASManifest`/`CASSig` when its content is in the CAS |
 //! | `cas/v1/m/<hashpart>.ekm` | [`path_manifest_in`] plus a layout pointing into the store's own packs |
-//! | `cas/v1/local/pack-NNNNNNNNNN.ekp` | the store's pack files as they are (the wire pack format is the local one, D2), for `Range` reads |
+//! | `cas/v1/local/pack-NNNNNNNNNN.ekp` | [`PackScope::Raw`]: the store's pack files as they are (the wire pack format is the local one, D2), for `Range` reads |
+//! | `cas/v1/local/<epoch>/<hashpart>/pack-NNNNNNNNNN.ekp` | [`PackScope::PerPath`]: the records of one valid path in one pack ([`LayoutSource::path_pack`]) |
 //! | `nar/<hashpart>.nar` | the NAR, rendered from the CAS (or dumped from the store dir when the path has no CAS content and the store dir is known) |
 //!
 //! Signatures: the stored `Sig`s and `CASSig`s are passed through; with
 //! signing keys, a `Sig` (if none by that key) and a `CASSig` are added on
 //! serve.
 //!
-//! Local packs are **not** content-named and not immutable: the active
-//! pack grows, and compaction deletes packs (a manifest naming a deleted
-//! pack gets a 404, and the client re-fetches the manifest once). Every
-//! record is verified by the reader. Records reachable by a `Range` read
-//! include objects that no valid path references (retained objects of
-//! deleted paths, pending ingests): serving a store exposes its packs,
-//! not only its valid paths (concern log).
+//! Local packs are **not** content-named: the active pack grows, and
+//! compaction deletes packs (a manifest naming a deleted pack gets a 404,
+//! and the client re-fetches the manifest once). Every record is verified
+//! by the reader.
+//!
+//! The packs also hold objects of no valid path (retained objects of
+//! deleted paths, pending ingests). [`PackScope::Raw`] exposes them, which
+//! is fine for the `ekacas+file://` source (its reader can read the packs
+//! anyway). The HTTP endpoint uses [`PackScope::PerPath`]: a manifest names
+//! its path's packs under URLs scoped to the path and to the serving
+//! process (`epoch`), and a range of such a URL is served only if it starts
+//! and ends on records of that path, which must still be valid, with every
+//! other byte of the range zeroed (the gaps of coalesced runs). So only
+//! content of valid paths is served, as by `nix-serve`; and a URL never
+//! names other bytes, even after a restart reuses a pack id (the epoch
+//! changes, so the old URLs get a 404).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::File;
 use std::io::{self, Write};
 use std::os::unix::fs::FileExt as _;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use ekabuild_core::{StoreDir, StorePath, ValidPathInfo};
-use ekabuild_db::PathState;
+use ekabuild_db::{PathRecord, PathState, RootNode};
 use ekabuild_store::manifest::{object_keys, path_manifest_in, render_manifest};
 use ekabuild_store::objects::ObjectKey;
 use ekabuild_store::{
-    ReadOnlyStore, StoreError, StoreRead, locate_records, pack_file, parse_pack_file_name,
+    ReadOnlyStore, RecordLocation, StoreError, StoreRead, locate_records, pack_file,
+    parse_pack_file_name,
 };
 use ekacas::fingerprint::cas_root;
 use ekacas::layout::{self, NARINFO_CAS_MANIFEST, NARINFO_CAS_ROOT, NARINFO_CAS_SIG};
@@ -88,6 +99,132 @@ pub enum Item {
     },
 }
 
+/// How served manifests name the store's packs, and what a pack URL
+/// serves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PackScope {
+    /// `cas/v1/local/pack-NNNNNNNNNN.ekp`: whole pack files, any byte
+    /// (the `ekacas+file://` source, whose reader can read them anyway).
+    Raw,
+    /// `cas/v1/local/<epoch>/<hashpart>/pack-NNNNNNNNNN.ekp`: only the
+    /// records of that valid path in that pack ([`LayoutSource::path_pack`];
+    /// the HTTP endpoint). `epoch` names the serving process, so that a
+    /// pack id reused after a restart never answers an old URL.
+    PerPath {
+        /// A value that differs between runs (e.g. the start time).
+        epoch: u64,
+    },
+}
+
+/// The records of one valid path in one of the store's packs
+/// ([`LayoutSource::path_pack`]).
+#[derive(Debug, Clone)]
+pub struct PathPack {
+    /// The pack file.
+    pub file: PathBuf,
+    /// The path's records in it as `(offset, len)`: sorted, disjoint.
+    pub records: Arc<[(u64, u64)]>,
+}
+
+impl PathPack {
+    /// Whether `start..start + len` starts and ends on records of the
+    /// path: the indices of its first and last record, else `None`.
+    pub fn covers(&self, start: u64, len: u64) -> Option<(usize, usize)> {
+        let end = start.checked_add(len)?;
+        let first = self.records.binary_search_by_key(&start, |r| r.0).ok()?;
+        let mut i = first;
+        loop {
+            let (o, l) = *self.records.get(i)?;
+            match (o + l).cmp(&end) {
+                std::cmp::Ordering::Equal => return Some((first, i)),
+                std::cmp::Ordering::Greater => return None,
+                std::cmp::Ordering::Less => i += 1,
+            }
+        }
+    }
+
+    /// Zeroes the bytes of `buf` (pack bytes from offset `at`) that are not
+    /// in one of the path's records.
+    pub fn redact(&self, at: u64, buf: &mut [u8]) {
+        let end = at + buf.len() as u64;
+        // The first record ending after `at`.
+        let mut i = self.records.partition_point(|&(o, l)| o + l <= at);
+        let mut pos = at;
+        while pos < end {
+            let (keep_from, keep_to) = match self.records.get(i) {
+                Some(&(o, l)) if o < end => (o.max(pos), (o + l).min(end)),
+                _ => (end, end),
+            };
+            if keep_from > pos {
+                buf[(pos - at) as usize..(keep_from - at) as usize].fill(0);
+            }
+            pos = keep_to.max(pos);
+            i += 1;
+        }
+    }
+}
+
+/// Recently located records of paths, by hash part; bounded by the total
+/// number of records.
+#[derive(Debug, Default)]
+struct RecordCache {
+    map: HashMap<String, (RootNode, Arc<PackRecords>)>,
+    order: VecDeque<String>,
+    records: usize,
+}
+
+/// A path's records, by pack id.
+type PackRecords = BTreeMap<u32, Arc<[(u64, u64)]>>;
+
+/// At most this many records are cached (about 16 bytes each).
+const MAX_CACHED_RECORDS: usize = 4 << 20;
+
+impl RecordCache {
+    fn get(&self, hp: &str, root: &RootNode) -> Option<Arc<PackRecords>> {
+        self.map
+            .get(hp)
+            .filter(|(r, _)| r == root)
+            .map(|(_, p)| Arc::clone(p))
+    }
+
+    fn insert(&mut self, hp: &str, root: RootNode, recs: Arc<PackRecords>) {
+        let n = |p: &PackRecords| p.values().map(|v| v.len()).sum::<usize>();
+        if let Some((_, old)) = self.map.remove(hp) {
+            self.records -= n(&old);
+            self.order.retain(|h| h != hp);
+        }
+        self.records += n(&recs);
+        self.map.insert(hp.to_owned(), (root, recs));
+        self.order.push_back(hp.to_owned());
+        while self.records > MAX_CACHED_RECORDS && self.order.len() > 1 {
+            if let Some(h) = self.order.pop_front()
+                && let Some((_, old)) = self.map.remove(&h)
+            {
+                self.records -= n(&old);
+            }
+        }
+    }
+}
+
+/// Groups record locations by pack: sorted, disjoint `(offset, len)`.
+fn group_records(locs: impl IntoIterator<Item = RecordLocation>) -> PackRecords {
+    let mut by_pack: BTreeMap<u32, Vec<(u64, u64)>> = BTreeMap::new();
+    for l in locs {
+        by_pack
+            .entry(l.pack)
+            .or_default()
+            .push((l.offset, u64::from(l.record_len)));
+    }
+    by_pack
+        .into_iter()
+        .map(|(p, mut v)| {
+            v.sort_unstable();
+            v.dedup();
+            (p, Arc::from(v))
+        })
+        .collect()
+}
+
 /// A store served as an ekacas cache v1. Every method blocks (SQLite and
 /// file reads): call from a blocking context.
 #[derive(Debug)]
@@ -99,6 +236,8 @@ pub struct LayoutSource {
     real_store_dir: Option<PathBuf>,
     keys: Vec<SecretKey>,
     priority: i32,
+    scope: PackScope,
+    cache: Mutex<RecordCache>,
 }
 
 impl LayoutSource {
@@ -116,7 +255,16 @@ impl LayoutSource {
             real_store_dir,
             keys,
             priority: DEFAULT_PRIORITY,
+            scope: PackScope::Raw,
+            cache: Mutex::default(),
         }
+    }
+
+    /// Serves packs as `scope` says (default [`PackScope::Raw`]).
+    #[must_use]
+    pub fn with_pack_scope(mut self, scope: PackScope) -> Self {
+        self.scope = scope;
+        self
     }
 
     /// Opens another instance's state dir read-only (the
@@ -175,7 +323,8 @@ impl LayoutSource {
             };
         }
         if let Some(name) = rel.strip_prefix(LOCAL_PACK_PREFIX) {
-            let Some(id) = parse_pack_file_name(name) else {
+            // Per-path packs: `path_pack` only.
+            let (PackScope::Raw, Some(id)) = (self.scope, parse_pack_file_name(name)) else {
                 return Ok(None);
             };
             let file = pack_file(self.store.objects(), id);
@@ -215,6 +364,85 @@ impl LayoutSource {
             }
             _ => Ok(None),
         }
+    }
+
+    /// The valid path with hash part `hp` and its root node, if its
+    /// content is in the CAS.
+    fn valid_root(&self, hp: &str) -> Result<Option<(StorePath, RootNode)>, StoreError> {
+        if !ekacas::store_path::is_hash_part(hp) {
+            return Ok(None);
+        }
+        let db = self.store.db();
+        let Some(path) = db.read(|r| r.query_path_from_hash_part(hp))? else {
+            return Ok(None);
+        };
+        Ok(match db.path_info(&path)? {
+            Some(PathRecord {
+                state: PathState::Materialised,
+                root: Some(root),
+                ..
+            }) => Some((path, root)),
+            _ => None,
+        })
+    }
+
+    /// The pack records of the valid path `hp` (cached by its root).
+    fn path_records(&self, hp: &str) -> Result<Option<Arc<PackRecords>>, StoreError> {
+        let Some((path, root)) = self.valid_root(hp)? else {
+            return Ok(None);
+        };
+        let cache = || self.cache.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(r) = cache().get(hp, &root) {
+            return Ok(Some(r));
+        }
+        let m = path_manifest_in(
+            self.store.db(),
+            self.store.objects(),
+            &self.store_dir,
+            &path,
+        )?;
+        let keys = object_keys(&m.tree, &m.statement.root)?;
+        let locs = locate_records(self.store.objects(), &keys)?;
+        let recs = Arc::new(group_records(locs.into_iter().flatten()));
+        cache().insert(hp, root, Arc::clone(&recs));
+        Ok(Some(recs))
+    }
+
+    /// Under [`PackScope::PerPath`], the pack URL `rel`
+    /// (`cas/v1/local/<epoch>/<hashpart>/pack-NNNNNNNNNN.ekp`) of this
+    /// process: the file and the records in it of that path, which is
+    /// valid. `None` for anything else (another epoch, an invalid path, a
+    /// pack without its records, a deleted pack).
+    pub fn path_pack(&self, rel: &str) -> Result<Option<PathPack>, StoreError> {
+        let PackScope::PerPath { epoch } = self.scope else {
+            return Ok(None);
+        };
+        let Some(rest) = rel.strip_prefix(LOCAL_PACK_PREFIX) else {
+            return Ok(None);
+        };
+        let mut parts = rest.split('/');
+        let (Some(e), Some(hp), Some(name), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return Ok(None);
+        };
+        let Some(id) = parse_pack_file_name(name) else {
+            return Ok(None);
+        };
+        if e != format!("{epoch:016x}") {
+            return Ok(None);
+        }
+        let Some(recs) = self.path_records(hp)? else {
+            return Ok(None);
+        };
+        let Some(records) = recs.get(&id) else {
+            return Ok(None);
+        };
+        let file = pack_file(self.store.objects(), id);
+        Ok(file.is_file().then(|| PathPack {
+            file,
+            records: Arc::clone(records),
+        }))
     }
 
     fn valid(&self, hp: &str) -> Result<Option<(StorePath, ValidPathInfo)>, StoreError> {
@@ -283,7 +511,7 @@ impl LayoutSource {
     /// The encoded manifest of the valid path with hash part `hp`, its
     /// layout pointing into the store's packs.
     pub fn manifest(&self, hp: &str) -> Result<Option<Vec<u8>>, StoreError> {
-        let Some((path, _, true)) = self.valid_record(hp)? else {
+        let Some((path, root)) = self.valid_root(hp)? else {
             return Ok(None);
         };
         let mut m = self.signed_manifest(&path)?;
@@ -291,6 +519,18 @@ impl LayoutSource {
         let locs = locate_records(self.store.objects(), &keys)?;
         let mut urls: BTreeMap<u32, Arc<str>> = BTreeMap::new();
         let mut layout = Layout::new();
+        let dir = match self.scope {
+            PackScope::Raw => String::new(),
+            PackScope::PerPath { epoch } => format!("{epoch:016x}/{hp}/"),
+        };
+        if let PackScope::PerPath { .. } = self.scope {
+            // The ranges a client asks next are checked against these.
+            let recs = Arc::new(group_records(locs.iter().flatten().copied()));
+            self.cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(hp, root, recs);
+        }
         for (k, loc) in keys.iter().zip(locs) {
             let loc = loc.ok_or_else(|| {
                 StoreError::Other(format!(
@@ -300,7 +540,7 @@ impl LayoutSource {
             })?;
             let url = urls.entry(loc.pack).or_insert_with(|| {
                 Arc::from(format!(
-                    "{LOCAL_PACK_PREFIX}{}",
+                    "{LOCAL_PACK_PREFIX}{dir}{}",
                     ekabuild_store::objects::pack_file_name(loc.pack)
                 ))
             });
@@ -347,4 +587,49 @@ pub fn read_range(file: &Path, start: u64, len: u64) -> io::Result<Vec<u8>> {
     let mut buf = vec![0u8; n];
     f.read_exact_at(&mut buf, start)?;
     Ok(buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pack(records: &[(u64, u64)]) -> PathPack {
+        PathPack {
+            file: PathBuf::new(),
+            records: Arc::from(records.to_vec()),
+        }
+    }
+
+    #[test]
+    fn covers_whole_records_only() {
+        let p = pack(&[(16, 10), (26, 4), (40, 10)]);
+        assert_eq!(p.covers(16, 10), Some((0, 0)));
+        assert_eq!(p.covers(16, 34), Some((0, 2)));
+        assert_eq!(p.covers(26, 24), Some((1, 2)));
+        assert_eq!(p.covers(16, 9), None);
+        assert_eq!(p.covers(17, 9), None);
+        assert_eq!(p.covers(16, 20), None);
+        assert_eq!(p.covers(0, 26), None);
+        assert_eq!(p.covers(40, 11), None);
+        assert_eq!(p.covers(40, 0), None);
+        assert_eq!(p.covers(u64::MAX, 2), None);
+    }
+
+    #[test]
+    fn redacts_everything_else() {
+        let p = pack(&[(16, 4), (24, 2), (30, 4)]);
+        let mut buf = vec![1u8; 40];
+        p.redact(0, &mut buf);
+        let kept: Vec<usize> = (0..40).filter(|&i| buf[i] == 1).collect();
+        let want: Vec<usize> = (16..20).chain(24..26).chain(30..34).collect();
+        assert_eq!(kept, want);
+        // A window starting inside a record and ending inside another.
+        let mut buf = vec![1u8; 8];
+        p.redact(18, &mut buf);
+        assert_eq!(buf, [1, 1, 0, 0, 0, 0, 1, 1]);
+        // A window with no record.
+        let mut buf = vec![1u8; 3];
+        p.redact(35, &mut buf);
+        assert_eq!(buf, [0, 0, 0]);
+    }
 }

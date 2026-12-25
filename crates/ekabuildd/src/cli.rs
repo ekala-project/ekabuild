@@ -18,6 +18,7 @@ Usage: ekabuildd [OPTIONS]
   --store URI             store to serve (auto, local, /ROOT, local?root=/ROOT;
                           with --stdio also daemon, unix://PATH)
   --coexistence MODE      auto, guest, owner or isolated (default: auto)
+  --option NAME VALUE     set a configuration setting (overrides nix.conf)
   --version               print the Nix version this daemon implements
 ";
 
@@ -49,6 +50,11 @@ pub(crate) struct Args {
     pub(crate) socket_path: Option<PathBuf>,
     pub(crate) store: Option<String>,
     pub(crate) coexistence: CoexistenceArg,
+    /// `--option NAME VALUE`, in order (applied over `nix.conf`).
+    pub(crate) options: Vec<(String, String)>,
+    /// Internal: the shared server of `--stdio` sessions on a relocated
+    /// store (spawned by the first one; exits when idle).
+    pub(crate) stdio_server: bool,
 }
 
 impl Args {
@@ -72,6 +78,12 @@ impl Args {
                 "--help" => a.action = Action::Help,
                 "--socket-path" => a.socket_path = Some(PathBuf::from(value("--socket-path")?)),
                 "--store" => a.store = Some(value("--store")?),
+                "--option" => {
+                    let name = value("--option")?;
+                    let v = value("--option")?;
+                    a.options.push((name, v));
+                }
+                "--stdio-server" => a.stdio_server = true,
                 "--coexistence" => {
                     a.coexistence = match value("--coexistence")?.as_str() {
                         "auto" => CoexistenceArg::Auto,
@@ -124,6 +136,18 @@ mod tests {
         assert!(parse(&["--frobnicate"]).is_err());
         assert!(parse(&["--stdio", "--socket-path", "/x"]).is_err());
         assert!(parse(&["--coexistence", "maybe"]).is_err());
+        let a = parse(&[
+            "--stdio", "--option", "builders", "", "--option", "cores", "2",
+        ])
+        .unwrap();
+        assert_eq!(
+            a.options,
+            [
+                ("builders".to_owned(), String::new()),
+                ("cores".to_owned(), "2".to_owned())
+            ]
+        );
+        assert!(parse(&["--option", "builders"]).is_err());
         assert_eq!(
             parse(&["--stdio", "--store", "daemon"])
                 .unwrap()

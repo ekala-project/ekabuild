@@ -184,6 +184,26 @@ Each milestone ends in something usable and is gated by the conformance phase sh
 - Upstream's suite against ekabuildd: **214 pass, 26 skip, 4 xfail**, 0 unexpected (the xfails act on the C++ local store; concern 69). The control run stays 218/26/0.
 - NixOS module: staging happens inside the store dir's own mount, so a self-bind-mounted `/nix/store` works (concern 57); `openat2` falls back to an `openat` walk, so `RestrictSUIDSGID=` is on (concern 58); Owner mode keeps the fence in systemd's fd store across restarts and stops (concern 56). The module VM test covers isolated (with a bind-mounted store) and owner nodes.
 
+**M4 status (2026-12-24): M4a implemented (WP1–WP7) and its transfer gate met; WP8 (ekapkgs-serve) on an unpushed branch; M4b not started** ([docs/m4-design.md](../docs/m4-design.md), [experiments/dedup-results.md § M4a transfer](experiments/dedup-results.md#m4a-transfer-update-delta-benchmark), [docs/concerns.md](../docs/concerns.md) 101–133):
+- Formats (`ekm.v1`, `EKBPACK1` publish packs, `CASSig`, listings), the CAS client in ekabuildd (manifest-first discovery, coalesced range fetch, verbatim ingest, `adopt_tree`, NAR fallback), the cold tier (Decision 31), `ekabuild push` and the ekabuildd HTTP endpoint.
+- **Update-delta benchmark** (`nix run .#bench-update-delta`), with real bytes counted at the server:
+
+  | Pair | CAS vs stock |
+  |---|---|
+  | daily | 84 vs 130 MiB (**1.54×**) |
+  | daily-b | 102 vs 134 MiB (**1.31×**) |
+  | weekly | 822 vs 1797 MiB (**2.19×**) |
+  | E1 system update | 30 vs 186 MiB (**6.25×**) |
+
+  Every pair is within 0.90–0.94 of the dedup-measure prediction.
+- **Rollback** fetches 0 bytes. An update-sized rollback takes 1.1–1.9 s; the whole 7.8 GiB cold closure takes 24–36 s against a 35 s budget, so it is borderline.
+- Push publishes at zstd 19, which turned daily-b (1.18×) and weekly (1.98×) from misses into passes.
+- Open:
+  - manifest overhead on small updates of big paths (E1 6.2% metadata, concern 129);
+  - CAS substitution throughput on fast links (concern 130);
+  - ekapkgs-serve push endpoints and its zstd encoding fix (concerns 114, 126);
+  - the M4b go/no-go. A quick `zstd --patch-from` estimate on the weekly bump gives 236 MiB of data (87 MiB for the 672 rebuilds), about 6.5× below stock with metadata. That meets §7's go criterion (≤ 360 / ≤ 150 MiB), so the case is for entering M4b with the WP9 experiment.
+
 **Critical path:** M0 → M1 → M2 → M3 makes a trustworthy drop-in. M4 is the headline feature and can start, for its `ekacas` and publisher parts, in parallel with M3.
 
 ## 6. Risks

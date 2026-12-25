@@ -30,12 +30,6 @@
 //! counted ([`ImportCounts`]) and written to `<ekabuild state>/remote/imports`
 //! after each import, for the benchmark's "zero unchecked imports" gate.
 
-// TODO(M5 WP4/WP6): the remote executors construct `DaemonImportSink`
-// (with one daemon-wide `ImportGate`) and call `ImportGate::claim` on a
-// verified machine's `RunOutcome::BuiltRemote`; until then only the tests
-// use this module.
-#![cfg_attr(not(test), allow(dead_code))]
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::BufReader;
 use std::path::PathBuf;
@@ -253,6 +247,7 @@ impl ImportGate {
 
     /// Replace every machine's policy (a reloaded machine set). Unknown
     /// executors are `trusted` with the daemon's keys.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn set_machines(
         &self,
         machines: impl IntoIterator<Item = (ExecutorId, MachineImport)>,
@@ -390,6 +385,9 @@ impl ImportGate {
 
     /// Whether a floating-CA realisation from `from` may be registered
     /// (§5.2): from `trusted` machines, or after `verified` agreement.
+    /// (The scheduler registers realisations from `trusted` executors only
+    /// so far; `verified` re-runs are not placed yet, concern 149.)
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn check_trace(
         &self,
         from: &ExecutorId,
@@ -634,6 +632,80 @@ fn ingest_blocking(
     add::check_ingested(daemon, &ing, info).map_err(|e| Fail::Content(e.msg))?;
     add::finish_add(daemon, info, ing, optimise).map_err(|e| Fail::Lost(e.msg))?;
     Ok(true)
+}
+
+/// The import check for an ekabuildd-to-ekabuildd CAS copy-back
+/// (`docs/m5-design.md` §2.4; concern 144 (g)): the same trust check as
+/// [`DaemonImportSink::import`], before `adopt_tree` makes the path valid
+/// from objects already in the CAS. `adopt_tree` re-renders the tree's NAR
+/// and verifies narHash and narSize before anything is published, which
+/// is the content check for signed and agreed paths, and for
+/// content-addressed ones only when the address is a SHA-256 NAR hash
+/// (then it *is* the narHash). Other content addresses (flat, text, git,
+/// other algorithms) are refused here: copy those back as NARs, where the
+/// address is re-derived from the content. Blocking.
+#[cfg_attr(not(test), allow(dead_code))] // WP7's `CasAdoptPaths` copy-back
+pub(crate) fn adopt_remote(
+    daemon: &Daemon,
+    gate: &ImportGate,
+    from: &ExecutorId,
+    class: TrustClass,
+    info: &ValidPathInfo,
+    root: &ekacas::Node,
+) -> Result<(), FetchError> {
+    let p = daemon.print(&info.path);
+    let uri = gate.uri_of(from);
+    let verdict = match gate.check(from, class, info) {
+        Ok(v) => v,
+        Err(msg) => {
+            gate.note_rejected();
+            return Err(FetchError::Rejected(msg));
+        }
+    };
+    if verdict == Verdict::ContentAddress {
+        let nar_sha256 = info.info.ca.as_ref().is_some_and(|ca| {
+            ca.method == ekabuild_core::ContentAddressMethod::NixArchive
+                && ca.hash.algo() == ekabuild_core::HashAlgo::Sha256
+                && ca.hash == info.info.nar_hash
+        });
+        if !nar_sha256 {
+            return Err(FetchError::Lost(Lost::new(
+                LostAt::AfterBuild,
+                format!(
+                    "'{p}' from '{uri}': its content address is not a NAR hash; \
+                     it must be copied as a NAR"
+                ),
+            )));
+        }
+    }
+    if daemon
+        .is_valid(&info.path)
+        .map_err(|e| FetchError::Lost(Lost::new(LostAt::AfterBuild, e.msg)))?
+    {
+        return Ok(());
+    }
+    match daemon.store.adopt_tree(&daemon.store_dir_path, info, root) {
+        Ok(()) => {
+            if verdict == Verdict::UnsignedOptOut {
+                tracing::warn!(
+                    "imported unsigned '{p}' from '{uri}' (builder-trust: trusted-unsigned)"
+                );
+            }
+            gate.note(verdict);
+            gate.forget(&info.path);
+            Ok(())
+        }
+        Err(e @ ekabuild_store::StoreError::NarMismatch { .. }) => {
+            gate.note_rejected();
+            Err(FetchError::Rejected(format!(
+                "output '{p}' built on '{uri}': {e}"
+            )))
+        }
+        Err(e) => Err(FetchError::Lost(Lost::new(
+            LostAt::AfterBuild,
+            format!("importing '{p}' from '{uri}': {e}"),
+        ))),
+    }
 }
 
 #[cfg(test)]
@@ -1338,5 +1410,51 @@ mod tests {
         }
         assert!(!valid(&f, &out.path));
         assert_eq!(gate.counts(), ImportCounts::default());
+    }
+
+    /// The CAS copy-back path checks trust before adopting anything, and
+    /// refuses content addresses `adopt_tree` cannot verify.
+    #[test]
+    fn adopt_remote_checks_trust_first() {
+        let f = fixture();
+        let gate = daemon_gate(&f);
+        let node = ekacas::Node::Symlink {
+            target: ekacas::SymlinkTarget::new(b"x".to_vec()).unwrap(),
+        };
+        // Unsigned from a strict machine: refused and counted.
+        let (out, _) = ia("tree", b"tree");
+        let err = adopt_remote(&f.daemon, &gate, &id("a"), T, &out, &node).unwrap_err();
+        assert!(
+            matches!(&err, FetchError::Rejected(m) if m.contains("lacks a valid signature")),
+            "{err:?}"
+        );
+        assert_eq!(gate.counts().rejected, 1);
+        assert!(!valid(&f, &out.path));
+        // A flat content address cannot be verified from a tree.
+        let fh = Hash::compute(HashAlgo::Sha256, b"flat");
+        let mut flat_info =
+            UnkeyedValidPathInfo::new(Hash::compute(HashAlgo::Sha256, &nar_of(b"flat")));
+        flat_info.ca = Some(ContentAddress {
+            method: ContentAddressMethod::Flat,
+            hash: fh.clone(),
+        });
+        let flat = ValidPathInfo {
+            path: StoreDir::new(STORE)
+                .make_fixed_output_path(
+                    "flat",
+                    ContentAddressMethod::Flat,
+                    &fh,
+                    &BTreeSet::new(),
+                    false,
+                )
+                .unwrap(),
+            info: flat_info,
+        };
+        let err = adopt_remote(&f.daemon, &gate, &id("x"), T, &flat, &node).unwrap_err();
+        assert!(
+            matches!(&err, FetchError::Lost(l) if l.reason.contains("copied as a NAR")),
+            "{err:?}"
+        );
+        assert!(!valid(&f, &flat.path));
     }
 }

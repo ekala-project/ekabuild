@@ -539,6 +539,16 @@ async fn serve_executor_against_nix_store_serve() {
     .unwrap();
 }
 
+/// Whether ekabuildd's default `sandbox-paths` has a `/bin/sh` (upstream's
+/// `SANDBOX_SHELL`): `EKABUILD_SANDBOX_SHELL` at build or run time (the
+/// child inherits this process's environment). Without one, a relocated
+/// store's sandbox has no `/bin/sh`, exactly as for a C++ Nix built
+/// without `SANDBOX_SHELL` (concern 147).
+fn sandbox_shell_known() -> bool {
+    std::env::var_os("EKABUILD_SANDBOX_SHELL").is_some_and(|v| !v.is_empty())
+        || option_env!("EKABUILD_SANDBOX_SHELL").is_some_and(|v| !v.is_empty())
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn worker_executor_against_ekabuildd() {
     if !have_nix() {
@@ -551,17 +561,66 @@ async fn worker_executor_against_ekabuildd() {
     let r3 = env.path("r3");
     let mut opts = env.options();
     opts.ekabuildd = daemon;
-    // ekabuildd reads its own configuration (no sandbox: it builds in a
-    // relocated store without one only where it can).
+    // ekabuildd reads its own configuration (it builds in a relocated
+    // store, so always in the namespace sandbox).
     opts.env
         .push(("NIX_CONF_DIR".into(), env.path("ekabuild-conf").into()));
-    let line = format!("{} x86_64-linux", r3.display());
+    // As the daemon sets them (WP6): the remote does not offload again.
+    opts.remote_options = vec![
+        ("builders".into(), String::new()),
+        ("substitute".into(), "false".into()),
+    ];
+    let line = format!("{} x86_64-linux - 2", r3.display());
     tokio::time::timeout(
         Duration::from_secs(300),
-        build_and_fetch(&env, &line, &opts, &r3, false),
+        build_and_fetch(&env, &line, &opts, &r3, sandbox_shell_known()),
     )
     .await
     .unwrap();
+}
+
+/// Concurrent `--stdio` sessions on one relocated store share one server
+/// (concern 87): parallel probes on several connections all succeed at
+/// once instead of waiting for each other.
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_ekabuildd_sessions() {
+    if !have_nix() {
+        return;
+    }
+    let Some(daemon) = ekabuildd() else {
+        return;
+    };
+    let env = Env::new();
+    let home = env.path("home");
+    let (a, _) = inputs(&env, &home).await;
+    let r4 = env.path("r4");
+    let mut opts = env.options();
+    opts.ekabuildd = daemon;
+    opts.env
+        .push(("NIX_CONF_DIR".into(), env.path("ekabuild-conf").into()));
+    let line = format!("{} x86_64-linux - 4", r4.display());
+    let (exec, m) = env.machine(&line, &opts, env.home_source(&home), Relays::default());
+    let r = exec.remote().unwrap();
+    // Staging (a transfer connection) and probing (the control
+    // connection) at once: two live sessions on one store.
+    let started = std::time::Instant::now();
+    let probes = futures::future::join_all((0..4).map(|_| r.probe(vec![a.clone()]))).await;
+    for p in probes {
+        assert!(p.unwrap().is_empty());
+    }
+    let (x, y) = tokio::join!(
+        r.stage(plan(std::slice::from_ref(&a)), EventSink::channel().0),
+        r.probe(vec![a.clone()]),
+    );
+    x.unwrap();
+    y.unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(30),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(r.probe(vec![a.clone()]).await.unwrap(), BTreeSet::from([a]));
+    assert!(m.counters().connections >= 2, "{:?}", m.counters());
 }
 
 #[tokio::test(flavor = "multi_thread")]

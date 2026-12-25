@@ -1,0 +1,685 @@
+//! Remote builders in the daemon (M5 WP6, `docs/m5-design.md` §2, §4.2, §5,
+//! §7, D3): the executor set built from `builders`, request-scoped machine
+//! sets for trusted clients, the home side of staging, the import sink,
+//! and the machine status.
+//!
+//! - **The daemon's machines** come from its `builders` (a reloading
+//!   [`MachinesCache`](ekabuild_config::MachinesCache)). They are synced
+//!   into the scheduler's [`ExecutorSet`] when the parsed set changes (on a
+//!   request, every [`STATUS_EVERY`], and after `SIGHUP`): new machines are
+//!   added, removed ones retired (their running jobs finish and their
+//!   connections drain), unchanged ones kept with their connections and
+//!   what placement learnt about them.
+//! - **A trusted client's own `builders`** replace the daemon's machines
+//!   for its requests (D3, upstream semantics): [`Remotes::Only`].
+//!   Machines are pooled by their whole `builders` line, so the daemon's
+//!   and every client's identical machine share connections and slots.
+//! - **Imports** go through one daemon-wide [`ImportGate`]
+//!   (`remote_import.rs`). Every `BuiltRemote` is recorded as a claim
+//!   ([`ImportGate::claim`]) for `verified` agreement.
+//! - **Status**: `<ekabuild state>/remote/machines.json`, rewritten when it
+//!   changes, is what `ekabuild machines` prints; `QueryActiveBuilds` lists
+//!   remote builds with their `machine`.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ffi::OsString;
+use std::io::{BufWriter, Write};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
+
+use bytes::Bytes;
+use ekabuild_config::LoadedMachines;
+use ekabuild_config::machines::{BuilderPolicy, Machine, MachineKind, MachineTrust};
+use ekabuild_core::{DrvOutput, StoreDir, StorePath, UnkeyedValidPathInfo};
+use ekabuild_peer::remote::{
+    EndpointOptions, MachineConfig, NarStream, PathSource, Relays, RemoteMachine, RemoteSettings,
+    SshOptions,
+};
+use ekabuild_sched::executor::{
+    EventSink, Executor, ExecutorId, FetchError, ImportSink, JobShape, Rejection, RemoteExecutor,
+    RunOutcome, TrustClass,
+};
+use ekabuild_sched::place::MachineSpec;
+use ekabuild_sched::{BuildJob, ExecutorSet, Grant, Remotes, TokenPool};
+use futures::future::BoxFuture;
+use futures::stream::BoxStream;
+
+use crate::remote_import::{DaemonImportSink, ImportGate, MachineImport};
+use crate::state::{Daemon, lock};
+
+/// How often the daemon's machines are re-checked and the status file
+/// refreshed.
+pub(crate) const STATUS_EVERY: Duration = Duration::from_secs(2);
+
+/// The status file, under the ekabuild state dir.
+pub(crate) const STATUS_FILE: &str = "remote/machines.json";
+
+/// A remote build running now (`QueryActiveBuilds`).
+#[derive(Debug, Clone)]
+pub(crate) struct ActiveRemote {
+    pub(crate) drv_path: StorePath,
+    pub(crate) machine: String,
+    pub(crate) start_time: i64,
+}
+
+type Active = Arc<Mutex<BTreeMap<u64, ActiveRemote>>>;
+
+/// One machine of the set.
+struct Entry {
+    idx: usize,
+    machine: RemoteMachine,
+    /// The `builders` line it came from.
+    line: Machine,
+    trust: MachineTrust,
+    /// Among the daemon's machines now.
+    daemon: bool,
+}
+
+#[derive(Default)]
+struct State {
+    /// By the whole machine (its `Debug` form: every column).
+    by_key: HashMap<String, Entry>,
+    /// The generation of the daemon's machines last synced.
+    synced: Option<u64>,
+    /// Why the daemon's `builders` is unusable, if it is.
+    error: Option<String>,
+}
+
+/// The daemon's remote machines and the request-scoped ones.
+pub(crate) struct RemoteBuilders {
+    daemon: Weak<Daemon>,
+    set: Arc<ExecutorSet>,
+    gate: Arc<ImportGate>,
+    relays: Relays,
+    home: Arc<dyn PathSource>,
+    endpoint: EndpointOptions,
+    settings: RemoteSettings,
+    store_dir: StoreDir,
+    policy: BuilderPolicy,
+    state: Mutex<State>,
+    active: Active,
+    next_run: Arc<AtomicU64>,
+}
+
+impl std::fmt::Debug for RemoteBuilders {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteBuilders")
+            .field("set", &self.set)
+            .finish_non_exhaustive()
+    }
+}
+
+/// `true`/`false` setting from the daemon's `other` settings.
+fn other_bool(d: &Daemon, name: &str) -> bool {
+    d.settings
+        .other
+        .get(name)
+        .is_some_and(|v| v.trim() == "true")
+}
+
+/// The ekabuildd binary remote local-store machines run: this one.
+fn self_exe() -> PathBuf {
+    std::env::current_exe().unwrap_or_else(|_| PathBuf::from("ekabuildd"))
+}
+
+/// The design's remote command-line options (§2.2): no offloading from
+/// the remote (a proxying remote daemon would otherwise loop, OR §1.3), and
+/// substitution only with `builders-use-substitutes`.
+pub(crate) fn remote_options(use_substitutes: bool) -> Vec<(String, String)> {
+    vec![
+        ("builders".to_owned(), String::new()),
+        ("substitute".to_owned(), use_substitutes.to_string()),
+    ]
+}
+
+impl RemoteBuilders {
+    /// The executor set over `local`, with the import sink; call within a
+    /// Tokio runtime.
+    pub(crate) fn new(daemon: &Arc<Daemon>, local: Arc<dyn Executor>) -> Arc<Self> {
+        let gate = Arc::new(ImportGate::for_daemon(daemon));
+        let sink: Arc<dyn ImportSink> = Arc::new(Sink {
+            daemon: Arc::downgrade(daemon),
+            gate: Arc::clone(&gate),
+        });
+        let set = Arc::new(ExecutorSet::new(local).with_import_sink(sink));
+        let use_substitutes = other_bool(daemon, "builders-use-substitutes");
+        let state_dir = daemon.store.state_dir().to_path_buf();
+        let mut ssh = SshOptions {
+            state_dir: state_dir.join("ssh"),
+            ..SshOptions::default()
+        };
+        if let Some(o) = std::env::var_os("NIX_SSHOPTS") {
+            ssh.extra_args = SshOptions::split_nix_sshopts(&o.to_string_lossy());
+        }
+        let endpoint = EndpointOptions {
+            ssh,
+            ekabuildd: self_exe(),
+            daemon_socket: daemon.paths.daemon_socket.clone(),
+            remote_options: remote_options(use_substitutes),
+            env: Vec::<(OsString, OsString)>::new(),
+        };
+        let settings = RemoteSettings {
+            use_substitutes,
+            ..RemoteSettings::default()
+        };
+        let me = Arc::new(Self {
+            daemon: Arc::downgrade(daemon),
+            set,
+            gate,
+            relays: Relays::default(),
+            home: Arc::new(Home(Arc::downgrade(daemon))),
+            endpoint,
+            settings,
+            store_dir: daemon.store_dir().clone(),
+            policy: daemon.settings.builder_policy(),
+            state: Mutex::new(State::default()),
+            active: Arc::default(),
+            next_run: Arc::default(),
+        });
+        if let Ok(h) = tokio::runtime::Handle::try_current() {
+            h.spawn(status_loop(
+                Arc::downgrade(&me),
+                state_dir.join(STATUS_FILE),
+            ));
+        }
+        me
+    }
+
+    pub(crate) fn set(&self) -> &Arc<ExecutorSet> {
+        &self.set
+    }
+
+    /// Sync the daemon's machines with `loaded` if they changed. Returns
+    /// why the daemon's `builders` is unusable, if it is.
+    pub(crate) fn sync_daemon(&self, loaded: &LoadedMachines) -> Option<String> {
+        let mut st = lock(&self.state);
+        if st.synced == Some(loaded.generation) {
+            return st.error.clone();
+        }
+        st.synced = Some(loaded.generation);
+        let machines: &[Machine] = match loaded.machines.as_ref() {
+            Ok(m) => m,
+            Err(e) => {
+                let msg = e.to_string();
+                eprintln!("warning: the daemon's 'builders' is invalid: {msg}");
+                st.error = Some(msg);
+                &[]
+            }
+        };
+        if loaded.machines.is_ok() {
+            st.error = None;
+        }
+        let mut keep: BTreeSet<String> = BTreeSet::new();
+        let mut idx = BTreeSet::new();
+        for m in machines {
+            match self.entry(&mut st, m) {
+                Ok((key, i)) => {
+                    keep.insert(key);
+                    idx.insert(i);
+                }
+                Err(w) => eprintln!("warning: {w}"),
+            }
+        }
+        // Machines that left the daemon's set: retired unless a client's
+        // set still names them (those are retired when they are replaced).
+        let mut gone = Vec::new();
+        for (k, e) in st.by_key.iter_mut() {
+            let now_daemon = keep.contains(k);
+            if e.daemon && !now_daemon {
+                gone.push(k.clone());
+            }
+            e.daemon = now_daemon;
+        }
+        for k in gone {
+            if let Some(e) = st.by_key.remove(&k) {
+                self.retire(&e);
+            }
+        }
+        self.set.set_default_remotes(idx);
+        st.error.clone()
+    }
+
+    /// The executors of a trusted client's own `builders` (D3), and
+    /// warnings for machines that cannot be used.
+    pub(crate) fn client_set(&self, machines: &[Machine]) -> (BTreeSet<usize>, Vec<String>) {
+        let mut st = lock(&self.state);
+        let mut idx = BTreeSet::new();
+        let mut warnings = Vec::new();
+        for m in machines {
+            match self.entry(&mut st, m) {
+                Ok((_, i)) => {
+                    idx.insert(i);
+                }
+                Err(w) => warnings.push(w),
+            }
+        }
+        (idx, warnings)
+    }
+
+    /// The executor of machine `m`, created if new.
+    fn entry(&self, st: &mut State, m: &Machine) -> Result<(String, usize), String> {
+        let key = format!("{m:?}");
+        if let Some(e) = st.by_key.get(&key) {
+            return Ok((key, e.idx));
+        }
+        if m.kind().is_none() {
+            return Err(m.unsupported_warning());
+        }
+        let config = MachineConfig::from_machine(
+            m,
+            &self.policy,
+            &self.endpoint,
+            self.store_dir.clone(),
+            self.settings.clone(),
+        )
+        .map_err(|e| format!("machine '{}': {e}", m.store_uri.render(false)))?;
+        let (import, warnings) = MachineImport::for_machine(&self.policy, m);
+        for w in warnings {
+            eprintln!("warning: {w}");
+        }
+        let trust = import.trust;
+        let id = config.id.clone();
+        let uri = config.uri.clone();
+        let speed = config.spec.speed_factor;
+        let (exec, machine) =
+            ekabuild_peer::remote::executor(config, Arc::clone(&self.home), self.relays.clone());
+        self.gate.set_machine(id.clone(), import);
+        self.relays.insert(id, machine.source());
+        let tracked: Arc<dyn Executor> = Arc::new(Tracked {
+            inner: exec,
+            uri,
+            gate: Arc::clone(&self.gate),
+            active: Arc::clone(&self.active),
+            next: Arc::clone(&self.next_run),
+        });
+        let idx = self.set.add_remote(tracked, speed);
+        st.by_key.insert(
+            key.clone(),
+            Entry {
+                idx,
+                machine,
+                line: m.clone(),
+                trust,
+                daemon: false,
+            },
+        );
+        Ok((key, idx))
+    }
+
+    fn retire(&self, e: &Entry) {
+        self.set.retire(e.idx);
+        e.machine.drain_idle();
+        tracing::info!("machine '{}' removed", e.machine.uri());
+    }
+
+    /// Remote builds running now.
+    pub(crate) fn active_builds(&self) -> Vec<ActiveRemote> {
+        lock(&self.active).values().cloned().collect()
+    }
+
+    /// The per-machine status (`docs/m5-design.md` §7).
+    pub(crate) fn status(&self) -> serde_json::Value {
+        let st = lock(&self.state);
+        let now = tokio::time::Instant::now();
+        let secs = |t: Option<tokio::time::Instant>| -> serde_json::Value {
+            match t {
+                Some(t) if t > now => serde_json::json!((t - now).as_secs_f64().ceil()),
+                _ => serde_json::Value::Null,
+            }
+        };
+        let running: Vec<ActiveRemote> = self.active_builds();
+        let mut entries: Vec<&Entry> = st.by_key.values().collect();
+        entries.sort_by_key(|e| e.idx);
+        let machines: Vec<serde_json::Value> = entries
+            .into_iter()
+            .map(|e| {
+                let exec = self.set.get(e.idx);
+                let pool = exec.as_ref().map(|x| x.pool());
+                let (slots, _) = pool.map_or((0, 0), TokenPool::limits);
+                let (used, _) = pool.map_or((0, 0), TokenPool::in_use);
+                let waiting = pool.map_or(0, TokenPool::waiting);
+                let health = self.set.health(e.idx);
+                let remote = exec
+                    .as_ref()
+                    .and_then(|x| x.remote().map(|r| (r.inventory().len(), r.stats())));
+                let c = e.machine.counters();
+                let m = &e.line;
+                let join = |s: &BTreeSet<String>| s.iter().cloned().collect::<Vec<_>>();
+                serde_json::json!({
+                    "id": e.machine.id().0,
+                    "uri": e.machine.uri(),
+                    "protocol": match m.kind() {
+                        Some(MachineKind::Serve) => "serve",
+                        _ => "worker",
+                    },
+                    "source": if e.daemon { "daemon" } else { "client" },
+                    "systems": join(&m.system_types),
+                    "maxJobs": m.max_jobs,
+                    "speedFactor": m.speed_factor,
+                    "supportedFeatures": join(&m.supported_features),
+                    "mandatoryFeatures": join(&m.mandatory_features),
+                    "trust": e.trust.as_str(),
+                    "slots": {"total": slots, "used": used, "waiting": waiting},
+                    "health": health.map(|h| serde_json::json!({
+                        "consecutiveFailures": h.consecutive_failures,
+                        "disabledFor": secs(h.disabled_until),
+                        "quarantinedFor": secs(h.quarantined_until),
+                        "pSuccess": h.p_success.get(),
+                        "speed": h.speed.get(),
+                    })),
+                    "inventory": remote.as_ref().map(|(n, _)| *n),
+                    "stats": remote.as_ref().map(|(_, s)| serde_json::json!({
+                        "cFixed": s.c_fixed,
+                        "cPath": s.c_path,
+                        "bwIn": s.bw_in,
+                        "bwOut": s.bw_out,
+                    })),
+                    "transfer": {
+                        "stagedPaths": c.staged_paths,
+                        "stagedBytes": c.staged_bytes,
+                        "fetchedPaths": c.fetched_paths,
+                        "fetchedBytes": c.fetched_bytes,
+                        "connections": c.connections,
+                    },
+                    "running": running
+                        .iter()
+                        .filter(|a| a.machine == e.machine.uri())
+                        .map(|a| serde_json::json!({
+                            "derivation": self.store_dir.display(&a.drv_path),
+                            "startTime": a.start_time,
+                        }))
+                        .collect::<Vec<_>>(),
+                })
+            })
+            .collect();
+        let local = self.set.local().pool();
+        let (slots, cpus) = local.limits();
+        let (used, used_cpus) = local.in_use();
+        let i = self.gate.counts();
+        serde_json::json!({
+            "version": 1,
+            "error": st.error,
+            "local": {
+                "slots": {"total": slots, "used": used, "waiting": local.waiting()},
+                "cpus": {"total": cpus, "used": used_cpus},
+            },
+            "machines": machines,
+            "imports": {
+                "bySignature": i.by_signature,
+                "byContentAddress": i.by_ca,
+                "byAgreement": i.by_agreement,
+                "unsigned": i.unsigned,
+                "unchecked": i.unchecked(),
+                "rejected": i.rejected,
+            },
+        })
+    }
+}
+
+/// Re-check the daemon's machines and rewrite the status file when it
+/// changes, until the daemon goes.
+async fn status_loop(me: Weak<RemoteBuilders>, file: PathBuf) {
+    let mut last = String::new();
+    loop {
+        tokio::time::sleep(STATUS_EVERY).await;
+        let Some(r) = me.upgrade() else {
+            return;
+        };
+        if let Some(d) = r.daemon.upgrade() {
+            let loaded = d.builds().daemon_machines(&d);
+            r.sync_daemon(&loaded);
+        }
+        let s = r.status().to_string();
+        if s != last {
+            if let Err(e) = write_status(&file, &s) {
+                tracing::debug!("writing '{}': {e}", file.display());
+            }
+            last = s;
+        }
+    }
+}
+
+fn write_status(file: &std::path::Path, s: &str) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = file.with_extension(format!("tmp{}", std::process::id()));
+    std::fs::write(&tmp, format!("{s}\n"))?;
+    // Machine URIs and counters only: readable by `ekabuild machines` as
+    // any user.
+    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644))?;
+    std::fs::rename(&tmp, file)
+}
+
+// ---------------------------------------------------------------------
+// The executor wrapper: active builds and verified claims
+
+struct Tracked {
+    inner: Arc<dyn Executor>,
+    uri: String,
+    gate: Arc<ImportGate>,
+    active: Active,
+    next: Arc<AtomicU64>,
+}
+
+/// Removes an active build on drop (a finished or killed run).
+struct ActiveGuard {
+    active: Active,
+    key: u64,
+}
+
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        lock(&self.active).remove(&self.key);
+    }
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+}
+
+impl Executor for Tracked {
+    fn id(&self) -> ExecutorId {
+        self.inner.id()
+    }
+
+    fn class(&self) -> TrustClass {
+        self.inner.class()
+    }
+
+    fn eligible(&self, job: &JobShape) -> Result<(), Rejection> {
+        self.inner.eligible(job)
+    }
+
+    fn pool(&self) -> &TokenPool {
+        self.inner.pool()
+    }
+
+    fn remote(&self) -> Option<&dyn RemoteExecutor> {
+        self.inner.remote()
+    }
+
+    fn spec(&self) -> Option<&MachineSpec> {
+        self.inner.spec()
+    }
+
+    fn run(
+        &self,
+        job: BuildJob,
+        grant: Grant,
+        events: EventSink,
+    ) -> BoxFuture<'static, RunOutcome> {
+        let key = self.next.fetch_add(1, Ordering::Relaxed);
+        lock(&self.active).insert(
+            key,
+            ActiveRemote {
+                drv_path: job.drv_path.clone(),
+                machine: self.uri.clone(),
+                start_time: unix_now(),
+            },
+        );
+        let guard = ActiveGuard {
+            active: Arc::clone(&self.active),
+            key,
+        };
+        let drv_path = job.drv_path.clone();
+        let fut = self.inner.run(job, grant, events);
+        let (gate, id, class) = (Arc::clone(&self.gate), self.inner.id(), self.inner.class());
+        Box::pin(async move {
+            let _guard = guard;
+            let out = fut.await;
+            if let RunOutcome::BuiltRemote(outs, _) = &out {
+                claim(&gate, &id, class, &drv_path, outs);
+            }
+            out
+        })
+    }
+}
+
+/// Record what a machine says it built, for `verified` agreement
+/// (`docs/m5-design.md` §5.1; concern 144 (d)).
+fn claim(
+    gate: &ImportGate,
+    id: &ExecutorId,
+    class: TrustClass,
+    drv_path: &StorePath,
+    outs: &ekabuild_sched::RemoteOutputs,
+) {
+    for (name, o) in outs {
+        gate.claim(id, class, &o.path, &o.info);
+        if let Some(r) = &o.realisation {
+            let out = DrvOutput {
+                drv_path: drv_path.clone(),
+                output_name: name.clone(),
+            };
+            gate.claim_trace(id, class, &out, &r.out_path);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------
+// Home: the import sink and the staging source
+
+/// The daemon's import path, with a temp-root session per import (the
+/// scheduler roots what it goes on to use).
+struct Sink {
+    daemon: Weak<Daemon>,
+    gate: Arc<ImportGate>,
+}
+
+impl ImportSink for Sink {
+    fn import(
+        &self,
+        from: &ExecutorId,
+        class: TrustClass,
+        path: &StorePath,
+        info: &UnkeyedValidPathInfo,
+        nar: BoxStream<'static, std::io::Result<Bytes>>,
+    ) -> BoxFuture<'static, Result<(), FetchError>> {
+        let Some(daemon) = self.daemon.upgrade() else {
+            return Box::pin(async {
+                Err(FetchError::Lost(ekabuild_sched::Lost::new(
+                    ekabuild_sched::LostAt::AfterBuild,
+                    "the daemon is shutting down",
+                )))
+            });
+        };
+        let roots = Arc::new(daemon.temp_roots.session("remote-import"));
+        DaemonImportSink::new(daemon, roots, Arc::clone(&self.gate))
+            .import(from, class, path, info, nar)
+    }
+}
+
+/// Home's store as a staging source: path infos from the DB, NARs from
+/// the store dir (as `NarFromPath`).
+struct Home(Weak<Daemon>);
+
+impl Home {
+    fn daemon(&self) -> Result<Arc<Daemon>, String> {
+        self.0
+            .upgrade()
+            .ok_or_else(|| "the daemon is shutting down".to_owned())
+    }
+}
+
+impl PathSource for Home {
+    fn name(&self) -> String {
+        "the local store".to_owned()
+    }
+
+    fn path_infos(
+        &self,
+        paths: Vec<StorePath>,
+    ) -> BoxFuture<'static, Result<BTreeMap<StorePath, UnkeyedValidPathInfo>, String>> {
+        let d = self.daemon();
+        Box::pin(async move {
+            let d = d?;
+            tokio::task::spawn_blocking(move || {
+                let mut out = BTreeMap::new();
+                for p in paths {
+                    if let Some(r) = d.valid_record(&p).map_err(|e| e.msg)? {
+                        out.insert(p, r.info.info);
+                    }
+                }
+                Ok(out)
+            })
+            .await
+            .map_err(|e| format!("internal error: {e}"))?
+        })
+    }
+
+    fn nar(&self, path: StorePath) -> BoxFuture<'static, Result<NarStream, String>> {
+        let d = self.daemon();
+        Box::pin(async move {
+            let d = d?;
+            if !d.is_valid(&path).map_err(|e| e.msg)? {
+                return Err(format!("path '{}' is not valid", d.print(&path)));
+            }
+            let (tx, rx) = tokio::sync::mpsc::channel::<std::io::Result<Bytes>>(4);
+            tokio::task::spawn_blocking(move || {
+                let real = d.store_dir_path.join(path.base_name());
+                let w = BufWriter::with_capacity(256 * 1024, ChanWriter(tx.clone()));
+                let r = ekabuild_nar::dump_path(&real, w)
+                    .map_err(|e| std::io::Error::other(e.to_string()))
+                    .and_then(|mut w| w.flush());
+                if let Err(e) = r {
+                    let _ = tx.blocking_send(Err(e));
+                }
+            });
+            let stream = futures::stream::unfold(rx, |mut rx| async move {
+                rx.recv().await.map(|item| (item, rx))
+            });
+            Ok(Box::pin(stream) as NarStream)
+        })
+    }
+}
+
+/// A `Write` that sends chunks to an async receiver.
+struct ChanWriter(tokio::sync::mpsc::Sender<std::io::Result<Bytes>>);
+
+impl Write for ChanWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0
+            .blocking_send(Ok(Bytes::copy_from_slice(buf)))
+            .map_err(|_| std::io::Error::from(std::io::ErrorKind::BrokenPipe))?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// [`Remotes`] for a request: the daemon's machines, or a trusted
+/// client's own.
+pub(crate) fn scope(own: Option<BTreeSet<usize>>) -> Remotes {
+    match own {
+        None => Remotes::Daemon,
+        Some(s) => Remotes::Only(Arc::new(s)),
+    }
+}

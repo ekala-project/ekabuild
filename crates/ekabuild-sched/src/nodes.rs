@@ -1428,7 +1428,15 @@ async fn build_node(
     let known = known_outputs(&inner, &drv);
 
     let set = Arc::clone(&inner.executors);
-    let multi = set.len() > 1;
+    // Remote executors matter only when some interested request may use
+    // one (`max-jobs = 0` with no machine is still rejected below).
+    let multi = {
+        let p = policy.borrow();
+        set.len() > 1
+            && !set
+                .live_remotes(p.remotes.daemon, &p.remotes.only)
+                .is_empty()
+    };
     // The input closure and its sizes matter only when there is a choice.
     let mut meta: HashMap<StorePath, PathMeta> = HashMap::new();
     let closure = if multi {
@@ -1448,24 +1456,17 @@ async fn build_node(
         est: None,
     };
     // Static eligibility: platform, features, trust class (Decision 7).
-    let elig: Vec<Result<(), Rejection>> = (0..set.len())
-        .map(|i| match set.get(i) {
-            Some(e) => e.eligible(&shape).and_then(|()| {
-                if e.class().admits(&shape) {
-                    Ok(())
-                } else {
-                    Err(Rejection::default())
-                }
-            }),
-            None => Err(Rejection::default()),
-        })
-        .collect();
+    let local_elig = set.local().eligible(&shape);
+    let remote_ok = |i: usize| -> bool {
+        set.get(i)
+            .is_some_and(|e| e.eligible(&shape).is_ok() && e.class().admits(&shape))
+    };
     let local_pool = set.local().pool();
     let shown = sd.display(&drv_path);
     // `preferLocalBuild` with local capability never goes remote; a
     // request with `max-jobs = 0` removes only the local executor.
     let static_cands = |p: &Policy| -> Vec<usize> {
-        let local_ok = elig[0].is_ok() && p.local_builds && local_pool.limits().0 != 0;
+        let local_ok = local_elig.is_ok() && p.local_builds && local_pool.limits().0 != 0;
         if local_ok && shape.prefer_local_build {
             return vec![0];
         }
@@ -1473,17 +1474,39 @@ async fn build_node(
         if local_ok {
             c.push(0);
         }
-        c.extend((1..set.len()).filter(|&i| elig[i].is_ok()));
+        if multi {
+            c.extend(
+                set.live_remotes(p.remotes.daemon, &p.remotes.only)
+                    .into_iter()
+                    .filter(|&i| remote_ok(i)),
+            );
+        }
         c
     };
     let rejected = |p: &Policy| -> Option<BuildResult> {
         if !static_cands(p).is_empty() {
             return None;
         }
+        // With machines but none fitting, the hook's message first
+        // (`build-remote.cc:217-243`; local cannot build here).
+        let execs: Vec<_> = set
+            .live_remotes(p.remotes.daemon, &p.remotes.only)
+            .into_iter()
+            .filter_map(|i| set.get(i))
+            .collect();
+        let machines: Vec<_> = execs.iter().filter_map(|e| e.spec()).collect();
+        if !machines.is_empty() {
+            cx.warn(&msg::no_machine(
+                &drv_path.to_string(),
+                &shape.system,
+                &shape.required_features,
+                &machines,
+            ));
+        }
         let zero = !p.local_builds || local_pool.limits().0 == 0;
         Some(failure(
             BuildFailureStatus::InputRejected,
-            match &elig[0] {
+            match &local_elig {
                 Ok(()) => msg::reject(&shown, true, &Rejection::default()),
                 Err(r) => msg::reject(&shown, zero, r),
             },
@@ -1597,7 +1620,7 @@ async fn build_node(
                 waiting_in: None,
             };
             let idx = set.decide(&pj, &cands, true);
-            let Some(exec) = set.get(idx).cloned() else {
+            let Some(exec) = set.get(idx) else {
                 return Err("internal error: placement chose no executor".to_owned());
             };
             let pool = exec.pool();
@@ -1681,7 +1704,7 @@ async fn build_node(
                 }
             }
         };
-        let Some(exec) = set.get(idx).cloned() else {
+        let Some(exec) = set.get(idx) else {
             return Err("internal error: placement chose no executor".to_owned());
         };
         let staging = exec.remote().map(|_| {

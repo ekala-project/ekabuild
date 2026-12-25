@@ -744,11 +744,32 @@ impl SubstCx {
         if rest.is_empty() {
             return Ok(out);
         }
-        let found = capture(&self.log, || {
-            self.rt.block_on(sub.query_path_infos_ca(rest))
-        })
-        .map_err(|e| OpError::new(e.inner().to_string()))?;
-        out.extend(found);
+        // Paths without a known content address are asked of CAS caches
+        // by manifest first, as the substitution itself does: a cache
+        // pushed with `--no-nar` has no narinfos, and its paths would
+        // otherwise be "unknown" to `QueryMissing` while `BuildPaths`
+        // substitutes them.
+        let (plain, with_ca): (Vec<_>, Vec<_>) = if self.settings.cas_substitution {
+            rest.into_iter().partition(|(_, ca)| ca.is_none())
+        } else {
+            (Vec::new(), rest)
+        };
+        if !plain.is_empty() {
+            let found = capture(&self.log, || {
+                self.rt.block_on(
+                    sub.query_path_infos_cas(plain.into_iter().map(|(p, _)| p), self.sink()),
+                )
+            })
+            .map_err(|e| OpError::new(e.inner().to_string()))?;
+            out.extend(found);
+        }
+        if !with_ca.is_empty() {
+            let found = capture(&self.log, || {
+                self.rt.block_on(sub.query_path_infos_ca(with_ca))
+            })
+            .map_err(|e| OpError::new(e.inner().to_string()))?;
+            out.extend(found);
+        }
         Ok(out)
     }
 

@@ -17,5 +17,5 @@ pub use log::Decision;
 pub use machine::{Health, MachineSpec};
 pub use plan::{StagePath, StageSource, StagingPlan};
 pub use queue::{Load, QueueEntry, ReadyQueue};
-pub use set::ExecutorSet;
+pub use set::{ExecutorSet, Remotes};
 pub(crate) use set::{MaterialiseError, PlaceJob};

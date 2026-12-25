@@ -168,6 +168,10 @@ impl Executor for FakeRemote {
         &self.pool
     }
 
+    fn spec(&self) -> Option<&MachineSpec> {
+        Some(&self.spec)
+    }
+
     fn remote(&self) -> Option<&dyn RemoteExecutor> {
         Some(self)
     }
@@ -538,6 +542,69 @@ async fn machine_features() {
             ekabuild_core::BuildFailureStatus::InputRejected
         )]
     );
+}
+
+/// A request's own machine set (D3) replaces the daemon's; a retired
+/// machine takes no new jobs; with no machine fitting, the hook's
+/// "Failed to find a machine" warning precedes `InputRejected`.
+#[tokio::test(start_paused = true)]
+async fn request_scoped_and_retired_machines() {
+    let store = Arc::new(FakeStore::default());
+    let daemon_m = FakeRemote::new("daemon-m", 1, 1.0);
+    let f = Fleet::new(1, vec![daemon_m], store);
+    let set = f.sched.executors();
+    let client_m = FakeRemote::new("client-m", 1, 1.0);
+    let ci = set.add_remote(Arc::clone(&client_m) as Arc<dyn Executor>, 1.0);
+    assert_eq!(*set.default_remotes(), BTreeSet::from([1]));
+    let own = RequestOptions {
+        max_jobs: 0,
+        remotes: ekabuild_sched::Remotes::Only(Arc::new(BTreeSet::from([ci]))),
+        ..RequestOptions::default()
+    };
+    let x = f.store.drv("x", &[], &[]);
+    assert_eq!(f.build(&[&x], own).await, vec![BUILT]);
+    assert_eq!(client_m.built("x"), 1);
+    assert_eq!(f.remotes[0].built("x"), 0);
+    let y = f.store.drv("y", &[], &[]);
+    assert_eq!(f.build(&[&y], no_local()).await, vec![BUILT]);
+    assert_eq!(f.remotes[0].built("y"), 1);
+
+    // Reload: the daemon machine goes away.
+    set.retire(1);
+    assert!(set.default_remotes().is_empty());
+    let z = f.store.drv("z", &[], &[]);
+    f.store.set_env(&z, "requiredSystemFeatures", "gpu");
+    let (res, events) = f
+        .sched
+        .submit(request(
+            vec![built(&z)],
+            RequestOptions {
+                max_jobs: 0,
+                remotes: ekabuild_sched::Remotes::Only(Arc::new(BTreeSet::from([1, ci]))),
+                ..RequestOptions::default()
+            },
+        ))
+        .finish_with_events()
+        .await;
+    assert_eq!(
+        res.unwrap()[0].as_ref().unwrap().status(),
+        BuildStatus::Failure(ekabuild_core::BuildFailureStatus::InputRejected)
+    );
+    let warned: Vec<&String> = events
+        .iter()
+        .filter_map(|e| match e {
+            ekabuild_sched::RequestEvent::Warning(w) => Some(w),
+            _ => None,
+        })
+        .collect();
+    // Only the live client machine is listed.
+    assert_eq!(warned.len(), 1, "{events:?}");
+    assert!(
+        warned[0].starts_with("Failed to find a machine for remote build!\nderivation: "),
+        "{}",
+        warned[0]
+    );
+    assert_eq!(warned[0].matches("\n([").count(), 1, "{}", warned[0]);
 }
 
 /// Intermediates stay remote (Decision 8); a consumer placed at home

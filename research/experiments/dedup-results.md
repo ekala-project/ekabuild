@@ -185,3 +185,103 @@ Notes on the table:
 - **Hardlinks.** The chroot store was freshly substituted, so it had no hardlink optimisation. This does not affect the numbers: `dedup-measure` dedups by content, so "file" is exactly what `nix-store --optimise` would achieve. Stock Nix downloads whole NARs whether or not the store is optimised.
 - **Compression.** zstd -3 is per object, with no dictionary. The cache uses stronger whole-NAR compression, hence the "≈ normalised" columns; the proportional scaling is an approximation. Dirs, symlinks and NAR framing are excluded, as before.
 - **Sources.** nixpkgs tarballs went to `~/.cache/nix` (fetcher cache) rather than the chroot store. Nothing was written to `/nix/store`.
+
+## M4a transfer (update-delta benchmark)
+
+*Run 2026-12-24 on the same workstation (24 cores, ext4 at 88% full). This is the M4a gate of Decision 30, measured with the real protocol rather than predicted. The harness is `conformance/bench/update-delta/` (`nix run .#bench-update-delta`); raw JSON, the E1 stock sizes and exclusions are in `results/m4a-transfer/`.*
+
+### Method
+
+- **Scenarios.** The same pairs as above: daily R-1d → R0, daily-b R-2d → R-1d, weekly R-7d → R0 (`results/bump-channel/roots-*.txt`, the 19 package roots), and E1, this machine's system-32 → system-33.
+  - E1 caveat: `system-units` of system-33 was modified on disk after registration (also seen in `docs/m1-results.md`), so `ekabuild push` refuses it. It and its two referrers (`etc`, the toplevel) are left out, and B is realised as the 209 tops of the rest: 93 of the 96 new paths (concern 132).
+- **Fixtures (built once, then offline).**
+  - The channel closures' narinfos and NARs are mirrored byte for byte from cache.nixos.org (3.8 GiB, `mirror.sh`).
+  - A fixture ekabuildd substitutes R-7d, R-2d, R-1d and R0 from that mirror, in date order, and `ekabuild push --no-nar --key …` publishes each into one `file://` CAS cache (so R0's new objects are in R0's packs, after R-7d's). E1 is pushed straight from this machine's `/nix/store` (system-32, then system-33).
+  - Push recompresses published records and manifests at **zstd 19** (`--zstd-level`, default; see "Fixes" below).
+- **Measurement.** A fresh relocated ekabuildd (logical `/nix/store`) has one substituter: `ekabuild-bench-serve`, a static server on loopback that counts the HTTP body bytes it sends per class (manifest, pack range, listing, narinfo, NAR). The client realises A's roots, then the counters are reset and it realises B's roots. **"cas" is every byte served for B**: packs plus manifests, listings and `nix-cache-info`.
+- **Stock** is the narinfo `FileSize` sum of B \ A as served by cache.nixos.org (what `nix-daemon` downloads today). For E1, 23 of the 93 new paths are on cache.nixos.org (28.8 MiB); the other 70 were built locally and are counted as `nix-store --dump | zstd -19` (157.1 MiB), which favours stock.
+- **Prediction** is `dedup-measure`'s cdc16 delta with per-object zstd -3 (tables above; E1: `results/delta.txt`).
+- **Rollback** (Decision 31, `docs/m4-design.md` §6.3): root B, `nix-store --gc` (A \ B goes to the cold tier), `sync`, then realise A again with the substituter still configured. Bytes are counted at the server; the time is the median of 5 rounds.
+
+### Results (final run, push at zstd 19; MiB)
+
+| Scenario | New paths | Stock | Prediction | **CAS transfer** (packs + metadata) | **Stock / CAS** (gate) | Data / prediction (≤ 1.10) | Metadata share (≤ 3%) | Requests | Rollback bytes | Rollback time (budget) |
+|---|---|---|---|---|---|---|---|---|---|---|
+| daily | 6 | 129.7 | 90.9 | **84.0** (82.8 + 1.2) | **1.54×** (≥ 1.3: pass) | 0.91 | 1.5% | 77 (69 ranges) | 0 | 1.10 s (≤ 2 s: pass) |
+| daily-b | 23 | 134.1 | 110.5 | **102.4** (101.2 + 1.2) | **1.31×** (≥ 1.3: pass) | 0.92 | 1.2% | 114 (87 ranges) | 0 | 1.59 s (≤ 2 s: pass) |
+| weekly | 764 | 1797.3 | 855.0 | **821.5** (800.1 + 21.4) | **2.19×** (≥ 2.0: pass) | 0.94 | 2.6% | 1695 (912 ranges) | 0 | 35.7 s (≤ 35 s: **fail**); rerun 26.9 s (pass) |
+| E1 | 93 | 185.9 | 31.0 | **29.7** (27.9 + 1.8) | **6.25×** (≥ 5: pass) | 0.90 | **6.2%** | 213 (86 ranges) | 0 | 1.92 s (≤ 2 s: pass) |
+
+- **Rollback rounds.**
+  - daily: 1.48, 1.11, 1.10, 1.04, 1.07 s.
+  - daily-b: 1.65, 1.59, 1.36, 1.36, 2.35 s.
+  - E1: 1.92, 1.92, 1.77, 2.67, 2.27 s.
+  - weekly (whole 763-path, 7.8 GiB cold closure): 35.4, 35.7, 33.8, 41.4, 48.0 s in the final run. A rerun gave 28.6, 26.9, 26.6 s, and earlier single rounds 27.0 and 23.7 s. The daemon used ~108 CPU-seconds per weekly round (about 4 cores): writeback and CPU (the NAR is rendered twice, concern 106) together.
+- **No NAR fallbacks and no 404s** in any run; every path came through manifests and pack ranges. Range coalescing wastes little: the packs fetched for daily-b (101.2 MiB) are within 1% of the bytes push uploaded for R-1d's new objects.
+- **Cold closures and wall time.** Realising A (≈780 paths, 7.8 GiB NAR, ≈2.5 GiB of CAS records) took 46–73 s by CAS from loopback. The fixture daemon took 14 s to substitute the same closure as NARs from a `file://` mirror. The weekly update itself took 55–71 s. This is not a gate item, because on a real link the 1.8 GiB a stock client downloads dominates, but CAS substitution is CPU- and latency-bound on fast links (concern 130).
+
+### Fixes made while measuring
+
+1. **Push at zstd 19.** The first run published records as the local store writes them (zstd 3):
+
+   | Scenario | Transfer at level 3 | Ratio | At level 19 | Ratio |
+   |---|---|---|---|---|
+   | daily | 94.4 MiB | 1.37× | 84.0 MiB | 1.54× |
+   | daily-b | 114.0 MiB | **1.18× (fail)** | 102.4 MiB | 1.31× |
+   | weekly | 908.5 MiB, 3.1% metadata | **1.98× (fail)** | 821.5 MiB, 2.6% metadata | 2.19× |
+   | E1 | 33.8 MiB | 5.5× | 29.7 MiB | 6.25× |
+
+   - At level 3 every scenario was within 3% of its prediction: per-object zstd -3 is exactly what the prediction assumed. The misses were therefore the prediction's own ceiling, not protocol overhead: daily-b predicts 134.1 / 110.5 = 1.21×.
+   - On 16 KiB blocks of libxul, zstd 19 is 9.7% smaller than zstd 3 (`zstd -b -B16384`). On the fixture it cut pack bytes by 10% and manifests by 25%. Manifests gain more because the blob indexes and locations repeat each digest beyond the level-3 window.
+   - The format is unchanged and readers do not care which level was used. The cost is push time: 80 → 186 s for the R-7d closure (concern 128).
+2. **`QueryMissing` on manifest-only caches.** Paths of a `--no-nar` cache were "unknown" (no narinfo) while `BuildPaths` substituted them. They are now looked up by manifest (concern 127).
+3. **`ekabuild push --store-root`.** This pushes from a relocated store, which the fixture needs (concern 119).
+4. **Interop.** ekapkgs-serve sent empty zstd-encoded bodies to every client accepting zstd (concern 126). This is fixed in the WP8 worktree, and `conformance/interop/ekapkgs.sh` now passes, with push to ekapkgs-serve an expected failure (concern 114 (a)).
+
+### What remains
+
+- **Metadata on small updates of big paths (E1: 6.2%).** One `google-chrome` manifest is 1.0 MiB of the 1.6 MiB: a manifest carries the whole tree and a 49-byte location for every object, including those the client already has. This needs an `ekm.v1` change (concern 129).
+  - The total still meets the transfer criterion: 29.7 MiB against 31.0 MiB predicted (0.96×).
+  - The ≤ 3% metadata bound was written for the channel pairs, which all meet it.
+- **Rollback of a whole cold closure** sits at the 35 s budget: it passed 3 of 4 times, and the median of the 5-round run was 35.7 s. It is writeback-bound on this nearly full disk. Rendering the NAR once instead of twice (concern 106) is the available lever.
+
+### Verdict on the M4a gate (Decision 30)
+
+| Criterion | Result |
+|---|---|
+| Transfer within 10% of the dedup-measure prediction | **Pass**, all four (0.90–0.94 of prediction; 1.00–1.03 at the prediction's own zstd 3) |
+| Weekly ≥ 2× | **Pass**, 2.19× |
+| Daily ≥ 1.3× | **Pass**, 1.54× and 1.31× (daily-b only after the level-19 fix; the margin is 1%) |
+| E1 ≥ 5× | **Pass**, 6.25× |
+| Rollback fetches 0 bytes | **Pass**, every round of every scenario: 0 bytes and 0 requests |
+| Rollback ≤ 2 s (update-sized) | **Pass**: medians 1.10, 1.59 and 1.92 s (E1 at the edge) |
+| Rollback ≤ 35 s (whole cold closure) | **Borderline**: 23.7, 27.0, 26.9 s, then a 35.7 s median |
+| Metadata ≤ 3% | Pass for the channel pairs (1.2–2.6%); E1 6.2% |
+
+**M4a passes on transfer**, with rollback time at the edge of its budget on this machine.
+
+### M4b: a quick `zstd --patch-from` estimate (weekly)
+
+This is a first cut at `docs/m4-design.md` §7 step 1, not the WP9 experiment. The scripts are `delta-measure/patch-from-quick.sh` and `patch-from-refine.sh`; the totals and per-file costs are in `results/delta-quick/`. Both weekly closures were copied from the mirror into a chroot store.
+
+**Method.** Each regular file of the 764 new paths is costed as follows:
+- **0** if its content is anywhere in R-7d or earlier in the update;
+- otherwise **`zstd -19 --long=31 --patch-from=<base>`**, where the base is the same relative path in the R-7d path with the same `name-version` (rebuilds) or the same pname (version changes).
+  - The second pass also matches names that differ only in a 16-hex-digit hash. rustc's `librustc_driver-<hash>.so` and `*.rmeta` change name on every rebuild; without this, rustc alone cost 242 MiB.
+- otherwise **`zstd -19 --long=31`** of the whole file.
+
+| Subset | Files | Raw | Patch-from estimate | CDC16 today (M4a, level 3 / level 19) | Stock |
+|---|---|---|---|---|---|
+| rebuilds (672 paths) | 60,794 | 6234 MiB | **86.7 MiB** (patches 38.0, masked-name patches 48.8) | 535 MiB predicted | 1435 MiB |
+| version changes (90) | 39,755 | 1717 MiB | 149.7 MiB (patches 69.8, new files 79.9) | — | 362 MiB |
+| **weekly total** | 100,596 | 7951 MiB | **236.4 MiB** | 855 / 800 MiB | 1797 MiB |
+
+**Against the go criterion** (§7: weekly ≤ 360 MiB and rebuild subset ≤ 150 MiB): **met**, at 236 and 87 MiB. That is 7.6× below stock in data alone.
+- Adding today's 21 MiB of manifests, and CDC chunks instead of whole-file zstd 19 for the 80 MiB of files without a base, gives roughly 260–280 MiB, about **6.5×**. Decision 30's ≥ 5× weekly therefore looks reachable.
+
+**Caveats (for WP9):**
+- One week, one glibc patch bump: a gcc or stdenv bump rewrites more code.
+- Small files and the delta-object and manifest overhead are not modelled.
+- Base selection must handle hashed file names; a rename-blind matcher loses most of the rustc gain.
+- Publisher CPU is real: about 6 minutes on 20 threads for this one week.
+- The client needs the base blob in its CAS (true for an update from the previous generation; the cold tier keeps it within retention).

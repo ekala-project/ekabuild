@@ -185,6 +185,45 @@
             );
           meta.description = "Local benchmark: substitution and small builds, C++ daemon vs ekabuildd";
         };
+        # nix run .#bench-update-delta -- [--scenarios daily,daily-b,weekly,e1]
+        #   [--work DIR] [--keep] [--no-rollback] [--json FILE]
+        # The M4a update-delta benchmark (docs/m4-design.md §1, WP7): bytes
+        # an update transfers from a CAS cache vs stock NARs, and rollback
+        # from the cold tier. Needs the network once (cache.nixos.org, the
+        # fixtures go to ~/.cache/ekabuild-bench); not a check.
+        bench-update-delta = {
+          type = "app";
+          program =
+            let
+              system = pkgs.stdenv.hostPlatform.system;
+              ekabuild = self.packages.${system}.ekabuild;
+            in
+            pkgs.lib.getExe (
+              pkgs.writeShellApplication {
+                name = "ekabuild-bench-update-delta";
+                runtimeInputs = [
+                  pkgs.coreutils
+                  pkgs.gawk
+                  pkgs.gnugrep
+                  pkgs.gnused
+                  pkgs.findutils
+                  pkgs.curl
+                  pkgs.jq
+                  pkgs.zstd
+                ];
+                runtimeEnv = {
+                  NIX_BIN = "${nix-upstream.packages.${system}.nix-cli}/bin";
+                  EKABUILDD = pkgs.lib.getExe' ekabuild "ekabuildd";
+                  EKABUILD = pkgs.lib.getExe' ekabuild "ekabuild";
+                  BENCH_SERVE = pkgs.lib.getExe' ekabuild "ekabuild-bench-serve";
+                  BENCH_DATA = "${./research/experiments/results}";
+                  BENCH_SCRIPTS = "${./conformance/bench/update-delta}";
+                };
+                text = ''exec ${pkgs.bash}/bin/bash ${./conformance/bench/update-delta/bench.sh} "$@"'';
+              }
+            );
+          meta.description = "M4a update-delta benchmark: CAS vs NAR transfer for channel bumps, and rollback";
+        };
         # nix run .#conformance -- [--control] TEST…
         conformance = {
           type = "app";

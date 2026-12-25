@@ -36,6 +36,7 @@ tracing-subscriber.workspace = true
 ekabuild-build.workspace = true
 ekabuild-sandbox.workspace = true
 ekabuild-sched.workspace = true
+ekabuild-peer.workspace = true
 futures.workspace = true
 bytes.workspace = true
 http-body-util.workspace = true

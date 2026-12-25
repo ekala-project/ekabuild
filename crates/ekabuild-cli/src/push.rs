@@ -63,8 +63,16 @@ pub(crate) struct Options {
     pub(crate) listing: bool,
     pub(crate) socket: PathBuf,
     pub(crate) store_dir: StoreDir,
+    /// Where the store is on disk, as upstream's `local?root=`: path
+    /// contents are read from `<store_root><store_dir>/<name>`. `None`
+    /// reads them at the logical store dir.
+    pub(crate) store_root: Option<PathBuf>,
     pub(crate) token_file: Option<PathBuf>,
     pub(crate) pack_size: u64,
+    /// zstd level of published records and manifests ([`PUBLISH_ZSTD_LEVEL`]
+    /// by default; [`ekacas::pack::ZSTD_LEVEL`] copies the records as the
+    /// scratch store wrote them).
+    pub(crate) zstd_level: i32,
     pub(crate) paths: Vec<String>,
 }
 
@@ -274,6 +282,7 @@ fn canonical_sig(sig: &ekabuild_core::Signature) -> Option<Signature> {
 fn prepare(
     objects: &ObjectStore,
     store_dir: &StoreDir,
+    store_root: Option<&Path>,
     path: &StorePath,
     info: &UnkeyedValidPathInfo,
     keys: &[SecretKey],
@@ -283,7 +292,11 @@ fn prepare(
     if info.nar_hash.algo() != HashAlgo::Sha256 {
         return Err(Error::new(format!("'{full}': narHash is not SHA-256")));
     }
-    let d = decompose(objects, Path::new(&full), nar_dir)?;
+    let on_disk = match store_root {
+        Some(root) => root.join(full.trim_start_matches('/')),
+        None => PathBuf::from(&full),
+    };
+    let d = decompose(objects, &on_disk, nar_dir)?;
     if d.nar_hash != info.nar_hash.digest() || d.nar_size != info.nar_size {
         return Err(Error::new(format!(
             "'{full}' does not match its narHash/narSize (was it modified?)"
@@ -394,6 +407,43 @@ impl Packer {
     }
 }
 
+/// The zstd level `ekabuild push` publishes at. The local store writes
+/// records at [`ekacas::pack::ZSTD_LEVEL`] (3) for ingest speed; a
+/// publisher compresses once for every client, and on the update-delta
+/// benchmark level 19 makes published packs ~9% and manifests ~20%
+/// smaller (research/experiments/dedup-results.md, "M4a transfer").
+/// Decompression speed does not depend on the level, and clients append
+/// the records verbatim.
+pub(crate) const PUBLISH_ZSTD_LEVEL: i32 = 19;
+
+/// How many records are recompressed in parallel at a time.
+const RECOMPRESS_BATCH: usize = 4096;
+
+/// The records of `keys` from the scratch store, recompressed at `level`
+/// (in parallel; verbatim at the store's own level). Each is the same
+/// object: the record is decoded and verified, then encoded again.
+fn publish_records(objects: &ObjectStore, keys: &[ObjectKey], level: i32) -> Result<Vec<Vec<u8>>> {
+    use rayon::prelude::*;
+    keys.par_iter()
+        .map(|key| -> Result<Vec<u8>> {
+            let rec = objects.read_record(key.digest, key.kind)?;
+            if level == ekacas::pack::ZSTD_LEVEL {
+                return Ok(rec);
+            }
+            let (h, _, raw) = ekacas::pack::parse_record_raw(&rec)
+                .map_err(|e| Error::new(format!("{} {}: {e}", key.kind, key.digest)))?;
+            let re = ekacas::pack::prepare_record_level(h.kind, h.digest, &raw, level)
+                .map_err(|e| Error::new(format!("{} {}: {e}", key.kind, key.digest)))?;
+            // Never publish a larger record than the store already has.
+            Ok(if re.bytes.len() < rec.len() {
+                re.bytes
+            } else {
+                rec
+            })
+        })
+        .collect()
+}
+
 fn load_keys(files: &[PathBuf]) -> Result<Vec<SecretKey>> {
     files
         .iter()
@@ -491,7 +541,15 @@ pub(crate) async fn push(opts: Options) -> Result<Report> {
     let mut new_paths = Vec::with_capacity(todo.len());
     for p in &todo {
         let info = &infos[*p];
-        new_paths.push(prepare(&objects, store_dir, p, info, &keys, nar_dir)?);
+        new_paths.push(prepare(
+            &objects,
+            store_dir,
+            opts.store_root.as_deref(),
+            p,
+            info,
+            &keys,
+            nar_dir,
+        )?);
     }
     let mut upload_order = Vec::new();
     let mut seen = HashSet::new();
@@ -547,10 +605,12 @@ pub(crate) async fn push(opts: Options) -> Result<Report> {
                 pause_hook(report.packs);
                 Ok(())
             };
-            for key in missing {
-                let rec = objects.read_record(key.digest, key.kind)?;
-                if let Some(s) = packer.add(key, &rec)? {
-                    upload(s, &mut report)?;
+            for batch in missing.chunks(RECOMPRESS_BATCH) {
+                let recs = publish_records(&objects, batch, opts.zstd_level)?;
+                for (key, rec) in batch.iter().zip(recs) {
+                    if let Some(s) = packer.add(*key, &rec)? {
+                        upload(s, &mut report)?;
+                    }
                 }
             }
             if let Some(s) = packer.seal() {
@@ -567,7 +627,10 @@ pub(crate) async fn push(opts: Options) -> Result<Report> {
                     layout.insert(key.kind, key.digest, loc.clone())?;
                 }
                 let m = np.manifest(&keys, layout)?;
-                t.write(&manifest_path(np.hash_part())?, &m.encode()?)?;
+                t.write(
+                    &manifest_path(np.hash_part())?,
+                    &m.encode_level(opts.zstd_level)?,
+                )?;
             }
             if opts.nar {
                 for np in &new_paths {
@@ -595,9 +658,14 @@ pub(crate) async fn push(opts: Options) -> Result<Report> {
             let missing = t.missing(&keys_wanted).await?;
             let mut packer = Packer::new(opts.pack_size);
             let mut sealed = Vec::new();
-            for key in &upload_order {
-                if missing.contains(&(key.kind, key.digest)) {
-                    let rec = objects.read_record(key.digest, key.kind)?;
+            let wanted: Vec<ObjectKey> = upload_order
+                .iter()
+                .filter(|k| missing.contains(&(k.kind, k.digest)))
+                .copied()
+                .collect();
+            for batch in wanted.chunks(RECOMPRESS_BATCH) {
+                let recs = publish_records(&objects, batch, opts.zstd_level)?;
+                for (key, rec) in batch.iter().zip(recs) {
                     sealed.extend(packer.add(*key, &rec)?);
                 }
             }
@@ -611,7 +679,8 @@ pub(crate) async fn push(opts: Options) -> Result<Report> {
             }
             for np in &new_paths {
                 let m = np.manifest(&keys, Layout::new())?;
-                t.put_path(np.hash_part(), m.encode()?).await?;
+                t.put_path(np.hash_part(), m.encode_level(opts.zstd_level)?)
+                    .await?;
             }
             report.pushed = new_paths.len();
         }

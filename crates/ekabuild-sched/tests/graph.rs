@@ -788,12 +788,14 @@ async fn opaque_paths_and_missing_outputs() {
     );
 }
 
+/// A request with its own (empty) machine set builds locally without a
+/// warning (Decision 27's "builders ignored" warning is gone in M5).
 #[tokio::test(start_paused = true)]
-async fn builders_are_ignored_with_a_warning() {
+async fn own_empty_machine_set_builds_locally() {
     let w = World::new(1);
     let x = w.store.drv("x", &[], &[]);
     let opts = RequestOptions {
-        builders: "ssh://builder x86_64-linux".into(),
+        remotes: ekabuild_sched::Remotes::Only(Default::default()),
         ..RequestOptions::default()
     };
     let (res, events) = w
@@ -805,7 +807,10 @@ async fn builders_are_ignored_with_a_warning() {
         status(res.unwrap()[0].as_ref().unwrap()),
         ok(BuildSuccessStatus::Built)
     );
-    assert!(matches!(&events[0], RequestEvent::Warning(w) if w.contains("'builders'")));
+    assert!(
+        !events.iter().any(|e| matches!(e, RequestEvent::Warning(_))),
+        "{events:?}"
+    );
 }
 
 #[tokio::test(start_paused = true)]
