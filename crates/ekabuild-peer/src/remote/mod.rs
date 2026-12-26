@@ -482,9 +482,10 @@ impl Core {
                     // daemons ignore the feature.
                     let mut cfg =
                         ekabuild_wire::client::WorkerClientConfig::new(self.store_dir.clone());
-                    cfg.version = cfg
-                        .version
-                        .with_features([ekabuild_wire::version::FEATURE_EKABUILD_CAS]);
+                    cfg.version = cfg.version.with_features([
+                        ekabuild_wire::version::FEATURE_EKABUILD_CAS,
+                        ekabuild_wire::version::FEATURE_EKABUILD_CAS_STREAM,
+                    ]);
                     ekabuild_wire::client::WorkerClient::handshake(r, w, cfg)
                         .await
                         .map(Client::Worker)

@@ -38,6 +38,8 @@ pub(crate) struct Daemon {
     pub(crate) builds: std::sync::OnceLock<crate::build_ops::Builds>,
     /// Background CAS compaction after deleting GCs.
     pub(crate) compactor: Arc<crate::compactor::Compactor>,
+    /// Peers over iroh (`docs/m6-design.md`, WP1).
+    pub(crate) mesh: crate::mesh::Mesh,
     path_locks: Arc<PathLocks>,
     spool_seq: AtomicU64,
 }
@@ -96,6 +98,7 @@ impl Daemon {
             .clone()
             .unwrap_or_else(|| PathBuf::from(paths.store_dir.as_str()));
         let gc_layout = GcLayout::new(paths.store_dir.clone(), &paths.state_dir);
+        let mesh = crate::mesh::Mesh::new(&paths, &settings.peer);
         Self {
             store,
             paths,
@@ -108,6 +111,7 @@ impl Daemon {
             masked_cache: ekabuild_core::derivation::MaskedHashCache::default(),
             builds: std::sync::OnceLock::new(),
             compactor: Arc::default(),
+            mesh,
             path_locks: Arc::default(),
             spool_seq: AtomicU64::new(0),
         }

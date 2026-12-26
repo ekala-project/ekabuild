@@ -30,8 +30,8 @@ use crate::error::WireError;
 use crate::primitives::{write_bool, write_bytes, write_strings, write_u64};
 use crate::version::{
     FEATURE_ADD_TEMP_ROOTS, FEATURE_ADD_TO_STORE_SCANNING, FEATURE_DISABLE_SET_OPTIONS,
-    FEATURE_EKABUILD_CAS, FEATURE_REALISATION_WITH_PATH, FEATURE_SUBMIT_OUTPUT, FEATURES_SINCE,
-    VersionNumber, WorkerVersion,
+    FEATURE_EKABUILD_CAS, FEATURE_EKABUILD_CAS_STREAM, FEATURE_REALISATION_WITH_PATH,
+    FEATURE_SUBMIT_OUTPUT, FEATURES_SINCE, VersionNumber, WorkerVersion,
 };
 use crate::worker::{
     BuildMode, ClientHandshakeInfo, MINIMUM_HANDSHAKE_VERSION, MINIMUM_PROTOCOL_VERSION,
@@ -700,6 +700,26 @@ where
         self.version.has_feature(FEATURE_EKABUILD_CAS)
     }
 
+    /// Whether the daemon also negotiated the streamed, resumable CAS
+    /// transfers ([`crate::cas`], `ekabuild-cas-stream-1`).
+    pub fn has_cas_stream(&self) -> bool {
+        self.has_cas() && self.version.has_feature(FEATURE_EKABUILD_CAS_STREAM)
+    }
+
+    fn check_private(&self, op: crate::worker::Op) -> ClientResult<()> {
+        if !self.has_cas() {
+            return Err(self.unsupported(op.name(), "needs the ekabuild-cas-1 feature"));
+        }
+        if matches!(
+            op,
+            crate::worker::Op::CasPushStream | crate::worker::Op::CasFetchStream
+        ) && !self.has_cas_stream()
+        {
+            return Err(self.unsupported(op.name(), "needs the ekabuild-cas-stream-1 feature"));
+        }
+        self.ready()
+    }
+
     /// One operation of ekabuild's private range ([`crate::cas`]): `body`
     /// as a framed stream, then the framed response body (at most
     /// `max_response` bytes). Refused (nothing sent) unless
@@ -710,10 +730,66 @@ where
         body: &[u8],
         max_response: u64,
     ) -> ClientResult<Vec<u8>> {
-        if !self.has_cas() {
-            return Err(self.unsupported(op.name(), "needs the ekabuild-cas-1 feature"));
-        }
-        self.ready()?;
+        self.upload_private(op, body).await?;
+        self.read_private_response(op, max_response).await
+    }
+
+    /// As [`private_call`](Self::private_call), with the request body
+    /// produced by `body` while it is sent (bounded memory). If `body`
+    /// fails, the connection is broken ([`ClientError::Local`]).
+    pub async fn private_call_streamed(
+        &mut self,
+        op: crate::worker::Op,
+        body: &mut (dyn crate::cas::BodySource + Send),
+        max_response: u64,
+    ) -> ClientResult<Vec<u8>> {
+        self.check_private(op)?;
+        let head = self.encode(&Request::Private(op))?;
+        let abort = AtomicBool::new(false);
+        let (w, abort_ref) = (&mut self.w, &abort);
+        let up = async move {
+            w.write_all(&head).await?;
+            let mut f = Framer::new(w, abort_ref);
+            while !f.aborted() {
+                match body.next_chunk().await.map_err(ClientError::Local)? {
+                    Some(b) => f.push(&b).await?,
+                    None => break,
+                }
+            }
+            f.finish().await
+        };
+        let (res, poisoned) = drive_upload(
+            &mut self.r,
+            &mut *self.sink,
+            &self.version,
+            self.config.max_string,
+            &abort,
+            up,
+        )
+        .await;
+        self.finish_upload(res, poisoned)?;
+        self.read_private_response(op, max_response).await
+    }
+
+    /// A private operation whose response is a record stream after
+    /// `STDERR_LAST` ([`crate::cas::streams_response`]): sends `body` and
+    /// returns the stream. Dropping it before its end breaks the
+    /// connection.
+    pub async fn private_call_stream_response(
+        &mut self,
+        op: crate::worker::Op,
+        body: &[u8],
+    ) -> ClientResult<PrivateStream<'_, R>> {
+        self.upload_private(op, body).await?;
+        Ok(PrivateStream {
+            src: aio::FramedSource::new(&mut self.r, u64::MAX),
+            broken: &mut self.broken,
+            done: false,
+        })
+    }
+
+    async fn upload_private(&mut self, op: crate::worker::Op, body: &[u8]) -> ClientResult<()> {
+        self.check_private(op)?;
         let head = self.encode(&Request::Private(op))?;
         let abort = AtomicBool::new(false);
         let (w, abort_ref) = (&mut self.w, &abort);
@@ -732,7 +808,14 @@ where
             up,
         )
         .await;
-        self.finish_upload(res, poisoned)?;
+        self.finish_upload(res, poisoned)
+    }
+
+    async fn read_private_response(
+        &mut self,
+        op: crate::worker::Op,
+        max_response: u64,
+    ) -> ClientResult<Vec<u8>> {
         let limits = ReadLimits {
             max_string: self.config.max_string,
             max_total: max_response,
@@ -747,6 +830,54 @@ where
         }
         .await;
         self.track(res)
+    }
+}
+
+/// The record stream of a private operation's response
+/// ([`WorkerClient::private_call_stream_response`]). Read it to its end
+/// ([`next_item`](Self::next_item) returns `None`); dropping it earlier
+/// leaves the connection broken.
+pub struct PrivateStream<'a, R> {
+    src: aio::FramedSource<&'a mut BufReader<R>>,
+    broken: &'a mut bool,
+    done: bool,
+}
+
+impl<R> fmt::Debug for PrivateStream<'_, R> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PrivateStream")
+            .field("done", &self.done)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<R: AsyncRead + Unpin> PrivateStream<'_, R> {
+    /// The next entry, or `None` at the end of the stream. An error
+    /// breaks the connection.
+    pub async fn next_item(&mut self) -> ClientResult<Option<crate::cas::StreamItem>> {
+        if self.done {
+            return Ok(None);
+        }
+        match crate::cas::read_item(&mut self.src).await {
+            Ok(Some(i)) => Ok(Some(i)),
+            Ok(None) => {
+                self.done = true;
+                Ok(None)
+            }
+            Err(e) => {
+                self.done = true;
+                *self.broken = true;
+                Err(ClientError::Wire(e))
+            }
+        }
+    }
+}
+
+impl<R> Drop for PrivateStream<'_, R> {
+    fn drop(&mut self) {
+        if !self.done {
+            *self.broken = true;
+        }
     }
 }
 

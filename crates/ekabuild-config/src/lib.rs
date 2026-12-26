@@ -38,5 +38,6 @@ pub use machines::{
 pub use parse::{ConfigEntry, ParseError, parse_config};
 pub use paths::{NixPaths, PathsError};
 pub use settings::{
-    DaemonSettings, KeepIntermediates, RemoteBuildSettings, SandboxMode, ValueError,
+    DaemonSettings, KeepIntermediates, PeerRelays, PeerRole, PeerSettings, RemoteBuildSettings,
+    SandboxMode, ValueError,
 };

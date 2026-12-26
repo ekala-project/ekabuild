@@ -211,6 +211,8 @@ impl RemoteBuilders {
             daemon_socket: daemon.paths.daemon_socket.clone(),
             remote_options: remote_options(use_substitutes),
             env: Vec::<(OsString, OsString)>::new(),
+            // `ekabuild://` machines (M6 WP1).
+            iroh: Some(daemon.mesh.connector()),
         };
         let settings = remote_settings(&daemon.settings.remote, use_substitutes);
         let me = Arc::new(Self {
@@ -439,6 +441,10 @@ impl RemoteBuilders {
                         "fetchedPaths": c.fetched_paths,
                         "fetchedBytes": c.fetched_bytes,
                         "connections": c.connections,
+                        // Of the paths above, those moved as CAS deltas
+                        // (ekabuildd remotes, §2.4).
+                        "casStagedPaths": c.cas_staged_paths,
+                        "casFetchedPaths": c.cas_fetched_paths,
                     },
                     "running": running
                         .iter()

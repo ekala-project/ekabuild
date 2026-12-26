@@ -5,5 +5,9 @@
 //! (`docs/m5-design.md` §2): stock or ekabuild daemons over `ssh-ng://`,
 //! `unix://` and local stores with the worker protocol, and
 //! `nix-store --serve --write` over `ssh://`.
+//!
+//! [`iroh`] is the M6 peer transport (`docs/m6-design.md` §2): node keys,
+//! the endpoint and acceptor, and the connector `ekabuild://` machines use.
 
+pub mod iroh;
 pub mod remote;

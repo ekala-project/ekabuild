@@ -82,6 +82,13 @@ pub const FEATURE_EKABUILD_FORCE_UNTRUSTED: &str = "ekabuild-force-untrusted";
 /// the intersection).
 pub const FEATURE_EKABUILD_CAS: &str = "ekabuild-cas-1";
 
+/// ekabuild extension: the streamed, resumable CAS transfers
+/// `CasPushStream` and `CasFetchStream` (`docs/m6-design.md` §6;
+/// [`crate::cas`]), opcodes `0x6b06`–`0x6b07`. Only meaningful with
+/// [`FEATURE_EKABUILD_CAS`]; a peer without it gets `CasPushPack` and
+/// `CasFetch` instead.
+pub const FEATURE_EKABUILD_CAS_STREAM: &str = "ekabuild-cas-stream-1";
+
 /// The version at which features are exchanged in the handshake.
 pub const FEATURES_SINCE: VersionNumber = VersionNumber::new(1, 38);
 

@@ -361,6 +361,9 @@ async fn run_socket(
     {
         tasks.push(t);
     }
+    if !args.stdio_server {
+        crate::mesh::start(&daemon).await?;
+    }
     eprintln!(
         "ekabuildd {} (nix {NIX_VERSION}) listening on '{}'",
         env!("CARGO_PKG_VERSION"),
@@ -416,10 +419,24 @@ async fn run_socket(
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
+    daemon.mesh.close().await;
     // A CAS compaction in flight stops at its next step; one that does not
     // in time is cut short by the exit, which it survives like a crash.
     stop_compactor(&daemon, !args.stdio_server).await;
     Ok(())
+}
+
+/// The paths a socket-mode daemon with `args` uses (`--store /root`
+/// relocates them), for `--peer-id` and `--rotate-peer-key`.
+pub(crate) fn daemon_paths(args: &Args) -> Result<NixPaths, BoxError> {
+    let mut paths = NixPaths::from_env()?;
+    if let Some(uri) = &args.store
+        && uri.split('?').next() != Some("auto")
+        && let StdioStore::Local { root, params } = parse_stdio_store(uri)?
+    {
+        relocate_local(&mut paths, root, params)?;
+    }
+    Ok(paths)
 }
 
 /// How long the shared `--stdio` server of a relocated store stays up
@@ -552,8 +569,14 @@ async fn handle_connection(
     serve(r, w, daemon, trusted).await
 }
 
-/// One session (`processConnection`).
-async fn serve<R, W>(r: R, w: W, daemon: Arc<Daemon>, trusted: bool) -> Result<(), BoxError>
+/// One session (`processConnection`); also each peer stream
+/// ([`crate::mesh`]).
+pub(crate) async fn serve<R, W>(
+    r: R,
+    w: W,
+    daemon: Arc<Daemon>,
+    trusted: bool,
+) -> Result<(), BoxError>
 where
     R: AsyncRead + Send + Unpin + 'static,
     W: AsyncWrite + Send + Unpin + 'static,
@@ -563,10 +586,11 @@ where
     config.daemon_nix_version = NIX_VERSION.to_owned();
     // ekabuild's private CAS operations for ekabuildd orchestrators
     // (`docs/m5-design.md` §2.4); C++ clients never offer the feature.
-    config.version = config
-        .version
-        .clone()
-        .with_features([crate::cas_ops::FEATURE_EKABUILD_CAS]);
+    config.version = config.version.clone().with_features([
+        crate::cas_ops::FEATURE_EKABUILD_CAS,
+        // Streamed, resumable transfers (`docs/m6-design.md` §6).
+        crate::cas_ops::FEATURE_EKABUILD_CAS_STREAM,
+    ]);
     let conn = match ServerConnection::handshake(r, w, config).await {
         Ok(c) => c,
         // A client that connects and goes away (e.g. a socket probe).

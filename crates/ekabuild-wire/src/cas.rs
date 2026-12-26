@@ -24,8 +24,48 @@
 //! | [`CasManifests`](Op::CasManifests) | paths | per valid path: name, `ekm.v1` manifest (with `CASSig`s and signatures), its object keys |
 //! | [`CasFetch`](Op::CasFetch) | keys | a published pack of those objects |
 //! | [`InventorySince`](Op::InventorySince) | epoch, seq | epoch, seq, full flag, added paths, removed paths |
+//! | [`CasPushStream`](Op::CasPushStream) | a record stream ([`StreamItem`]) | [`PushSummary`] |
+//! | [`CasFetchStream`](Op::CasFetchStream) | keys | a record stream, one entry per key, **streamed** |
+//!
+//! # Streamed transfers (`docs/m6-design.md` §6, M6 WP3)
+//!
+//! Negotiated separately, as
+//! [`FEATURE_EKABUILD_CAS_STREAM`](crate::version::FEATURE_EKABUILD_CAS_STREAM),
+//! so a peer without it keeps using `CasPushPack`/`CasFetch`.
+//!
+//! - A **record stream** is the content of a framed stream: entries back to
+//!   back, each a `u64` tag, then a record (`1`: `u64` length, then one
+//!   whole `EKOB` record, `FORMATS.md` §2.2) or an absent object (`2`: its
+//!   33-byte key). The framing's terminator ends it.
+//! - `CasPushStream`'s request body is a record stream (records only).
+//!   The receiver ([`receive_push`]) verifies every record as it arrives
+//!   (BLAKE3 of the content, the store's ingest checks), stores it pending,
+//!   and **commits every [`WINDOW_BYTES`] or [`WINDOW_TIME`]** with the
+//!   store's crash-safe ordering (pack sync, then index rows). Records
+//!   that fail verification are counted and skipped, so the stream stays
+//!   in step. Whatever arrived whole is committed even when the stream
+//!   breaks.
+//! - `CasFetchStream`'s response is a record stream sent **after
+//!   `STDERR_LAST`** as the records are read, one entry per requested key
+//!   in request order (as `NarFromPath`'s NAR: an error after it closes
+//!   the connection). The receiver checks each record against the key it
+//!   asked for, verifies it, and commits its own windows.
+//! - **Resume = re-run `CasMissing`** (§6.2): objects are content-addressed
+//!   and idempotent, so after a lost connection the sender asks again what
+//!   is missing and sends only that. At most one uncommitted window is lost
+//!   per cut; no offsets, tokens or transfer state are kept. The drivers
+//!   are [`crate::client::cas::push_resumable`] and
+//!   [`crate::client::cas::fetch_resumable`].
+
+use std::future::Future;
+use std::io;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use ekabuild_core::StorePath;
+use ekacas::pack::{self as epack, ObjectKind};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::error::{Result, WireError};
 use crate::worker::Op;
@@ -43,14 +83,22 @@ pub const MAX_RESPONSE: u64 = 1 << 30;
 pub const PACK_TARGET: u64 = 64 << 20;
 
 /// The private operations, in opcode order.
-pub const OPS: [Op; 6] = [
+pub const OPS: [Op; 8] = [
     Op::CasMissing,
     Op::CasPushPack,
     Op::CasAdoptPaths,
     Op::CasManifests,
     Op::CasFetch,
     Op::InventorySince,
+    Op::CasPushStream,
+    Op::CasFetchStream,
 ];
+
+/// Whether `op`'s response is a record stream sent after `STDERR_LAST`
+/// while it is produced ([`StreamWriter`]), rather than a buffered body.
+pub fn streams_response(op: Op) -> bool {
+    op == Op::CasFetchStream
+}
 
 /// Builds a body.
 #[derive(Debug, Default, Clone)]
@@ -308,6 +356,481 @@ impl InventoryDelta {
     }
 }
 
+// ---------------------------------------------------------------------
+// Streamed transfers (`docs/m6-design.md` §6)
+
+/// A boxed `Send` future.
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// A receiver commits (pack sync, then index rows) once this many record
+/// bytes are uncommitted (§6.2): what a cut connection loses at most.
+pub const WINDOW_BYTES: u64 = 64 << 20;
+/// … or once its oldest uncommitted record is this old.
+pub const WINDOW_TIME: Duration = Duration::from_secs(2);
+/// Record bytes a receiver verifies and stores at once (bounds its
+/// memory, with one record).
+pub const BATCH_BYTES: u64 = 4 << 20;
+/// Largest record in a stream. Chunks are at most 64 KiB; a blob index of
+/// a 4 GiB file is about 10 MB; a `delta.v1` at most 64 MiB.
+pub const MAX_RECORD: u64 = 128 << 20;
+/// Keys per `CasFetchStream` request (2 MiB of keys).
+pub const STREAM_KEYS: usize = 1 << 16;
+/// Frame size of a streamed response.
+const STREAM_FRAME: usize = 1 << 20;
+
+const TAG_RECORD: u64 = 1;
+const TAG_ABSENT: u64 = 2;
+
+/// One entry of a record stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StreamItem {
+    /// One whole `EKOB` record, verbatim.
+    Record(Vec<u8>),
+    /// The sender does not have (or cannot read) this object.
+    Absent(ObjectKey),
+}
+
+/// Appends a record entry to `out`.
+pub fn encode_record_entry(out: &mut Vec<u8>, record: &[u8]) {
+    out.extend_from_slice(&TAG_RECORD.to_le_bytes());
+    out.extend_from_slice(&(record.len() as u64).to_le_bytes());
+    out.extend_from_slice(record);
+}
+
+/// Appends an absent-object entry to `out`.
+pub fn encode_absent_entry(out: &mut Vec<u8>, key: &ObjectKey) {
+    out.extend_from_slice(&TAG_ABSENT.to_le_bytes());
+    out.extend_from_slice(key);
+}
+
+/// Reads one entry of a record stream; `None` at its end (the reader
+/// reports end of file exactly between entries).
+pub async fn read_item<R: AsyncRead + Unpin + ?Sized>(r: &mut R) -> Result<Option<StreamItem>> {
+    let mut tag = [0u8; 8];
+    let mut n = 0;
+    while n < tag.len() {
+        let k = r.read(&mut tag[n..]).await?;
+        if k == 0 {
+            return if n == 0 {
+                Ok(None)
+            } else {
+                Err(WireError::Truncated)
+            };
+        }
+        n += k;
+    }
+    match u64::from_le_bytes(tag) {
+        TAG_RECORD => {
+            let mut len = [0u8; 8];
+            r.read_exact(&mut len).await?;
+            let len = u64::from_le_bytes(len);
+            if len == 0 || len > MAX_RECORD {
+                return Err(bad("record length"));
+            }
+            // Grown as the data arrives, not allocated from the length.
+            let mut rec = Vec::new();
+            let got = (&mut *r).take(len).read_to_end(&mut rec).await?;
+            if got as u64 != len {
+                return Err(WireError::Truncated);
+            }
+            Ok(Some(StreamItem::Record(rec)))
+        }
+        TAG_ABSENT => {
+            let mut k = [0u8; 33];
+            r.read_exact(&mut k).await?;
+            Ok(Some(StreamItem::Absent(k)))
+        }
+        t => Err(WireError::InvalidTag {
+            what: "record stream entry",
+            value: t,
+        }),
+    }
+}
+
+/// The key a record says it holds (its header only; nothing verified).
+pub fn record_key(record: &[u8]) -> Option<ObjectKey> {
+    let h = epack::parse_header(record).ok()?;
+    let mut k = [0u8; 33];
+    k[0] = h.kind as u8;
+    k[1..].copy_from_slice(h.digest.as_bytes());
+    Some(k)
+}
+
+/// Verifies one received record (`FORMATS.md` §2.2): exactly one record,
+/// the object `expected`, whose content hashes to its key (or check
+/// field), with a canonical codec, and that decodes as its kind
+/// (`blob.v1`, `directory.v1`). The receiving store verifies again when it
+/// ingests; this check lets a receiver drop a bad record and keep the
+/// rest of its window.
+pub fn verify_record(record: &[u8], expected: &ObjectKey) -> std::result::Result<(), String> {
+    let (h, n, raw) = epack::parse_record_raw(record).map_err(|e| e.to_string())?;
+    if n != record.len() {
+        return Err("trailing bytes after the record".into());
+    }
+    if h.kind as u8 != expected[0] || h.digest.as_bytes()[..] != expected[1..] {
+        return Err("not the object asked for".into());
+    }
+    if h.kind == ObjectKind::Directory {
+        ekacas::Directory::decode(&raw).map_err(|e| format!("bad directory: {e}"))?;
+    }
+    Ok(())
+}
+
+/// The records of a published pack, verbatim, split by their headers
+/// (nothing verified: for a sender re-framing its own store's records).
+pub fn split_records(pack: &[u8]) -> std::result::Result<Vec<&[u8]>, String> {
+    match epack::parse_pack_header(pack) {
+        Some(epack::PUBLISHED_PACK_ID) => {}
+        _ => return Err("not a published pack".into()),
+    }
+    let mut out = Vec::new();
+    let mut pos = epack::PACK_HEADER_LEN as usize;
+    while pos < pack.len() {
+        let h = epack::parse_header(&pack[pos..]).map_err(|e| e.to_string())?;
+        let end = usize::try_from(h.record_len())
+            .ok()
+            .and_then(|n| pos.checked_add(n))
+            .filter(|e| *e <= pack.len())
+            .ok_or("truncated record")?;
+        out.push(&pack[pos..end]);
+        pos = end;
+    }
+    Ok(out)
+}
+
+/// `CasPushStream` response: what the receiver did with the stream.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PushSummary {
+    /// Records received whole.
+    pub received: u64,
+    /// Of those, records not stored before.
+    pub stored: u64,
+    /// Records that failed verification (not stored; send them again).
+    pub rejected: u64,
+    /// Commits made (windows).
+    pub commits: u64,
+}
+
+impl PushSummary {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = Writer::new();
+        w.u64(self.received)
+            .u64(self.stored)
+            .u64(self.rejected)
+            .u64(self.commits);
+        w.finish()
+    }
+
+    pub fn decode(b: &[u8]) -> Result<Self> {
+        let mut r = Reader::new(b);
+        let s = Self {
+            received: r.u64()?,
+            stored: r.u64()?,
+            rejected: r.u64()?,
+            commits: r.u64()?,
+        };
+        r.end()?;
+        Ok(s)
+    }
+}
+
+/// When a receiver commits: after [`WINDOW_BYTES`] or [`WINDOW_TIME`] of
+/// uncommitted records.
+#[derive(Debug, Clone)]
+pub struct CommitWindow {
+    max_bytes: u64,
+    max_time: Duration,
+    bytes: u64,
+    since: Option<Instant>,
+}
+
+impl Default for CommitWindow {
+    fn default() -> Self {
+        Self::new(WINDOW_BYTES, WINDOW_TIME)
+    }
+}
+
+impl CommitWindow {
+    pub fn new(max_bytes: u64, max_time: Duration) -> Self {
+        Self {
+            max_bytes,
+            max_time,
+            bytes: 0,
+            since: None,
+        }
+    }
+
+    /// `n` more uncommitted bytes.
+    pub fn add(&mut self, n: u64) {
+        self.bytes += n;
+        self.since.get_or_insert_with(Instant::now);
+    }
+
+    /// Uncommitted bytes.
+    pub fn pending(&self) -> u64 {
+        self.bytes
+    }
+
+    /// Whether it is time to commit.
+    pub fn due(&self) -> bool {
+        self.bytes >= self.max_bytes
+            || (self.bytes > 0 && self.since.is_some_and(|t| t.elapsed() >= self.max_time))
+    }
+
+    /// Everything was committed.
+    pub fn reset(&mut self) {
+        self.bytes = 0;
+        self.since = None;
+    }
+}
+
+/// What one [`PushSink::ingest`] did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct IngestCounts {
+    /// Records not stored before.
+    pub stored: u64,
+    /// Records that failed verification (skipped).
+    pub rejected: u64,
+}
+
+/// The store side of [`receive_push`].
+pub trait PushSink: Send {
+    /// Verify and store `records` (pending), skipping those that fail
+    /// verification. An `Err` is a store failure and ends the stream.
+    fn ingest(
+        &mut self,
+        records: Vec<Vec<u8>>,
+    ) -> BoxFuture<'_, std::result::Result<IngestCounts, String>>;
+
+    /// Make everything ingested so far durable: pack sync, then index
+    /// rows (the store's crash-safe ordering).
+    fn commit(&mut self) -> BoxFuture<'_, std::result::Result<(), String>>;
+}
+
+/// Receive a `CasPushStream` body from `r` into `sink`: verify and store
+/// records in batches of [`BATCH_BYTES`], commit every `window`. What
+/// arrived whole is stored and committed even if the stream fails.
+pub async fn receive_push<R, S>(
+    r: &mut R,
+    sink: &mut S,
+    mut window: CommitWindow,
+) -> std::result::Result<PushSummary, String>
+where
+    R: AsyncRead + Unpin + Send + ?Sized,
+    S: PushSink + ?Sized,
+{
+    async fn flush<S: PushSink + ?Sized>(
+        sink: &mut S,
+        batch: &mut Vec<Vec<u8>>,
+        batch_bytes: &mut u64,
+        sum: &mut PushSummary,
+    ) -> std::result::Result<(), String> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        *batch_bytes = 0;
+        let c = sink.ingest(std::mem::take(batch)).await?;
+        sum.stored += c.stored;
+        sum.rejected += c.rejected;
+        Ok(())
+    }
+    async fn commit<S: PushSink + ?Sized>(
+        sink: &mut S,
+        window: &mut CommitWindow,
+        sum: &mut PushSummary,
+    ) -> std::result::Result<(), String> {
+        if window.pending() == 0 {
+            return Ok(());
+        }
+        sink.commit().await?;
+        window.reset();
+        sum.commits += 1;
+        Ok(())
+    }
+
+    let mut sum = PushSummary::default();
+    let mut batch = Vec::new();
+    let mut batch_bytes = 0u64;
+    let end = loop {
+        match read_item(r).await {
+            Ok(Some(StreamItem::Record(rec))) => {
+                sum.received += 1;
+                let n = rec.len() as u64;
+                batch.push(rec);
+                batch_bytes += n;
+                window.add(n);
+                let due = window.due();
+                if (batch_bytes >= BATCH_BYTES || due)
+                    && let Err(e) = flush(sink, &mut batch, &mut batch_bytes, &mut sum).await
+                {
+                    break Err(e);
+                }
+                if due && let Err(e) = commit(sink, &mut window, &mut sum).await {
+                    break Err(e);
+                }
+            }
+            Ok(Some(StreamItem::Absent(_))) => {
+                break Err("malformed pushed stream: an absent-object entry".into());
+            }
+            Ok(None) => break Ok(()),
+            Err(e) => break Err(format!("reading the pushed stream: {e}")),
+        }
+    };
+    // Whole records that arrived are kept, even after a failure: a retry
+    // sends only what is still missing (§6.2).
+    let tail = async {
+        flush(sink, &mut batch, &mut batch_bytes, &mut sum).await?;
+        commit(sink, &mut window, &mut sum).await
+    }
+    .await;
+    match (end, tail) {
+        (Ok(()), Ok(())) => Ok(sum),
+        (Err(e), _) | (Ok(()), Err(e)) => Err(e),
+    }
+}
+
+/// Writes a record stream as a framed stream (the response of
+/// `CasFetchStream`), in frames of at most 1 MiB.
+#[derive(Debug)]
+pub struct StreamWriter<W> {
+    w: W,
+    buf: Vec<u8>,
+    written: u64,
+}
+
+impl<W: AsyncWrite + Unpin> StreamWriter<W> {
+    pub fn new(w: W) -> Self {
+        Self {
+            w,
+            buf: Vec::with_capacity(STREAM_FRAME),
+            written: 0,
+        }
+    }
+
+    async fn emit(&mut self) -> io::Result<()> {
+        if !self.buf.is_empty() {
+            self.w
+                .write_all(&(self.buf.len() as u64).to_le_bytes())
+                .await?;
+            self.w.write_all(&self.buf).await?;
+            self.written += self.buf.len() as u64;
+            self.buf.clear();
+        }
+        Ok(())
+    }
+
+    async fn push(&mut self, mut data: &[u8]) -> io::Result<()> {
+        while !data.is_empty() {
+            let n = data.len().min(STREAM_FRAME - self.buf.len());
+            self.buf.extend_from_slice(&data[..n]);
+            data = &data[n..];
+            if self.buf.len() == STREAM_FRAME {
+                self.emit().await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// One record entry.
+    pub async fn record(&mut self, record: &[u8]) -> io::Result<()> {
+        let mut head = Vec::with_capacity(16);
+        head.extend_from_slice(&TAG_RECORD.to_le_bytes());
+        head.extend_from_slice(&(record.len() as u64).to_le_bytes());
+        self.push(&head).await?;
+        self.push(record).await
+    }
+
+    /// One absent-object entry.
+    pub async fn absent(&mut self, key: &ObjectKey) -> io::Result<()> {
+        let mut e = Vec::with_capacity(41);
+        encode_absent_entry(&mut e, key);
+        self.push(&e).await
+    }
+
+    /// Sends what is buffered now (a frame boundary).
+    pub async fn flush(&mut self) -> io::Result<()> {
+        self.emit().await?;
+        self.w.flush().await
+    }
+
+    /// The last frame and the terminator.
+    pub async fn finish(&mut self) -> io::Result<()> {
+        self.emit().await?;
+        self.w.write_all(&0u64.to_le_bytes()).await?;
+        self.w.flush().await
+    }
+
+    /// Entry bytes written so far (frame headers excluded).
+    pub fn written(&self) -> u64 {
+        self.written
+    }
+}
+
+/// Produces a request body while it is sent
+/// ([`crate::client::WorkerClient::private_call_streamed`]).
+pub trait BodySource {
+    /// The next piece of the body, or `None` at its end.
+    fn next_chunk(&mut self) -> BoxFuture<'_, io::Result<Option<Vec<u8>>>>;
+}
+
+/// The store side of [`serve_fetch`].
+pub trait FetchSource: Send {
+    /// The records of `keys[start..]`, in order, for a prefix of about
+    /// `max_bytes` (at least one key): `None` for an object the store does
+    /// not have or cannot read.
+    fn read(
+        &mut self,
+        keys: Arc<[ObjectKey]>,
+        start: usize,
+        max_bytes: u64,
+    ) -> BoxFuture<'_, std::result::Result<Vec<Option<Vec<u8>>>, String>>;
+}
+
+/// Send the `CasFetchStream` response for `keys` from `src` to `out`:
+/// one entry per key, in order, read [`BATCH_BYTES`] at a time. The
+/// terminator is the caller's ([`StreamWriter::finish`]).
+pub async fn serve_fetch<W, S>(
+    keys: Vec<ObjectKey>,
+    out: &mut StreamWriter<W>,
+    src: &mut S,
+) -> std::result::Result<(), String>
+where
+    W: AsyncWrite + Unpin + Send,
+    S: FetchSource + ?Sized,
+{
+    let keys: Arc<[ObjectKey]> = keys.into();
+    let mut i = 0;
+    while i < keys.len() {
+        let recs = src.read(Arc::clone(&keys), i, BATCH_BYTES).await?;
+        if recs.is_empty() || i + recs.len() > keys.len() {
+            return Err("internal error: the object source read nothing".into());
+        }
+        for r in recs {
+            let res = match r {
+                Some(rec) => out.record(&rec).await,
+                None => out.absent(&keys[i]).await,
+            };
+            res.map_err(|e| format!("sending objects: {e}"))?;
+            i += 1;
+        }
+    }
+    Ok(())
+}
+
+/// Checks a request body before `STDERR_LAST` is sent for an op whose
+/// response is streamed ([`streams_response`]): afterwards, errors close
+/// the connection.
+pub fn check_stream_request(op: Op, body: &[u8]) -> Result<()> {
+    match op {
+        Op::CasFetchStream => {
+            let mut r = Reader::new(body);
+            r.keys()?;
+            r.end()
+        }
+        _ => Err(bad("not a streamed operation")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
@@ -337,6 +860,189 @@ mod tests {
             removed: vec![p("b")],
         };
         assert_eq!(InventoryDelta::decode(&d.encode()).unwrap(), d);
+    }
+
+    fn rec(raw: &[u8]) -> (ObjectKey, Vec<u8>) {
+        let d = ekacas::Digest::of(raw);
+        let r = epack::encode_record(
+            ObjectKind::Chunk,
+            d,
+            epack::Codec::Raw,
+            raw.len() as u32,
+            raw,
+            None,
+        )
+        .unwrap();
+        let mut k = [0u8; 33];
+        k[0] = ObjectKind::Chunk as u8;
+        k[1..].copy_from_slice(d.as_bytes());
+        (k, r.bytes)
+    }
+
+    #[tokio::test]
+    async fn record_stream_round_trips() {
+        let (k1, r1) = rec(b"one");
+        let (k2, r2) = rec(b"two two");
+        let mut out = StreamWriter::new(Vec::new());
+        out.record(&r1).await.unwrap();
+        out.absent(&k2).await.unwrap();
+        out.record(&r2).await.unwrap();
+        out.finish().await.unwrap();
+        let framed = out.w;
+        let mut src = crate::aio::FramedSource::new(&framed[..], u64::MAX);
+        assert_eq!(
+            read_item(&mut src).await.unwrap(),
+            Some(StreamItem::Record(r1.clone()))
+        );
+        assert_eq!(
+            read_item(&mut src).await.unwrap(),
+            Some(StreamItem::Absent(k2))
+        );
+        assert_eq!(
+            read_item(&mut src).await.unwrap(),
+            Some(StreamItem::Record(r2.clone()))
+        );
+        assert_eq!(read_item(&mut src).await.unwrap(), None);
+        // A truncated entry is an error, not an end.
+        let mut e = Vec::new();
+        encode_record_entry(&mut e, &r1);
+        assert!(read_item(&mut &e[..e.len() - 1]).await.is_err());
+        assert!(read_item(&mut &e[..3]).await.is_err());
+        let mut bad = Vec::new();
+        bad.extend_from_slice(&TAG_RECORD.to_le_bytes());
+        bad.extend_from_slice(&(MAX_RECORD + 1).to_le_bytes());
+        assert!(read_item(&mut &bad[..]).await.is_err());
+        assert!(read_item(&mut &7u64.to_le_bytes()[..]).await.is_err());
+
+        assert_eq!(record_key(&r1), Some(k1));
+        assert!(verify_record(&r1, &k1).is_ok());
+        assert!(verify_record(&r1, &k2).is_err());
+        let mut c = r1.clone();
+        *c.last_mut().unwrap() ^= 1;
+        assert!(verify_record(&c, &k1).is_err());
+        let mut long = r1.clone();
+        long.push(0);
+        assert!(verify_record(&long, &k1).is_err());
+
+        let mut p = epack::PackBuilder::published();
+        p.push_bytes(&r1);
+        p.push_bytes(&r2);
+        let pack = p.finish();
+        assert_eq!(split_records(&pack).unwrap(), vec![&r1[..], &r2[..]]);
+        assert!(split_records(&pack[..pack.len() - 1]).is_err());
+        assert!(split_records(&epack::PackBuilder::new(3).finish()).is_err());
+    }
+
+    #[derive(Default)]
+    struct Sink {
+        batches: Vec<usize>,
+        pending: usize,
+        committed: Vec<usize>,
+        fail_ingest: bool,
+    }
+
+    impl PushSink for Sink {
+        fn ingest(
+            &mut self,
+            records: Vec<Vec<u8>>,
+        ) -> BoxFuture<'_, std::result::Result<IngestCounts, String>> {
+            Box::pin(async move {
+                if self.fail_ingest {
+                    return Err("disk full".into());
+                }
+                self.batches.push(records.len());
+                let mut c = IngestCounts::default();
+                for r in &records {
+                    let k = record_key(r).unwrap();
+                    if verify_record(r, &k).is_ok() {
+                        c.stored += 1;
+                        self.pending += 1;
+                    } else {
+                        c.rejected += 1;
+                    }
+                }
+                Ok(c)
+            })
+        }
+
+        fn commit(&mut self) -> BoxFuture<'_, std::result::Result<(), String>> {
+            Box::pin(async move {
+                self.committed.push(std::mem::take(&mut self.pending));
+                Ok(())
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn receive_push_commits_windows_and_keeps_a_cut_stream() {
+        let recs: Vec<(ObjectKey, Vec<u8>)> = (0..10u32).map(|i| rec(&[i as u8; 100])).collect();
+        let mut body = Vec::new();
+        for (i, (_, r)) in recs.iter().enumerate() {
+            if i == 4 {
+                let mut c = r.clone();
+                *c.last_mut().unwrap() ^= 1;
+                encode_record_entry(&mut body, &c);
+            } else {
+                encode_record_entry(&mut body, r);
+            }
+        }
+        let n = recs[0].1.len() as u64;
+        // A window of three records: commits after 3, 6, 9, then the tail.
+        let mut sink = Sink::default();
+        let sum = receive_push(
+            &mut &body[..],
+            &mut sink,
+            CommitWindow::new(3 * n, Duration::from_secs(3600)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            sum,
+            PushSummary {
+                received: 10,
+                stored: 9,
+                rejected: 1,
+                commits: 4
+            }
+        );
+        assert_eq!(sink.committed, vec![3, 2, 3, 1]);
+        assert_eq!(PushSummary::decode(&sum.encode()).unwrap(), sum);
+
+        // Cut in the middle of the eighth record: the seven whole ones are
+        // committed, and the error is reported.
+        let cut = body.len() - 2 * (n as usize + 16) - 5;
+        let mut sink = Sink::default();
+        let e = receive_push(&mut &body[..cut], &mut sink, CommitWindow::default())
+            .await
+            .unwrap_err();
+        assert!(e.contains("reading"), "{e}");
+        assert_eq!(sink.committed, vec![6]);
+
+        // A store failure ends the stream.
+        let mut sink = Sink {
+            fail_ingest: true,
+            ..Default::default()
+        };
+        assert!(
+            receive_push(&mut &body[..], &mut sink, CommitWindow::default())
+                .await
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn commit_window_by_bytes_and_time() {
+        let mut w = CommitWindow::new(100, Duration::from_millis(20));
+        assert!(!w.due());
+        w.add(50);
+        assert!(!w.due());
+        w.add(50);
+        assert!(w.due());
+        w.reset();
+        assert!(!w.due());
+        w.add(1);
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(w.due());
     }
 
     #[test]

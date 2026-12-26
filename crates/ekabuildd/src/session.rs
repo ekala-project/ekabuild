@@ -303,6 +303,17 @@ impl OpHandler for Session {
         crate::cas_ops::serve_op(&self.daemon, &self.roots, op, payload).await
     }
 
+    /// `CasFetchStream` (`crate::cas_ops`).
+    async fn private_stream(
+        &mut self,
+        _: &OpContext,
+        op: ekabuild_wire::worker::Op,
+        body: Vec<u8>,
+        out: &mut ekabuild_wire::cas::StreamWriter<ekabuild_wire::daemon::NarSink>,
+    ) -> OpResult<()> {
+        crate::cas_ops::serve_stream(&self.daemon, op, body, out).await
+    }
+
     async fn is_valid_path(&mut self, _: &OpContext, path: StorePath) -> OpResult<bool> {
         blocking(&self.daemon, move |d| d.is_valid(&path)).await
     }

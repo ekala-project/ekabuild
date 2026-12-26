@@ -406,6 +406,35 @@ pub enum MachineKind {
     /// A local store (`/path`, `local`, `local?root=…`, `local://…`),
     /// driven through a child `ekabuildd --stdio --store …`.
     Local,
+    /// ekabuild: `ekabuild://<node-id>?addr=…&relay=…`, an ekabuildd peer
+    /// over iroh (`docs/m6-design.md` §2.5). Only for ekabuild's own
+    /// machines file: C++ Nix does not know the scheme.
+    Peer,
+}
+
+/// The URI scheme of ekabuildd peers ([`MachineKind::Peer`]).
+pub const PEER_SCHEME: &str = "ekabuild";
+
+/// Where an `ekabuild://` machine is dialled (`docs/m6-design.md` §2.5):
+/// `ekabuild://<node-id>?addr=10.0.0.2:7461,[fd00::2]:7461&relay=<url>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerAddress {
+    /// The node id: the peer's ed25519 public key, 64 lowercase hex digits.
+    pub node_id: String,
+    /// Direct addresses (`addr=`, comma-separated).
+    pub addrs: Vec<std::net::SocketAddr>,
+    /// A relay URL (`relay=`), overriding `peer-relays` for this peer.
+    pub relay: Option<String>,
+}
+
+/// A node id as written in machines lines and `peer-allow`: 64 hex digits
+/// (an iroh `EndpointId`'s display form), returned in lowercase.
+pub fn parse_node_id(s: &str) -> Result<String, String> {
+    if s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Ok(s.to_ascii_lowercase())
+    } else {
+        Err(format!("'{s}' is not a node id (64 hexadecimal digits)"))
+    }
 }
 
 /// Column 0 as upstream's `Machine` constructor reads it: a URI that is
@@ -526,6 +555,7 @@ impl Machine {
                 "ssh-ng" => Some(MachineKind::SshNg),
                 "unix" => Some(MachineKind::Unix),
                 "local" => Some(MachineKind::Local),
+                PEER_SCHEME => Some(MachineKind::Peer),
                 _ => None,
             },
         }
@@ -534,9 +564,60 @@ impl Machine {
     /// The warning for a machine whose [`Machine::kind`] is `None`.
     pub fn unsupported_warning(&self) -> String {
         format!(
-            "ignoring build machine '{}': ekabuild builds only on 'ssh://', 'ssh-ng://', 'unix://' and local stores",
+            "ignoring build machine '{}': ekabuild builds only on 'ssh://', 'ssh-ng://', 'unix://', 'ekabuild://' and local stores",
             self.store_uri.render(false)
         )
+    }
+
+    /// ekabuild: the node id and addresses of an `ekabuild://` machine
+    /// ([`MachineKind::Peer`]); `None` for other schemes.
+    pub fn peer_address(&self) -> Option<Result<PeerAddress, String>> {
+        if self.store_uri.scheme() != Some(PEER_SCHEME) {
+            return None;
+        }
+        let uri = self.store_uri.render(false);
+        let parse = || -> Result<PeerAddress, String> {
+            let authority = self.store_uri.authority().unwrap_or("");
+            if authority.contains(['/', '@', ':']) {
+                return Err(format!(
+                    "'{uri}': expected 'ekabuild://<node-id>' without user, port or path"
+                ));
+            }
+            let node_id = parse_node_id(authority).map_err(|e| format!("'{uri}': {e}"))?;
+            let mut addrs = Vec::new();
+            for a in self
+                .store_uri
+                .params
+                .get("addr")
+                .map(String::as_str)
+                .unwrap_or("")
+                .split(',')
+                .map(str::trim)
+                .filter(|a| !a.is_empty())
+            {
+                addrs.push(
+                    a.parse()
+                        .map_err(|_| format!("'{uri}': invalid address '{a}' (want HOST:PORT)"))?,
+                );
+            }
+            let relay = self
+                .store_uri
+                .params
+                .get("relay")
+                .filter(|r| !r.is_empty())
+                .cloned();
+            if addrs.is_empty() && relay.is_none() {
+                return Err(format!(
+                    "'{uri}': a peer needs at least one 'addr=' or a 'relay='"
+                ));
+            }
+            Ok(PeerAddress {
+                node_id,
+                addrs,
+                relay,
+            })
+        };
+        Some(parse())
     }
 }
 
@@ -1326,6 +1407,43 @@ mod tests {
                 .unsupported_warning()
                 .contains("'s3://bucket'")
         );
+    }
+
+    #[test]
+    fn peer_machines() {
+        let id = "a".repeat(64);
+        let line = format!(
+            "ekabuild://{}?addr=10.0.0.2:7461,[fd00::2]:7461&relay=https://r.example/ x86_64-linux - 8 2 kvm,big-parallel -",
+            id.to_ascii_uppercase()
+        );
+        let m = &parse(&line)[0];
+        assert_eq!(m.kind(), Some(MachineKind::Peer));
+        // The other columns keep their upstream meaning.
+        assert_eq!(m.max_jobs, 8);
+        assert_eq!(m.speed_factor, 2.0);
+        assert!(m.supported_features.contains("kvm"));
+        let p = m.peer_address().unwrap().unwrap();
+        assert_eq!(p.node_id, id);
+        assert_eq!(
+            p.addrs,
+            [
+                "10.0.0.2:7461".parse().unwrap(),
+                "[fd00::2]:7461".parse().unwrap()
+            ]
+        );
+        assert_eq!(p.relay.as_deref(), Some("https://r.example/"));
+        // Other schemes are not peers; bad peers say why.
+        assert!(parse("ssh-ng://host")[0].peer_address().is_none());
+        for bad in [
+            "ekabuild://abc?addr=1.2.3.4:1",
+            &format!("ekabuild://{id}"),
+            &format!("ekabuild://{id}?addr=nowhere"),
+            &format!("ekabuild://u@{id}?addr=1.2.3.4:1"),
+        ] {
+            assert!(parse(bad)[0].peer_address().unwrap().is_err(), "{bad}");
+        }
+        assert_eq!(parse_node_id(&id.to_ascii_uppercase()), Ok(id));
+        assert!(parse_node_id("xyz").is_err());
     }
 
     #[test]

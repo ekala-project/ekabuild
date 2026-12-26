@@ -35,7 +35,8 @@ use crate::primitives::{
 };
 use crate::version::{
     FEATURE_ADD_TO_STORE_SCANNING, FEATURE_DELETE_DEAD_SPECIFIC_REFERRERS, FEATURE_EKABUILD_CAS,
-    FEATURE_QUERY_ACTIVE_BUILDS, FEATURE_QUERY_PATH_INFOS, VersionNumber, WorkerVersion,
+    FEATURE_EKABUILD_CAS_STREAM, FEATURE_QUERY_ACTIVE_BUILDS, FEATURE_QUERY_PATH_INFOS,
+    VersionNumber, WorkerVersion,
 };
 use crate::worker::{BuildMode, GcAction, Op};
 
@@ -195,6 +196,14 @@ pub fn op_info(op: Op) -> OpInfo {
         | Op::CasFetch
         | Op::InventorySince => {
             info.feature = Some(FEATURE_EKABUILD_CAS);
+            info.trust = TrustRequirement::TrustedRecoverable;
+            info.input = InputStream::Framed;
+        }
+        // Streamed, resumable transfers (`docs/m6-design.md` §6): the same
+        // rules, under their own feature. `CasFetchStream`'s response is a
+        // record stream after `STDERR_LAST` ([`crate::cas::streams_response`]).
+        Op::CasPushStream | Op::CasFetchStream => {
+            info.feature = Some(FEATURE_EKABUILD_CAS_STREAM);
             info.trust = TrustRequirement::TrustedRecoverable;
             info.input = InputStream::Framed;
         }
@@ -1181,7 +1190,9 @@ impl Request {
             | Op::CasAdoptPaths
             | Op::CasManifests
             | Op::CasFetch
-            | Op::InventorySince => Self::Private(op),
+            | Op::InventorySince
+            | Op::CasPushStream
+            | Op::CasFetchStream => Self::Private(op),
             Op::HasSubstitutes
             | Op::QueryPathHash
             | Op::QueryReferences
@@ -1483,7 +1494,9 @@ impl Response {
             | Op::CasAdoptPaths
             | Op::CasManifests
             | Op::CasFetch
-            | Op::InventorySince => {
+            | Op::InventorySince
+            | Op::CasPushStream
+            | Op::CasFetchStream => {
                 let mut f = FramedReader::new(r, u32::MAX.into());
                 Self::Framed(f.read_to_end_bounded(u64::MAX)?)
             }
@@ -1665,7 +1678,9 @@ async fn read_response_raw<R: AsyncRead + Unpin + ?Sized>(
         | Op::CasAdoptPaths
         | Op::CasManifests
         | Op::CasFetch
-        | Op::InventorySince => return read_framed_raw(r, limits, out).await,
+        | Op::InventorySince
+        | Op::CasPushStream
+        | Op::CasFetchStream => return read_framed_raw(r, limits, out).await,
         Op::HasSubstitutes
         | Op::QueryPathHash
         | Op::QueryReferences

@@ -517,4 +517,21 @@ pub trait OpHandler: Send {
         let _ = (cx, payload);
         async move { Err(OpError::unsupported(op)) }
     }
+
+    /// A private operation whose response is a record stream sent after
+    /// `STDERR_LAST` ([`crate::cas::streams_response`]): `body` is the
+    /// request body, already checked ([`crate::cas::check_stream_request`]);
+    /// write the entries to `out` (the caller finishes it). As with
+    /// `NarFromPath`, an error here is fatal: report soft failures in the
+    /// stream (absent objects).
+    fn private_stream(
+        &mut self,
+        cx: &OpContext,
+        op: Op,
+        body: Vec<u8>,
+        out: &mut crate::cas::StreamWriter<NarSink>,
+    ) -> impl Future<Output = OpResult<()>> + Send {
+        let _ = (cx, body, out);
+        async move { Err(OpError::unsupported(op)) }
+    }
 }

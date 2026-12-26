@@ -333,6 +333,14 @@ async fn perform_op<H: OpHandler>(
         _ => Payload::empty(),
     };
 
+    // A private op with a streamed response: the request, `STDERR_LAST`,
+    // then the record stream (`docs/m6-design.md` §6).
+    if let Request::Private(op) = &req
+        && crate::cas::streams_response(*op)
+    {
+        return private_stream(cx, handler, *op, payload, trusted).await;
+    }
+
     let is_set_options = matches!(req, Request::SetOptions(_));
     let verbosity = match &req {
         Request::SetOptions(s) => Some(s.verbosity),
@@ -432,6 +440,65 @@ async fn nar_from_path<H: OpHandler>(cx: &OpContext, handler: &mut H, path: Stor
         Ok(()) => Next::Continue,
         Err(e) => Next::Close(fatal(&cx.logger, e).await),
     }
+}
+
+/// A private operation whose response is streamed
+/// ([`crate::cas::streams_response`]): the request body is read and
+/// checked first, so its errors are recoverable; after `STDERR_LAST`,
+/// errors are fatal, as for `NarFromPath`.
+async fn private_stream<H: OpHandler>(
+    cx: &OpContext,
+    handler: &mut H,
+    op: Op,
+    mut payload: Payload<'_>,
+    trusted: bool,
+) -> Result<Next, ServeError> {
+    let logger = &cx.logger;
+    let body = match late_check(&Request::Private(op), trusted) {
+        Some(e) => Err(e),
+        None => payload
+            .read_to_end_bounded(crate::cas::MAX_REQUEST)
+            .await
+            .map_err(OpError::from)
+            .and_then(|b| {
+                crate::cas::check_stream_request(op, &b)
+                    .map(|()| b)
+                    .map_err(OpError::from)
+            }),
+    };
+    let mut stream_error = None;
+    if !payload.is_poisoned()
+        && !payload.is_finished()
+        && let Err(e) = payload.drain().await
+    {
+        stream_error = Some(OpError::from(e));
+    }
+    let poisoned = payload.is_poisoned();
+    drop(payload);
+    let body = match (body, stream_error) {
+        (Ok(b), None) => b,
+        (Ok(_), Some(e)) | (Err(e), _) => {
+            logger.stop_work(Err(&e)).await?;
+            return Ok(if poisoned {
+                Next::Close(ServeError::InputStream(e))
+            } else {
+                Next::Continue
+            });
+        }
+    };
+    logger.stop_work(Ok(&[])).await?;
+    let res = async {
+        let sink = NarSink::new(&logger.chan).await;
+        let mut out = crate::cas::StreamWriter::new(sink);
+        handler.private_stream(cx, op, body, &mut out).await?;
+        out.finish().await.map_err(OpError::from)?;
+        Ok::<_, OpError>(())
+    }
+    .await;
+    Ok(match res {
+        Ok(()) => Next::Continue,
+        Err(e) => Next::Close(fatal(logger, e).await),
+    })
 }
 
 /// Call the handler method for `req` and wrap its result.

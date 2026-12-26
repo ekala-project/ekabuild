@@ -272,6 +272,12 @@ pub static KNOWN_SETTINGS: &[SettingInfo] = &[
     o("remote-idle-timeout", &[], false),
     o("remote-query-missing-threshold", &[], false),
     o("remote-defer-substitution", &[], false),
+    // ekabuild's own: ekabuildd peers over iroh (docs/m6-design.md §2.5,
+    // [`PeerSettings`]). Daemon-wide.
+    o("peer-listen", &[], false),
+    o("peer-relays", &[], false),
+    o("peer-allow", &[], true),
+    o("peer-max-streams", &[], false),
 ];
 
 /// Look up a setting by canonical name or alias (exact match, no `extra-`).
@@ -445,6 +451,146 @@ impl RemoteBuildSettings {
     }
 }
 
+/// Which relays an iroh endpoint uses (`peer-relays`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum PeerRelays {
+    /// `none` (the default): direct addresses only; no third party is
+    /// contacted.
+    #[default]
+    None,
+    /// `default`: n0's public relays.
+    Default,
+    /// These relay URLs.
+    Urls(Vec<String>),
+}
+
+/// A role a peer may hold on this daemon (`peer-allow`,
+/// `docs/m6-design.md` §2.5). WP1 only admits listed peers, as untrusted
+/// sessions; the roles are enforced from WP2 (§8.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PeerRole {
+    /// May run builds here.
+    Build,
+    /// May read paths and objects here.
+    Serve,
+    /// Grants it signs are honoured here.
+    Orchestrate,
+}
+
+impl PeerRole {
+    /// Parse a role name.
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "build" => Self::Build,
+            "serve" => Self::Serve,
+            "orchestrate" => Self::Orchestrate,
+            _ => return None,
+        })
+    }
+
+    /// The role name.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Build => "build",
+            Self::Serve => "serve",
+            Self::Orchestrate => "orchestrate",
+        }
+    }
+}
+
+/// ekabuildd peering over iroh (`docs/m6-design.md` §2.5). All
+/// daemon-wide; peering is off unless `peer-listen` is set (the daemon
+/// still dials `ekabuild://` machines).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerSettings {
+    /// `peer-listen` (default empty: no inbound peers): UDP addresses to
+    /// bind, e.g. `[::]:7461` (space- or comma-separated).
+    pub listen: Vec<std::net::SocketAddr>,
+    /// `peer-relays` (default `none`): `none`, `default` or relay URLs.
+    pub relays: PeerRelays,
+    /// `peer-allow` (default empty): `<node-id>=<role>[,<role>…] …`, the
+    /// peers admitted inbound; everyone else is refused at the handshake.
+    pub allow: Vec<(String, std::collections::BTreeSet<PeerRole>)>,
+    /// `peer-max-streams` (default 64, at least 1): concurrent streams
+    /// (sessions) per peer connection.
+    pub max_streams: u32,
+}
+
+impl Default for PeerSettings {
+    fn default() -> Self {
+        Self {
+            listen: Vec::new(),
+            relays: PeerRelays::None,
+            allow: Vec::new(),
+            max_streams: 64,
+        }
+    }
+}
+
+impl PeerSettings {
+    /// The roles of `node_id` (lowercase hex), if it is allowed.
+    pub fn roles(&self, node_id: &str) -> Option<std::collections::BTreeSet<PeerRole>> {
+        let mut found: Option<std::collections::BTreeSet<PeerRole>> = None;
+        for (id, roles) in &self.allow {
+            if id == node_id {
+                found.get_or_insert_with(Default::default).extend(roles);
+            }
+        }
+        found
+    }
+}
+
+/// A `peer-allow` value.
+pub fn parse_peer_allow(
+    value: &str,
+) -> Result<Vec<(String, std::collections::BTreeSet<PeerRole>)>, String> {
+    crate::machines::parse_keyed(value, |v| {
+        v.split(',')
+            .map(|r| {
+                PeerRole::parse(r).ok_or_else(|| {
+                    format!("unknown peer role '{r}' (expected 'build', 'serve' or 'orchestrate')")
+                })
+            })
+            .collect()
+    })?
+    .into_iter()
+    .map(|(id, roles)| Ok((crate::machines::parse_node_id(&id)?, roles)))
+    .collect()
+}
+
+/// A `peer-listen` value: socket addresses, space- or comma-separated.
+pub fn parse_peer_listen(value: &str) -> Result<Vec<std::net::SocketAddr>, String> {
+    value
+        .split([' ', '\t', '\n', '\r', ','])
+        .filter(|t| !t.is_empty())
+        .map(|a| {
+            a.parse()
+                .map_err(|_| format!("'{a}' is not an address (want HOST:PORT, e.g. '[::]:7461')"))
+        })
+        .collect()
+}
+
+/// A `peer-relays` value.
+pub fn parse_peer_relays(value: &str) -> Result<PeerRelays, String> {
+    let words: Vec<&str> = tokens(value).collect();
+    match words.as_slice() {
+        [] | ["none"] => Ok(PeerRelays::None),
+        ["default"] => Ok(PeerRelays::Default),
+        urls => {
+            for u in urls {
+                if !(u.starts_with("https://") || u.starts_with("http://")) {
+                    return Err(format!(
+                        "'{u}' is not a relay URL (expected 'none', 'default' or http(s) URLs)"
+                    ));
+                }
+            }
+            Ok(PeerRelays::Urls(
+                urls.iter().map(|u| (*u).to_owned()).collect(),
+            ))
+        }
+    }
+}
+
 /// `*` (any run) and `?` (one character) glob matching.
 pub fn glob_match(glob: &str, s: &str) -> bool {
     let (g, t): (Vec<char>, Vec<char>) = (glob.chars().collect(), s.chars().collect());
@@ -612,6 +758,8 @@ pub struct DaemonSettings {
     pub builder_keys: Vec<(String, String)>,
     /// `keep-intermediates` and the `remote-*` settings (ekabuild).
     pub remote: RemoteBuildSettings,
+    /// The `peer-*` settings (ekabuild, M6).
+    pub peer: PeerSettings,
     /// Other known settings, by canonical name, as written.
     pub other: BTreeMap<String, String>,
 }
@@ -682,6 +830,7 @@ impl DaemonSettings {
             builder_trust: Vec::new(),
             builder_keys: Vec::new(),
             remote: RemoteBuildSettings::default(),
+            peer: PeerSettings::default(),
             other: default_sandbox_shell()
                 .map(|sh| ("sandbox-paths".to_owned(), format!("/bin/sh={sh}")))
                 .into_iter()
@@ -857,6 +1006,28 @@ impl DaemonSettings {
                 self.remote.query_missing_threshold = parse_int(n, value)?;
             }
             "remote-defer-substitution" => self.remote.defer_substitution = b(value)?,
+            "peer-listen" => {
+                self.peer.listen = parse_peer_listen(value)
+                    .map_err(|e| ValueError::Invalid(n.to_owned(), value.to_owned(), e))?;
+            }
+            "peer-relays" => {
+                self.peer.relays = parse_peer_relays(value)
+                    .map_err(|e| ValueError::Invalid(n.to_owned(), value.to_owned(), e))?;
+            }
+            "peer-allow" => {
+                let v = parse_peer_allow(value)
+                    .map_err(|e| ValueError::Invalid(n.to_owned(), value.to_owned(), e))?;
+                if !append {
+                    self.peer.allow.clear();
+                }
+                self.peer.allow.extend(v);
+            }
+            "peer-max-streams" => {
+                self.peer.max_streams = parse_int(n, value)
+                    .ok()
+                    .filter(|c: &u32| *c >= 1)
+                    .ok_or_else(|| ValueError::Int(n.to_owned(), value.to_owned()))?;
+            }
             _ => {
                 let joined = tokens(value).collect::<Vec<_>>().join(" ");
                 let entry = self.other.entry(n.to_owned()).or_default();
@@ -1130,6 +1301,67 @@ mod tests {
         ] {
             assert_eq!(lookup(name).unwrap().scope, scope, "{name}");
             assert!(!lookup(name).unwrap().appendable);
+        }
+    }
+
+    #[test]
+    fn peer_settings() {
+        let mut d = DaemonSettings::default();
+        assert_eq!(d.peer, PeerSettings::default());
+        assert!(d.peer.listen.is_empty());
+        assert_eq!(d.peer.relays, PeerRelays::None);
+        assert_eq!(d.peer.max_streams, 64);
+        d.set("peer-listen", "[::]:7461, 127.0.0.1:7462").unwrap();
+        assert_eq!(
+            d.peer.listen,
+            [
+                "[::]:7461".parse().unwrap(),
+                "127.0.0.1:7462".parse().unwrap()
+            ]
+        );
+        assert!(d.set("peer-listen", "localhost").is_err());
+        d.set("peer-relays", "default").unwrap();
+        assert_eq!(d.peer.relays, PeerRelays::Default);
+        d.set("peer-relays", "https://r1.example/ https://r2.example/")
+            .unwrap();
+        assert_eq!(
+            d.peer.relays,
+            PeerRelays::Urls(vec![
+                "https://r1.example/".into(),
+                "https://r2.example/".into()
+            ])
+        );
+        assert!(d.set("peer-relays", "sometimes").is_err());
+        d.set("peer-relays", "none").unwrap();
+        assert_eq!(d.peer.relays, PeerRelays::None);
+        let a = "a".repeat(64);
+        let b = "B".repeat(64);
+        d.set("peer-allow", &format!("{a}=build,serve")).unwrap();
+        d.set("extra-peer-allow", &format!("{b}=orchestrate {a}=build"))
+            .unwrap();
+        assert_eq!(
+            d.peer.roles(&a),
+            Some([PeerRole::Build, PeerRole::Serve].into())
+        );
+        assert_eq!(
+            d.peer.roles(&"b".repeat(64)),
+            Some([PeerRole::Orchestrate].into())
+        );
+        assert_eq!(d.peer.roles(&"c".repeat(64)), None);
+        assert!(d.set("peer-allow", &format!("{a}=root")).is_err());
+        assert!(d.set("peer-allow", "abc=build").is_err());
+        assert!(d.set("peer-allow", &a).is_err());
+        d.set("peer-max-streams", "8").unwrap();
+        assert_eq!(d.peer.max_streams, 8);
+        assert!(d.set("peer-max-streams", "0").is_err());
+        // Daemon-wide: no client may change them.
+        for n in [
+            "peer-listen",
+            "peer-relays",
+            "peer-allow",
+            "peer-max-streams",
+        ] {
+            assert_eq!(lookup(n).unwrap().scope, Scope::Other, "{n}");
         }
     }
 

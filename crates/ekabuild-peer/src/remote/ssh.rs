@@ -18,6 +18,10 @@
 //! - **local stores** (`/path`, `local?root=…`): a child
 //!   `ekabuildd --stdio --store <uri>`; ekabuild never opens a second store
 //!   in-process (§1.1).
+//! - **iroh** (`ekabuild://<node-id>`, `docs/m6-design.md` §2.2): a
+//!   stream on the QUIC connection to an ekabuildd peer
+//!   ([`crate::iroh::IrohConnector`]); the worker protocol runs on it as on
+//!   a socket.
 //!
 //! The remote command is upstream's exactly: `<remote-program> --stdio
 //! [--store <remote-store>]` for `ssh-ng` (`ssh-store.cc`,
@@ -43,6 +47,8 @@ use ekabuild_sched::executor::EventSink;
 use parking_lot::Mutex;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use tokio::process::{Child, Command};
+
+use crate::iroh::{IrohConnector, PeerTarget};
 
 /// A boxed read half of a connection.
 pub type BoxRead = Box<dyn AsyncRead + Unpin + Send>;
@@ -222,6 +228,8 @@ pub struct EndpointOptions {
     pub remote_options: Vec<(String, String)>,
     /// Extra environment for local children (fake ssh, local stores).
     pub env: Vec<(OsString, OsString)>,
+    /// Dials `ekabuild://` machines; without one they are refused.
+    pub iroh: Option<IrohConnector>,
 }
 
 impl Default for EndpointOptions {
@@ -232,6 +240,7 @@ impl Default for EndpointOptions {
             daemon_socket: PathBuf::from("/nix/var/nix/daemon-socket/socket"),
             remote_options: Vec::new(),
             env: Vec::new(),
+            iroh: None,
         }
     }
 }
@@ -255,6 +264,11 @@ pub enum Transport {
     Child,
     /// A daemon socket.
     Unix(PathBuf),
+    /// A stream to an ekabuildd peer (`ekabuild://`).
+    Iroh {
+        target: PeerTarget,
+        connector: IrohConnector,
+    },
 }
 
 /// Where and how to open a machine's connections.
@@ -366,6 +380,23 @@ impl Endpoint {
                 };
                 (Transport::Unix(socket), Vec::new(), Protocol::Worker)
             }
+            MachineKind::Peer => {
+                let addr = m
+                    .peer_address()
+                    .unwrap_or_else(|| Err("not an 'ekabuild://' machine".into()))?;
+                let target = PeerTarget::from_address(&addr)?;
+                let connector = opts.iroh.clone().ok_or_else(|| {
+                    format!(
+                        "cannot build on '{}': peering over iroh is not available here",
+                        m.store_uri.render(false)
+                    )
+                })?;
+                (
+                    Transport::Iroh { target, connector },
+                    Vec::new(),
+                    Protocol::Worker,
+                )
+            }
             MachineKind::Local => {
                 // The store as ekabuildd's `--store` reads it: the root
                 // path (or `local`) and the machine's own parameters, with
@@ -404,7 +435,7 @@ impl Endpoint {
     /// command itself); `None` for sockets. Writes the known-hosts file.
     pub fn child_argv(&self) -> io::Result<Option<(PathBuf, Vec<OsString>)>> {
         match &self.transport {
-            Transport::Unix(_) => Ok(None),
+            Transport::Unix(_) | Transport::Iroh { .. } => Ok(None),
             Transport::Child => {
                 let (p, args) = self
                     .command
@@ -466,6 +497,18 @@ impl Endpoint {
     pub(crate) async fn open(&self) -> io::Result<Link> {
         let stderr = Arc::new(StderrTail::default());
         let Some((program, args)) = self.child_argv()? else {
+            if let Transport::Iroh { target, connector } = &self.transport {
+                let (send, recv, conn) = connector.open(target).await?;
+                return Ok(Link {
+                    r: Box::new(recv),
+                    w: Box::new(send),
+                    guard: LinkGuard {
+                        child: None,
+                        peer: Some(conn),
+                        stderr,
+                    },
+                });
+            }
             let Transport::Unix(socket) = &self.transport else {
                 return Err(io::Error::other("no socket"));
             };
@@ -481,6 +524,7 @@ impl Endpoint {
                 w: Box::new(w),
                 guard: LinkGuard {
                     child: None,
+                    peer: None,
                     stderr,
                 },
             });
@@ -507,6 +551,7 @@ impl Endpoint {
             w: Box::new(inp),
             guard: LinkGuard {
                 child: Some(child),
+                peer: None,
                 stderr,
             },
         })
@@ -556,6 +601,9 @@ pub(crate) struct Link {
 /// lets the child exit on end of input, and kills it after 10 s.
 pub(crate) struct LinkGuard {
     child: Option<Child>,
+    /// The QUIC connection of an iroh stream (shared by the machine's
+    /// streams; closed when the last holder drops it).
+    peer: Option<::iroh::endpoint::Connection>,
     pub(crate) stderr: Arc<StderrTail>,
 }
 
@@ -568,8 +616,15 @@ impl std::fmt::Debug for LinkGuard {
 }
 
 impl LinkGuard {
-    /// Whether the child has exited.
+    /// Whether the child has exited (or the peer connection closed).
     pub(crate) fn exited(&mut self) -> bool {
+        if self
+            .peer
+            .as_ref()
+            .is_some_and(|c| c.close_reason().is_some())
+        {
+            return true;
+        }
         self.child
             .as_mut()
             .is_some_and(|c| !matches!(c.try_wait(), Ok(None)))

@@ -195,6 +195,12 @@ ops! {
     CasFetch = 0x6b04, Private;
     /// ekabuild `ekabuild-cas-1`: the valid-path journal since a point.
     InventorySince = 0x6b05, Private;
+    /// ekabuild `ekabuild-cas-stream-1`: ingest a record stream, committing
+    /// windows as it arrives.
+    CasPushStream = 0x6b06, Private;
+    /// ekabuild `ekabuild-cas-stream-1`: some objects as a record stream
+    /// after `STDERR_LAST`.
+    CasFetchStream = 0x6b07, Private;
 }
 
 impl Op {
@@ -534,6 +540,7 @@ mod tests {
         assert!(Op::read(&mut b.as_slice()).is_err());
         assert_eq!(StderrCode::from_u64(0x616c_7473), Some(StderrCode::Last));
         assert_eq!(Op::from_u64(0x6b05), Some(Op::InventorySince));
+        assert_eq!(Op::from_u64(0x6b07), Some(Op::CasFetchStream));
         assert_eq!(Op::CasMissing.status(), OpStatus::Private);
     }
 

@@ -69,6 +69,10 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-
 http-body-util = "0.1.5"
 hyper = { version = "1.13", features = ["http1", "server"] }
 hyper-util = { version = "0.1.21", features = ["tokio"] }
+# The M6 peer transport (docs/m6-design.md §2.1, Decision 34): QUIC with
+# node-key dialling, as ekapkgs-cli's `lease`. No n0 discovery, portmapper
+# or metrics. Confined to ekabuild-peer and ekabuildd.
+iroh = { version = "=1.5.0", default-features = false, features = ["tls-ring"] }
 
 # dev
 tempfile = "3.27"

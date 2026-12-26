@@ -21,6 +21,7 @@ mod drv;
 mod gc;
 mod keys;
 mod log;
+mod mesh;
 mod optimise;
 mod peer;
 mod recursive;
@@ -52,6 +53,16 @@ fn main() -> ExitCode {
         cli::Action::Help => {
             print!("{}", cli::USAGE);
             ExitCode::SUCCESS
+        }
+        cli::Action::PeerId | cli::Action::RotatePeerKey => {
+            let rotate = args.action == cli::Action::RotatePeerKey;
+            match server::daemon_paths(&args).and_then(|p| mesh::key_action(&p, rotate)) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    ExitCode::FAILURE
+                }
+            }
         }
         cli::Action::Run => {
             log::init();

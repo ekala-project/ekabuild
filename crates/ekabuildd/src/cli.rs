@@ -20,6 +20,8 @@ Usage: ekabuildd [OPTIONS]
   --coexistence MODE      auto, guest, owner or isolated (default: auto)
   --option NAME VALUE     set a configuration setting (overrides nix.conf)
   --version               print the Nix version this daemon implements
+  --peer-id               print this daemon's peer node id (creating its key)
+  --rotate-peer-key       replace the peer node key; print the new node id
 ";
 
 /// How the store relates to C++ Nix (`--coexistence`).
@@ -38,6 +40,10 @@ pub(crate) enum Action {
     Run,
     Version,
     Help,
+    /// `--peer-id` (ekabuild, M6).
+    PeerId,
+    /// `--rotate-peer-key` (ekabuild, M6).
+    RotatePeerKey,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -76,6 +82,8 @@ impl Args {
                 "--daemon" => {}
                 "--version" => a.action = Action::Version,
                 "--help" => a.action = Action::Help,
+                "--peer-id" => a.action = Action::PeerId,
+                "--rotate-peer-key" => a.action = Action::RotatePeerKey,
                 "--socket-path" => a.socket_path = Some(PathBuf::from(value("--socket-path")?)),
                 "--store" => a.store = Some(value("--store")?),
                 "--option" => {
@@ -133,6 +141,11 @@ mod tests {
         assert_eq!(a.force_trust, None);
         assert!(a.process_ops);
         assert_eq!(parse(&["--version"]).unwrap().action, Action::Version);
+        assert_eq!(parse(&["--peer-id"]).unwrap().action, Action::PeerId);
+        assert_eq!(
+            parse(&["--rotate-peer-key"]).unwrap().action,
+            Action::RotatePeerKey
+        );
         assert!(parse(&["--frobnicate"]).is_err());
         assert!(parse(&["--stdio", "--socket-path", "/x"]).is_err());
         assert!(parse(&["--coexistence", "maybe"]).is_err());

@@ -4,15 +4,24 @@
 //!
 //! - **Staging** (home or a relay → the builder): the source's manifests
 //!   of the missing paths, `CasMissing` for the union of their objects,
-//!   the missing objects in packs of [`PACK_KEYS`] objects (`CasPushPack`),
-//!   then `CasAdoptPaths`, references first. The builder re-renders each
-//!   tree and checks its narHash before the path becomes valid there.
+//!   the missing objects as a record stream (`CasPushStream`) or, with a
+//!   builder without `ekabuild-cas-stream-1`, in packs of [`PACK_KEYS`]
+//!   objects (`CasPushPack`), then `CasAdoptPaths`, references first. The
+//!   builder re-renders each tree and checks its narHash before the path
+//!   becomes valid there.
 //! - **Copy-back** (the builder → home): `CasManifests`, a diff against
-//!   home's CAS ([`CasImport::missing`]), `CasFetch` and
-//!   [`CasImport::ingest_pack`], then [`CasImport::adopt`] per path,
+//!   home's CAS ([`CasImport::missing`]), `CasFetchStream` (or `CasFetch`)
+//!   with every record verified as it arrives and committed every window
+//!   ([`CasImport::ingest_pack`]), then [`CasImport::adopt`] per path,
 //!   references first: the import trust check (signatures, content
 //!   addresses, `verified` agreement; Decision 33) comes before anything
 //!   becomes valid at home.
+//! - **Resumption** (`docs/m6-design.md` §6.2): both object transfers
+//!   survive a lost connection: the connection is re-opened, `CasMissing`
+//!   (or home's diff) asked again, and only what is still missing sent
+//!   ([`ekabuild_wire::client::cas::push_resumable`],
+//!   [`fetch_resumable`](ekabuild_wire::client::cas::fetch_resumable)).
+//!   At most one uncommitted window (64 MiB) is sent twice per cut.
 //! - **Inventory** ([`sync`]): `InventorySince` on the control connection
 //!   when a probe finds the last sync older than `remote-inventory-ttl`:
 //!   a delta of the builder's valid paths (or a full list after a new
@@ -34,6 +43,9 @@ use ekabuild_core::StorePath;
 use ekabuild_sched::executor::{CasImport, FetchError, Lost, LostAt};
 use ekabuild_sched::place::ObservedSource;
 use ekabuild_wire::cas::{ObjectKey, PathManifestBody};
+use ekabuild_wire::client::cas::{
+    CasLink, PackSink, PackSource, ResumeOptions, TransferError, fetch_resumable, push_resumable,
+};
 use ekabuild_wire::client::{ClientResult, WorkerClient};
 use ekabuild_wire::worker::TrustedFlag;
 use futures::future::BoxFuture;
@@ -44,11 +56,9 @@ use super::Core;
 use super::pool::{Client, RemoteConn};
 use super::ssh::{BoxRead, BoxWrite};
 
-/// Objects per pushed or fetched pack: at most 64 MiB of chunks
-/// (`CHUNK_MAX` is 64 KiB), usually about 16 MiB.
-pub const PACK_KEYS: usize = 1024;
-/// Keys per `CasMissing` request.
-const MISSING_KEYS: usize = 1 << 18;
+/// Objects per pushed or fetched pack (non-streaming builders): at most
+/// 64 MiB of chunks (`CHUNK_MAX` is 64 KiB), usually about 16 MiB.
+pub use ekabuild_wire::client::cas::PACK_KEYS;
 
 /// A store whose paths can be read as CAS manifests and objects: home's
 /// (the daemon's) or another ekabuildd builder's (a relay).
@@ -73,6 +83,53 @@ pub(crate) fn client(conn: &mut RemoteConn) -> Option<&mut WorkerClient<BoxRead,
             Some(c)
         }
         _ => None,
+    }
+}
+
+/// A machine's connection for resumable transfers: re-opened in place
+/// after it was lost.
+struct Link<'a> {
+    core: &'a Core,
+    conn: &'a mut RemoteConn,
+}
+
+impl CasLink for Link<'_> {
+    type R = BoxRead;
+    type W = BoxWrite;
+
+    fn client(&mut self) -> Option<&mut WorkerClient<BoxRead, BoxWrite>> {
+        client(self.conn)
+    }
+
+    fn reconnect(&mut self) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async move {
+            *self.conn = self.core.connect().await.map_err(|l| l.reason)?;
+            Ok(())
+        })
+    }
+}
+
+/// A [`CasSource`] as the source of a push.
+struct SourcePacks(Arc<dyn CasSource>);
+
+impl PackSource for SourcePacks {
+    fn pack(&self, keys: Vec<ObjectKey>) -> BoxFuture<'static, Result<Vec<u8>, String>> {
+        let f = self.0.pack(keys);
+        Box::pin(async move { f.await.map(Vec::from) })
+    }
+}
+
+/// Home's [`CasImport`] as the sink of a fetch (each pack it ingests is
+/// committed).
+struct ImportPacks(Arc<dyn CasImport>);
+
+impl PackSink for ImportPacks {
+    fn missing(&self, keys: Vec<ObjectKey>) -> BoxFuture<'static, Result<Vec<ObjectKey>, String>> {
+        self.0.missing(keys)
+    }
+
+    fn commit_pack(&self, pack: Vec<u8>) -> BoxFuture<'static, Result<(), String>> {
+        self.0.ingest_pack(Bytes::from(pack))
     }
 }
 
@@ -197,26 +254,30 @@ pub(crate) async fn stage(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    let Some(c) = client(conn) else {
+    if client(conn).is_none() {
         return Ok((order.to_vec(), 0));
-    };
-    let mut sent = 0u64;
-    let mut missing = Vec::new();
-    for batch in keys.chunks(MISSING_KEYS) {
-        sent += 33 * batch.len() as u64;
-        missing.extend(
-            c.cas_missing(batch)
-                .await
-                .map_err(|e| core.lost(LostAt::Staging, None, "copying inputs to", e))?,
+    }
+    let packs: Arc<dyn PackSource> = Arc::new(SourcePacks(Arc::clone(src)));
+    let mut link = Link { core, conn };
+    let report = push_resumable(&mut link, &keys, &packs, &ResumeOptions::default())
+        .await
+        .map_err(|e| match e {
+            TransferError::Local(e) => lost(e),
+            e => lost(e.to_string()),
+        })?;
+    let mut sent = report.bytes + report.key_bytes;
+    if report.resumes > 0 {
+        tracing::info!(
+            "staging to '{}' resumed {} times ({} objects, {} bytes)",
+            core.uri,
+            report.resumes,
+            report.objects,
+            report.bytes
         );
     }
-    for batch in missing.chunks(PACK_KEYS) {
-        let pack = src.pack(batch.to_vec()).await.map_err(&lost)?;
-        sent += pack.len() as u64;
-        c.cas_push_pack(&pack)
-            .await
-            .map_err(|e| core.lost(LostAt::Staging, None, "copying inputs to", e))?;
-    }
+    let Some(c) = client(conn) else {
+        return Ok((order.to_vec(), sent));
+    };
     let with: Vec<&PathManifestBody> = order
         .iter()
         .filter_map(|p| by_path.get(p).copied())
@@ -290,19 +351,23 @@ pub(crate) async fn fetch(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    let missing = sink
-        .missing(keys)
+    let packs: Arc<dyn PackSink> = Arc::new(ImportPacks(Arc::clone(sink)));
+    let mut link = Link { core, conn };
+    let report = fetch_resumable(&mut link, &keys, &packs, &ResumeOptions::default())
         .await
-        .map_err(|e| lost("importing from", e))?;
-    for batch in missing.chunks(PACK_KEYS) {
-        let pack = c
-            .cas_fetch(batch)
-            .await
-            .map_err(|e| lost("copying outputs from", e.to_string()))?;
-        received += pack.len() as u64;
-        sink.ingest_pack(Bytes::from(pack))
-            .await
-            .map_err(|e| lost("importing from", e))?;
+        .map_err(|e| match e {
+            TransferError::Local(e) => lost("importing from", e),
+            e => lost("copying outputs from", e.to_string()),
+        })?;
+    received += report.bytes + report.key_bytes;
+    if report.resumes > 0 {
+        tracing::info!(
+            "copy-back from '{}' resumed {} times ({} objects, {} bytes)",
+            core.uri,
+            report.resumes,
+            report.objects,
+            report.bytes
+        );
     }
     let by_path: BTreeMap<&StorePath, &PathManifestBody> =
         manifests.iter().map(|m| (&m.path, m)).collect();

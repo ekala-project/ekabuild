@@ -38,6 +38,7 @@ ekabuild-sandbox.workspace = true
 ekabuild-sched.workspace = true
 ekabuild-peer.workspace = true
 futures.workspace = true
+iroh.workspace = true
 bytes.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true

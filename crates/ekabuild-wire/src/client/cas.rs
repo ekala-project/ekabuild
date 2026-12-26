@@ -1,11 +1,20 @@
 //! Typed client calls of ekabuild's private CAS operations
-//! ([`crate::cas`]).
+//! ([`crate::cas`]), and the resumable transfer drivers built on them
+//! ([`push_resumable`], [`fetch_resumable`]; `docs/m6-design.md` §6).
+
+use std::io;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use ekabuild_core::StorePath;
+use ekacas::pack::PackBuilder;
 use tokio::io::{AsyncRead, AsyncWrite};
 
-use super::{ClientError, ClientResult, WorkerClient};
-use crate::cas::{self, InventoryDelta, MAX_RESPONSE, ObjectKey, PathManifestBody, Reader, Writer};
+use super::{ClientError, ClientResult, PrivateStream, WorkerClient};
+use crate::cas::{
+    self, BodySource, BoxFuture, CommitWindow, InventoryDelta, MAX_RESPONSE, ObjectKey,
+    PathManifestBody, PushSummary, Reader, StreamItem, Writer,
+};
 use crate::worker::Op;
 
 fn decode<T>(r: crate::error::Result<T>) -> ClientResult<T> {
@@ -78,6 +87,32 @@ where
             .await
     }
 
+    /// `CasPushStream`: push the record stream `body` produces
+    /// ([`cas::encode_record_entry`] entries); the remote verifies and
+    /// commits it window by window as it arrives.
+    pub async fn cas_push_stream(
+        &mut self,
+        body: &mut (dyn BodySource + Send),
+    ) -> ClientResult<PushSummary> {
+        let b = self
+            .private_call_streamed(Op::CasPushStream, body, 64)
+            .await?;
+        decode(PushSummary::decode(&b))
+    }
+
+    /// `CasFetchStream`: the objects `keys` as a record stream, one entry
+    /// per key in order, read as it arrives. Each record must still be
+    /// verified ([`cas::verify_record`]).
+    pub async fn cas_fetch_stream(
+        &mut self,
+        keys: &[ObjectKey],
+    ) -> ClientResult<PrivateStream<'_, R>> {
+        let mut w = Writer::new();
+        w.keys(keys);
+        self.private_call_stream_response(Op::CasFetchStream, &w.finish())
+            .await
+    }
+
     /// `InventorySince`: the remote's valid paths changed since
     /// `(epoch, seq)`, or all of them (epoch 0 asks for everything).
     pub async fn inventory_since(&mut self, epoch: u64, seq: u64) -> ClientResult<InventoryDelta> {
@@ -88,4 +123,538 @@ where
             .await?;
         decode(InventoryDelta::decode(&b))
     }
+}
+
+// ---------------------------------------------------------------------
+// Resumable transfers (`docs/m6-design.md` §6.2)
+
+/// Keys per `CasMissing` request.
+pub const MISSING_KEYS: usize = 1 << 18;
+/// Objects per `CasPushPack` or `CasFetch` pack (non-streaming peers): at
+/// most 64 MiB of chunks, usually about 16 MiB.
+pub const PACK_KEYS: usize = 1024;
+/// Objects a streamed push reads from its source at once.
+const SOURCE_KEYS: usize = 256;
+
+/// A connection that CAS transfers run on and that can be re-opened after
+/// it was lost.
+pub trait CasLink: Send {
+    type R: AsyncRead + Unpin + Send;
+    type W: AsyncWrite + Unpin + Send;
+
+    /// The client, if CAS operations may be used on the connection.
+    fn client(&mut self) -> Option<&mut WorkerClient<Self::R, Self::W>>;
+
+    /// Replace a lost connection with a new one.
+    fn reconnect(&mut self) -> BoxFuture<'_, Result<(), String>>;
+}
+
+/// Where a push reads objects: published packs of the requested keys.
+pub trait PackSource: Send + Sync {
+    fn pack(&self, keys: Vec<ObjectKey>) -> BoxFuture<'static, Result<Vec<u8>, String>>;
+}
+
+/// Where a fetch stores objects.
+pub trait PackSink: Send + Sync {
+    /// Of `keys`, those not stored yet.
+    fn missing(&self, keys: Vec<ObjectKey>) -> BoxFuture<'static, Result<Vec<ObjectKey>, String>>;
+
+    /// Store a published pack of verified records **durably** (one commit
+    /// window).
+    fn commit_pack(&self, pack: Vec<u8>) -> BoxFuture<'static, Result<(), String>>;
+}
+
+/// How long a transfer keeps trying.
+#[derive(Debug, Clone)]
+pub struct ResumeOptions {
+    /// Attempts in a row that make no progress (the missing set did not
+    /// shrink) before giving up.
+    pub max_stalls: u32,
+    /// The receiver's commit window (fetch); tests shrink it.
+    pub window: CommitWindow,
+}
+
+impl Default for ResumeOptions {
+    fn default() -> Self {
+        Self {
+            max_stalls: 3,
+            window: CommitWindow::default(),
+        }
+    }
+}
+
+/// What a resumable transfer did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TransferReport {
+    /// Record (or pack) bytes sent or received, every attempt included.
+    pub bytes: u64,
+    /// Key bytes of `CasMissing` and fetch requests.
+    pub key_bytes: u64,
+    /// Objects the receiver lacked at the start.
+    pub objects: u64,
+    /// Reconnections after a lost connection.
+    pub resumes: u32,
+    /// Records that failed verification and were sent again.
+    pub rejected: u64,
+    /// Whether the streamed operations were used.
+    pub streamed: bool,
+}
+
+/// Why a resumable transfer failed.
+#[derive(Debug, thiserror::Error)]
+pub enum TransferError {
+    /// The local side (the source of a push, the sink of a fetch) failed.
+    #[error("{0}")]
+    Local(String),
+    /// The remote failed, refused, or could not be reached again.
+    #[error("{0}")]
+    Remote(String),
+    /// The connection cannot carry CAS operations.
+    #[error("the remote does not offer CAS transfers")]
+    NoCas,
+}
+
+/// One attempt's failure.
+enum Fail {
+    Local(String),
+    /// The remote's error, and whether the connection was lost.
+    Remote(String, bool),
+}
+
+impl Fail {
+    fn client(e: &ClientError, broken: bool) -> Self {
+        Fail::Remote(e.to_string(), broken || !e.is_recoverable())
+    }
+}
+
+/// Decides, after each attempt, whether to go on.
+struct Attempts<'o> {
+    opts: &'o ResumeOptions,
+    stalls: u32,
+    best: usize,
+}
+
+impl Attempts<'_> {
+    /// `missing` objects remain at the start of an attempt.
+    fn start(&mut self, missing: usize) {
+        if missing < self.best {
+            self.best = missing;
+            self.stalls = 0;
+        }
+    }
+
+    fn failed(&mut self, why: &str) -> Result<(), TransferError> {
+        self.stalls += 1;
+        if self.stalls > self.opts.max_stalls {
+            return Err(TransferError::Remote(format!(
+                "{why} (no progress after {} attempts)",
+                self.stalls
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Handle one failed attempt: reconnect after a lost connection, give up
+/// on a refusal or too many stalls.
+async fn recover<L: CasLink + ?Sized>(
+    link: &mut L,
+    att: &mut Attempts<'_>,
+    report: &mut TransferReport,
+    fail: Fail,
+) -> Result<(), TransferError> {
+    match fail {
+        Fail::Local(e) => Err(TransferError::Local(e)),
+        Fail::Remote(e, false) => Err(TransferError::Remote(e)),
+        Fail::Remote(e, true) => {
+            att.failed(&e)?;
+            tracing::info!("CAS transfer interrupted ({e}); reconnecting to resume");
+            report.resumes += 1;
+            link.reconnect().await.map_err(TransferError::Remote)
+        }
+    }
+}
+
+async fn remote_missing<R, W>(
+    c: &mut WorkerClient<R, W>,
+    keys: &[ObjectKey],
+    report: &mut TransferReport,
+) -> Result<Vec<ObjectKey>, Fail>
+where
+    R: AsyncRead + Unpin + Send,
+    W: AsyncWrite + Unpin + Send,
+{
+    let mut out = Vec::new();
+    for batch in keys.chunks(MISSING_KEYS) {
+        report.key_bytes += 33 * batch.len() as u64;
+        match c.cas_missing(batch).await {
+            Ok(m) => out.extend(m),
+            Err(e) => return Err(Fail::client(&e, c.is_broken())),
+        }
+    }
+    Ok(out)
+}
+
+/// Push the objects `keys` to the remote, resuming after lost connections
+/// (§6.2): each attempt asks `CasMissing` and sends only what is missing,
+/// by `CasPushStream` when negotiated, else by `CasPushPack`. Records the
+/// remote rejected are sent again.
+pub async fn push_resumable<L: CasLink + ?Sized>(
+    link: &mut L,
+    keys: &[ObjectKey],
+    src: &Arc<dyn PackSource>,
+    opts: &ResumeOptions,
+) -> Result<TransferReport, TransferError> {
+    let mut report = TransferReport::default();
+    let mut att = Attempts {
+        opts,
+        stalls: 0,
+        best: usize::MAX,
+    };
+    let mut pending: Vec<ObjectKey> = keys.to_vec();
+    let mut first = true;
+    loop {
+        let c = link.client().ok_or(TransferError::NoCas)?;
+        let missing = match remote_missing(c, &pending, &mut report).await {
+            Ok(m) => m,
+            Err(f) => {
+                recover(link, &mut att, &mut report, f).await?;
+                continue;
+            }
+        };
+        if first {
+            report.objects = missing.len() as u64;
+            first = false;
+        }
+        if missing.is_empty() {
+            return Ok(report);
+        }
+        att.start(missing.len());
+        let res = if c.has_cas_stream() {
+            report.streamed = true;
+            push_stream(c, &missing, src, &mut report).await
+        } else {
+            push_packs(c, &missing, src, &mut report).await
+        };
+        pending = missing;
+        match res {
+            Ok(0) => return Ok(report),
+            Ok(rejected) => {
+                report.rejected += rejected;
+                att.failed(&format!("the remote rejected {rejected} records"))?;
+            }
+            Err(f) => recover(link, &mut att, &mut report, f).await?,
+        }
+    }
+}
+
+/// The body of a streamed push: the records of `keys`, read from the
+/// source [`SOURCE_KEYS`] at a time.
+struct PushBody {
+    src: Arc<dyn PackSource>,
+    keys: Vec<ObjectKey>,
+    pos: usize,
+    sent: Arc<AtomicU64>,
+    /// The source's failure (the upload fails with a local error).
+    source_error: Option<String>,
+}
+
+impl BodySource for PushBody {
+    fn next_chunk(&mut self) -> BoxFuture<'_, io::Result<Option<Vec<u8>>>> {
+        Box::pin(async move {
+            if self.pos >= self.keys.len() {
+                return Ok(None);
+            }
+            let end = (self.pos + SOURCE_KEYS).min(self.keys.len());
+            let batch = self.keys[self.pos..end].to_vec();
+            self.pos = end;
+            let fail = |this: &mut Self, e: String| {
+                this.source_error = Some(e.clone());
+                io::Error::other(e)
+            };
+            let pack = match self.src.pack(batch).await {
+                Ok(p) => p,
+                Err(e) => return Err(fail(self, e)),
+            };
+            let recs = match cas::split_records(&pack) {
+                Ok(r) => r,
+                Err(e) => return Err(fail(self, format!("bad pack from the source: {e}"))),
+            };
+            let mut out = Vec::with_capacity(pack.len() + 16 * recs.len());
+            for r in recs {
+                cas::encode_record_entry(&mut out, r);
+            }
+            self.sent.fetch_add(out.len() as u64, Ordering::Relaxed);
+            Ok(Some(out))
+        })
+    }
+}
+
+async fn push_stream<R, W>(
+    c: &mut WorkerClient<R, W>,
+    missing: &[ObjectKey],
+    src: &Arc<dyn PackSource>,
+    report: &mut TransferReport,
+) -> Result<u64, Fail>
+where
+    R: AsyncRead + Unpin + Send,
+    W: AsyncWrite + Unpin + Send,
+{
+    let sent = Arc::new(AtomicU64::new(0));
+    let mut body = PushBody {
+        src: Arc::clone(src),
+        keys: missing.to_vec(),
+        pos: 0,
+        sent: Arc::clone(&sent),
+        source_error: None,
+    };
+    let res = c.cas_push_stream(&mut body).await;
+    report.bytes += sent.load(Ordering::Relaxed);
+    match res {
+        Ok(s) => Ok(s.rejected),
+        Err(_) if body.source_error.is_some() => {
+            Err(Fail::Local(body.source_error.take().unwrap_or_default()))
+        }
+        Err(e) => Err(Fail::client(&e, c.is_broken())),
+    }
+}
+
+async fn push_packs<R, W>(
+    c: &mut WorkerClient<R, W>,
+    missing: &[ObjectKey],
+    src: &Arc<dyn PackSource>,
+    report: &mut TransferReport,
+) -> Result<u64, Fail>
+where
+    R: AsyncRead + Unpin + Send,
+    W: AsyncWrite + Unpin + Send,
+{
+    for batch in missing.chunks(PACK_KEYS) {
+        let pack = src.pack(batch.to_vec()).await.map_err(Fail::Local)?;
+        report.bytes += pack.len() as u64;
+        if let Err(e) = c.cas_push_pack(&pack).await {
+            return Err(Fail::client(&e, c.is_broken()));
+        }
+    }
+    Ok(0)
+}
+
+/// Fetch the objects `keys` from the remote into `sink`, resuming after
+/// lost connections (§6.2): each attempt asks the sink what is still
+/// missing and fetches only that, by `CasFetchStream` when negotiated
+/// (verifying every record as it arrives and committing every window),
+/// else by `CasFetch`. Records that fail verification are fetched again.
+pub async fn fetch_resumable<L: CasLink + ?Sized>(
+    link: &mut L,
+    keys: &[ObjectKey],
+    sink: &Arc<dyn PackSink>,
+    opts: &ResumeOptions,
+) -> Result<TransferReport, TransferError> {
+    let mut report = TransferReport::default();
+    let mut att = Attempts {
+        opts,
+        stalls: 0,
+        best: usize::MAX,
+    };
+    let mut pending: Vec<ObjectKey> = keys.to_vec();
+    let mut first = true;
+    loop {
+        let missing = sink.missing(pending).await.map_err(TransferError::Local)?;
+        if first {
+            report.objects = missing.len() as u64;
+            first = false;
+        }
+        if missing.is_empty() {
+            return Ok(report);
+        }
+        att.start(missing.len());
+        let c = link.client().ok_or(TransferError::NoCas)?;
+        let res = if c.has_cas_stream() {
+            report.streamed = true;
+            fetch_stream(c, &missing, sink, &mut report, opts).await
+        } else {
+            fetch_packs(c, &missing, sink, &mut report).await
+        };
+        pending = missing;
+        match res {
+            Ok(0) => return Ok(report),
+            Ok(rejected) => {
+                report.rejected += rejected;
+                att.failed(&format!("{rejected} records failed verification"))?;
+            }
+            Err(f) => recover(link, &mut att, &mut report, f).await?,
+        }
+    }
+}
+
+/// A receiver's uncommitted, verified records.
+struct FetchWindow {
+    pack: PackBuilder,
+    records: usize,
+    window: CommitWindow,
+}
+
+impl FetchWindow {
+    fn new(window: CommitWindow) -> Self {
+        Self {
+            pack: PackBuilder::published(),
+            records: 0,
+            window,
+        }
+    }
+
+    fn push(&mut self, rec: &[u8]) {
+        self.pack.push_bytes(rec);
+        self.records += 1;
+        self.window.add(rec.len() as u64);
+    }
+
+    async fn commit(&mut self, sink: &Arc<dyn PackSink>) -> Result<(), Fail> {
+        if self.records == 0 {
+            return Ok(());
+        }
+        let pack = std::mem::replace(&mut self.pack, PackBuilder::published()).finish();
+        self.records = 0;
+        self.window.reset();
+        sink.commit_pack(pack).await.map_err(Fail::Local)
+    }
+}
+
+fn hex_key(k: &ObjectKey) -> String {
+    k.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+async fn fetch_stream<R, W>(
+    c: &mut WorkerClient<R, W>,
+    missing: &[ObjectKey],
+    sink: &Arc<dyn PackSink>,
+    report: &mut TransferReport,
+    opts: &ResumeOptions,
+) -> Result<u64, Fail>
+where
+    R: AsyncRead + Unpin + Send,
+    W: AsyncWrite + Unpin + Send,
+{
+    let mut rejected = 0u64;
+    let mut win = FetchWindow::new(opts.window.clone());
+    for batch in missing.chunks(cas::STREAM_KEYS) {
+        report.key_bytes += 33 * batch.len() as u64;
+        let res: Result<(), Fail> = async {
+            let mut s = match c.cas_fetch_stream(batch).await {
+                Ok(s) => s,
+                Err(e) => {
+                    return Err(Fail::Remote(e.to_string(), !e.is_recoverable()));
+                }
+            };
+            let lost = |e: ClientError| Fail::Remote(e.to_string(), true);
+            for key in batch {
+                match s.next_item().await.map_err(lost)? {
+                    Some(StreamItem::Record(r)) => {
+                        report.bytes += r.len() as u64;
+                        match cas::verify_record(&r, key) {
+                            Ok(()) => win.push(&r),
+                            Err(e) => {
+                                tracing::warn!(
+                                    "rejected object {} from the remote: {e}",
+                                    hex_key(key)
+                                );
+                                rejected += 1;
+                            }
+                        }
+                    }
+                    Some(StreamItem::Absent(k)) if k == *key => {
+                        // The stream is still in step: read it to its end
+                        // so that the connection stays usable.
+                        while s.next_item().await.map_err(lost)?.is_some() {}
+                        return Err(Fail::Remote(
+                            format!("the remote no longer has object {}", hex_key(key)),
+                            false,
+                        ));
+                    }
+                    Some(StreamItem::Absent(_)) => {
+                        return Err(Fail::Remote(
+                            "protocol error: an entry for another object".into(),
+                            true,
+                        ));
+                    }
+                    None => {
+                        return Err(Fail::Remote(
+                            "protocol error: the object stream ended early".into(),
+                            true,
+                        ));
+                    }
+                }
+                if win.window.due() {
+                    win.commit(sink).await?;
+                }
+            }
+            match s.next_item().await.map_err(lost)? {
+                None => Ok(()),
+                Some(_) => Err(Fail::Remote(
+                    "protocol error: more objects than asked for".into(),
+                    true,
+                )),
+            }
+        }
+        .await;
+        if let Err(f) = res {
+            // Verified records are kept even after a cut: a retry fetches
+            // only what is still missing.
+            if let Err(Fail::Local(e)) = win.commit(sink).await {
+                return Err(Fail::Local(e));
+            }
+            return Err(f);
+        }
+    }
+    win.commit(sink).await?;
+    Ok(rejected)
+}
+
+async fn fetch_packs<R, W>(
+    c: &mut WorkerClient<R, W>,
+    missing: &[ObjectKey],
+    sink: &Arc<dyn PackSink>,
+    report: &mut TransferReport,
+) -> Result<u64, Fail>
+where
+    R: AsyncRead + Unpin + Send,
+    W: AsyncWrite + Unpin + Send,
+{
+    let mut rejected = 0u64;
+    for batch in missing.chunks(PACK_KEYS) {
+        report.key_bytes += 33 * batch.len() as u64;
+        let pack = match c.cas_fetch(batch).await {
+            Ok(p) => p,
+            Err(e) => return Err(Fail::client(&e, c.is_broken())),
+        };
+        report.bytes += pack.len() as u64;
+        let recs = cas::split_records(&pack)
+            .map_err(|e| Fail::Remote(format!("bad pack from the remote: {e}"), false))?;
+        if recs.len() != batch.len() {
+            return Err(Fail::Remote(
+                format!(
+                    "the remote sent {} objects for {} keys",
+                    recs.len(),
+                    batch.len()
+                ),
+                false,
+            ));
+        }
+        let mut good = PackBuilder::published();
+        for (r, key) in recs.iter().zip(batch) {
+            match cas::verify_record(r, key) {
+                Ok(()) => {
+                    good.push_bytes(r);
+                }
+                Err(e) => {
+                    tracing::warn!("rejected object {} from the remote: {e}", hex_key(key));
+                    rejected += 1;
+                }
+            }
+        }
+        if !good.is_empty() {
+            sink.commit_pack(good.finish()).await.map_err(Fail::Local)?;
+        }
+    }
+    Ok(rejected)
 }

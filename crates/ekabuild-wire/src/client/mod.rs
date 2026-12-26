@@ -26,7 +26,7 @@
 //! state: the client marks itself broken and every later call fails with
 //! [`ClientError::Broken`]. Callers drop broken connections.
 
-mod cas;
+pub mod cas;
 mod serve;
 mod worker;
 
@@ -40,7 +40,7 @@ use crate::daemon::{OpError, StderrMessage};
 use crate::error::WireError;
 
 pub use serve::{ServeClient, ServeClientConfig};
-pub use worker::{WorkerClient, WorkerClientConfig};
+pub use worker::{PrivateStream, WorkerClient, WorkerClientConfig};
 
 /// Why a client operation failed.
 #[derive(Debug, thiserror::Error)]

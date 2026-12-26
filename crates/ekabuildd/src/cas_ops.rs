@@ -17,7 +17,18 @@
 //!   `AddMultipleToStore` with `dontCheckSigs` from a trusted client;
 //! - `CasManifests`, `CasFetch`: read manifests and objects (copy-back);
 //! - `InventorySince`: follow the store's inventory journal
-//!   ([`ekabuild_store::inventory`]).
+//!   ([`ekabuild_store::inventory`]);
+//! - `CasPushStream`, `CasFetchStream` (`ekabuild-cas-stream-1`,
+//!   `docs/m6-design.md` §6): the streamed, resumable variants. A pushed
+//!   stream is verified record by record and **committed every 64 MiB or
+//!   2 s** ([`StoreSink`]); a fetched one is read from the store as it is
+//!   sent ([`StoreSource`]).
+//!
+//! Every ingested pack or window is committed (pack sync, then index rows)
+//! before the operation answers, so what a peer was told is stored
+//! survives a crash, and a resumed transfer's `CasMissing` sees it.
+//! Committed objects no path refers to yet are kept by compaction's
+//! retention period (14 days).
 //!
 //! **Home side.** [`HomeCas`] is home's store as a
 //! [`CasSource`] for staging; [`CasImporter`] is the import sink's CAS side
@@ -38,11 +49,11 @@ use bytes::Bytes;
 use ekabuild_core::StorePath;
 use ekabuild_peer::remote::CasSource;
 use ekabuild_sched::executor::{CasImport, ExecutorId, FetchError, Lost, LostAt, TrustClass};
-use ekabuild_store::objects::{ObjectKind, RawRecord};
+use ekabuild_store::objects::{CommitSet, ObjectError, ObjectKind, ObjectStore, RawRecord};
 use ekabuild_subst::cas::trust;
 use ekabuild_subst::{PublicKeys, TrustPolicy, VerifiedTree};
 use ekabuild_wire::cas::{self as wcas, InventoryDelta, ObjectKey, PathManifestBody, Reader};
-use ekabuild_wire::daemon::{OpError, Payload};
+use ekabuild_wire::daemon::{NarSink, OpError, Payload};
 use ekabuild_wire::worker::Op;
 use ekacas::pack::{PackBuilder, PackRecords};
 use ekacas::{Digest, PathManifest};
@@ -52,7 +63,7 @@ use crate::add::Roots;
 use crate::remote_import::ImportGate;
 use crate::state::{Daemon, op_err};
 
-pub(crate) use ekabuild_wire::version::FEATURE_EKABUILD_CAS;
+pub(crate) use ekabuild_wire::version::{FEATURE_EKABUILD_CAS, FEATURE_EKABUILD_CAS_STREAM};
 
 /// The daemon-only setting for how long a CAS peer's temp roots outlive
 /// its connection (seconds; `0` turns leases off).
@@ -121,8 +132,8 @@ fn missing(d: &Daemon, keys: &[ObjectKey]) -> Result<Vec<ObjectKey>, String> {
     Ok(out)
 }
 
-/// Verify and store a published pack's records (pending until a path
-/// commits them). Returns how many were not committed already.
+/// Verify and store a published pack's records, then commit them (pack
+/// sync, then index rows). Returns how many were not committed already.
 fn ingest_pack(d: &Daemon, pack: &[u8]) -> Result<usize, String> {
     let records = PackRecords::published(pack)
         .map_err(|e| format!("bad pack: {e}"))?
@@ -130,12 +141,171 @@ fn ingest_pack(d: &Daemon, pack: &[u8]) -> Result<usize, String> {
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| format!("bad pack: {e}"))?;
     let raw: Vec<RawRecord<'_>> = records.into_iter().map(RawRecord).collect();
-    let set = d
-        .store
-        .objects()
+    let objects = d.store.objects();
+    let set = objects
         .ingest_records(&raw)
         .map_err(|e| format!("bad pack: {e}"))?;
+    objects
+        .commit_set(&set)
+        .map_err(|e| format!("cannot commit objects: {e}"))?;
     Ok(set.len())
+}
+
+/// Anything that owns an object store (the daemon; a bare store in tests).
+pub(crate) trait HasObjects: Send + Sync + 'static {
+    fn objects(&self) -> &ObjectStore;
+}
+
+impl HasObjects for Daemon {
+    fn objects(&self) -> &ObjectStore {
+        self.store.objects()
+    }
+}
+
+impl HasObjects for ekabuild_store::Store {
+    fn objects(&self) -> &ObjectStore {
+        ekabuild_store::Store::objects(self)
+    }
+}
+
+/// A hook called after each commit with the keys it made durable.
+pub(crate) type OnCommit = Box<dyn FnMut(&[ObjectKey]) + Send>;
+
+/// The receiving store of a `CasPushStream` ([`wcas::receive_push`]):
+/// verifies and appends each batch (pending), and commits the window's
+/// objects with the store's crash-safe ordering.
+pub(crate) struct StoreSink<H: HasObjects> {
+    pub(crate) owner: Arc<H>,
+    /// The window's uncommitted objects.
+    set: CommitSet,
+    /// Called after each commit with the keys it made durable (tests).
+    pub(crate) on_commit: Option<OnCommit>,
+    window_keys: Vec<ObjectKey>,
+}
+
+impl<H: HasObjects> StoreSink<H> {
+    pub(crate) fn new(owner: Arc<H>) -> Self {
+        Self {
+            owner,
+            set: CommitSet::new(),
+            on_commit: None,
+            window_keys: Vec::new(),
+        }
+    }
+}
+
+/// Verify and store `records`, skipping those that fail (one at a time
+/// once the batch as a whole failed).
+fn ingest_batch(
+    objects: &ObjectStore,
+    records: &[Vec<u8>],
+) -> Result<(CommitSet, wcas::IngestCounts, Vec<ObjectKey>), String> {
+    let raw: Vec<RawRecord<'_>> = records.iter().map(|r| RawRecord(r)).collect();
+    let mut counts = wcas::IngestCounts::default();
+    let mut keys = Vec::new();
+    let set = match objects.ingest_records(&raw) {
+        Ok(set) => {
+            keys.extend(records.iter().filter_map(|r| wcas::record_key(r)));
+            set
+        }
+        Err(ObjectError::BadRecord { .. } | ObjectError::BadObject { .. }) => {
+            let mut set = CommitSet::new();
+            for r in &raw {
+                match objects.ingest_records(std::slice::from_ref(r)) {
+                    Ok(one) => {
+                        set.extend_from(&one);
+                        keys.extend(wcas::record_key(r.0));
+                    }
+                    Err(e @ (ObjectError::BadRecord { .. } | ObjectError::BadObject { .. })) => {
+                        tracing::warn!("rejected a pushed object: {e}");
+                        counts.rejected += 1;
+                    }
+                    Err(e) => return Err(e.to_string()),
+                }
+            }
+            set
+        }
+        Err(e) => return Err(e.to_string()),
+    };
+    counts.stored = set.len() as u64;
+    Ok((set, counts, keys))
+}
+
+impl<H: HasObjects> wcas::PushSink for StoreSink<H> {
+    fn ingest(
+        &mut self,
+        records: Vec<Vec<u8>>,
+    ) -> wcas::BoxFuture<'_, Result<wcas::IngestCounts, String>> {
+        Box::pin(async move {
+            let owner = Arc::clone(&self.owner);
+            let (set, counts, keys) =
+                tokio::task::spawn_blocking(move || ingest_batch(owner.objects(), &records))
+                    .await
+                    .map_err(|e| format!("internal error: {e}"))??;
+            self.set.extend_from(&set);
+            if self.on_commit.is_some() {
+                self.window_keys.extend(keys);
+            }
+            Ok(counts)
+        })
+    }
+
+    fn commit(&mut self) -> wcas::BoxFuture<'_, Result<(), String>> {
+        Box::pin(async move {
+            let owner = Arc::clone(&self.owner);
+            let set = std::mem::take(&mut self.set);
+            tokio::task::spawn_blocking(move || owner.objects().commit_set(&set).map(drop))
+                .await
+                .map_err(|e| format!("internal error: {e}"))?
+                .map_err(|e| format!("cannot commit objects: {e}"))?;
+            if let Some(f) = &mut self.on_commit {
+                f(&std::mem::take(&mut self.window_keys));
+            }
+            Ok(())
+        })
+    }
+}
+
+/// The sending store of a `CasFetchStream` ([`wcas::serve_fetch`]).
+pub(crate) struct StoreSource<H: HasObjects>(pub(crate) Arc<H>);
+
+impl<H: HasObjects> wcas::FetchSource for StoreSource<H> {
+    fn read(
+        &mut self,
+        keys: Arc<[ObjectKey]>,
+        start: usize,
+        max_bytes: u64,
+    ) -> wcas::BoxFuture<'_, Result<Vec<Option<Vec<u8>>>, String>> {
+        let owner = Arc::clone(&self.0);
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                let objects = owner.objects();
+                let mut out = Vec::new();
+                let mut bytes = 0u64;
+                for k in &keys[start..] {
+                    if !out.is_empty() && bytes >= max_bytes {
+                        break;
+                    }
+                    let rec = key_of(k).and_then(|(kind, digest)| {
+                        objects.read_record(digest, kind).map_err(|e| e.to_string())
+                    });
+                    match rec {
+                        Ok(r) => {
+                            bytes += r.len() as u64;
+                            out.push(Some(r));
+                        }
+                        Err(e) => {
+                            tracing::debug!("cannot send a CAS object: {e}");
+                            out.push(None);
+                        }
+                    }
+                }
+                out
+            })
+            .await
+            .map_err(|e| format!("internal error: {e}"))
+        })
+    }
 }
 
 /// A published pack of the objects `keys` (each read and verified).
@@ -290,6 +460,20 @@ pub(crate) async fn serve_op(
     op: Op,
     payload: &mut Payload<'_>,
 ) -> Result<Vec<u8>, OpError> {
+    if op == Op::CasPushStream {
+        let mut sink = StoreSink::new(Arc::clone(daemon));
+        let sum = wcas::receive_push(payload, &mut sink, wcas::CommitWindow::default())
+            .await
+            .map_err(OpError::new)?;
+        tracing::debug!(
+            "pushed stream: {} records ({} new, {} rejected), {} commits",
+            sum.received,
+            sum.stored,
+            sum.rejected,
+            sum.commits
+        );
+        return Ok(sum.encode());
+    }
     let body = payload
         .read_to_end_bounded(wcas::MAX_REQUEST)
         .await
@@ -299,6 +483,25 @@ pub(crate) async fn serve_op(
     tokio::task::spawn_blocking(move || serve_blocking(&d, &roots, op, &body))
         .await
         .map_err(|e| OpError::new(format!("internal error: {e}")))?
+        .map_err(OpError::new)
+}
+
+/// Serve `CasFetchStream`: the objects `body` asks for, as a record
+/// stream read from the store as it is sent.
+pub(crate) async fn serve_stream(
+    daemon: &Arc<Daemon>,
+    op: Op,
+    body: Vec<u8>,
+    out: &mut wcas::StreamWriter<NarSink>,
+) -> Result<(), OpError> {
+    if op != Op::CasFetchStream {
+        return Err(OpError::unsupported(op));
+    }
+    let mut r = Reader::new(&body);
+    let keys = r.keys().map_err(op_err)?;
+    r.end().map_err(op_err)?;
+    wcas::serve_fetch(keys, out, &mut StoreSource(Arc::clone(daemon)))
+        .await
         .map_err(OpError::new)
 }
 
@@ -440,3 +643,7 @@ impl CasImport for CasImporter {
 #[cfg(test)]
 #[path = "cas_ops_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "cas_stream_tests.rs"]
+mod stream_tests;
