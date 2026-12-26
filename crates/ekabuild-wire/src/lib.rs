@@ -26,6 +26,7 @@
 //! shape and decoding the buffered bytes.
 
 pub mod aio;
+pub mod cas;
 pub mod client;
 pub mod codec;
 pub mod daemon;

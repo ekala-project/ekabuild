@@ -285,3 +285,57 @@ This is a first cut at `docs/m4-design.md` §7 step 1, not the WP9 experiment. T
 - Base selection must handle hashed file names; a rename-blind matcher loses most of the rustc gain.
 - Publisher CPU is real: about 6 minutes on 20 threads for this one week.
 - The client needs the base blob in its CAS (true for an update from the previous generation; the cold tier keeps it within retention).
+
+## M4b transfer (byte deltas, WP9)
+
+*Run 2026-12-25 on the same workstation, same harness and fixtures as "M4a transfer" (`conformance/bench/update-delta/bench.sh`, now with deltas by default; `--no-deltas` gives the M4a caches). Raw JSON and the fixture push summaries are in `results/m4b-transfer/`. The binaries were the workspace's `cargo build --release` (the flake app `nix run .#bench-update-delta` runs the same script against the Nix-built package).*
+
+### What changed
+
+- **Format.** `delta.v1` objects (kind 4) in their own published packs, listed in the manifest's delta section (`crates/ekacas/FORMATS.md` §7). Each one is a `zstd --patch-from` frame from a base blob to a target blob, with both digests and both sizes in a fixed header.
+- **Push** (`ekabuild push --delta-base ROOT…`). Bases are chosen by name, as in the quick estimate above. The base path is the same `name-version`, else the same name with the version component dropped, else the same pname. The base file is the same relative path, else equal once 16-hex hashes are masked and the version is replaced. A delta is computed at zstd 19 with long-distance matching and a window covering base and target. It is published only if it is below 50% of the published records of the target's chunks that the base lacks (`--delta-margin`). Every earlier revision was named as a base generation: R-2d from R-7d; R-1d from R-7d and R-2d; R0 from all three. A client on any of them therefore finds deltas from what it has.
+- **Client.** For each file with missing chunks, the client looks for a delta whose base blob its CAS holds and whose record is smaller than those chunks. It fetches the delta records (coalesced, 4 KiB gap) and applies each to the base read from the CAS. The output is accepted only if its BLAKE3 is the target digest and it re-chunks to the manifest's blob index; anything else falls back to chunks. Memory is bounded by a daemon-wide 1 GiB budget for base and target, with no zstd window buffer.
+
+### Fixture push
+
+| Revision | New paths | Delta pairs tried | Deltas published | Delta bytes | Chunk bytes they replace |
+|---|---|---|---|---|---|
+| R-2d (bases R-7d) | 764 | 51,649 | 10,441 | 128.1 MiB | 710.0 MiB |
+| R-1d (R-7d, R-2d) | 23 | 2,655 | 441 | 56.3 MiB | 193.3 MiB |
+| R0 (R-7d, R-2d, R-1d) | 6 | 3,738 | 407 | 72.2 MiB | 241.4 MiB |
+| system-33 (system-32) | 93 | 833 | 20 | 1.0 MiB | 3.3 MiB |
+
+- **Cache size.** The channel cache grows from 3.4 to 3.7 GiB (+8%), because one target gets a delta per base generation.
+- **Publisher CPU.**
+  - Pushing R-2d took 16 min, against about 3 min without deltas.
+  - The firefox 162 `libxul.so` version change (250 MB, a 30 MB patch) alone runs about 10 min on one thread at zstd 19. The rest runs in parallel under an 8 GiB memory budget.
+
+### Results (MiB)
+
+| Scenario | Stock | M4a CAS | **M4b CAS** (data + metadata) | **Stock / CAS** | Target (D1, M4b) | Metadata share | Requests (M4a → M4b) | Update wall time | Rollback bytes | Rollback median |
+|---|---|---|---|---|---|---|---|---|---|---|
+| daily | 129.7 | 84.0 (1.54×) | **26.7** (25.5 + 1.2) | **4.85×** | ≥ 2: pass | 4.7% | 77 → 48 | 3.1 s | 0 | 1.07 s |
+| daily-b | 134.1 | 102.4 (1.31×) | **41.0** (39.7 + 1.3) | **3.27×** | ≥ 2: pass | 3.1% | 114 → 155 | 3.9 s | 0 | 1.10 s |
+| weekly | 1797.3 | 821.5 (2.19×) | **244.2** (222.3 + 21.8) | **7.36×** | **≥ 5: pass** | 9.0% | 1695 → 7354 | 50.6 s | 0 | 22.4 s (≤ 35) |
+| E1 | 185.9 | 29.7 (6.25×) | **27.5** (25.6 + 1.9) | **6.77×** | ≥ 5: pass | 6.7% | 213 → 215 | 6.5 s | 0 | 1.71 s |
+
+- **Every scenario meets its M4b target**, and weekly is 7.36× against the ≥ 5× of Decision 30.
+  - The weekly result matches the quick estimate: 222 MiB of data against 236 MiB predicted.
+  - The rebuilds collapse to tiny patches. The remainder is mostly the version changes (firefox, rustc, python) and files without a base.
+- **Rollback still fetches 0 bytes and 0 requests** in every round of every scenario. Weekly rounds took 14.0, 22.4 and 37.2 s; as before, they are writeback-bound (concern 133).
+- **No NAR fallbacks and no 404s.**
+- **The M4a "metadata ≤ 3%" criterion no longer holds.** Manifests did not grow (weekly 21.4 → 21.8 MiB; the extra delta entries cost little), but data shrank 3.6× around them. Manifest size is now the largest lever left: concern 129 (a manifest carries a 49-byte location for every object, including the ones the client has).
+- **Requests.**
+  - Weekly makes 4.3× more range requests: 6571 small delta runs, because deltas from different bases interleave in the delta packs.
+  - On loopback the update itself is no slower: 50.6 s against 55–71 s for M4a.
+  - On a high-latency link, grouping each delta pack by base generation would cut the request count (concern 158).
+
+### Verdict on the M4b gate (Decision 30)
+
+| Criterion | Result |
+|---|---|
+| Weekly ≥ 5× | **Pass**, 7.36× |
+| Daily ≥ 2× (D1) | **Pass**, 4.85× and 3.27× |
+| E1 ≥ 5× | **Pass**, 6.77× |
+| Rollback fetches 0 bytes | **Pass**, every round |
+| Fallback | Unchanged. Delta failures are per file and fall back to chunks (`ekabuild-subst/tests/cas_cache.rs`: lying base, missing base) |

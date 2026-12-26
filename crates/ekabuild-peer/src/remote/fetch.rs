@@ -3,6 +3,10 @@
 //! first. The sink (ekabuildd's, WP5) checks signatures or content
 //! addresses before anything becomes valid at home.
 //!
+//! From an ekabuildd remote, with a sink that has a CAS side, paths come
+//! back by CAS delta instead ([`super::cas::fetch`]), through the same
+//! trust check.
+//!
 //! Also the relay side: a machine as a [`PathSource`] for staging on
 //! another machine (§4.1, through home without registering).
 
@@ -81,6 +85,17 @@ pub(crate) async fn fetch(
     });
     let t0 = Instant::now();
     let mut bytes = 0u64;
+    // By CAS delta when the remote and the sink both can (§2.4); the
+    // rest as NARs.
+    let mut order = order;
+    if let Some(cas_sink) = sink.cas()
+        && super::cas::client(&mut conn).is_some()
+    {
+        let (rest, got) = super::cas::fetch(core, &mut conn, &cas_sink, &order).await?;
+        bytes += got;
+        order = rest;
+    }
+    let total = paths.len();
     for p in &order {
         let info = &infos[p];
         let (tx, rx) = tokio::io::duplex(PIPE);
@@ -109,13 +124,13 @@ pub(crate) async fn fetch(
     conn.release();
     core.counters
         .fetched_paths
-        .fetch_add(order.len() as u64, Ordering::Relaxed);
+        .fetch_add(total as u64, Ordering::Relaxed);
     core.counters
         .fetched_bytes
         .fetch_add(bytes, Ordering::Relaxed);
     core.calib
         .lock()
-        .transfer(false, order.len() as u64, bytes, t0.elapsed().as_secs_f64());
+        .transfer(false, total as u64, bytes, t0.elapsed().as_secs_f64());
     Ok(())
 }
 
@@ -146,6 +161,10 @@ impl PathSource for MachineSource {
                 Err(_) => Err(format!("querying '{}': timed out", core.uri)),
             }
         })
+    }
+
+    fn cas(&self) -> Option<Arc<dyn super::CasSource>> {
+        Some(Arc::new(super::cas::MachineCas(Arc::clone(&self.0))))
     }
 
     fn nar(&self, path: StorePath) -> BoxFuture<'static, Result<NarStream, String>> {

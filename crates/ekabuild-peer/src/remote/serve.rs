@@ -37,6 +37,17 @@ impl ServeExecutor {
 
 remote_executor_impl!(ServeExecutor);
 
+/// What a remote build takes from the requesting client's settings, as
+/// the job's [`JobContext`](ekabuild_sched::JobContext) (the daemon puts
+/// it there; without one, the defaults apply).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RemoteJobOptions {
+    /// `--keep-failed`: sent to `ssh://` remotes (serve ≥ 2.7
+    /// `BuildOptions`), as upstream's `LegacySSHStore` does; the worker
+    /// protocol's `BuildDerivation` has no such field.
+    pub keep_failed: bool,
+}
+
 /// Build `job` on `conn`. Timeouts and the log limit are the scheduler's
 /// (it drops the connection), so none are sent.
 pub(super) async fn build(
@@ -58,7 +69,11 @@ pub(super) async fn build(
         max_log_size: 0,
         nr_repeats: 0,
         enforce_determinism: false,
-        keep_failed: false,
+        keep_failed: job
+            .context
+            .as_ref()
+            .and_then(|c| c.get::<RemoteJobOptions>())
+            .is_some_and(|o| o.keep_failed),
     };
     let Client::Serve(c) = &mut conn.client else {
         return Err(Built::Failed(misc_failure(

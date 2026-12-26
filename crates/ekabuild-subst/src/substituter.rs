@@ -316,6 +316,11 @@ impl Substituter {
         self.inner.cas.fetcher().stats()
     }
 
+    /// Byte deltas applied and delta record bytes fetched (M4b).
+    pub fn cas_delta_stats(&self) -> (u64, u64) {
+        self.inner.cas.delta_stats()
+    }
+
     /// `sink` as a [`CasSink`], if chunked substitution is enabled and the
     /// sink supports it.
     fn cas_sink(&self, sink: &Arc<dyn NarSink>) -> Option<Arc<dyn CasSink>> {

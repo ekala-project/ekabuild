@@ -385,8 +385,9 @@ impl ImportGate {
 
     /// Whether a floating-CA realisation from `from` may be registered
     /// (§5.2): from `trusted` machines, or after `verified` agreement.
-    /// (The scheduler registers realisations from `trusted` executors only
-    /// so far; `verified` re-runs are not placed yet, concern 149.)
+    /// (The scheduler itself places the confirming run of a `verified`
+    /// machine and registers the realisation only on agreement, so the
+    /// daemon does not call this yet.)
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn check_trace(
         &self,
@@ -568,6 +569,13 @@ impl ImportSink for DaemonImportSink {
             }
         })
     }
+    /// Copy-back by CAS delta, through the same gate ([`adopt_remote`]).
+    fn cas(&self) -> Option<Arc<dyn ekabuild_sched::executor::CasImport>> {
+        Some(Arc::new(crate::cas_ops::CasImporter {
+            daemon: Arc::downgrade(&self.daemon),
+            gate: Arc::clone(&self.gate),
+        }))
+    }
 }
 
 /// Pumps `nar` into a blocking ingest of `info`. `Ok(false)`: the path
@@ -636,23 +644,21 @@ fn ingest_blocking(
 
 /// The import check for an ekabuildd-to-ekabuildd CAS copy-back
 /// (`docs/m5-design.md` §2.4; concern 144 (g)): the same trust check as
-/// [`DaemonImportSink::import`], before `adopt_tree` makes the path valid
-/// from objects already in the CAS. `adopt_tree` re-renders the tree's NAR
-/// and verifies narHash and narSize before anything is published, which
-/// is the content check for signed and agreed paths, and for
-/// content-addressed ones only when the address is a SHA-256 NAR hash
-/// (then it *is* the narHash). Other content addresses (flat, text, git,
-/// other algorithms) are refused here: copy those back as NARs, where the
-/// address is re-derived from the content. Blocking.
-#[cfg_attr(not(test), allow(dead_code))] // WP7's `CasAdoptPaths` copy-back
+/// [`DaemonImportSink::import`], before the path is adopted from objects
+/// already in the CAS ([`crate::cas_ops::adopt`]: temp-rooted in `roots`,
+/// locked, the tree re-rendered and its narHash and narSize verified before
+/// anything is published, references valid, and a content address checked
+/// against the content). A tree that does not render to what the machine
+/// claimed is a rejection, as a NAR whose hash does not match. Blocking.
 pub(crate) fn adopt_remote(
-    daemon: &Daemon,
+    daemon: &Arc<Daemon>,
+    roots: &Roots,
     gate: &ImportGate,
     from: &ExecutorId,
     class: TrustClass,
-    info: &ValidPathInfo,
-    root: &ekacas::Node,
+    a: &ekabuild_subst::cas::trust::Assessed,
 ) -> Result<(), FetchError> {
+    let info = &a.path.info;
     let p = daemon.print(&info.path);
     let uri = gate.uri_of(from);
     let verdict = match gate.check(from, class, info) {
@@ -662,30 +668,9 @@ pub(crate) fn adopt_remote(
             return Err(FetchError::Rejected(msg));
         }
     };
-    if verdict == Verdict::ContentAddress {
-        let nar_sha256 = info.info.ca.as_ref().is_some_and(|ca| {
-            ca.method == ekabuild_core::ContentAddressMethod::NixArchive
-                && ca.hash.algo() == ekabuild_core::HashAlgo::Sha256
-                && ca.hash == info.info.nar_hash
-        });
-        if !nar_sha256 {
-            return Err(FetchError::Lost(Lost::new(
-                LostAt::AfterBuild,
-                format!(
-                    "'{p}' from '{uri}': its content address is not a NAR hash; \
-                     it must be copied as a NAR"
-                ),
-            )));
-        }
-    }
-    if daemon
-        .is_valid(&info.path)
-        .map_err(|e| FetchError::Lost(Lost::new(LostAt::AfterBuild, e.msg)))?
-    {
-        return Ok(());
-    }
-    match daemon.store.adopt_tree(&daemon.store_dir_path, info, root) {
-        Ok(()) => {
+    match crate::cas_ops::adopt(daemon, roots, a) {
+        Ok(false) => Ok(()),
+        Ok(true) => {
             if verdict == Verdict::UnsignedOptOut {
                 tracing::warn!(
                     "imported unsigned '{p}' from '{uri}' (builder-trust: trusted-unsigned)"
@@ -695,13 +680,13 @@ pub(crate) fn adopt_remote(
             gate.forget(&info.path);
             Ok(())
         }
-        Err(e @ ekabuild_store::StoreError::NarMismatch { .. }) => {
+        Err(crate::cas_ops::AdoptError::Content(e)) => {
             gate.note_rejected();
             Err(FetchError::Rejected(format!(
                 "output '{p}' built on '{uri}': {e}"
             )))
         }
-        Err(e) => Err(FetchError::Lost(Lost::new(
+        Err(crate::cas_ops::AdoptError::Local(e)) => Err(FetchError::Lost(Lost::new(
             LostAt::AfterBuild,
             format!("importing '{p}' from '{uri}': {e}"),
         ))),
@@ -1413,27 +1398,39 @@ mod tests {
     }
 
     /// The CAS copy-back path checks trust before adopting anything, and
-    /// refuses content addresses `adopt_tree` cannot verify.
+    /// rejects a tree that is not what the machine claimed.
     #[test]
     fn adopt_remote_checks_trust_first() {
         let f = fixture();
         let gate = daemon_gate(&f);
+        let roots: Roots = Arc::new(f.daemon.temp_roots.session("test"));
         let node = ekacas::Node::Symlink {
             target: ekacas::SymlinkTarget::new(b"x".to_vec()).unwrap(),
         };
+        let assessed = |info: &ValidPathInfo| ekabuild_subst::cas::trust::Assessed {
+            path: ekabuild_subst::sink::CasPathInfo {
+                info: info.clone(),
+                root: node.clone(),
+                cas_sigs: BTreeSet::new(),
+            },
+            level: ekabuild_subst::cas::TrustLevel::Hint,
+            ca_verified: false,
+        };
         // Unsigned from a strict machine: refused and counted.
         let (out, _) = ia("tree", b"tree");
-        let err = adopt_remote(&f.daemon, &gate, &id("a"), T, &out, &node).unwrap_err();
+        let err = adopt_remote(&f.daemon, &roots, &gate, &id("a"), T, &assessed(&out)).unwrap_err();
         assert!(
             matches!(&err, FetchError::Rejected(m) if m.contains("lacks a valid signature")),
             "{err:?}"
         );
         assert_eq!(gate.counts().rejected, 1);
         assert!(!valid(&f, &out.path));
-        // A flat content address cannot be verified from a tree.
+        // Content-addressed (no signature needed), but the tree is not
+        // what the machine claimed: rejected, nothing valid.
         let fh = Hash::compute(HashAlgo::Sha256, b"flat");
         let mut flat_info =
             UnkeyedValidPathInfo::new(Hash::compute(HashAlgo::Sha256, &nar_of(b"flat")));
+        flat_info.nar_size = nar_of(b"flat").len() as u64;
         flat_info.ca = Some(ContentAddress {
             method: ContentAddressMethod::Flat,
             hash: fh.clone(),
@@ -1450,11 +1447,13 @@ mod tests {
                 .unwrap(),
             info: flat_info,
         };
-        let err = adopt_remote(&f.daemon, &gate, &id("x"), T, &flat, &node).unwrap_err();
+        let err =
+            adopt_remote(&f.daemon, &roots, &gate, &id("x"), T, &assessed(&flat)).unwrap_err();
         assert!(
-            matches!(&err, FetchError::Lost(l) if l.reason.contains("copied as a NAR")),
+            matches!(&err, FetchError::Rejected(m) if m.contains("render to")),
             "{err:?}"
         );
+        assert_eq!(gate.counts().rejected, 2);
         assert!(!valid(&f, &flat.path));
     }
 }

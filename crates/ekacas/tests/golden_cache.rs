@@ -668,3 +668,63 @@ fn record_rejections() {
         Err(RecordError::Truncated)
     );
 }
+
+#[test]
+fn delta_golden() {
+    use ekacas::delta::{self, DELTA_HEADER_LEN, Delta, DeltaError};
+    // A hash-only rebuild of a 100 kB file.
+    let base = noise("delta-base", 100_000);
+    let mut target = base.clone();
+    target[40_000..40_032].copy_from_slice(&[0x5a; 32]);
+    let (bd, td) = (BlobDigest::of(&base), BlobDigest::of(&target));
+    let d = Delta::compute(&base, &target, 19).unwrap();
+    // The header is exact; the zstd frame only has to decode.
+    let enc = d.encode();
+    let file = golden("rebuild.ekd", &enc, false);
+    let mut header = Vec::new();
+    header.extend_from_slice(bd.as_bytes());
+    header.extend_from_slice(td.as_bytes());
+    header.extend_from_slice(&100_000u64.to_le_bytes());
+    header.extend_from_slice(&100_000u64.to_le_bytes());
+    assert_eq!(&file[..DELTA_HEADER_LEN], &header[..]);
+    assert_eq!(&enc[..DELTA_HEADER_LEN], &header[..]);
+    let g = Delta::decode(&file).unwrap();
+    assert_eq!((g.base(), g.target()), (bd, td));
+    assert_eq!(g.apply(&base).unwrap(), target);
+    assert!(file.len() < 200, "{}", file.len());
+
+    // Its record: kind 4, raw, keyed by BLAKE3 of the object.
+    let rec = g.record().bytes;
+    let len = (file.len() as u32).to_le_bytes();
+    assert_eq!(&rec[..5], b"EKOB\x04");
+    assert_eq!(&rec[5..37], Digest::of(&file).as_bytes());
+    assert_eq!(rec[37], 0);
+    assert_eq!((&rec[38..42], &rec[42..46]), (&len[..], &len[..]));
+    assert_eq!(&rec[46..], &file[..]);
+    let (back, key, n) = delta::parse_record(&rec).unwrap();
+    assert_eq!((back, key, n), (g.clone(), Digest::of(&file), rec.len()));
+    // Not a record kind of the object store.
+    assert_eq!(
+        ekacas::pack::parse_header(&rec).err(),
+        Some(RecordError::UnknownKind(4))
+    );
+
+    // Strict decoding.
+    let mut swapped = file.clone();
+    swapped[..32].copy_from_slice(td.as_bytes());
+    swapped[32..64].copy_from_slice(bd.as_bytes());
+    assert_eq!(
+        Delta::decode(&swapped).unwrap().apply(&target),
+        Err(DeltaError::TargetMismatch)
+    );
+    let mut big = file.clone();
+    big[64..72].copy_from_slice(&(ekacas::delta::MAX_DELTA_BLOB + 1).to_le_bytes());
+    assert!(matches!(Delta::decode(&big), Err(DeltaError::Size { .. })));
+    let mut skippable = file.clone();
+    skippable.truncate(DELTA_HEADER_LEN);
+    skippable.extend_from_slice(&[0x50, 0x2a, 0x4d, 0x18, 0, 0, 0, 0]);
+    assert!(matches!(
+        Delta::decode(&skippable),
+        Err(DeltaError::Frame(_))
+    ));
+}

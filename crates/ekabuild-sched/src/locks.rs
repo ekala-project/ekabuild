@@ -102,6 +102,20 @@ impl OutputLocks {
         }
     }
 
+    /// Take the lock on `path`, blocking the thread until it is free.
+    /// Call from a blocking context (not on a runtime worker).
+    fn lock_path_blocking(self: &Arc<Self>, path: &StorePath) -> PathLockGuard {
+        let key = LockKey::Path(path.clone());
+        let m = self.get(&key);
+        let guard = Arc::clone(&m).blocking_lock_owned();
+        PathLockGuard {
+            locks: Arc::clone(self),
+            key,
+            m,
+            guard: Some(guard),
+        }
+    }
+
     /// Drops `key`'s map entry if `m` (ours) and the map's are the last
     /// references.
     fn release_entry(&self, key: &LockKey, m: &Arc<AsyncMutex<()>>) {
@@ -133,6 +147,16 @@ impl PathLocks {
     /// Take the lock on `path` if no build holds it; `None` if one does.
     pub fn try_lock(&self, path: &StorePath) -> Option<PathLockGuard> {
         self.0.try_lock_path(path)
+    }
+
+    /// Take the lock on `path`, waiting while a build holds it: the final
+    /// path of a floating content-addressed output, which the scheduler
+    /// could not lock before the build (its path was not known). Upstream
+    /// locks it the same way, waiting (`derivation-builder-impl.cc`, "Lock
+    /// final output path, if not already locked"). Blocks the thread: call
+    /// from a blocking context (registration runs in `spawn_blocking`).
+    pub fn lock_blocking(&self, path: &StorePath) -> PathLockGuard {
+        self.0.lock_path_blocking(path)
     }
 }
 

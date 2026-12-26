@@ -75,6 +75,26 @@ let
   subset = tests != [ ];
   suffix = lib.optionalString subset "-subset";
 
+  # Orchestrator-side remote-build ports (docs/m5-design.md §1.4 gate 2):
+  # conformance/remote/orchestrator-*.sh, run as the meson suite
+  # `ekabuild-remote` next to upstream's tests (they source its common.sh
+  # and use its .nix files); the other files there are sourced helpers.
+  remoteDir = ../conformance/remote;
+  remoteTests = lib.sort lib.lessThan (
+    lib.filter (n: lib.hasPrefix "orchestrator-" n && lib.hasSuffix ".sh" n) (
+      lib.attrNames (builtins.readDir remoteDir)
+    )
+  );
+  remoteSuite = ''
+    suites += {
+      'name' : 'ekabuild-remote',
+      'deps' : [],
+      'tests' : [
+    ${lib.concatMapStrings (t: "    '${t}',\n") remoteTests}  ],
+      'workdir' : meson.current_source_dir(),
+    }
+  '';
+
   shim = callPackage ../conformance/upstream/shim.nix {
     inherit (upstream) nix-cli;
     ekabuild = if backend == "ekabuild" then ekabuild else null;
@@ -114,6 +134,11 @@ let
             --replace-fail '# Regression test: cancelled builds should not be reported as failures' \
               '_EKABUILD_DAEMON_EXTRA_CONFIG=$_ekabuildSavedConfig restartDaemon
           # Regression test: cancelled builds should not be reported as failures'
+
+          # The `ekabuild-remote` suite (see `remoteSuite`).
+          cp ${remoteDir}/*.sh .
+          substituteInPlace meson.build --replace-fail 'foreach suite : suites' \
+            ${lib.escapeShellArg remoteSuite}'foreach suite : suites'
 
           # The ssh-ng remote side goes through the shim's nix-daemon too.
           for f in common/nix2-daemon-stdio.sh common/nix2-daemon-untrusting.sh; do

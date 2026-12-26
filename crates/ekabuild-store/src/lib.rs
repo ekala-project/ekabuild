@@ -24,6 +24,9 @@
 //!   ([`ObjectStore::ingest_records`](objects::ObjectStore::ingest_records)),
 //!   committing trees already in the CAS ([`Store::adopt_trees`]), the
 //!   `CASSig`s of paths ([`Store::path_cas_sigs`]) and the [`cold`] tier.
+//! - M5 (`docs/m5-design.md` §2.4): the [`inventory`] journal of valid
+//!   paths ([`Store::inventory_since`]) that ekabuildd builders serve to
+//!   their orchestrators.
 //!
 //! See `docs/m1-design.md`.
 
@@ -37,6 +40,7 @@ mod fsutil;
 mod import;
 mod index_db;
 mod ingest;
+pub mod inventory;
 pub mod manifest;
 mod materialise;
 pub mod objects;

@@ -625,3 +625,85 @@ async fn publishes_at_a_higher_zstd_level() {
         sizes[1]
     );
 }
+
+/// `--delta-base` (M4b): a rebuilt path gets a byte delta from the same
+/// file of the previous generation; a client holding that generation
+/// substitutes the new one.
+#[tokio::test(flavor = "multi_thread")]
+async fn publishes_byte_deltas_from_a_previous_generation() {
+    let mut d = Daemon::start("");
+    let old = store_path(1, "lib-1.0");
+    let new = store_path(3, "lib-1.0");
+    let big = noise(300 << 10, 42);
+    let mut big2 = big.clone();
+    big2[1000..1024].copy_from_slice(b"/nix/store/a-new-hash-xx");
+    big2[200_000..200_032].copy_from_slice(&[9; 32]);
+    let (old_nar, new_nar) = (lib_nar(&big), lib_nar(&big2));
+    let mut c = d.connect().await;
+    c.add(info(&old, &old_nar, &[]), &old_nar).await;
+    c.add(info(&new, &new_nar, &[]), &new_nar).await;
+    drop(c);
+
+    let home = TestDir::new().unwrap();
+    let cache = home.path().join("cache");
+    let to = format!("file://{}", cache.display());
+    let key_file = write_key(home.path());
+    let k = key_file.to_str().unwrap();
+    let (old_full, new_full) = (d.store_dir.display(&old), d.store_dir.display(&new));
+    d.push(
+        home.path(),
+        &["--to", &to, "--key", k, "--no-nar", &old_full],
+    );
+    let out = d
+        .push_cmd(
+            home.path(),
+            &[
+                "--to",
+                &to,
+                "--key",
+                k,
+                "--no-nar",
+                "--delta-base",
+                &old_full,
+                &new_full,
+            ],
+        )
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert!(err.contains("deltas: tried 1, published 1 "), "{err}");
+
+    // The manifest names the delta; its record turns the old file into the
+    // new one.
+    let m = PathManifest::decode(
+        &std::fs::read(cache.join(manifest_path(new.hash_part()).unwrap())).unwrap(),
+    )
+    .unwrap();
+    let deltas: Vec<_> = m.layout.deltas().iter().collect();
+    assert_eq!(deltas.len(), 1);
+    let ((target, base), loc) = deltas[0];
+    assert_eq!(
+        (*target, *base),
+        (ekacas::BlobDigest::of(&big2), ekacas::BlobDigest::of(&big))
+    );
+    let pack = std::fs::read(cache.join(&*loc.pack)).unwrap();
+    let rec = &pack[loc.offset as usize..][..loc.record_len as usize];
+    let (delta, _, _) = ekacas::delta::parse_record(rec).unwrap();
+    assert_eq!(delta.apply(&big).unwrap(), big2);
+    assert!(loc.record_len < 1024, "{}", loc.record_len);
+
+    // A client with the old generation substitutes the new one.
+    d.wipe_and_restart();
+    let mut c = d.connect().await;
+    let pk = key().to_public_key().unwrap().to_string_repr();
+    c.call(&settings(&[
+        ("substituters", &to),
+        ("trusted-public-keys", &pk),
+    ]))
+    .await
+    .unwrap();
+    c.call(&Request::EnsurePath(old.clone())).await.unwrap();
+    c.call(&Request::EnsurePath(new.clone())).await.unwrap();
+    assert_eq!(c.nar_from_path(&new).await, new_nar);
+}

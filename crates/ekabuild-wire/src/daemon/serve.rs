@@ -328,7 +328,8 @@ async fn perform_op<H: OpHandler>(
         },
         Request::AddMultipleToStore(_)
         | Request::AddBuildLog(_)
-        | Request::AddToStoreScanning(_) => Payload::framed(reader, limits.max_frame),
+        | Request::AddToStoreScanning(_)
+        | Request::Private(_) => Payload::framed(reader, limits.max_frame),
         _ => Payload::empty(),
     };
 
@@ -411,6 +412,10 @@ fn late_check(req: &Request, trusted: bool) -> Option<OpError> {
         Request::QueryActiveBuilds if !trusted => {
             Some(err("you are not privileged to query active builds"))
         }
+        Request::Private(op) if !trusted => Some(OpError::new(format!(
+            "you are not privileged to use the ekabuild operation {}",
+            op.name()
+        ))),
         _ => None,
     }
 }
@@ -544,5 +549,6 @@ async fn dispatch<H: OpHandler>(
         Request::AddToStoreScanning(r) => {
             R::ValidPathInfo(h.add_to_store_scanning(cx, r, payload).await?)
         }
+        Request::Private(op) => R::Framed(h.private_op(cx, op, payload).await?),
     })
 }

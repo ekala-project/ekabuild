@@ -86,9 +86,9 @@ use parking_lot::Mutex;
 use tokio::sync::{Semaphore, mpsc};
 
 pub use executor::{
-    BuildEvent, BuildJob, BuiltOutputs, EventSink, Executor, ExecutorId, FetchError, ImportSink,
-    JobContext, JobShape, LogJson, Lost, LostAt, Rejection, RemoteExecutor, RemoteOutput,
-    RemoteOutputs, RunFailure, RunOutcome, TrustClass,
+    BuildEvent, BuildJob, BuiltOutputs, CasImport, EventSink, Executor, ExecutorId, FetchError,
+    ImportSink, JobContext, JobShape, LogJson, Lost, LostAt, Rejection, RemoteExecutor,
+    RemoteOutput, RemoteOutputs, RunFailure, RunOutcome, TrustClass,
 };
 pub use locks::{PathLockGuard, PathLocks};
 pub use place::{ExecutorSet, MachineSpec, PlaceConfig, Remotes, StagingPlan};

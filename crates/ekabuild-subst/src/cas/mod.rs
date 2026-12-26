@@ -20,11 +20,18 @@
 //!    which renders the NAR from the CAS: the path becomes valid only if the
 //!    rendered narHash and narSize equal the signed ones.
 //!
+//! With byte deltas (M4b, [`delta`]), step 3 first fetches, for files
+//! whose base blob the local CAS holds, a `zstd --patch-from` delta
+//! instead of the file's missing chunks, applies it and verifies the
+//! output against the target blob digest; whatever fails is fetched as
+//! chunks.
+//!
 //! Any failure falls back, **per path**, to the stock NAR of the same
 //! cache: no manifest, an invalid or untrusted manifest, an object that
 //! cannot be fetched, a cache that ignores `Range` for large packs, or a
 //! narHash mismatch (which also marks the manifest bad for an hour).
 
+pub mod delta;
 pub mod fetch;
 pub mod local;
 pub mod plan;
@@ -90,6 +97,11 @@ pub struct CasConfig {
     /// narHash and narSize** serves it instead (identical content, fewer
     /// bytes).
     pub prefer_chunked: bool,
+    /// Use byte deltas (M4b) listed in manifests (default true).
+    pub deltas: bool,
+    /// Bytes of bases and targets that delta applications may hold at
+    /// once, daemon-wide (1 GiB; one delta needs at most 1 GiB).
+    pub delta_memory: u64,
 }
 
 impl Default for CasConfig {
@@ -110,6 +122,8 @@ impl Default for CasConfig {
             listings: true,
             batch_bytes: 64 << 20,
             prefer_chunked: true,
+            deltas: true,
+            delta_memory: 1 << 30,
         }
     }
 }
@@ -185,6 +199,13 @@ pub struct CasState {
     manifests: Mutex<HashMap<CacheKey, CachedManifest>>,
     bad: Mutex<HashMap<CacheKey, Instant>>,
     listings: Mutex<HashMap<CacheKey, Instant>>,
+    /// Delta memory budget, in MiB permits.
+    delta_memory: Arc<tokio::sync::Semaphore>,
+    delta_memory_mib: u32,
+    /// Targets being produced from a delta (one application per target).
+    delta_locks: Mutex<HashMap<ekacas::BlobDigest, Arc<tokio::sync::Mutex<()>>>>,
+    delta_applied: std::sync::atomic::AtomicU64,
+    delta_bytes: std::sync::atomic::AtomicU64,
 }
 
 /// Cap on cached manifests (they can be large).
@@ -192,8 +213,15 @@ const MAX_CACHED_MANIFESTS: usize = 4096;
 
 impl CasState {
     pub fn new(config: CasConfig) -> Self {
+        let mib = u32::try_from((config.delta_memory >> 20).max(1)).unwrap_or(u32::MAX >> 4);
+        let mib = mib.min(tokio::sync::Semaphore::MAX_PERMITS as u32);
         Self {
             fetcher: CasFetcher::new(&config),
+            delta_memory: Arc::new(tokio::sync::Semaphore::new(mib as usize)),
+            delta_memory_mib: mib,
+            delta_locks: Mutex::new(HashMap::new()),
+            delta_applied: std::sync::atomic::AtomicU64::new(0),
+            delta_bytes: std::sync::atomic::AtomicU64::new(0),
             config,
             manifests: Mutex::new(HashMap::new()),
             bad: Mutex::new(HashMap::new()),
@@ -207,6 +235,42 @@ impl CasState {
 
     pub fn fetcher(&self) -> &CasFetcher {
         &self.fetcher
+    }
+
+    /// Deltas applied and delta record bytes fetched, since start.
+    pub fn delta_stats(&self) -> (u64, u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        (
+            self.delta_applied.load(Relaxed),
+            self.delta_bytes.load(Relaxed),
+        )
+    }
+
+    fn note_deltas(&self, o: delta::DeltaOutcome) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.delta_applied.fetch_add(o.applied, Relaxed);
+        self.delta_bytes.fetch_add(o.bytes, Relaxed);
+    }
+
+    /// Waits until `bytes` of delta memory are free (at most the whole
+    /// budget is taken, so one large delta always proceeds alone).
+    async fn delta_memory(
+        &self,
+        bytes: u64,
+    ) -> Result<tokio::sync::OwnedSemaphorePermit, tokio::sync::AcquireError> {
+        let mib = u32::try_from(bytes.div_ceil(1 << 20))
+            .unwrap_or(u32::MAX)
+            .clamp(1, self.delta_memory_mib);
+        self.delta_memory.clone().acquire_many_owned(mib).await
+    }
+
+    /// The lock of delta target `target`.
+    fn delta_lock(&self, target: ekacas::BlobDigest) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self.delta_locks.lock();
+        if locks.len() >= 1024 {
+            locks.retain(|_, l| Arc::strong_count(l) > 1);
+        }
+        locks.entry(target).or_default().clone()
     }
 
     /// Whether `cache` is used as a CAS source for paths of `ours`: it

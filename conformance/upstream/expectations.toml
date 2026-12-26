@@ -60,6 +60,21 @@
 "submit-reference" = "pass"
 "text-hashed-output" = "pass"
 
+[ekabuild-remote]
+# Orchestrator-side ports of upstream's remote-build tests
+# (conformance/remote/, docs/m5-design.md §1.4 gate 2): the daemon under
+# test is the orchestrator. Not part of upstream's suite, so not in the
+# control baseline counts.
+"orchestrator-content-addressed-fixed" = "pass"
+"orchestrator-content-addressed-floating" = "pass"
+"orchestrator-input-addressed" = "pass"
+"orchestrator-lazy-copy-back" = "pass"
+"orchestrator-post-hook" = { xfail = "M5: ekabuildd does not run the host's post-build-hook for remote builds (with lazy copy-back, intermediates never come home)" }
+"orchestrator-test-daemon-remotes" = "pass"
+"orchestrator-trustless" = "pass"
+"orchestrator-trustless-should-fail" = "pass"
+"orchestrator-unsigned" = "pass"
+
 [flakes]
 "absolute-attr-paths" = "pass"
 "absolute-paths" = "pass"

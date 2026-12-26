@@ -167,6 +167,11 @@ impl Session {
         PublicKeys::from_settings(&self.settings)
     }
 
+    /// The session's temp roots (for a lease after it ends).
+    pub(crate) fn roots(&self) -> add::Roots {
+        Arc::clone(&self.roots)
+    }
+
     /// The substitution context of this session's settings.
     fn subst(&self) -> SubstCx {
         SubstCx {
@@ -288,6 +293,16 @@ impl Session {
 }
 
 impl OpHandler for Session {
+    /// ekabuild's private CAS operations (`crate::cas_ops`).
+    async fn private_op(
+        &mut self,
+        _: &OpContext,
+        op: ekabuild_wire::worker::Op,
+        payload: &mut Payload<'_>,
+    ) -> OpResult<Vec<u8>> {
+        crate::cas_ops::serve_op(&self.daemon, &self.roots, op, payload).await
+    }
+
     async fn is_valid_path(&mut self, _: &OpContext, path: StorePath) -> OpResult<bool> {
         blocking(&self.daemon, move |d| d.is_valid(&path)).await
     }

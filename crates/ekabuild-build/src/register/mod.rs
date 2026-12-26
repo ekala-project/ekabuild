@@ -155,10 +155,17 @@ pub struct RegisterRequest<'a> {
     /// [`PathLocks`](ekabuild_sched::PathLocks)): the lock while held, or
     /// `None` if another build holds it.
     pub try_lock_path: TryLockPath<'a>,
+    /// Locks a path the build did not lock, waiting while another build
+    /// holds it: the final path of a floating content-addressed or impure
+    /// output (two derivations can produce the same one concurrently).
+    pub lock_path: LockPath<'a>,
 }
 
 /// See [`RegisterRequest::try_lock_path`].
 pub type TryLockPath<'a> = &'a dyn Fn(&StorePath) -> Option<Box<dyn Send>>;
+
+/// See [`RegisterRequest::lock_path`].
+pub type LockPath<'a> = &'a dyn Fn(&StorePath) -> Box<dyn Send>;
 
 /// The result of [`register_outputs`].
 #[derive(Debug, Clone, Default)]
@@ -714,7 +721,20 @@ fn register_inner(ctx: &mut Ctx<'_, '_>) -> Result<Registered, RegisterError> {
         // waiting for it could deadlock (NixOS/nix#15846). If it is held,
         // the output is dropped and the hash mismatch reported
         // (`derivation-builder-impl.cc`, "Lock final output path").
-        // Floating CA outputs are not locked (upstream waits for them).
+        // Floating CA and impure outputs (no path known before the build,
+        // so the scheduler locked `(drv, output)`) wait for the final
+        // path's lock, as upstream does: another derivation may produce
+        // the same path concurrently, and without the lock one build
+        // deleted the other's unregistered tree while it was being
+        // ingested (concern 153). Under the lock, `move_into_place` sees
+        // the path valid and keeps the registered copy.
+        if matches!(
+            output,
+            DerivationOutput::CaFloating { .. } | DerivationOutput::Impure { .. }
+        ) && req.mode != BuildMode::Check
+        {
+            final_locks.push((req.lock_path)(&info.path));
+        }
         if let DerivationOutput::CaFixed { .. } = output
             && output.path(req.store_dir, &drv.name, &name)?.as_ref() != Some(&info.path)
         {

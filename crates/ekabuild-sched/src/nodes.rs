@@ -19,6 +19,7 @@ use futures::stream::FuturesUnordered;
 
 use crate::executor::{
     BuildEvent, BuildJob, BuiltOutputs, EventSink, JobShape, Lost, LostAt, Rejection, RunFailure,
+    TrustClass,
 };
 use crate::graph::{self, Dep, NodeCx, NodeKey, Outcome, Parent, Policy, Profile, Shared};
 use crate::locks::LockKey;
@@ -463,6 +464,9 @@ async fn ensure_home(
         let lost = match inner.executors.materialise(&inner.store, paths).await {
             Ok(()) => return Ok(None),
             Err(crate::place::MaterialiseError::Error(e)) => return Err(e),
+            Err(crate::place::MaterialiseError::Rejected(why)) => {
+                return Ok(Some(failure(BuildFailureStatus::MiscFailure, why)));
+            }
             Err(crate::place::MaterialiseError::Lost(lost)) => lost,
         };
         attempts += 1;
@@ -1014,6 +1018,20 @@ async fn output_node(
 
     let basic: BasicDerivation = (*drv).clone().map_inputs(|_| srcs);
     if store_drv {
+        // The resolved `.drv` references its inputs, which must then be
+        // valid at home: copy remote-only ones back first (home demand;
+        // a floating-CA chain loses lazy copy-back here, docs/concerns.md).
+        let held: Vec<StorePath> = basic
+            .inputs
+            .iter()
+            .filter(|p| inner.executors.holders().holds(p))
+            .cloned()
+            .collect();
+        if !held.is_empty()
+            && let Some(f) = ensure_home(&inner, me, &held, Some(&drv_path)).await?
+        {
+            return Ok(f);
+        }
         inner.store.write_derivation(&basic).await?;
     }
 
@@ -1451,7 +1469,8 @@ async fn build_node(
         is_builtin: drv.is_builtin(),
         is_fod: drv_type.is_fixed(),
         trusted_only: options.no_chroot
-            || (drv_type.is_fixed() && !options.impure_env_vars.is_empty()),
+            || (drv_type.is_fixed() && !options.impure_env_vars.is_empty())
+            || set.config().is_trusted_only(&drv.name),
         input_closure: Arc::from(closure),
         est: None,
     };
@@ -1463,9 +1482,22 @@ async fn build_node(
     };
     let local_pool = set.local().pool();
     let shown = sd.display(&drv_path);
+    // `verified` executors (§5.1): their outputs count only once a second
+    // executor of another machine agrees. Fixed-output derivations are
+    // checked by their hash instead, and `--check` runs keep nothing.
+    let needs_agreement = !drv_type.is_fixed() && mode != BuildMode::Check;
+    let verify: parking_lot::Mutex<Verify> = parking_lot::Mutex::default();
+    let class_of = |i: usize| {
+        if i == 0 {
+            TrustClass::Trusted
+        } else {
+            set.get(i).map_or(TrustClass::Untrusted, |e| e.class())
+        }
+    };
+    let id_of = |i: usize| set.get(i).map(|e| e.id());
     // `preferLocalBuild` with local capability never goes remote; a
     // request with `max-jobs = 0` removes only the local executor.
-    let static_cands = |p: &Policy| -> Vec<usize> {
+    let base_cands = |p: &Policy| -> Vec<usize> {
         let local_ok = local_elig.is_ok() && p.local_builds && local_pool.limits().0 != 0;
         if local_ok && shape.prefer_local_build {
             return vec![0];
@@ -1480,6 +1512,30 @@ async fn build_node(
                     .into_iter()
                     .filter(|&i| remote_ok(i)),
             );
+        }
+        c
+    };
+    // Whether `i` can confirm a run on `first`: another machine, not
+    // `untrusted`.
+    let confirms = |i: usize, first: usize| {
+        i != first && class_of(i) != TrustClass::Untrusted && id_of(i) != id_of(first)
+    };
+    let static_cands = |p: &Policy| -> Vec<usize> {
+        let mut c = base_cands(p);
+        if !needs_agreement {
+            return c;
+        }
+        let v = verify.lock();
+        if v.trusted_rerun {
+            c.retain(|&i| class_of(i) == TrustClass::Trusted);
+        } else if let Some(first) = &v.first {
+            c.retain(|&i| confirms(i, first.idx));
+        } else {
+            // A `verified` executor only when a second run can be placed.
+            let all = c.clone();
+            c.retain(|&i| {
+                class_of(i) != TrustClass::Verified || all.iter().any(|&j| confirms(j, i))
+            });
         }
         c
     };
@@ -1592,6 +1648,7 @@ async fn build_node(
     let mut excluded: BTreeSet<usize> = BTreeSet::new();
     let mut home_missing: BTreeSet<StorePath> = BTreeSet::new();
     let mut lost = 0;
+    let mut transient = 0;
     let lost_msg = |l: &Lost| msg::lost(sd, &drv_path, &l.reason);
     loop {
         if multi {
@@ -1601,6 +1658,21 @@ async fn build_node(
         // requests change and, with a choice, on every tick.
         let (idx, grant) = 'admit: loop {
             let p = policy.borrow_and_update().clone();
+            if needs_agreement && static_cands(&p).is_empty() {
+                let v = verify.lock();
+                if let Some(first) = &v.first {
+                    return Ok(failure(
+                        BuildFailureStatus::MiscFailure,
+                        msg::unconfirmed(sd, &drv_path, &first.uri),
+                    ));
+                }
+                if v.trusted_rerun {
+                    return Ok(failure(
+                        BuildFailureStatus::NotDeterministic,
+                        msg::verified_disagree(sd, &drv_path, &v.disagreement),
+                    ));
+                }
+            }
             if let Some(r) = rejected(&p) {
                 return Ok(r);
             }
@@ -1752,6 +1824,9 @@ async fn build_node(
         return Ok(match res {
             Monitored::Done(crate::RunOutcome::Registered(outs, timings)) => {
                 set.ran(idx, shape.est, Some(started.elapsed()));
+                // A local run confirms (or, being trusted, overrides) a
+                // verified run: its outputs are home already.
+                verify.lock().first = None;
                 BuildResult {
                     outcome: BuildOutcome::Success(BuildSuccess {
                         status: BuildSuccessStatus::Built,
@@ -1762,13 +1837,61 @@ async fn build_node(
             }
             Monitored::Done(crate::RunOutcome::BuiltRemote(outs, timings)) => {
                 set.ran(idx, shape.est, Some(started.elapsed()));
+                let class = exec.class();
+                // `verified` agreement (§5.1): hold the first verified run
+                // back until a second executor of another machine agrees.
+                let mut agreed = false;
+                if needs_agreement {
+                    let first = verify.lock().first.take();
+                    match first {
+                        None if class == TrustClass::Verified => {
+                            cx.emit(&BuildEvent::Waiting(msg::confirming(
+                                sd,
+                                &drv_path,
+                                &exec_uri(&exec),
+                            )));
+                            verify.lock().first = Some(FirstRun {
+                                idx,
+                                uri: exec_uri(&exec),
+                                outs,
+                            });
+                            continue;
+                        }
+                        None => {}
+                        Some(first) => match disagreement(sd, &first.outs, &outs) {
+                            None => {
+                                set.built_remote(first.idx, &drv_path, &first.outs);
+                                agreed = true;
+                            }
+                            Some(d) => {
+                                let d = format!(
+                                    "'{}' and '{}' disagree: {d}",
+                                    first.uri,
+                                    exec_uri(&exec)
+                                );
+                                cx.warn(&msg::verified_disagree(sd, &drv_path, &d));
+                                if class != TrustClass::Trusted {
+                                    // Two verified runs differ: rerun on a
+                                    // trusted executor.
+                                    let mut v = verify.lock();
+                                    v.trusted_rerun = true;
+                                    v.disagreement = d;
+                                    continue;
+                                }
+                                // A trusted run settles it.
+                            }
+                        },
+                    }
+                }
                 set.built_remote(idx, &drv_path, &outs);
+                keep_intermediates(&inner, &set, &outs);
                 let mut built = BTreeMap::new();
                 for (name, o) in &outs {
                     // A floating output's path is a claim of the remote,
-                    // recorded only from trusted executors (§5.2).
+                    // recorded only from trusted executors, or after
+                    // `verified` agreement (§5.2).
                     if outputs.get(name).is_some_and(Option::is_none)
-                        && exec.class() == crate::TrustClass::Trusted
+                        && (class == TrustClass::Trusted || agreed)
                     {
                         let id = DrvOutput {
                             drv_path: drv_path.clone(),
@@ -1793,6 +1916,18 @@ async fn build_node(
             }
             Monitored::Done(crate::RunOutcome::Failed(f, timings)) => {
                 set.ran(idx, None, None);
+                // A remote `TransientFailure` is retried on another
+                // executor, `remote-transient-retries` times (§6).
+                if let RunFailure::Other(o) = &f
+                    && o.status == BuildFailureStatus::TransientFailure
+                    && exec.remote().is_some()
+                    && transient < set.config().transient_retries
+                {
+                    transient += 1;
+                    excluded.insert(idx);
+                    cx.warn(&format!("{}; retrying on another machine", o.msg));
+                    continue;
+                }
                 let f = match f {
                     RunFailure::Builder {
                         status,
@@ -1851,6 +1986,91 @@ async fn build_node(
             },
         });
     }
+}
+
+/// The first run of a derivation on a `verified` executor, held back
+/// until another executor agrees (`docs/m5-design.md` §5.1).
+struct FirstRun {
+    idx: usize,
+    uri: String,
+    outs: crate::RemoteOutputs,
+}
+
+/// A build node's `verified` agreement state.
+#[derive(Default)]
+struct Verify {
+    /// A verified run waiting for a second one.
+    first: Option<FirstRun>,
+    /// Two verified runs disagreed: only `trusted` executors now.
+    trusted_rerun: bool,
+    disagreement: String,
+}
+
+/// How an executor is named in messages (a machine's store URI).
+fn exec_uri(e: &Arc<dyn crate::Executor>) -> String {
+    e.id().0
+}
+
+/// Why two runs' outputs differ, if they do: the same outputs at the same
+/// paths, with the same narHash, narSize and references.
+fn disagreement(
+    sd: &ekabuild_core::StoreDir,
+    a: &crate::RemoteOutputs,
+    b: &crate::RemoteOutputs,
+) -> Option<String> {
+    if a.keys().ne(b.keys()) {
+        return Some("they built different outputs".to_owned());
+    }
+    for (name, x) in a {
+        let y = &b[name];
+        if x.path != y.path {
+            return Some(format!(
+                "output '{name}' is '{}' on one and '{}' on the other",
+                sd.display(&x.path),
+                sd.display(&y.path)
+            ));
+        }
+        if x.info.nar_hash != y.info.nar_hash
+            || x.info.nar_size != y.info.nar_size
+            || x.info.references != y.info.references
+        {
+            return Some(format!(
+                "output '{}' differs (narHash {} vs {})",
+                sd.display(&x.path),
+                x.info
+                    .nar_hash
+                    .to_string_as(ekabuild_core::HashFormat::Sri, true),
+                y.info
+                    .nar_hash
+                    .to_string_as(ekabuild_core::HashFormat::Sri, true)
+            ));
+        }
+    }
+    None
+}
+
+/// `keep-intermediates` (§4.2): copy remote outputs home in the
+/// background, without home demand.
+fn keep_intermediates(
+    inner: &Arc<Inner>,
+    set: &Arc<crate::ExecutorSet>,
+    outs: &crate::RemoteOutputs,
+) {
+    let keep = set.config().keep_intermediates;
+    let paths: Vec<StorePath> = outs
+        .values()
+        .filter(|o| keep.keeps(o.info.nar_size))
+        .map(|o| o.path.clone())
+        .collect();
+    if paths.is_empty() {
+        return;
+    }
+    let (set, store) = (Arc::clone(set), Arc::clone(&inner.store));
+    tokio::spawn(async move {
+        if let Err(e) = set.materialise(&store, &paths).await {
+            tracing::debug!("keep-intermediates: copying outputs home: {e:?}");
+        }
+    });
 }
 
 /// The closure of `inputs`, as far as the store (and the holders) know

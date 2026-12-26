@@ -568,6 +568,29 @@ impl CasSession for MemCas {
         Ok(())
     }
 
+    fn read_blob(&self, digest: BlobDigest, max_len: u64) -> Result<Option<Vec<u8>>, SinkError> {
+        let st = self.0.lock();
+        let content = if let Some(c) = st.objects.get(&(ObjectKind::Chunk, digest.digest())) {
+            c.clone()
+        } else if let Some(i) = st.objects.get(&(ObjectKind::BlobIndex, digest.digest())) {
+            let idx = BlobIndex::decode(i).unwrap();
+            let mut c = Vec::new();
+            for ch in idx.chunks() {
+                match st.objects.get(&(ObjectKind::Chunk, ch.digest.digest())) {
+                    Some(b) => c.extend_from_slice(b),
+                    None => return Ok(None),
+                }
+            }
+            c
+        } else {
+            return Ok(None);
+        };
+        Ok(
+            (content.len() as u64 <= max_len && BlobDigest::of(&content) == digest)
+                .then_some(content),
+        )
+    }
+
     fn begin_adopt(&self, path: &CasPathInfo) -> Result<Option<Box<dyn TreeAdopt>>, SinkError> {
         if self.0.lock().valid.contains_key(&path.info.path) {
             return Ok(None);
@@ -1308,4 +1331,176 @@ async fn bound_paths_fetch_objects_from_other_sources() {
     assert_eq!(sink.0.lock().via_nar, std::slice::from_ref(&p));
     assert!(good.ranges(&pubs[0].pack_file).is_empty());
     assert_eq!(bad.hits(&pubs[0].nar_file), 1);
+}
+
+// --- byte deltas (M4b) -----------------------------------------------------
+
+/// `noise(seed)` with a few bytes changed, as a hash-only rebuild.
+fn rebuilt(seed: u64, len: usize) -> Vec<u8> {
+    let mut v = noise(seed, len);
+    v[100..124].copy_from_slice(b"/nix/store/rebuilt-hash-");
+    let n = v.len();
+    v[n - 40..n - 8].copy_from_slice(&[7u8; 32]);
+    v
+}
+
+/// Publishes a path whose `big` (300 kB) and `small` (5 kB) files are
+/// rebuilt versions of `noise(seed)` and `noise(seed + 1)`, with deltas from
+/// those in their own pack (the big one's from `delta_base`). Returns the
+/// published path, the delta pack's file and the base contents.
+fn publish_with_deltas(
+    srv: &Server,
+    p: &StorePath,
+    seed: u64,
+    delta_base: Option<Vec<u8>>,
+) -> (Published, String, Vec<u8>, Vec<u8>) {
+    let (big_base, small_base) = (noise(seed, 300_000), noise(seed + 1, 5000));
+    let (big, small) = (rebuilt(seed, 300_000), rebuilt(seed + 1, 5000));
+    let spec = Spec::Dir(vec![
+        ("big", Spec::File(big.clone(), false)),
+        ("small", Spec::File(small.clone(), false)),
+        ("tool", Spec::File(b"#!tool".to_vec(), true)),
+    ]);
+    let mut pubs = publish(srv, &[PathSpec::new(p.clone(), &[], spec)]);
+    let mut pb = PackBuilder::published();
+    let mut deltas = Vec::new();
+    for (base, target) in [
+        (delta_base.unwrap_or_else(|| big_base.clone()), &big),
+        (small_base.clone(), &small),
+    ] {
+        let d = ekacas::Delta::compute(&base, target, 3).unwrap();
+        let rec = d.record();
+        let off = pb.push(&rec);
+        deltas.push((d.target(), d.base(), off, rec.bytes.len()));
+    }
+    let bytes = pb.finish();
+    let file = layout::pack_path(&layout::pack_name(&bytes));
+    srv.put(&file, bytes);
+    let url: Arc<str> = Arc::from(file.as_str());
+    let mut m = pubs[0].manifest.clone();
+    for (target, base, offset, len) in deltas {
+        m.layout
+            .insert_delta(
+                target,
+                base,
+                Location {
+                    pack: url.clone(),
+                    offset,
+                    record_len: len as u32,
+                },
+            )
+            .unwrap();
+    }
+    srv.put(&pubs[0].manifest_file, m.encode().unwrap());
+    pubs[0].manifest = m;
+    (pubs.remove(0), file, big_base, small_base)
+}
+
+/// Puts `content`'s objects (chunks and blob index) into the sink.
+fn hold_blob(sink: &MemCas, content: &[u8]) {
+    let mut st = sink.0.lock();
+    match BlobIndex::from_contents(content) {
+        Some((bd, idx)) => {
+            let mut off = 0usize;
+            for c in idx.chunks() {
+                let raw = content[off..off + c.len as usize].to_vec();
+                off += c.len as usize;
+                st.objects
+                    .insert((ObjectKind::Chunk, Digest::of(&raw)), raw);
+            }
+            st.objects
+                .insert((ObjectKind::BlobIndex, bd.digest()), idx.encode());
+        }
+        None => {
+            st.objects
+                .insert((ObjectKind::Chunk, Digest::of(content)), content.to_vec());
+        }
+    }
+}
+
+/// Bytes of the object pack the substitution fetched.
+fn pack_bytes_fetched(srv: &Server, file: &str) -> u64 {
+    srv.ranges(file).iter().map(|r| r.1).sum()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn byte_deltas_replace_missing_chunks() {
+    let srv = Server::default();
+    let p = path(1, "rebuilt");
+    let (pub0, delta_pack, big_base, small_base) = publish_with_deltas(&srv, &p, 300, None);
+    let addr = srv.start().await;
+    let sub = substituter(addr, CasConfig::default());
+    let sink = MemCas::default();
+    hold_blob(&sink, &big_base);
+    hold_blob(&sink, &small_base);
+
+    substitute(&sub, &p, &sink).await;
+    assert_eq!(sink.0.lock().valid[&p], pub0.nar);
+    assert_eq!(sink.0.lock().via_cas, std::slice::from_ref(&p));
+    // Both files came from deltas (one coalesced range of the delta
+    // pack); only the tool's chunk came from the object pack.
+    assert_eq!(sub.cas_delta_stats().0, 2);
+    assert_eq!(srv.ranges(&delta_pack).len(), 1);
+    let fetched = pack_bytes_fetched(&srv, &pub0.pack_file);
+    assert!(fetched < 200, "fetched {fetched} bytes of chunks");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn byte_deltas_need_the_base_and_never_bypass_verification() {
+    // No base held: chunks, as without deltas.
+    let srv = Server::default();
+    let p = path(1, "nobase");
+    let (pub0, delta_pack, _, _) = publish_with_deltas(&srv, &p, 400, None);
+    let addr = srv.start().await;
+    let sub = substituter(addr, CasConfig::default());
+    let sink = MemCas::default();
+    substitute(&sub, &p, &sink).await;
+    assert_eq!(sink.0.lock().valid[&p], pub0.nar);
+    assert!(srv.ranges(&delta_pack).is_empty());
+    assert_eq!(sub.cas_delta_stats(), (0, 0));
+
+    // A delta whose base is held but whose output is not the target (the
+    // manifest lies about it): rejected, the chunks are fetched instead.
+    let srv = Server::default();
+    let p = path(2, "lying");
+    // A base close to the target (so the delta is small) that differs
+    // from the held base where the target does: applied to the held base,
+    // the output is not the target.
+    let mut wrong = rebuilt(500, 300_000);
+    wrong[5000..5100].fill(0xee);
+    let (pub0, delta_pack, big_base, _) = publish_with_deltas(&srv, &p, 500, Some(wrong.clone()));
+    // Relabel the big file's delta as being from `big_base`, which the
+    // client holds: the delta is applied to the wrong base.
+    let mut m = pub0.manifest.clone();
+    let (key, loc) = m
+        .layout
+        .deltas()
+        .iter()
+        .find(|((_, b), _)| *b == BlobDigest::of(&wrong))
+        .map(|(k, l)| (*k, l.clone()))
+        .unwrap();
+    let mut lay = Layout::new();
+    for ((kind, d), l) in m.layout.locations() {
+        lay.insert(*kind, *d, l.clone()).unwrap();
+    }
+    for ((t, b), l) in m.layout.deltas() {
+        if (*t, *b) != key {
+            lay.insert_delta(*t, *b, l.clone()).unwrap();
+        }
+    }
+    lay.insert_delta(key.0, BlobDigest::of(&big_base), loc)
+        .unwrap();
+    m.layout = lay;
+    srv.put(&pub0.manifest_file, m.encode().unwrap());
+    let addr = srv.start().await;
+    let sub = substituter(addr, CasConfig::default());
+    let sink = MemCas::default();
+    hold_blob(&sink, &big_base);
+    substitute(&sub, &p, &sink).await;
+    assert_eq!(sink.0.lock().valid[&p], pub0.nar);
+    assert_eq!(sink.0.lock().via_cas, std::slice::from_ref(&p));
+    assert_eq!(srv.ranges(&delta_pack).len(), 1);
+    assert_eq!(sub.cas_delta_stats().0, 0);
+    // The big file's missing chunks came from the object pack.
+    assert!(pack_bytes_fetched(&srv, &pub0.pack_file) > 0);
 }

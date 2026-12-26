@@ -106,6 +106,9 @@ pub(crate) struct PlaceJob<'a> {
 pub(crate) enum MaterialiseError {
     /// No holder could deliver these paths: rebuild their producers.
     Lost(Vec<(StorePath, Option<DrvOutput>)>),
+    /// Every holder of a path failed the import check (§5.2): the reason.
+    /// Rebuilding on the same machines would fail the same way.
+    Rejected(String),
     Error(String),
 }
 
@@ -633,6 +636,7 @@ impl ExecutorSet {
                 continue;
             }
             let mut ok = false;
+            let mut rejected: Option<String> = None;
             for (k, h) in held.holders.iter().enumerate() {
                 let Some(i) = self.index_of(h) else {
                     continue;
@@ -651,11 +655,12 @@ impl ExecutorSet {
                             ok = true;
                             break;
                         }
-                        Err(FetchError::Rejected(_)) => {
+                        Err(FetchError::Rejected(why)) => {
                             self.m(i)
                                 .health
                                 .lock()
                                 .quarantine(Instant::now(), &self.config);
+                            rejected.get_or_insert(why);
                             break;
                         }
                         Err(FetchError::Lost(_)) => {
@@ -671,6 +676,10 @@ impl ExecutorSet {
                 self.holders.drop_holder(&p, h);
             }
             if !ok {
+                if let Some(why) = rejected {
+                    self.holders.forget(&p);
+                    return Err(MaterialiseError::Rejected(why));
+                }
                 lost_set.insert(p.clone());
                 lost.push((p, held.producer));
             }

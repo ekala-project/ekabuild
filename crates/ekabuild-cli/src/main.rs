@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! ekabuild push --to <CACHE> [--key FILE]... [--no-nar] [--no-listing]
-//!               [--store-root DIR] PATH...
+//!               [--store-root DIR] [--delta-base PATH]... PATH...
 //! ekabuild machines [--json] [--state-dir DIR]
 //! ```
 //!
@@ -11,6 +11,7 @@
 
 mod client;
 mod decompose;
+mod deltas;
 mod error;
 mod journal;
 mod machines;
@@ -86,6 +87,17 @@ struct PushArgs {
     #[arg(long, value_name = "N", default_value_t = push::PUBLISH_ZSTD_LEVEL,
           value_parser = clap::value_parser!(i32).range(1..=22))]
     zstd_level: i32,
+    /// Publish byte deltas from the generation rooted at PATH (repeatable;
+    /// e.g. the previous releases clients update from): each pushed file
+    /// gets a `zstd --patch-from` delta from the same file of the same
+    /// package there, when it is below --delta-margin of the chunk bytes
+    /// it replaces. Directory targets only; PATH must be on disk.
+    #[arg(long = "delta-base", value_name = "PATH")]
+    delta_bases: Vec<String>,
+    /// Publish a delta only if it is smaller than this share of the chunk
+    /// bytes a client holding its base would otherwise fetch.
+    #[arg(long, value_name = "SHARE", default_value_t = deltas::DEFAULT_MARGIN)]
+    delta_margin: f64,
     /// Pack size in bytes.
     #[arg(long, hide = true, default_value_t = push::DEFAULT_PACK_SIZE)]
     pack_size: u64,
@@ -135,6 +147,8 @@ fn main() -> ExitCode {
         token_file: a.token_file,
         pack_size: a.pack_size,
         zstd_level: a.zstd_level,
+        delta_bases: a.delta_bases,
+        delta_margin: a.delta_margin,
         paths: a.paths,
     };
     let rt = match tokio::runtime::Builder::new_multi_thread()
@@ -149,6 +163,12 @@ fn main() -> ExitCode {
     };
     match rt.block_on(push::push(opts)) {
         Ok(r) => {
+            if let Some(d) = r.deltas {
+                eprintln!(
+                    "deltas: tried {}, published {} ({} bytes, replacing {} bytes of chunks)",
+                    d.tried, d.published, d.bytes, d.replaced
+                );
+            }
             eprintln!(
                 "pushed {} of {} paths; uploaded {} objects in {} packs ({} bytes)",
                 r.pushed, r.closure, r.objects, r.packs, r.pack_bytes

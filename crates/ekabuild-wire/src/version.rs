@@ -74,6 +74,14 @@ pub const FEATURE_QUERY_ACTIVE_BUILDS: &str = "queryActiveBuilds";
 /// the server, so it is not part of the negotiated set.
 pub const FEATURE_EKABUILD_FORCE_UNTRUSTED: &str = "ekabuild-force-untrusted";
 
+/// ekabuild extension: the private CAS operations between ekabuildd peers
+/// (`docs/m5-design.md` §2.4; [`crate::cas`]): opcodes `0x6b00`–`0x6b05`
+/// ([`Op::CasMissing`](crate::worker::Op::CasMissing) …), which a C++
+/// client never sends. Offered by ekabuild's remote-build client and
+/// advertised by ekabuildd; stock daemons ignore it (the negotiated set is
+/// the intersection).
+pub const FEATURE_EKABUILD_CAS: &str = "ekabuild-cas-1";
+
 /// The version at which features are exchanged in the handshake.
 pub const FEATURES_SINCE: VersionNumber = VersionNumber::new(1, 38);
 

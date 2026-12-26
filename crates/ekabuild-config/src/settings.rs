@@ -254,6 +254,24 @@ pub static KNOWN_SETTINGS: &[SettingInfo] = &[
     // §5, §7, Decision 33). Daemon-wide, so no client can relax it.
     o("builder-trust", &[], true),
     o("builder-keys", &[], true),
+    // ekabuild's own: remote building and copy-back (docs/m5-design.md §2–§7,
+    // [`RemoteBuildSettings`]). Daemon-wide, so no client can change them.
+    o("keep-intermediates", &[], false),
+    o("keep-intermediates-max-size", &[], false),
+    o("remote-upload-secret-key-file", &[], false),
+    o("remote-inventory-ttl", &[], false),
+    o("remote-max-delay", &[], false),
+    o("remote-transfer-connections", &[], false),
+    o("remote-upload-bandwidth", &[], false),
+    o("remote-pin-rotate", &[], false),
+    o("remote-pin-lease", &[], false),
+    o("remote-transient-retries", &[], false),
+    o("remote-quarantine", &[], false),
+    o("remote-trusted-only", &[], true),
+    o("remote-orchestrator-max-slots", &[], false),
+    o("remote-idle-timeout", &[], false),
+    o("remote-query-missing-threshold", &[], false),
+    o("remote-defer-substitution", &[], false),
 ];
 
 /// Look up a setting by canonical name or alias (exact match, no `extra-`).
@@ -326,6 +344,128 @@ impl SandboxMode {
             Self::Disabled => "false",
         }
     }
+}
+
+/// `keep-intermediates` (`docs/m5-design.md` §4.2): which remote outputs
+/// are copied home without home demand.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum KeepIntermediates {
+    /// Only requested outputs and inputs of local builds (Decision 8).
+    #[default]
+    None,
+    /// Also every output up to `keep-intermediates-max-size`.
+    Small,
+    /// Every remote output.
+    All,
+}
+
+impl KeepIntermediates {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Small => "small",
+            Self::All => "all",
+        }
+    }
+}
+
+/// ekabuild's remote-building settings (`docs/m5-design.md` §7). All are
+/// daemon-wide; durations are in seconds (`parse_duration` forms), sizes
+/// and bandwidths in bytes (`K`/`M`/`G`/`T` suffixes).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteBuildSettings {
+    /// `keep-intermediates` (default `none`).
+    pub keep_intermediates: KeepIntermediates,
+    /// `keep-intermediates-max-size` (default 16M): the `small` limit on
+    /// an output's NAR size.
+    pub keep_intermediates_max_size: u64,
+    /// `remote-upload-secret-key-file` (default empty): signs uploaded
+    /// input-addressed paths for untrusted remotes (§4.1).
+    pub upload_secret_key_file: String,
+    /// `remote-inventory-ttl` (default 10m; halved for `ssh://`).
+    pub inventory_ttl: u64,
+    /// `remote-max-delay` (default 10m): the delay cap of placement.
+    pub max_delay: u64,
+    /// `remote-transfer-connections` (default 2, at least 1) per machine.
+    pub transfer_connections: u32,
+    /// `remote-upload-bandwidth` (default 0: unlimited), bytes/s.
+    pub upload_bandwidth: u64,
+    /// `remote-pin-rotate` (default 30m).
+    pub pin_rotate: u64,
+    /// `remote-pin-lease` (default 15m): how long an ekabuildd builder
+    /// keeps a disconnected orchestrator's temp roots.
+    pub pin_lease: u64,
+    /// `remote-transient-retries` (default 2): re-runs elsewhere after a
+    /// remote `TransientFailure`.
+    pub transient_retries: u32,
+    /// `remote-quarantine` (default 1h) after a failed import check.
+    pub quarantine: u64,
+    /// `remote-trusted-only` (default empty): derivation-name globs (`*`,
+    /// `?`) that stay on `trusted` executors.
+    pub trusted_only: Vec<String>,
+    /// `remote-orchestrator-max-slots` (default 0: no cap): an ekabuildd
+    /// builder's slots for remote orchestrators.
+    pub orchestrator_max_slots: u32,
+    /// `remote-idle-timeout` (default 5m): idle connections close.
+    pub idle_timeout: u64,
+    /// `remote-query-missing-threshold` (default 256M): closures above it
+    /// are asked `QueryMissing` with `builders-use-substitutes`.
+    pub query_missing_threshold: u64,
+    /// `remote-defer-substitution` (default `false`, WP10).
+    pub defer_substitution: bool,
+}
+
+impl Default for RemoteBuildSettings {
+    fn default() -> Self {
+        Self {
+            keep_intermediates: KeepIntermediates::None,
+            keep_intermediates_max_size: 16 << 20,
+            upload_secret_key_file: String::new(),
+            inventory_ttl: 600,
+            max_delay: 600,
+            transfer_connections: 2,
+            upload_bandwidth: 0,
+            pin_rotate: 1800,
+            pin_lease: 900,
+            transient_retries: 2,
+            quarantine: 3600,
+            trusted_only: Vec::new(),
+            orchestrator_max_slots: 0,
+            idle_timeout: 300,
+            query_missing_threshold: 256 << 20,
+            defer_substitution: false,
+        }
+    }
+}
+
+impl RemoteBuildSettings {
+    /// Whether derivation `name` matches a `remote-trusted-only` glob.
+    pub fn is_trusted_only(&self, name: &str) -> bool {
+        self.trusted_only.iter().any(|g| glob_match(g, name))
+    }
+}
+
+/// `*` (any run) and `?` (one character) glob matching.
+pub fn glob_match(glob: &str, s: &str) -> bool {
+    let (g, t): (Vec<char>, Vec<char>) = (glob.chars().collect(), s.chars().collect());
+    let (mut gi, mut ti) = (0, 0);
+    let mut star: Option<(usize, usize)> = None;
+    while ti < t.len() {
+        if gi < g.len() && (g[gi] == '?' || g[gi] == t[ti]) {
+            gi += 1;
+            ti += 1;
+        } else if gi < g.len() && g[gi] == '*' {
+            star = Some((gi, ti));
+            gi += 1;
+        } else if let Some((sg, st)) = star {
+            gi = sg + 1;
+            ti = st + 1;
+            star = Some((sg, st + 1));
+        } else {
+            return false;
+        }
+    }
+    g[gi..].iter().all(|c| *c == '*')
 }
 
 /// Settings relevant to the daemon, with upstream defaults.
@@ -470,6 +610,8 @@ pub struct DaemonSettings {
     /// without any for a machine, `trusted-public-keys` (Decision 33).
     /// Daemon-wide.
     pub builder_keys: Vec<(String, String)>,
+    /// `keep-intermediates` and the `remote-*` settings (ekabuild).
+    pub remote: RemoteBuildSettings,
     /// Other known settings, by canonical name, as written.
     pub other: BTreeMap<String, String>,
 }
@@ -539,6 +681,7 @@ impl DaemonSettings {
             cas_serve_push_token_file: String::new(),
             builder_trust: Vec::new(),
             builder_keys: Vec::new(),
+            remote: RemoteBuildSettings::default(),
             other: default_sandbox_shell()
                 .map(|sh| ("sandbox-paths".to_owned(), format!("/bin/sh={sh}")))
                 .into_iter()
@@ -660,6 +803,60 @@ impl DaemonSettings {
                 }
                 self.builder_keys.extend(v);
             }
+            "keep-intermediates" => {
+                self.remote.keep_intermediates = match value.trim() {
+                    "none" => KeepIntermediates::None,
+                    "small" => KeepIntermediates::Small,
+                    "all" => KeepIntermediates::All,
+                    _ => {
+                        return Err(ValueError::Invalid(
+                            n.to_owned(),
+                            value.to_owned(),
+                            "expected 'none', 'small' or 'all'".to_owned(),
+                        ));
+                    }
+                }
+            }
+            "keep-intermediates-max-size" => {
+                self.remote.keep_intermediates_max_size = parse_int(n, value)?;
+            }
+            "remote-upload-secret-key-file" => {
+                self.remote.upload_secret_key_file = value.trim().to_owned();
+            }
+            "remote-inventory-ttl" => self.remote.inventory_ttl = parse_duration(n, value)?,
+            "remote-max-delay" => self.remote.max_delay = parse_duration(n, value)?,
+            "remote-transfer-connections" => {
+                self.remote.transfer_connections = parse_int(n, value)
+                    .ok()
+                    .filter(|c: &u32| *c >= 1)
+                    .ok_or_else(|| ValueError::Int(n.to_owned(), value.to_owned()))?;
+            }
+            "remote-upload-bandwidth" => self.remote.upload_bandwidth = parse_int(n, value)?,
+            "remote-pin-rotate" => {
+                self.remote.pin_rotate = parse_duration(n, value)
+                    .ok()
+                    .filter(|d| *d >= 1)
+                    .ok_or_else(|| ValueError::Int(n.to_owned(), value.to_owned()))?;
+            }
+            "remote-pin-lease" => self.remote.pin_lease = parse_duration(n, value)?,
+            "remote-transient-retries" => self.remote.transient_retries = parse_int(n, value)?,
+            "remote-quarantine" => self.remote.quarantine = parse_duration(n, value)?,
+            "remote-trusted-only" => {
+                if !append {
+                    self.remote.trusted_only.clear();
+                }
+                self.remote
+                    .trusted_only
+                    .extend(tokens(value).map(str::to_owned));
+            }
+            "remote-orchestrator-max-slots" => {
+                self.remote.orchestrator_max_slots = parse_int(n, value)?;
+            }
+            "remote-idle-timeout" => self.remote.idle_timeout = parse_duration(n, value)?,
+            "remote-query-missing-threshold" => {
+                self.remote.query_missing_threshold = parse_int(n, value)?;
+            }
+            "remote-defer-substitution" => self.remote.defer_substitution = b(value)?,
             _ => {
                 let joined = tokens(value).collect::<Vec<_>>().join(" ");
                 let entry = self.other.entry(n.to_owned()).or_default();
@@ -933,6 +1130,115 @@ mod tests {
         ] {
             assert_eq!(lookup(name).unwrap().scope, scope, "{name}");
             assert!(!lookup(name).unwrap().appendable);
+        }
+    }
+
+    #[test]
+    fn remote_settings() {
+        let mut d = DaemonSettings::default();
+        let r = &d.remote;
+        assert_eq!(r.keep_intermediates, KeepIntermediates::None);
+        assert_eq!(r.keep_intermediates_max_size, 16 << 20);
+        assert_eq!((r.inventory_ttl, r.max_delay), (600, 600));
+        assert_eq!((r.transfer_connections, r.upload_bandwidth), (2, 0));
+        assert_eq!((r.pin_rotate, r.pin_lease, r.quarantine), (1800, 900, 3600));
+        assert_eq!((r.transient_retries, r.orchestrator_max_slots), (2, 0));
+        assert_eq!(r.idle_timeout, 300);
+        assert_eq!(r.query_missing_threshold, 256 << 20);
+        assert!(r.trusted_only.is_empty() && !r.defer_substitution);
+        assert!(r.upload_secret_key_file.is_empty());
+
+        for (v, want) in [
+            ("all", KeepIntermediates::All),
+            ("small", KeepIntermediates::Small),
+            ("none", KeepIntermediates::None),
+        ] {
+            d.set("keep-intermediates", v).unwrap();
+            assert_eq!(d.remote.keep_intermediates, want);
+            assert_eq!(want.as_str(), v);
+        }
+        assert_eq!(
+            d.set("keep-intermediates", "some").unwrap_err().to_string(),
+            "setting 'keep-intermediates' has invalid value 'some': expected 'none', 'small' or 'all'"
+        );
+        d.set("keep-intermediates-max-size", "64M").unwrap();
+        assert_eq!(d.remote.keep_intermediates_max_size, 64 << 20);
+        d.set("remote-upload-secret-key-file", " /etc/nix/fleet.sec ")
+            .unwrap();
+        assert_eq!(d.remote.upload_secret_key_file, "/etc/nix/fleet.sec");
+        d.set("remote-inventory-ttl", "5m").unwrap();
+        d.set("remote-max-delay", "90").unwrap();
+        d.set("remote-pin-rotate", "1h").unwrap();
+        d.set("remote-pin-lease", "0").unwrap();
+        d.set("remote-quarantine", "2h").unwrap();
+        d.set("remote-idle-timeout", "30s").unwrap();
+        let r = &d.remote;
+        assert_eq!(
+            (r.inventory_ttl, r.max_delay, r.pin_rotate),
+            (300, 90, 3600)
+        );
+        assert_eq!((r.pin_lease, r.quarantine, r.idle_timeout), (0, 7200, 30));
+        assert!(d.set("remote-pin-rotate", "0").is_err());
+        assert!(d.set("remote-max-delay", "soon").is_err());
+        d.set("remote-transfer-connections", "4").unwrap();
+        assert_eq!(d.remote.transfer_connections, 4);
+        assert!(d.set("remote-transfer-connections", "0").is_err());
+        d.set("remote-upload-bandwidth", "10M").unwrap();
+        assert_eq!(d.remote.upload_bandwidth, 10 << 20);
+        d.set("remote-transient-retries", "0").unwrap();
+        assert_eq!(d.remote.transient_retries, 0);
+        assert!(d.set("remote-transient-retries", "-1").is_err());
+        d.set("remote-orchestrator-max-slots", "3").unwrap();
+        assert_eq!(d.remote.orchestrator_max_slots, 3);
+        d.set("remote-query-missing-threshold", "1G").unwrap();
+        assert_eq!(d.remote.query_missing_threshold, 1 << 30);
+        d.set("remote-defer-substitution", "true").unwrap();
+        assert!(d.remote.defer_substitution);
+
+        d.set("remote-trusted-only", "secret-* *-netrc").unwrap();
+        d.set("extra-remote-trusted-only", "x?z").unwrap();
+        assert_eq!(d.remote.trusted_only, ["secret-*", "*-netrc", "x?z"]);
+        assert!(d.remote.is_trusted_only("secret-thing"));
+        assert!(d.remote.is_trusted_only("fetch-netrc"));
+        assert!(d.remote.is_trusted_only("xyz"));
+        assert!(!d.remote.is_trusted_only("xyzz"));
+        assert!(!d.remote.is_trusted_only("hello"));
+        d.set("remote-trusted-only", "").unwrap();
+        assert!(d.remote.trusted_only.is_empty());
+
+        // Daemon-wide: no client can change them.
+        for name in [
+            "keep-intermediates",
+            "keep-intermediates-max-size",
+            "remote-upload-secret-key-file",
+            "remote-inventory-ttl",
+            "remote-transfer-connections",
+            "remote-trusted-only",
+            "remote-defer-substitution",
+        ] {
+            assert_eq!(lookup(name).unwrap().scope, Scope::Other, "{name}");
+        }
+        assert!(lookup("remote-trusted-only").unwrap().appendable);
+        assert!(!lookup("keep-intermediates").unwrap().appendable);
+    }
+
+    #[test]
+    fn globs() {
+        for (g, s, want) in [
+            ("*", "", true),
+            ("*", "abc", true),
+            ("a*c", "abbbc", true),
+            ("a*c", "abcd", false),
+            ("a?c", "abc", true),
+            ("a?c", "ac", false),
+            ("*b*", "abc", true),
+            ("**", "x", true),
+            ("abc", "abc", true),
+            ("abc", "ab", false),
+            ("", "", true),
+            ("", "a", false),
+        ] {
+            assert_eq!(glob_match(g, s), want, "{g} {s}");
         }
     }
 

@@ -13,6 +13,10 @@
 //!   upstream's `copyPaths(…, NoCheckSigs)`, signatures are not checked
 //!   when the remote trusts us; an untrusted remote checks them.
 //!
+//! With an ekabuildd remote and a source that has a CAS (home, or another
+//! ekabuildd), a run goes by CAS delta instead ([`super::cas`]); whatever
+//! that cannot move still goes as NARs.
+//!
 //! **Deduplication.** Concurrent stagings to one machine share uploads: a
 //! path being uploaded by one staging is not uploaded by another, which
 //! waits for it and re-probes.
@@ -254,8 +258,10 @@ async fn upload(
         core.uri
     );
 
-    // One upload per run of paths from the same source.
+    // One upload per run of paths from the same source: by CAS delta when
+    // the source and the remote both can (§2.4), the rest as NARs.
     let t0 = Instant::now();
+    let mut wire_bytes = 0u64;
     let mut i = 0;
     while i < order.len() {
         let key = &src_key[&order[i]];
@@ -264,7 +270,21 @@ async fn upload(
             j += 1;
         }
         let src = Arc::clone(&by_source[key].0);
-        let items: Vec<(ValidPathInfo, LazyNar)> = order[i..j]
+        let mut run: Vec<StorePath> = order[i..j].to_vec();
+        if let Some(cas_src) = src.cas()
+            && super::cas::client(conn).is_some()
+        {
+            let nar: u64 = run.iter().map(|p| infos[p].nar_size).sum();
+            let (rest, sent) = super::cas::stage(core, conn, &cas_src, &run, nar).await?;
+            wire_bytes += sent;
+            run = rest;
+        }
+        if run.is_empty() {
+            i = j;
+            continue;
+        }
+        wire_bytes += run.iter().map(|p| infos[p].nar_size).sum::<u64>();
+        let items: Vec<(ValidPathInfo, LazyNar)> = run
             .iter()
             .map(|p| {
                 (
@@ -285,10 +305,10 @@ async fn upload(
     core.counters.staged_paths.fetch_add(n, Ordering::Relaxed);
     core.counters
         .staged_bytes
-        .fetch_add(bytes, Ordering::Relaxed);
+        .fetch_add(wire_bytes, Ordering::Relaxed);
     core.calib
         .lock()
-        .transfer(true, n, bytes, t0.elapsed().as_secs_f64());
+        .transfer(true, n, wire_bytes, t0.elapsed().as_secs_f64());
     Ok(())
 }
 

@@ -26,6 +26,7 @@
 //! state: the client marks itself broken and every later call fails with
 //! [`ClientError::Broken`]. Callers drop broken connections.
 
+mod cas;
 mod serve;
 mod worker;
 

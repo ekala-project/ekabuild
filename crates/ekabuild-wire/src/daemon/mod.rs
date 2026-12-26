@@ -31,13 +31,15 @@ pub use logger::{
     ConnWriter, Field, Logger, OpError, ResultType, StderrMessage, Verbosity, magenta,
     next_activity_id,
 };
+pub(crate) use ops::read_framed_raw;
 pub use ops::{
     AddBuildLogRequest, AddMultipleToStoreRequest, AddPermRootRequest, AddSignaturesRequest,
     AddTextToStoreRequest, AddToStoreNarRequest, AddToStoreRequest, AddToStoreScanningRequest,
     BasicDerivation, BuildDerivationRequest, BuildPathsRequest, ClientSettings,
     DerivationOutputRaw, DumpFormat, GcOptions, GcPaths, GcResults, InputStream, MissingInfo,
     OpInfo, QueryValidPathsRequest, Request, RequestError, Response, Roots, SubmitOutputRequest,
-    SubstitutablePathInfo, TrustRequirement, VerifyStoreRequest, invalid_op, op_info,
+    SubstitutablePathInfo, TrustRequirement, VerifyStoreRequest, invalid_op, is_private_op,
+    op_info,
 };
 pub use payload::{AddMultipleToStoreReader, NarReader, NarSink, Payload};
 pub use serve::serve_connection;

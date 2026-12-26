@@ -696,8 +696,12 @@ fn migrates_existing_v2_db() {
             )?)
         })
         .unwrap();
-    assert_eq!(v, 3);
+    // v3 (cold tier) and v4 (inventory journal).
+    assert_eq!(v as usize, STORE_MIGRATIONS.len());
     assert!(store.path_record(&a).unwrap().is_some());
+    // The journal starts empty: a cas-only path is not valid.
+    let inv = store.inventory_since(0, 0).unwrap();
+    assert!(inv.full && inv.added.is_empty());
     assert!(store.cold_paths().unwrap().is_empty());
     // A cas-only path never goes cold.
     let x = a.clone();

@@ -68,7 +68,7 @@ impl Builds {
 }
 
 /// `{thisSystem}`, the default systems of a machine (`-` or empty).
-fn this_system(s: &DaemonSettings) -> BTreeSet<String> {
+pub(crate) fn this_system(s: &DaemonSettings) -> BTreeSet<String> {
     BTreeSet::from([other(s, "system")
         .map(|v| v.trim().to_owned())
         .filter(|v| !v.is_empty())

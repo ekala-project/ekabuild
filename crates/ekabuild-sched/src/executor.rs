@@ -361,6 +361,39 @@ pub trait ImportSink: Send + Sync + 'static {
         info: &UnkeyedValidPathInfo,
         nar: BoxStream<'static, std::io::Result<Bytes>>,
     ) -> BoxFuture<'static, Result<(), FetchError>>;
+
+    /// The sink's CAS side, for copy-back from ekabuildd builders by CAS
+    /// delta (`docs/m5-design.md` §2.4); `None` (the default) means NARs
+    /// only.
+    fn cas(&self) -> Option<Arc<dyn CasImport>> {
+        None
+    }
+}
+
+/// Copy-back by CAS delta (`docs/m5-design.md` §2.4): the executor diffs a
+/// path's objects against home's CAS, fetches the missing ones, and asks
+/// for the path to be adopted, with the same trust check as
+/// [`ImportSink::import`] first. Object keys are 33 bytes: the object
+/// kind, then its BLAKE3 digest (`ekabuild_wire::cas::ObjectKey`).
+pub trait CasImport: Send + Sync {
+    /// Of `keys`, those home's CAS does not have.
+    fn missing(&self, keys: Vec<[u8; 33]>) -> BoxFuture<'static, Result<Vec<[u8; 33]>, String>>;
+
+    /// Verify and store the records of a published pack (not valid until a
+    /// path is adopted with them).
+    fn ingest_pack(&self, pack: Bytes) -> BoxFuture<'static, Result<(), String>>;
+
+    /// Import one path from its encoded `ekm.v1` manifest, whose objects
+    /// are in home's CAS and whose references are valid at home: the
+    /// trust check, then the tree is rendered and checked against the
+    /// manifest's narHash before the path becomes valid.
+    fn adopt(
+        &self,
+        from: &ExecutorId,
+        class: TrustClass,
+        path: &StorePath,
+        manifest: Bytes,
+    ) -> BoxFuture<'static, Result<(), FetchError>>;
 }
 
 /// The remote half of an executor (`docs/m5-design.md` §2.1). All

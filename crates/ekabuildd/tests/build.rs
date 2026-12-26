@@ -23,6 +23,17 @@ use ekabuild_wire::daemon::{
 };
 use ekabuild_wire::worker::BuildMode;
 
+/// An absolute path to `tool` from `PATH`, if there is one.
+fn tool(tool: &str) -> Option<String> {
+    std::env::var("PATH")
+        .unwrap_or_default()
+        .split(':')
+        .map(|d| std::path::Path::new(d).join(tool))
+        .find(|p| p.exists())
+        // Not canonicalised: a multi-call binary needs its name.
+        .map(|p| p.to_string_lossy().into_owned())
+}
+
 /// An absolute `sh` from `PATH` (the dev shell's bash or the host's).
 fn sh() -> String {
     for dir in std::env::var("PATH").unwrap_or_default().split(':') {
@@ -162,6 +173,26 @@ impl Drvs {
             xp: ExperimentalFeatures::default(),
         };
         m.fill_in_output_paths(&mut drv).unwrap();
+        drv
+    }
+
+    /// A floating content-addressed derivation (`__contentAddressed`,
+    /// recursive sha256) running `script`.
+    fn make_floating(&mut self, name: &str, script: &str) -> Derivation {
+        let mut drv = self.make(name, &["out"], script, &[]);
+        drv.outputs.insert(
+            "out".to_owned(),
+            DerivationOutput::CaFloating {
+                method: ContentAddressMethod::NixArchive,
+                algo: HashAlgo::Sha256,
+            },
+        );
+        drv.env.insert(
+            b"out".as_slice().into(),
+            ekabuild_core::derivation::hash_placeholder("out")
+                .as_bytes()
+                .into(),
+        );
         drv
     }
 
@@ -648,4 +679,57 @@ async fn sandboxed_builds() {
         "{r:?}"
     );
     assert!(lines.iter().any(|l| l == "oops"), "{lines:?}");
+}
+
+/// Concern 153 (`ca/issue-13247`): two floating content-addressed
+/// derivations with the same output, built concurrently, used to race on
+/// the shared final path: one deleted the other's unregistered tree while
+/// it was being ingested ("not in canonical store form … mtime"). The
+/// final path is now locked; every round must succeed with one path.
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_floating_ca_builds_of_the_same_output() {
+    let Some(mkdir) = tool("mkdir") else {
+        eprintln!("skipped: no mkdir on PATH");
+        return;
+    };
+    let d = Daemon::start(
+        &["--force-trusted"],
+        "sandbox = false\nmax-jobs = 8\nexperimental-features = ca-derivations\n",
+    );
+    let mut c = d.connect().await;
+    let mut drvs = Drvs::new(d.store_dir.clone());
+    let rounds = 12;
+    for round in 0..rounds {
+        // A directory with many files, so ingesting it takes a while.
+        let body = format!(
+            "{mkdir} $out; i=0; while [ $i -lt 300 ]; do echo round-{round}-$i > $out/f$i; \
+             i=$((i+1)); done"
+        );
+        let mut paths = Vec::new();
+        for k in 0..3 {
+            let drv = drvs.make_floating("same-ca", &format!("# variant {k}\n{body}"));
+            paths.push(all(&drvs.add(&mut c, drv).await));
+        }
+        let (r, lines, _) = tokio::time::timeout(
+            std::time::Duration::from_secs(120),
+            build(&mut c, paths.clone(), BuildMode::Normal),
+        )
+        .await
+        .expect("the build hangs");
+        assert_eq!(r.len(), paths.len(), "{r:?} {lines:?}");
+        let mut outs = BTreeSet::new();
+        for k in &r {
+            let BuildOutcome::Success(s) = &k.result.outcome else {
+                panic!("round {round}: {:?}", k.result)
+            };
+            outs.insert(s.built_outputs["out"].out_path.clone());
+        }
+        assert_eq!(outs.len(), 1, "round {round}: {outs:?}");
+        let out = outs.into_iter().next().unwrap();
+        let dir = PathBuf::from(d.store_dir.display(&out));
+        assert_eq!(
+            std::fs::read_to_string(dir.join("f299")).unwrap(),
+            format!("round-{round}-299\n")
+        );
+    }
 }

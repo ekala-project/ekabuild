@@ -30,7 +30,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use ekabuild_core::{Hash, StorePath, ValidPathInfo};
 use ekacas::pack::{ObjectKind, RecordHeader};
-use ekacas::{Digest, Node};
+use ekacas::{BlobDigest, Digest, Node};
 
 use crate::error::{SinkError, SubstError};
 
@@ -240,6 +240,17 @@ pub trait CasSession: Send + Sync {
     /// Start adopting `path`. `Ok(None)` if the path is already valid. The
     /// sink locks the path against concurrent writers.
     fn begin_adopt(&self, path: &CasPathInfo) -> Result<Option<Box<dyn TreeAdopt>>, SinkError>;
+
+    /// The whole content of blob `digest` from the local CAS, **verified**
+    /// (it re-hashes to `digest`), if every object of it is present and it
+    /// is at most `max_len` bytes; `Ok(None)` otherwise. The base of a byte
+    /// delta (M4b, [`crate::cas::delta`]); callers first pin the blob with
+    /// [`contains`](Self::contains). The default has no local content, so
+    /// deltas are never used.
+    fn read_blob(&self, digest: BlobDigest, max_len: u64) -> Result<Option<Vec<u8>>, SinkError> {
+        let _ = (digest, max_len);
+        Ok(None)
+    }
 }
 
 /// One path being adopted from the CAS; see [`CasSink`].

@@ -30,19 +30,22 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use bytes::Bytes;
+use ekabuild_build::local::JobSettings;
+use ekabuild_build::log::LogFileSettings;
 use ekabuild_config::LoadedMachines;
+use ekabuild_config::RemoteBuildSettings;
 use ekabuild_config::machines::{BuilderPolicy, Machine, MachineKind, MachineTrust};
 use ekabuild_core::{DrvOutput, StoreDir, StorePath, UnkeyedValidPathInfo};
 use ekabuild_peer::remote::{
-    EndpointOptions, MachineConfig, NarStream, PathSource, Relays, RemoteMachine, RemoteSettings,
-    SshOptions,
+    EndpointOptions, MachineConfig, NarStream, PathSource, Relays, RemoteJobOptions, RemoteMachine,
+    RemoteSettings, SshOptions,
 };
 use ekabuild_sched::executor::{
-    EventSink, Executor, ExecutorId, FetchError, ImportSink, JobShape, Rejection, RemoteExecutor,
-    RunOutcome, TrustClass,
+    BuildEvent, EventSink, Executor, ExecutorId, FetchError, ImportSink, JobShape, Rejection,
+    RemoteExecutor, RunOutcome, TrustClass,
 };
-use ekabuild_sched::place::MachineSpec;
-use ekabuild_sched::{BuildJob, ExecutorSet, Grant, Remotes, TokenPool};
+use ekabuild_sched::place::{KeepIntermediates, MachineSpec, PlaceConfig};
+use ekabuild_sched::{BuildJob, ExecutorSet, Grant, JobContext, Remotes, TokenPool};
 use futures::future::BoxFuture;
 use futures::stream::BoxStream;
 
@@ -101,6 +104,8 @@ pub(crate) struct RemoteBuilders {
     state: Mutex<State>,
     active: Active,
     next_run: Arc<AtomicU64>,
+    local_platforms: Arc<BTreeSet<String>>,
+    log: Option<LogFileSettings>,
 }
 
 impl std::fmt::Debug for RemoteBuilders {
@@ -134,6 +139,49 @@ pub(crate) fn remote_options(use_substitutes: bool) -> Vec<(String, String)> {
     ]
 }
 
+/// Placement's configuration from `keep-intermediates` and the
+/// `remote-*` settings (`docs/m5-design.md` §7).
+pub(crate) fn place_config(r: &RemoteBuildSettings) -> PlaceConfig {
+    let secs = Duration::from_secs;
+    PlaceConfig {
+        inventory_ttl: secs(r.inventory_ttl),
+        max_delay: secs(r.max_delay),
+        quarantine: secs(r.quarantine),
+        keep_intermediates: match r.keep_intermediates {
+            ekabuild_config::KeepIntermediates::None => KeepIntermediates::None,
+            ekabuild_config::KeepIntermediates::Small => {
+                KeepIntermediates::Small(r.keep_intermediates_max_size)
+            }
+            ekabuild_config::KeepIntermediates::All => KeepIntermediates::All,
+        },
+        trusted_only: r.trusted_only.clone(),
+        transient_retries: r.transient_retries,
+        ..PlaceConfig::default()
+    }
+}
+
+/// `thisSystem` and `extra-platforms`.
+fn local_platforms(s: &ekabuild_config::DaemonSettings) -> BTreeSet<String> {
+    let mut p = crate::build_ops::this_system(s);
+    if let Some(e) = s.other.get("extra-platforms") {
+        p.extend(e.split_whitespace().map(str::to_owned));
+    }
+    p
+}
+
+/// The connection settings of every machine.
+pub(crate) fn remote_settings(r: &RemoteBuildSettings, use_substitutes: bool) -> RemoteSettings {
+    let secs = Duration::from_secs;
+    RemoteSettings {
+        use_substitutes,
+        idle_timeout: secs(r.idle_timeout),
+        transfer_connections: usize::try_from(r.transfer_connections).unwrap_or(usize::MAX),
+        pin_rotate: secs(r.pin_rotate),
+        inventory_ttl: secs(r.inventory_ttl),
+        ..RemoteSettings::default()
+    }
+}
+
 impl RemoteBuilders {
     /// The executor set over `local`, with the import sink; call within a
     /// Tokio runtime.
@@ -143,7 +191,11 @@ impl RemoteBuilders {
             daemon: Arc::downgrade(daemon),
             gate: Arc::clone(&gate),
         });
-        let set = Arc::new(ExecutorSet::new(local).with_import_sink(sink));
+        let set = Arc::new(
+            ExecutorSet::new(local)
+                .with_config(place_config(&daemon.settings.remote))
+                .with_import_sink(sink),
+        );
         let use_substitutes = other_bool(daemon, "builders-use-substitutes");
         let state_dir = daemon.store.state_dir().to_path_buf();
         let mut ssh = SshOptions {
@@ -160,10 +212,7 @@ impl RemoteBuilders {
             remote_options: remote_options(use_substitutes),
             env: Vec::<(OsString, OsString)>::new(),
         };
-        let settings = RemoteSettings {
-            use_substitutes,
-            ..RemoteSettings::default()
-        };
+        let settings = remote_settings(&daemon.settings.remote, use_substitutes);
         let me = Arc::new(Self {
             daemon: Arc::downgrade(daemon),
             set,
@@ -177,6 +226,12 @@ impl RemoteBuilders {
             state: Mutex::new(State::default()),
             active: Arc::default(),
             next_run: Arc::default(),
+            local_platforms: Arc::new(local_platforms(&daemon.settings)),
+            log: daemon.settings.keep_build_log.then(|| LogFileSettings {
+                log_dir: daemon.paths.log_dir.clone(),
+                keep_log: true,
+                compress: daemon.settings.compress_build_log,
+            }),
         });
         if let Ok(h) = tokio::runtime::Handle::try_current() {
             h.spawn(status_loop(
@@ -293,6 +348,8 @@ impl RemoteBuilders {
             gate: Arc::clone(&self.gate),
             active: Arc::clone(&self.active),
             next: Arc::clone(&self.next_run),
+            local_platforms: Arc::clone(&self.local_platforms),
+            log: self.log.clone(),
         });
         let idx = self.set.add_remote(tracked, speed);
         st.by_key.insert(
@@ -463,6 +520,10 @@ struct Tracked {
     gate: Arc<ImportGate>,
     active: Active,
     next: Arc<AtomicU64>,
+    /// `thisSystem` and `extra-platforms`: the keep-failed hint.
+    local_platforms: Arc<BTreeSet<String>>,
+    /// Where remote builds' logs are kept (as local builds').
+    log: Option<LogFileSettings>,
 }
 
 /// Removes an active build on drop (a finished or killed run).
@@ -510,10 +571,29 @@ impl Executor for Tracked {
 
     fn run(
         &self,
-        job: BuildJob,
+        mut job: BuildJob,
         grant: Grant,
         events: EventSink,
     ) -> BoxFuture<'static, RunOutcome> {
+        // The remote executor sees only what it needs of the client's
+        // settings.
+        let keep_failed = job
+            .context
+            .as_ref()
+            .and_then(|c| c.get::<Arc<JobSettings>>())
+            .is_some_and(|s| s.keep_failed);
+        job.context = Some(JobContext::new(RemoteJobOptions { keep_failed }));
+        let hint = keep_failed.then(|| {
+            keep_failed_warning(
+                self.local_platforms
+                    .contains(&*String::from_utf8_lossy(&job.drv.platform)),
+            )
+        });
+        // The build log is kept at home, wherever the build runs
+        // (`nix log`), as for local builds.
+        let (relay, log_done) = log_relay(self.log.clone(), &job.drv_path, events);
+        let events = relay.clone();
+        let warn_to = relay;
         let key = self.next.fetch_add(1, Ordering::Relaxed);
         lock(&self.active).insert(
             key,
@@ -536,9 +616,87 @@ impl Executor for Tracked {
             if let RunOutcome::BuiltRemote(outs, _) = &out {
                 claim(&gate, &id, class, &drv_path, outs);
             }
+            if let (RunOutcome::Failed(..), Some(h)) = (&out, hint) {
+                warn_to.log(format!("warning: {h}\n"));
+            }
+            drop(warn_to);
+            // The log is complete before the result is (bounded: a
+            // lingering clone of the sink must not hold the build).
+            let _ = tokio::time::timeout(Duration::from_secs(5), log_done).await;
             out
         })
     }
+}
+
+/// A sink that forwards to `events` and writes the build output to the
+/// derivation's log file (`setPhase` as upstream's `@nix` lines). The
+/// future completes when the log is written: every clone of the sink is
+/// gone.
+fn log_relay(
+    log: Option<LogFileSettings>,
+    drv_path: &StorePath,
+    events: EventSink,
+) -> (EventSink, BoxFuture<'static, ()>) {
+    let (relay, mut rx) = EventSink::channel();
+    let (tx, file_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    let writer = log.map(|ls| {
+        let drv_path = drv_path.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut f = match ekabuild_build::log::LogFile::create(&ls, &drv_path) {
+                Ok(f) => f,
+                Err(e) => {
+                    tracing::warn!("{e}");
+                    return;
+                }
+            };
+            for d in file_rx {
+                if let Err(e) = f.write(&d) {
+                    tracing::warn!("writing '{}': {e}", f.path().display());
+                    return;
+                }
+            }
+            if let Err(e) = f.finish() {
+                tracing::warn!("{e}");
+            }
+        })
+    });
+    let forward = tokio::spawn(async move {
+        while let Some(ev) = rx.recv().await {
+            match &ev {
+                BuildEvent::Log(b) => {
+                    let _ = tx.send(b.to_vec());
+                }
+                BuildEvent::Phase(p) => {
+                    let line = serde_json::json!({"action": "setPhase", "phase": p});
+                    let _ = tx.send(format!("@nix {line}\n").into_bytes());
+                }
+                _ => {}
+            }
+            events.send(ev);
+        }
+        drop(tx);
+    });
+    let done = Box::pin(async move {
+        let _ = forward.await;
+        if let Some(w) = writer {
+            let _ = w.await;
+        }
+    });
+    (relay, done)
+}
+
+/// Upstream's hint after a failed remote build with `--keep-failed`
+/// (`nix:src/nix/build-remote/build-remote.cc`; `build-remote.sh` greps
+/// it).
+fn keep_failed_warning(local_platform: bool) -> String {
+    format!(
+        "The failed build directory was kept on the remote builder due to `--keep-failed`.{}",
+        if local_platform {
+            " You can re-run the command with `--builders ''` to disable remote building for this invocation."
+        } else {
+            ""
+        }
+    )
 }
 
 /// Record what a machine says it built, for `verified` agreement
@@ -593,11 +751,19 @@ impl ImportSink for Sink {
         DaemonImportSink::new(daemon, roots, Arc::clone(&self.gate))
             .import(from, class, path, info, nar)
     }
+
+    /// Copy-back by CAS delta from ekabuildd builders (WP7).
+    fn cas(&self) -> Option<Arc<dyn ekabuild_sched::executor::CasImport>> {
+        Some(Arc::new(crate::cas_ops::CasImporter {
+            daemon: self.daemon.clone(),
+            gate: Arc::clone(&self.gate),
+        }))
+    }
 }
 
 /// Home's store as a staging source: path infos from the DB, NARs from
 /// the store dir (as `NarFromPath`).
-struct Home(Weak<Daemon>);
+pub(crate) struct Home(pub(crate) Weak<Daemon>);
 
 impl Home {
     fn daemon(&self) -> Result<Arc<Daemon>, String> {
@@ -610,6 +776,11 @@ impl Home {
 impl PathSource for Home {
     fn name(&self) -> String {
         "the local store".to_owned()
+    }
+
+    /// Staging to ekabuildd builders by CAS delta (WP7).
+    fn cas(&self) -> Option<Arc<dyn ekabuild_peer::remote::CasSource>> {
+        Some(Arc::new(crate::cas_ops::HomeCas(self.0.clone())))
     }
 
     fn path_infos(
@@ -681,5 +852,52 @@ pub(crate) fn scope(own: Option<BTreeSet<usize>>) -> Remotes {
     match own {
         None => Remotes::Daemon,
         Some(s) => Remotes::Only(Arc::new(s)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_reach_placement_and_connections() {
+        let mut d = ekabuild_config::DaemonSettings::default();
+        let p = place_config(&d.remote);
+        assert_eq!(p.keep_intermediates, KeepIntermediates::None);
+        assert_eq!(p.inventory_ttl, Duration::from_secs(600));
+        assert_eq!(p.transient_retries, 2);
+        for (k, v) in [
+            ("keep-intermediates", "small"),
+            ("keep-intermediates-max-size", "1M"),
+            ("remote-inventory-ttl", "1m"),
+            ("remote-max-delay", "2m"),
+            ("remote-quarantine", "3m"),
+            ("remote-trusted-only", "secret-*"),
+            ("remote-transient-retries", "5"),
+            ("remote-transfer-connections", "3"),
+            ("remote-pin-rotate", "4m"),
+            ("remote-idle-timeout", "5m"),
+        ] {
+            d.set(k, v).unwrap();
+        }
+        let p = place_config(&d.remote);
+        assert_eq!(p.keep_intermediates, KeepIntermediates::Small(1 << 20));
+        assert!(p.keep_intermediates.keeps(1 << 20) && !p.keep_intermediates.keeps((1 << 20) + 1));
+        assert_eq!(
+            (p.inventory_ttl, p.max_delay, p.quarantine),
+            (
+                Duration::from_secs(60),
+                Duration::from_secs(120),
+                Duration::from_secs(180)
+            )
+        );
+        assert!(p.is_trusted_only("secret-key") && !p.is_trusted_only("hello"));
+        assert_eq!(p.transient_retries, 5);
+        let r = remote_settings(&d.remote, true);
+        assert!(r.use_substitutes);
+        assert_eq!(r.transfer_connections, 3);
+        assert_eq!(r.pin_rotate, Duration::from_secs(240));
+        assert_eq!(r.idle_timeout, Duration::from_secs(300));
+        assert_eq!(r.inventory_ttl, Duration::from_secs(60));
     }
 }

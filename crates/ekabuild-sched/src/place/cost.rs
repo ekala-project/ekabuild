@@ -33,6 +33,68 @@ pub struct PlaceConfig {
     pub backoff_cap: Duration,
     /// `remote-quarantine` after a failed import check.
     pub quarantine: Duration,
+    /// `keep-intermediates`: remote outputs copied home in the background
+    /// without home demand (§4.2).
+    pub keep_intermediates: KeepIntermediates,
+    /// `remote-trusted-only`: derivation-name globs (`*`, `?`) that stay
+    /// on `trusted` executors (§5.1).
+    pub trusted_only: Vec<String>,
+    /// `remote-transient-retries`: re-runs on another executor after a
+    /// remote `TransientFailure` (§6).
+    pub transient_retries: u32,
+}
+
+/// `keep-intermediates` (`docs/m5-design.md` §4.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum KeepIntermediates {
+    /// Home demand only (Decision 8).
+    #[default]
+    None,
+    /// Also outputs whose NAR is at most this many bytes.
+    Small(u64),
+    /// Every remote output.
+    All,
+}
+
+impl KeepIntermediates {
+    /// Whether an output of `nar_size` bytes is copied home anyway.
+    pub fn keeps(self, nar_size: u64) -> bool {
+        match self {
+            Self::None => false,
+            Self::Small(max) => nar_size <= max,
+            Self::All => true,
+        }
+    }
+}
+
+impl PlaceConfig {
+    /// Whether derivation `name` matches a `remote-trusted-only` glob.
+    pub fn is_trusted_only(&self, name: &str) -> bool {
+        self.trusted_only.iter().any(|g| glob_match(g, name))
+    }
+}
+
+/// `*` (any run) and `?` (one character) glob matching.
+fn glob_match(glob: &str, s: &str) -> bool {
+    let (g, t): (Vec<char>, Vec<char>) = (glob.chars().collect(), s.chars().collect());
+    let (mut gi, mut ti) = (0, 0);
+    let mut star: Option<(usize, usize)> = None;
+    while ti < t.len() {
+        if gi < g.len() && (g[gi] == '?' || g[gi] == t[ti]) {
+            gi += 1;
+            ti += 1;
+        } else if gi < g.len() && g[gi] == '*' {
+            star = Some((gi, ti));
+            gi += 1;
+        } else if let Some((sg, st)) = star {
+            gi = sg + 1;
+            ti = st + 1;
+            star = Some((sg, st + 1));
+        } else {
+            return false;
+        }
+    }
+    g[gi..].iter().all(|c| *c == '*')
 }
 
 impl Default for PlaceConfig {
@@ -50,6 +112,9 @@ impl Default for PlaceConfig {
             backoff_base: Duration::from_secs(15),
             backoff_cap: Duration::from_secs(600),
             quarantine: Duration::from_secs(3600),
+            keep_intermediates: KeepIntermediates::None,
+            trusted_only: Vec::new(),
+            transient_retries: 2,
         }
     }
 }

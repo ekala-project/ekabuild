@@ -15,15 +15,17 @@ use std::time::Duration;
 use bytes::Bytes;
 use common::*;
 use ekabuild_core::{
-    BuildStatus, BuildSuccessStatus, BuildTimings, Hash, HashAlgo, StorePath, UnkeyedValidPathInfo,
+    BuildFailure, BuildFailureStatus, BuildStatus, BuildSuccessStatus, BuildTimings, Hash,
+    HashAlgo, StorePath, UnkeyedValidPathInfo,
 };
 use ekabuild_sched::place::{
-    ExecStats, MachineSpec, PathInventory, PathMeta, PlaceConfig, StageSource, StagingPlan,
+    ExecStats, KeepIntermediates, MachineSpec, PathInventory, PathMeta, PlaceConfig, StageSource,
+    StagingPlan,
 };
 use ekabuild_sched::{
     BuildEvent, BuildJob, EventSink, Executor, ExecutorId, ExecutorSet, FetchError, Grant,
     ImportSink, JobShape, Lost, LostAt, Rejection, RemoteExecutor, RemoteOutput, RequestOptions,
-    RunOutcome, SchedConfig, Scheduler, StoreView, TokenPool, TrustClass,
+    RunFailure, RunOutcome, SchedConfig, Scheduler, StoreView, TokenPool, TrustClass,
 };
 use futures::FutureExt;
 use futures::future::BoxFuture;
@@ -44,6 +46,8 @@ fn rt() -> tokio::runtime::Runtime {
 struct HomeSink {
     store: Arc<FakeStore>,
     imported: Mutex<Vec<StorePath>>,
+    /// Refuse every import with this reason (a failed trust check).
+    reject: Mutex<Option<String>>,
 }
 
 impl ImportSink for HomeSink {
@@ -55,6 +59,9 @@ impl ImportSink for HomeSink {
         _info: &UnkeyedValidPathInfo,
         _nar: BoxStream<'static, std::io::Result<Bytes>>,
     ) -> BoxFuture<'static, Result<(), FetchError>> {
+        if let Some(why) = self.reject.lock().clone() {
+            return futures::future::ready(Err(FetchError::Rejected(why))).boxed();
+        }
         self.store.add_valid(path);
         self.imported.lock().push(path.clone());
         futures::future::ready(Ok(())).boxed()
@@ -79,6 +86,11 @@ struct FakeRemote {
     running: AtomicUsize,
     peak: AtomicUsize,
     built: Mutex<Vec<String>>,
+    /// Varies the narHash this machine reports (a non-deterministic
+    /// build, or a lying machine).
+    salt: Mutex<u8>,
+    /// Runs left to fail with `TransientFailure`.
+    transient: AtomicUsize,
 }
 
 impl FakeRemote {
@@ -93,6 +105,24 @@ impl FakeRemote {
         supported: &[&str],
         mandatory: &[&str],
     ) -> Arc<Self> {
+        Self::make(
+            name,
+            max_jobs,
+            speed,
+            supported,
+            mandatory,
+            TrustClass::Trusted,
+        )
+    }
+
+    fn make(
+        name: &str,
+        max_jobs: u32,
+        speed: f64,
+        supported: &[&str],
+        mandatory: &[&str],
+        class: TrustClass,
+    ) -> Arc<Self> {
         let set = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect();
         Arc::new_cyclic(|this| Self {
             this: this.clone(),
@@ -103,7 +133,7 @@ impl FakeRemote {
                 mandatory_features: set(mandatory),
                 max_jobs,
                 speed_factor: speed,
-                class: TrustClass::Trusted,
+                class,
             },
             pool: TokenPool::new(max_jobs, max_jobs),
             inventory: PathInventory::new(),
@@ -115,7 +145,14 @@ impl FakeRemote {
             running: AtomicUsize::new(0),
             peak: AtomicUsize::new(0),
             built: Mutex::new(Vec::new()),
+            salt: Mutex::new(0),
+            transient: AtomicUsize::new(0),
         })
+    }
+
+    /// A machine of trust class `class`.
+    fn of_class(name: &str, class: TrustClass) -> Arc<Self> {
+        Self::make(name, 1, 1.0, &[], &[], class)
     }
 
     fn holds(&self, p: &StorePath) -> bool {
@@ -143,6 +180,12 @@ impl Drop for Running {
     fn drop(&mut self) {
         self.0.running.fetch_sub(1, Ordering::SeqCst);
     }
+}
+
+fn salted(size: u64, salt: u8) -> UnkeyedValidPathInfo {
+    let mut i = UnkeyedValidPathInfo::new(Hash::compute(HashAlgo::Sha256, &[salt]));
+    i.nar_size = size;
+    i
 }
 
 fn info(size: u64) -> UnkeyedValidPathInfo {
@@ -189,6 +232,20 @@ impl Executor for FakeRemote {
             me.peak.fetch_max(n, Ordering::SeqCst);
             let _r = Running(Arc::clone(&me));
             let lose = me.lose.lock().pop();
+            if me
+                .transient
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok()
+            {
+                return RunOutcome::Failed(
+                    RunFailure::Other(BuildFailure {
+                        status: BuildFailureStatus::TransientFailure,
+                        msg: format!("build on '{}' failed: out of disk", me.name),
+                        is_non_deterministic: false,
+                    }),
+                    BuildTimings::default(),
+                );
+            }
             if lose == Some(LostAt::Connect) {
                 return RunOutcome::Lost(Lost::new(LostAt::Connect, "connection refused"));
             }
@@ -219,7 +276,7 @@ impl Executor for FakeRemote {
                     o.clone(),
                     RemoteOutput {
                         path: p,
-                        info: info(1000),
+                        info: salted(1000, *me.salt.lock()),
                         realisation: None,
                     },
                 );
@@ -301,14 +358,24 @@ struct Fleet {
 
 impl Fleet {
     fn new(local_slots: u32, remotes: Vec<Arc<FakeRemote>>, store: Arc<FakeStore>) -> Self {
+        Self::with_config(local_slots, remotes, store, PlaceConfig::default())
+    }
+
+    fn with_config(
+        local_slots: u32,
+        remotes: Vec<Arc<FakeRemote>>,
+        store: Arc<FakeStore>,
+        config: PlaceConfig,
+    ) -> Self {
         let local = FakeExecutor::new(&store, local_slots, local_slots);
         let sink = Arc::new(HomeSink {
             store: Arc::clone(&store),
             imported: Mutex::new(Vec::new()),
+            reject: Mutex::new(None),
         });
         let mut set = ExecutorSet::new(Arc::clone(&local) as Arc<dyn Executor>)
             .with_import_sink(Arc::clone(&sink) as Arc<dyn ImportSink>)
-            .with_config(PlaceConfig::default());
+            .with_config(config);
         for r in &remotes {
             set = set.with_remote(Arc::clone(r) as Arc<dyn Executor>, r.spec.speed_factor);
         }
@@ -649,6 +716,204 @@ async fn staging_plan_sources() {
     // Only b was shipped.
     assert_eq!(f.remotes[0].staged_bytes.load(Ordering::SeqCst), 20);
     let _ = StageSource::Home;
+}
+
+// ---------------------------------------------------------------------
+// Verified machines, keep-intermediates, retries (§4.2, §5.1, §6, §7)
+
+/// A `verified` machine's run counts only with a second run on another
+/// machine (trusted or verified) that agrees; then the output is used.
+#[tokio::test(start_paused = true)]
+async fn verified_runs_need_a_second_machine() {
+    let store = Arc::new(FakeStore::default());
+    let v1 = FakeRemote::of_class("v1", TrustClass::Verified);
+    let v2 = FakeRemote::of_class("v2", TrustClass::Verified);
+    let f = Fleet::new(0, vec![v1, v2], store);
+    let x = f.store.drv("x", &[], &[]);
+    assert_eq!(f.build(&[&x], no_local()).await, vec![BUILT]);
+    assert_eq!(f.remotes[0].built("x") + f.remotes[1].built("x"), 2);
+    assert_eq!((f.remotes[0].built("x"), f.remotes[1].built("x")), (1, 1));
+    assert!(f.store.is_valid_now(&out_path("x", "out")));
+
+    // A verified machine and a trusted one: two runs, one on each.
+    let store = Arc::new(FakeStore::default());
+    let v1 = FakeRemote::of_class("v1", TrustClass::Verified);
+    // Slower, so that the verified machine goes first.
+    let t1 = FakeRemote::make("t1", 1, 0.01, &[], &[], TrustClass::Trusted);
+    let f = Fleet::new(0, vec![v1, t1], store);
+    let x = f.store.drv("x", &[], &[]);
+    let y = f.store.drv("y", &[&x], &[]);
+    assert_eq!(f.build(&[&y], no_local()).await, vec![BUILT]);
+    assert_eq!(f.remotes[0].built("x"), 1);
+    assert_eq!(f.remotes[1].built("x"), 1);
+}
+
+/// A verified machine alone is never used for a non-fixed-output job:
+/// with nothing to confirm its run it is not a candidate. Local can be
+/// the second run.
+#[tokio::test(start_paused = true)]
+async fn verified_alone_is_not_a_candidate() {
+    let store = Arc::new(FakeStore::default());
+    let v1 = FakeRemote::of_class("v1", TrustClass::Verified);
+    let f = Fleet::new(1, vec![v1], store);
+    let x = f.store.drv("x", &[], &[]);
+    assert_eq!(
+        f.build(&[&x], no_local()).await,
+        vec![BuildStatus::Failure(BuildFailureStatus::InputRejected)]
+    );
+    assert_eq!(f.remotes[0].built("x"), 0);
+
+    // With local: v1 (much faster) first, local confirms.
+    let store = Arc::new(FakeStore::default());
+    let v1 = FakeRemote::make("v1", 1, 100.0, &[], &[], TrustClass::Verified);
+    let f = Fleet::new(1, vec![v1], store);
+    let x = f.store.drv("x", &[], &[]);
+    assert_eq!(f.build(&[&x], RequestOptions::default()).await, vec![BUILT]);
+    assert_eq!(f.remotes[0].built("x"), 1);
+    assert_eq!(f.local.stats.completed("x"), 1);
+    assert!(f.store.is_valid_now(&out_path("x", "out")));
+}
+
+/// Two verified runs that disagree: a trusted machine reruns it; with
+/// none, the derivation is reported as not deterministic.
+#[tokio::test(start_paused = true)]
+async fn verified_disagreement_goes_to_a_trusted_machine() {
+    let store = Arc::new(FakeStore::default());
+    let v1 = FakeRemote::of_class("v1", TrustClass::Verified);
+    let v2 = FakeRemote::of_class("v2", TrustClass::Verified);
+    *v2.salt.lock() = 1;
+    // The trusted machine is the slowest, so the verified ones go first.
+    let t1 = FakeRemote::make("t1", 1, 0.01, &[], &[], TrustClass::Trusted);
+    let f = Fleet::new(0, vec![v1, v2, t1], store);
+    let x = f.store.drv("x", &[], &[]);
+    assert_eq!(f.build(&[&x], no_local()).await, vec![BUILT]);
+    let runs: Vec<usize> = f.remotes.iter().map(|r| r.built("x")).collect();
+    assert_eq!(runs, [1, 1, 1]);
+    assert!(f.store.is_valid_now(&out_path("x", "out")));
+
+    let store = Arc::new(FakeStore::default());
+    let v1 = FakeRemote::of_class("v1", TrustClass::Verified);
+    let v2 = FakeRemote::of_class("v2", TrustClass::Verified);
+    *v2.salt.lock() = 1;
+    let f = Fleet::new(0, vec![v1, v2], store);
+    let x = f.store.drv("x", &[], &[]);
+    assert_eq!(
+        f.build(&[&x], no_local()).await,
+        vec![BuildStatus::Failure(BuildFailureStatus::NotDeterministic)]
+    );
+    assert!(!f.store.is_valid_now(&out_path("x", "out")));
+}
+
+/// `remote-trusted-only` keeps matching derivations off verified
+/// machines.
+#[tokio::test(start_paused = true)]
+async fn trusted_only_names() {
+    let store = Arc::new(FakeStore::default());
+    let v1 = FakeRemote::of_class("v1", TrustClass::Verified);
+    let v2 = FakeRemote::of_class("v2", TrustClass::Verified);
+    let cfg = PlaceConfig {
+        trusted_only: vec!["secret-*".to_owned()],
+        ..PlaceConfig::default()
+    };
+    let f = Fleet::with_config(1, vec![v1, v2], store, cfg);
+    let s = f.store.drv("secret-x", &[], &[]);
+    assert_eq!(
+        f.build(&[&s], no_local()).await,
+        vec![BuildStatus::Failure(BuildFailureStatus::InputRejected)]
+    );
+    assert_eq!(f.build(&[&s], RequestOptions::default()).await, vec![BUILT]);
+    assert_eq!(f.local.stats.completed("secret-x"), 1);
+    assert_eq!(
+        f.remotes[0].built("secret-x") + f.remotes[1].built("secret-x"),
+        0
+    );
+}
+
+/// `keep-intermediates = all` copies intermediates home in the
+/// background; `small` only those within the size limit; `none` none.
+#[tokio::test(start_paused = true)]
+async fn keep_intermediates_copies_home() {
+    for (keep, want) in [
+        (KeepIntermediates::None, false),
+        (KeepIntermediates::Small(999), false),
+        (KeepIntermediates::Small(1000), true),
+        (KeepIntermediates::All, true),
+    ] {
+        let store = Arc::new(FakeStore::default());
+        let r1 = FakeRemote::new("r1", 1, 4.0);
+        let cfg = PlaceConfig {
+            keep_intermediates: keep,
+            ..PlaceConfig::default()
+        };
+        let f = Fleet::with_config(1, vec![r1], store, cfg);
+        let x = f.store.drv("x", &[], &[]);
+        let y = f.store.drv("y", &[&x], &[]);
+        assert_eq!(f.build(&[&y], no_local()).await, vec![BUILT]);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(f.store.is_valid_now(&out_path("y", "out")));
+        assert_eq!(
+            f.store.is_valid_now(&out_path("x", "out")),
+            want,
+            "{keep:?}"
+        );
+    }
+}
+
+/// An output that fails the import check is not rebuilt: the request
+/// fails with the check's reason (§5.2).
+#[tokio::test(start_paused = true)]
+async fn rejected_imports_fail_with_the_reason() {
+    let store = Arc::new(FakeStore::default());
+    let r1 = FakeRemote::new("r1", 1, 1.0);
+    let f = Fleet::new(0, vec![r1], store);
+    *f.sink.reject.lock() = Some("lacks a valid signature".to_owned());
+    let x = f.store.drv("x", &[], &[]);
+    let res = f
+        .sched
+        .submit(request(vec![built(&x)], no_local()))
+        .finish()
+        .await
+        .unwrap();
+    let r = res[0].as_ref().unwrap();
+    assert_eq!(
+        r.status(),
+        BuildStatus::Failure(BuildFailureStatus::MiscFailure)
+    );
+    let ekabuild_core::BuildOutcome::Failure(fl) = &r.outcome else {
+        panic!()
+    };
+    assert_eq!(fl.msg, "lacks a valid signature");
+    assert_eq!(f.remotes[0].built("x"), 1);
+    assert!(!f.store.is_valid_now(&out_path("x", "out")));
+}
+
+/// A remote `TransientFailure` is retried on another machine,
+/// `remote-transient-retries` times.
+#[tokio::test(start_paused = true)]
+async fn transient_failures_move() {
+    let store = Arc::new(FakeStore::default());
+    let r1 = FakeRemote::new("r1", 1, 4.0);
+    let r2 = FakeRemote::new("r2", 1, 1.0);
+    r1.transient.store(1, Ordering::SeqCst);
+    let f = Fleet::new(0, vec![r1, r2], store);
+    let x = f.store.drv("x", &[], &[]);
+    assert_eq!(f.build(&[&x], no_local()).await, vec![BUILT]);
+    assert_eq!(f.remotes[1].built("x"), 1);
+
+    let store = Arc::new(FakeStore::default());
+    let r1 = FakeRemote::new("r1", 1, 4.0);
+    r1.transient.store(5, Ordering::SeqCst);
+    let cfg = PlaceConfig {
+        transient_retries: 1,
+        ..PlaceConfig::default()
+    };
+    let f = Fleet::with_config(0, vec![r1], store, cfg);
+    let x = f.store.drv("x", &[], &[]);
+    assert_eq!(
+        f.build(&[&x], no_local()).await,
+        vec![BuildStatus::Failure(BuildFailureStatus::TransientFailure)]
+    );
+    assert_eq!(f.remotes[0].transient.load(Ordering::SeqCst), 3);
 }
 
 // ---------------------------------------------------------------------

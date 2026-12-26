@@ -184,7 +184,7 @@ Each milestone ends in something usable and is gated by the conformance phase sh
 - Upstream's suite against ekabuildd: **214 pass, 26 skip, 4 xfail**, 0 unexpected (the xfails act on the C++ local store; concern 69). The control run stays 218/26/0.
 - NixOS module: staging happens inside the store dir's own mount, so a self-bind-mounted `/nix/store` works (concern 57); `openat2` falls back to an `openat` walk, so `RestrictSUIDSGID=` is on (concern 58); Owner mode keeps the fence in systemd's fd store across restarts and stops (concern 56). The module VM test covers isolated (with a bind-mounted store) and owner nodes.
 
-**M4 status (2026-12-24): M4a implemented (WP1–WP7) and its transfer gate met; WP8 (ekapkgs-serve) on an unpushed branch; M4b not started** ([docs/m4-design.md](../docs/m4-design.md), [experiments/dedup-results.md § M4a transfer](experiments/dedup-results.md#m4a-transfer-update-delta-benchmark), [docs/concerns.md](../docs/concerns.md) 101–133):
+**M4 status (2026-12-25): M4a implemented (WP1–WP7) and its transfer gate met; M4b (WP9, byte deltas) implemented and its gate met (weekly 7.36×); WP8 (ekapkgs-serve) on an unpushed branch** ([docs/m4-design.md](../docs/m4-design.md), [experiments/dedup-results.md § M4a transfer](experiments/dedup-results.md#m4a-transfer-update-delta-benchmark) and [§ M4b transfer](experiments/dedup-results.md#m4b-transfer-byte-deltas-wp9), [docs/concerns.md](../docs/concerns.md) 101–133, 158–161):
 - Formats (`ekm.v1`, `EKBPACK1` publish packs, `CASSig`, listings), the CAS client in ekabuildd (manifest-first discovery, coalesced range fetch, verbatim ingest, `adopt_tree`, NAR fallback), the cold tier (Decision 31), `ekabuild push` and the ekabuildd HTTP endpoint.
 - **Update-delta benchmark** (`nix run .#bench-update-delta`), with real bytes counted at the server:
 
@@ -202,7 +202,21 @@ Each milestone ends in something usable and is gated by the conformance phase sh
   - manifest overhead on small updates of big paths (E1 6.2% metadata, concern 129);
   - CAS substitution throughput on fast links (concern 130);
   - ekapkgs-serve push endpoints and its zstd encoding fix (concerns 114, 126);
-  - the M4b go/no-go. A quick `zstd --patch-from` estimate on the weekly bump gives 236 MiB of data (87 MiB for the 672 rebuilds), about 6.5× below stock with metadata. That meets §7's go criterion (≤ 360 / ≤ 150 MiB), so the case is for entering M4b with the WP9 experiment.
+- **M4b (WP9): byte deltas.**
+  - `delta.v1` objects (kind 4, `zstd --patch-from`) live in published delta packs and are listed in the manifest's delta section.
+  - `ekabuild push --delta-base` picks each base by name: the same file of the same package in the generations clients update from.
+  - The client applies a delta only when it holds the base and the delta is cheaper than the chunks, verifies BLAKE3 against the target, and otherwise falls back to chunks.
+  - Results with deltas:
+
+    | Pair | CAS vs stock |
+    |---|---|
+    | daily | 26.7 vs 130 MiB (**4.85×**) |
+    | daily-b | 41.0 vs 134 MiB (**3.27×**) |
+    | weekly | 244 vs 1797 MiB (**7.36×**) |
+    | E1 | 27.5 vs 186 MiB (**6.77×**) |
+
+  - Rollback still fetches 0 bytes.
+  - Costs: publisher CPU (concern 159), more range requests (concern 158), and manifests are now 9% of the weekly transfer (concern 129).
 
 **Critical path:** M0 → M1 → M2 → M3 makes a trustworthy drop-in. M4 is the headline feature and can start, for its `ekacas` and publisher parts, in parallel with M3.
 

@@ -80,6 +80,9 @@ pub enum OpStatus {
     Removed,
     /// Number reserved by a fork or pending PR; not served by 2.37.
     Reserved,
+    /// ekabuild's private range (`0x6b00+`), served only to peers that
+    /// negotiated [`FEATURE_EKABUILD_CAS`](crate::version::FEATURE_EKABUILD_CAS).
+    Private,
 }
 
 macro_rules! ops {
@@ -180,6 +183,18 @@ ops! {
     SubmitOutput = 1000, Experimental;
     /// Recursive-nix sockets only.
     AddToStoreScanning = 1001, Experimental;
+    /// ekabuild `ekabuild-cas-1`: which of some objects are missing.
+    CasMissing = 0x6b00, Private;
+    /// ekabuild `ekabuild-cas-1`: ingest a published pack.
+    CasPushPack = 0x6b01, Private;
+    /// ekabuild `ekabuild-cas-1`: make paths valid from their manifests.
+    CasAdoptPaths = 0x6b02, Private;
+    /// ekabuild `ekabuild-cas-1`: manifests of valid paths.
+    CasManifests = 0x6b03, Private;
+    /// ekabuild `ekabuild-cas-1`: a pack of some objects.
+    CasFetch = 0x6b04, Private;
+    /// ekabuild `ekabuild-cas-1`: the valid-path journal since a point.
+    InventorySince = 0x6b05, Private;
 }
 
 impl Op {
@@ -518,6 +533,8 @@ mod tests {
         write_u64(&mut b, 1 << 33).unwrap();
         assert!(Op::read(&mut b.as_slice()).is_err());
         assert_eq!(StderrCode::from_u64(0x616c_7473), Some(StderrCode::Last));
+        assert_eq!(Op::from_u64(0x6b05), Some(Op::InventorySince));
+        assert_eq!(Op::CasMissing.status(), OpStatus::Private);
     }
 
     #[test]

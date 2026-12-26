@@ -303,3 +303,27 @@ pub(crate) fn lost(store_dir: &StoreDir, drv_path: &StorePath, reason: &str) -> 
         m(store_dir.display(drv_path))
     )
 }
+
+/// A `verified` machine's run waits for a second one (§5.1).
+pub(crate) fn confirming(store_dir: &StoreDir, drv_path: &StorePath, uri: &str) -> String {
+    format!(
+        "built '{}' on verified machine '{uri}'; building it again elsewhere to confirm the output",
+        m(store_dir.display(drv_path))
+    )
+}
+
+/// No executor is left to confirm a `verified` run.
+pub(crate) fn unconfirmed(store_dir: &StoreDir, drv_path: &StorePath, uri: &str) -> String {
+    format!(
+        "output of '{}' built on verified machine '{uri}' cannot be confirmed: no other machine can build it",
+        m(store_dir.display(drv_path))
+    )
+}
+
+/// Two runs of a derivation disagree (§5.1).
+pub(crate) fn verified_disagree(store_dir: &StoreDir, drv_path: &StorePath, why: &str) -> String {
+    format!(
+        "derivation '{}' may not be deterministic: {why}",
+        m(store_dir.display(drv_path))
+    )
+}

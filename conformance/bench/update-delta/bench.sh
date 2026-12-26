@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# The update-delta benchmark (docs/m4-design.md §1, §6.3 and WP7; the M4a
-# gate of research/README.md Decision 30).
+# The update-delta benchmark (docs/m4-design.md §1, §6.3, WP7 and WP9; the
+# M4a and M4b gates of research/README.md Decision 30).
 #
 # For each scenario (generation A -> generation B):
 #
@@ -32,16 +32,25 @@
 #   channel/        a CAS cache: a fixture ekabuildd substitutes R-7d,
 #                   R-2d, R-1d, R0 from the mirror and `ekabuild push
 #                   --no-nar` publishes each in turn (in date order)
+#   channel-delta/  the same, with byte deltas (M4b): each revision is
+#                   pushed with `--delta-base` naming the roots of every
+#                   earlier one, so a client on any earlier revision finds
+#                   deltas from the files it has
 #   e1/             the same for system-32 then system-33, pushed straight
 #                   from this machine's /nix/store (its nix-daemon answers
 #                   the metadata); e1/stock.tsv holds the stock size of each
 #                   new path (cache.nixos.org FileSize, or the NAR at zstd -19
 #                   for paths built locally)
+#   e1-delta/       the same, system-33 pushed with `--delta-base` system-32
 #   key.sec/.pub    the publisher key (Sig + CASSig)
 #
 # Usage:
 #   bench.sh [--scenarios daily,daily-b,weekly,e1] [--work DIR] [--keep]
-#            [--no-rollback] [--rollback-runs N] [--json FILE]
+#            [--no-rollback] [--rollback-runs N] [--json FILE] [--no-deltas]
+#
+# By default the caches carry byte deltas and the M4b targets apply
+# (docs/m4-design.md §1, D1: weekly and E1 >= 5x, daily >= 2x); with
+# --no-deltas, the M4a caches and targets.
 #
 # Tools (environment): EKABUILDD, EKABUILD (the `ekabuild` CLI),
 # BENCH_SERVE (`ekabuild-bench-serve`), NIX_BIN (a nix client's bin dir),
@@ -63,6 +72,7 @@ keep=
 rollback=1
 rollback_runs=3
 json_out=
+deltas=1
 while [ $# -gt 0 ]; do
   case $1 in
     --scenarios) scenarios=$2; shift 2 ;;
@@ -71,7 +81,8 @@ while [ $# -gt 0 ]; do
     --no-rollback) rollback=; shift ;;
     --rollback-runs) rollback_runs=$2; shift 2 ;;
     --json) json_out=$2; shift 2 ;;
-    *) echo "usage: bench.sh [--scenarios LIST] [--work DIR] [--keep] [--no-rollback] [--rollback-runs N] [--json FILE]" >&2; exit 2 ;;
+    --no-deltas) deltas=; shift ;;
+    *) echo "usage: bench.sh [--scenarios LIST] [--work DIR] [--keep] [--no-rollback] [--rollback-runs N] [--json FILE] [--no-deltas]" >&2; exit 2 ;;
   esac
 done
 
@@ -149,8 +160,12 @@ publisher_key() {
     < "$fixture/key.sec"
 }
 
+# The fixture caches of this run (M4b: with deltas).
+channel_name=channel e1_name=e1
+[ -z "$deltas" ] || { channel_name=channel-delta e1_name=e1-delta; }
+
 channel_fixture() {
-  local cache=$fixture/channel
+  local cache=$fixture/$channel_name
   [ -e "$cache/.complete" ] && return 0
   log "channel fixture: mirroring the closures from cache.nixos.org"
   cat "$data"/bump-channel/paths-{r7d,r2d,r1d,r0}.txt | "$scripts/mirror.sh" "$fixture/nixos-mirror"
@@ -160,16 +175,21 @@ channel_fixture() {
 trusted-public-keys = $cache_nixos_key
 cas-min-free = 0"
   mkdir -p "$fixture/push-home"
+  local delta_args=() r
   for rev in r7d r2d r1d r0; do
     log "channel fixture: realising $rev"
     # shellcheck disable=SC2046
     client "$d/socket" nix-store -r $(cat "$data/bump-channel/roots-$rev.txt") > /dev/null
-    log "channel fixture: pushing $rev"
+    log "channel fixture: pushing $rev${delta_args[*]:+ with deltas from the earlier revisions}"
     # shellcheck disable=SC2046
     env XDG_CACHE_HOME="$fixture/push-home" NIX_STORE_DIR=/nix/store \
       NIX_DAEMON_SOCKET_PATH="$d/socket" TMPDIR="$work" \
       "$EKABUILD" push --to "file://$cache" --key "$fixture/key.sec" --no-nar \
-      --store-root "$d/chroot" $(cat "$data/bump-channel/roots-$rev.txt") 2>&1 | tail -1 >&2
+      --store-root "$d/chroot" "${delta_args[@]}" \
+      $(cat "$data/bump-channel/roots-$rev.txt") 2>&1 | tail -2 >&2
+    if [ -n "$deltas" ]; then
+      while read -r r; do delta_args+=(--delta-base "$r"); done < "$data/bump-channel/roots-$rev.txt"
+    fi
   done
   stop_daemon "$d"
   remove_dir "$d"
@@ -187,7 +207,7 @@ e1_roots() {
 }
 
 e1_fixture() {
-  local cache=$fixture/e1
+  local cache=$fixture/$e1_name
   [ -e "$cache/.complete" ] && return 0
   local a b
   a=$(e1_roots 32) b=$(e1_roots 33)
@@ -227,17 +247,24 @@ e1_fixture() {
     NIX_DAEMON_SOCKET_PATH=/nix/var/nix/daemon-socket/socket TMPDIR="$work" \
     "$EKABUILD" push --to "file://$cache" --key "$fixture/key.sec" --no-nar "$a" 2>&1 | tail -1 >&2
   log "e1 fixture: pushing system-33 ($b, $(wc -l < "$cache/excluded.txt") paths excluded)"
+  local delta_args=()
+  [ -z "$deltas" ] || delta_args=(--delta-base "$a")
   # shellcheck disable=SC2046
   env XDG_CACHE_HOME="$fixture/push-home" NIX_STORE_DIR=/nix/store \
     NIX_DAEMON_SOCKET_PATH=/nix/var/nix/daemon-socket/socket TMPDIR="$work" \
     "$EKABUILD" push --to "file://$cache" --key "$fixture/key.sec" --no-nar \
-    $(cat "$cache/roots-b.txt") 2>&1 | tail -1 >&2
+    "${delta_args[@]}" $(cat "$cache/roots-b.txt") 2>&1 | tail -2 >&2
   # Stock: what nix-daemon would download for B \ A.
   log "e1 fixture: stock sizes of the new paths"
   "$NIX_BIN/nix-store" -qR $(cat "$cache/roots-b.txt") | sort \
     | comm -13 "$cache/closure-a.txt" - > "$cache/new.txt"
   : > "$cache/stock.tsv.tmp"
-  while read -r p; do
+  # The same new paths as the M4a fixture's: reuse its stock sizes.
+  if [ "$cache" != "$fixture/e1" ] && [ -s "$fixture/e1/stock.tsv" ] \
+    && cmp -s <(cut -f1 "$fixture/e1/stock.tsv") "$cache/new.txt"; then
+    cp "$fixture/e1/stock.tsv" "$cache/stock.tsv.tmp"
+  fi
+  [ -s "$cache/stock.tsv.tmp" ] || while read -r p; do
     local hp=${p#/nix/store/}; hp=${hp%%-*}
     local size src
     if size=$(curl -fsS "https://cache.nixos.org/$hp.narinfo" 2>/dev/null | sed -n 's/^FileSize: //p') \
@@ -256,7 +283,19 @@ e1_fixture() {
 # --- scenarios ------------------------------------------------------------
 
 # name cache A-roots-file B-roots-file prediction-MiB min-ratio rollback-budget-s
+# (min-ratio: the M4a target; with deltas, the M4b one of D1 replaces it).
 scenario_def() {
+  if [ -n "$deltas" ]; then
+    scenario_def_m4a "$1" | awk -v r="$(m4b_ratio "$1")" -v ch="$channel_name" -v e1="$e1_name" \
+      '{ $1 = ($1 == "channel" ? ch : e1); $5 = r; print }'
+  else
+    scenario_def_m4a "$1"
+  fi
+}
+m4b_ratio() {
+  case $1 in daily|daily-b) echo 2.0 ;; *) echo 5.0 ;; esac
+}
+scenario_def_m4a() {
   local c=$data/bump-channel
   case $1 in
     # Predictions: dedup-results.md "Channel bumps", cdc16 per-object zstd
@@ -265,7 +304,7 @@ scenario_def() {
     daily) echo "channel $c/roots-r1d.txt $c/roots-r0.txt 90.9 1.3 2" ;;
     daily-b) echo "channel $c/roots-r2d.txt $c/roots-r1d.txt 110.5 1.3 2" ;;
     weekly) echo "channel $c/roots-r7d.txt $c/roots-r0.txt 855.0 2.0 35" ;;
-    e1) echo "e1 $fixture/e1/roots-a.txt $fixture/e1/roots-b.txt 31.0 5.0 2" ;;
+    e1) echo "e1 $fixture/$e1_name/roots-a.txt $fixture/$e1_name/roots-b.txt 31.0 5.0 2" ;;
     *) echo "unknown scenario $1" >&2; exit 2 ;;
   esac
 }
@@ -315,15 +354,15 @@ cas-min-free = 0"
 
   # Stock bytes and the new paths.
   local stock_n stock_bytes
-  if [ "$cachename" = channel ]; then
+  if [ "$cachename" = "$channel_name" ]; then
     local ca cb
     case $name in
       daily) ca=r1d cb=r0 ;; daily-b) ca=r2d cb=r1d ;; weekly) ca=r7d cb=r0 ;;
     esac
     read -r stock_n stock_bytes < <(channel_stock "$data/bump-channel/paths-$ca.txt" "$data/bump-channel/paths-$cb.txt")
   else
-    stock_n=$(wc -l < "$fixture/e1/stock.tsv")
-    stock_bytes=$(awk -F'\t' '{ s += $2 } END { print s + 0 }' "$fixture/e1/stock.tsv")
+    stock_n=$(wc -l < "$fixture/$e1_name/stock.tsv")
+    stock_bytes=$(awk -F'\t' '{ s += $2 } END { print s + 0 }' "$fixture/$e1_name/stock.tsv")
   fi
 
   reset_stats "$url"
@@ -391,14 +430,14 @@ cas-min-free = 0"
 
   local r
   r=$(jq -n \
-    --arg name "$name" --argjson pred "$pred" --argjson minratio "$minratio" \
+    --arg name "$name" --argjson deltas "$([ -n "$deltas" ] && echo true || echo false)" --argjson pred "$pred" --argjson minratio "$minratio" \
     --argjson budget "$budget" --argjson stock_n "$stock_n" --argjson stock "$stock_bytes" \
     --argjson a "$sa" --argjson b "$sb" --argjson r "$sr" \
     --argjson a_time "$a_time" --argjson b_time "$b_time" --argjson r_time "$r_time" \
     --argjson r_times "$r_times" --argjson r_cpus "$r_cpus" \
     --arg counters_b "$counters_b" --arg counters_end "$counters_end" --arg gc "$gc_out" \
     --argjson fallback_lines "$fallback_lines" \
-    '{name: $name, prediction_mib: $pred, min_ratio: $minratio, rollback_budget_s: $budget,
+    '{name: $name, deltas: $deltas, prediction_mib: $pred, min_ratio: $minratio, rollback_budget_s: $budget,
       stock_paths: $stock_n, stock_bytes: $stock,
       a: $a, a_time_s: $a_time, b: $b, b_time_s: $b_time,
       rollback: $r, rollback_time_s: $r_time, rollback_times_s: $r_times,
@@ -428,7 +467,7 @@ cas-min-free = 0"
 summarise() {
   jq -r '
     def mib: . / 1048576 | . * 10 | round / 10;
-    "== \(.name): \(.stock_paths) new paths\n" +
+    "== \(.name)\(if .deltas then " (deltas)" else "" end): \(.stock_paths) new paths\n" +
     "  stock (FileSize)      \(.stock_bytes | mib) MiB\n" +
     "  cas transfer          \(.cas_bytes | mib) MiB  (pack \(.b.pack.bytes | mib), manifest \(.b.manifest.bytes | mib), narinfo \(.b.narinfo.bytes | mib), listing \(.b.listing.bytes | mib), nar \(.b.nar.bytes | mib))\n" +
     "  requests              \(.b.total.requests) (pack ranges \(.b.pack.ranges), manifests \(.b.manifest.requests), 404s \(.b.total.not_found))\n" +

@@ -365,6 +365,29 @@ impl CasSession for DaemonCasSession {
             .map_err(|e| SinkError::from(e.to_string()))
     }
 
+    fn read_blob(
+        &self,
+        digest: ekacas::BlobDigest,
+        max_len: u64,
+    ) -> Result<Option<Vec<u8>>, SinkError> {
+        // Absent, partial or corrupt: no base, so the delta is not used.
+        let reader = match self.daemon.store.objects().read_file(digest) {
+            Ok(r) if r.size() <= max_len => r,
+            Ok(_) => return Ok(None),
+            Err(e) => {
+                tracing::debug!("no local content for delta base {digest}: {e}");
+                return Ok(None);
+            }
+        };
+        match reader.read_all() {
+            Ok(b) => Ok(Some(b)),
+            Err(e) => {
+                tracing::debug!("reading delta base {digest}: {e}");
+                Ok(None)
+            }
+        }
+    }
+
     fn begin_adopt(&self, path: &CasPathInfo) -> Result<Option<Box<dyn TreeAdopt>>, SinkError> {
         let d = &self.daemon;
         let guard =

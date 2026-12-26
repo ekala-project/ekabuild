@@ -30,8 +30,8 @@ use crate::error::WireError;
 use crate::primitives::{write_bool, write_bytes, write_strings, write_u64};
 use crate::version::{
     FEATURE_ADD_TEMP_ROOTS, FEATURE_ADD_TO_STORE_SCANNING, FEATURE_DISABLE_SET_OPTIONS,
-    FEATURE_REALISATION_WITH_PATH, FEATURE_SUBMIT_OUTPUT, FEATURES_SINCE, VersionNumber,
-    WorkerVersion,
+    FEATURE_EKABUILD_CAS, FEATURE_REALISATION_WITH_PATH, FEATURE_SUBMIT_OUTPUT, FEATURES_SINCE,
+    VersionNumber, WorkerVersion,
 };
 use crate::worker::{
     BuildMode, ClientHandshakeInfo, MINIMUM_HANDSHAKE_VERSION, MINIMUM_PROTOCOL_VERSION,
@@ -686,6 +686,67 @@ where
         )
         .await;
         self.finish_upload(res, poisoned)
+    }
+}
+
+impl<R, W> WorkerClient<R, W>
+where
+    R: AsyncRead + Unpin + Send,
+    W: AsyncWrite + Unpin + Send,
+{
+    /// Whether the daemon negotiated ekabuild's private CAS operations
+    /// ([`crate::cas`]).
+    pub fn has_cas(&self) -> bool {
+        self.version.has_feature(FEATURE_EKABUILD_CAS)
+    }
+
+    /// One operation of ekabuild's private range ([`crate::cas`]): `body`
+    /// as a framed stream, then the framed response body (at most
+    /// `max_response` bytes). Refused (nothing sent) unless
+    /// `ekabuild-cas-1` was negotiated.
+    pub async fn private_call(
+        &mut self,
+        op: crate::worker::Op,
+        body: &[u8],
+        max_response: u64,
+    ) -> ClientResult<Vec<u8>> {
+        if !self.has_cas() {
+            return Err(self.unsupported(op.name(), "needs the ekabuild-cas-1 feature"));
+        }
+        self.ready()?;
+        let head = self.encode(&Request::Private(op))?;
+        let abort = AtomicBool::new(false);
+        let (w, abort_ref) = (&mut self.w, &abort);
+        let up = async move {
+            w.write_all(&head).await?;
+            let mut f = Framer::new(w, abort_ref);
+            f.push(body).await?;
+            f.finish().await
+        };
+        let (res, poisoned) = drive_upload(
+            &mut self.r,
+            &mut *self.sink,
+            &self.version,
+            self.config.max_string,
+            &abort,
+            up,
+        )
+        .await;
+        self.finish_upload(res, poisoned)?;
+        let limits = ReadLimits {
+            max_string: self.config.max_string,
+            max_total: max_response,
+        };
+        let res = async {
+            let mut raw = Vec::new();
+            crate::daemon::read_framed_raw(&mut self.r, limits, &mut raw).await?;
+            match Response::decode(op, &self.ctx, &mut raw.as_slice())? {
+                Response::Framed(b) => Ok(b),
+                other => Err(unexpected(op.name(), &other)),
+            }
+        }
+        .await;
+        self.track(res)
     }
 }
 

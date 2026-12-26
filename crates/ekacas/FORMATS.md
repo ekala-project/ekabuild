@@ -10,7 +10,7 @@ like the crate (MIT OR Apache-2.0), and so are the golden vectors in
 `directory.v1`, or a path prefix such as `cas/v1/`) and frozen. A change
 needs a new version, not new golden values. Golden tests:
 `tests/golden.rs`, `tests/blob_golden.rs` (objects), `tests/golden_cache.rs`
-(cache v1). Property tests: `tests/properties.rs`,
+(cache v1, including the M4b delta object). Property tests: `tests/properties.rs`,
 `tests/cache_properties.rs`.
 
 **Canonical encodings.** Every encoding has exactly one byte string per
@@ -49,6 +49,9 @@ All identities are plain unkeyed BLAKE3 (Decision 19). Objects are keyed by
 | chunk | 1 | raw file bytes, 0 to 65536 bytes | `BLAKE3(content)` |
 | directory | 2 | `directory.v1` | `BLAKE3(encoding)` |
 | blob-index | 3 | `blob.v1` | the **blob** digest, `BLAKE3(whole file)` |
+
+Kind 4 (`delta`, §7) is not an object of this model: it exists only in
+published delta packs, and the local store never holds one.
 
 A file of at most 65536 bytes (`CHUNK_THRESHOLD`) is one chunk and its blob
 digest is its chunk digest; a larger file is FastCDC v2020 chunks
@@ -109,7 +112,7 @@ Records follow the header back to back:
 ```text
 off len
 0   4   magic "EKOB"
-4   1   kind                 1 chunk, 2 directory, 3 blob-index
+4   1   kind                 1 chunk, 2 directory, 3 blob-index (4 delta: §7)
 5   32  digest               the object key
 37  1   codec                0 raw, 1 zstd
 38  4   u32le raw_len        decompressed length
@@ -132,7 +135,9 @@ Rules (all checked by `pack::parse_header` / `pack::decode_payload`):
   `blob.v1`.
 - A published pack (and a push upload) must be **exactly** the header
   followed by verified records: no torn tail, no gaps
-  (`pack::PackRecords`). The local recovery scanner additionally tolerates
+  (`pack::PackRecords`). A published *delta pack* is the same with only
+  delta records (§7), which `pack::PackRecords` and every local-store
+  reader reject as an unknown kind. The local recovery scanner additionally tolerates
   torn tails and resynchronises after corrupt records; that is IO policy,
   not format.
 
@@ -225,8 +230,9 @@ Layout:
   empty layout), and may name objects outside it.
 - Deltas (M4b) are strictly ascending by `(target, base)`, with
   `target ≠ base`, `offset ≥ 16`, `record_len ≥ 46`. Flag bit 0 is set if
-  and only if there is at least one delta. The delta object itself (kind 4)
-  is defined in M4b.
+  and only if there is at least one delta. Each names a delta record
+  (§7) from blob `base` to blob `target`; a target may have several
+  deltas (from different bases), and need not be a file of the tree.
 
 Nothing may follow the last section.
 
@@ -287,3 +293,56 @@ Publication order: packs, manifest, NAR, narinfo, listing. Packs are served
 with single-range `Range` support (`206` with an exact `Content-Range`, no
 `Content-Encoding`); a client accepts a `200` full body only for packs of at
 most 8 MiB and requests runs of at most 8 MiB.
+
+## 7. Delta objects: `delta.v1` (kind 4, M4b)
+
+Defined by M4b (`docs/m4-design.md` §7, Decision 30); the manifest's delta
+section (§3) has been part of `ekm.v1` since M4a. A delta turns a **base**
+blob into a **target** blob: a zstd frame compressed with the whole base as
+a raw-content prefix (`ZSTD_CCtx_refPrefix`), which is exactly what
+`zstd --patch-from=<base>` writes and `zstd -d --patch-from=<base>` reads.
+
+### 7.1 Object
+
+```text
+[32]   base blob digest        BLAKE3 of the whole base file
+[32]   target blob digest      BLAKE3 of the whole target file; ≠ base
+u64le  base_size               1 ..= 536870912 (512 MiB)
+u64le  target_size             1 ..= 536870912
+zstd frame                     to the end
+```
+
+- The object is at most 64 MiB (`MAX_DELTA_LEN`).
+- The frame is exactly one regular zstd frame spanning the rest (no
+  skippable frame, no trailing byte), declares `target_size` as its content
+  size, has no dictionary id, and a window of at most 2^31 bytes. These are
+  checked on the frame header before anything is allocated.
+- The frame's bytes are not canonical (any encoder, level or parameters);
+  publishers use level 19 with long-distance matching and a window
+  covering base and target (`ekacas::delta::window_log`).
+- Applying a delta decodes the frame in one shot into exactly
+  `target_size` bytes with the base as prefix; the output is the target
+  only if its BLAKE3 equals the target digest. A decoder therefore needs
+  `base_size + target_size` bytes plus the object, and nothing else.
+
+Compared with the sketch in `docs/m4-design.md` §7 (`[32] base | [32]
+target | frame`), the two sizes were added so that a client can bound the
+memory of an application, and check the base it holds, before decoding.
+
+### 7.2 Record
+
+A delta is stored as an `EKOB` record (§2.2) of kind 4, codec 0 (raw:
+the object is already compressed), `raw_len = stored_len` = the object's
+length, and digest = BLAKE3 of the object. There is no `check` field
+(header length 46). `ekacas::delta::parse_record` checks all of this and
+the object rules; `pack::parse_header` rejects kind 4.
+
+A manifest's delta entry gives `(target, base)` and the record's
+location, not its digest: a client accepts the record if it parses, names
+the same base and target, and its output verifies. Deltas never affect
+trust; a bad one costs at most its `record_len`, after which the client
+fetches the target's chunks.
+
+Golden vector: `testdata/cache-v1/rebuild.ekd` (a delta of a 100 kB
+hash-only rebuild; header exact, frame decode-only).
+

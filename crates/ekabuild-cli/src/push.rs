@@ -36,8 +36,8 @@ use ekacas::layout::{
 use ekacas::pack::{ObjectKind, PackBuilder};
 use ekacas::store_path::nix32_encode;
 use ekacas::{
-    Directory, DirectoryDigest, Layout, Listing, Location, Node, PathManifest, SecretKey,
-    Signature, Statement, Tree,
+    BlobDigest, Directory, DirectoryDigest, Layout, Listing, Location, Node, PathManifest,
+    SecretKey, Signature, Statement, Tree,
 };
 use sha2::{Digest as _, Sha256};
 
@@ -73,6 +73,11 @@ pub(crate) struct Options {
     /// by default; [`ekacas::pack::ZSTD_LEVEL`] copies the records as the
     /// scratch store wrote them).
     pub(crate) zstd_level: i32,
+    /// Roots of the generations to publish deltas from (`--delta-base`;
+    /// [`crate::deltas`]). Empty: no deltas.
+    pub(crate) delta_bases: Vec<String>,
+    /// Publish a delta only below this share of the bytes it replaces.
+    pub(crate) delta_margin: f64,
     pub(crate) paths: Vec<String>,
 }
 
@@ -89,6 +94,8 @@ pub(crate) struct Report {
     pub(crate) objects: usize,
     /// Bytes of packs uploaded.
     pub(crate) pack_bytes: u64,
+    /// Delta computation, when `--delta-base` was given.
+    pub(crate) deltas: Option<crate::deltas::Stats>,
 }
 
 enum Target {
@@ -492,6 +499,20 @@ pub(crate) async fn push(opts: Options) -> Result<Report> {
         .collect::<Result<_>>()?;
     let mut client = Client::connect(&opts.socket, store_dir).await?;
     let infos = closure(&mut client, store_dir, &roots).await?;
+    let bases = if opts.delta_bases.is_empty() {
+        None
+    } else if matches!(target, Target::Http(_)) {
+        eprintln!("warning: --delta-base is only supported for directory targets; no deltas");
+        None
+    } else {
+        let base_roots: Vec<StorePath> = opts
+            .delta_bases
+            .iter()
+            .map(|a| resolve(store_dir, a))
+            .collect::<Result<_>>()?;
+        let base_infos = closure(&mut client, store_dir, &base_roots).await?;
+        Some(crate::deltas::Bases::new(base_infos.into_keys()))
+    };
     drop(client);
     let order = topo_order(&infos);
     let mut report = Report {
@@ -617,6 +638,39 @@ pub(crate) async fn push(opts: Options) -> Result<Report> {
                 upload(s, &mut report)?;
             }
 
+            // Deltas (M4b): their own packs, before the manifests naming
+            // them.
+            let mut by_target: BTreeMap<BlobDigest, Vec<(BlobDigest, Location)>> = BTreeMap::new();
+            if let Some(bases) = bases.as_ref().filter(|b| !b.is_empty()) {
+                let input = crate::deltas::Input {
+                    store_dir,
+                    store_root: opts.store_root.as_deref(),
+                    paths: new_paths
+                        .iter()
+                        .map(|np| (&np.path, &np.tree, &np.statement.root))
+                        .collect(),
+                    known: &known,
+                    margin: opts.delta_margin,
+                    level: crate::deltas::LEVEL,
+                };
+                let (records, mut stats) = crate::deltas::compute(&input, bases)?;
+                let (published, packs, bytes) =
+                    crate::deltas::pack(records, opts.pack_size, |b| {
+                        let rel = pack_path(&pack_name(&b));
+                        if !t.exists(&rel) {
+                            t.write(&rel, &b)?;
+                        }
+                        Ok(rel)
+                    })?;
+                report.packs += packs;
+                report.pack_bytes += bytes;
+                stats.published = published.len();
+                for (target, base, loc) in published {
+                    by_target.entry(target).or_default().push((base, loc));
+                }
+                report.deltas = Some(stats);
+            }
+
             // Manifests, then NARs, then narinfos, then listings.
             for np in &new_paths {
                 let mut layout = Layout::new();
@@ -625,6 +679,11 @@ pub(crate) async fn push(opts: Options) -> Result<Report> {
                         Error::new(format!("{} {} has no location", key.kind, key.digest))
                     })?;
                     layout.insert(key.kind, key.digest, loc.clone())?;
+                }
+                for (target, (base, loc)) in
+                    crate::deltas::for_tree(&np.tree, &np.statement.root, &by_target)
+                {
+                    layout.insert_delta(target, *base, loc.clone())?;
                 }
                 let m = np.manifest(&keys, layout)?;
                 t.write(

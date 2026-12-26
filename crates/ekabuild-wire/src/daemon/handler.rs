@@ -503,4 +503,18 @@ pub trait OpHandler: Send {
         let _ = (cx, req, payload);
         unsupported!(AddToStoreScanning)
     }
+
+    /// An operation of ekabuild's private range (`ekabuild-cas-1`,
+    /// [`crate::cas`]): `payload` is the framed request body; the result
+    /// is the response body. Only called for trusted clients that
+    /// negotiated the feature.
+    fn private_op(
+        &mut self,
+        cx: &OpContext,
+        op: Op,
+        payload: &mut Payload<'_>,
+    ) -> impl Future<Output = OpResult<Vec<u8>>> + Send {
+        let _ = (cx, payload);
+        async move { Err(OpError::unsupported(op)) }
+    }
 }

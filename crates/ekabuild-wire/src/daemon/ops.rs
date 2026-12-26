@@ -30,11 +30,11 @@ use crate::aio::{self, ReadLimits, Shape, shapes};
 use crate::codec::{WireContext, WireDecode, WireEncode};
 use crate::error::{Result, WireError};
 use crate::primitives::{
-    read_bool, read_i64, read_num_max, read_u8, read_u32, read_u64, write_bool, write_i64,
-    write_string, write_strings, write_u64,
+    FramedReader, read_bool, read_i64, read_num_max, read_u8, read_u32, read_u64, write_bool,
+    write_framed, write_i64, write_string, write_strings, write_u64,
 };
 use crate::version::{
-    FEATURE_ADD_TO_STORE_SCANNING, FEATURE_DELETE_DEAD_SPECIFIC_REFERRERS,
+    FEATURE_ADD_TO_STORE_SCANNING, FEATURE_DELETE_DEAD_SPECIFIC_REFERRERS, FEATURE_EKABUILD_CAS,
     FEATURE_QUERY_ACTIVE_BUILDS, FEATURE_QUERY_PATH_INFOS, VersionNumber, WorkerVersion,
 };
 use crate::worker::{BuildMode, GcAction, Op};
@@ -182,10 +182,34 @@ pub fn op_info(op: Op) -> OpInfo {
             info.feature = Some(FEATURE_ADD_TO_STORE_SCANNING);
             info.input = InputStream::Framed;
         }
+        // ekabuild's private range (`docs/m5-design.md` §2.4): only with
+        // `ekabuild-cas-1`, only for trusted clients (they reveal which
+        // objects the store holds and add paths without signatures, as
+        // `AddMultipleToStore` with `dontCheckSigs` does). The request body
+        // is a framed stream; the response a framed stream after
+        // `STDERR_LAST` ([`crate::cas`]).
+        Op::CasMissing
+        | Op::CasPushPack
+        | Op::CasAdoptPaths
+        | Op::CasManifests
+        | Op::CasFetch
+        | Op::InventorySince => {
+            info.feature = Some(FEATURE_EKABUILD_CAS);
+            info.trust = TrustRequirement::TrustedRecoverable;
+            info.input = InputStream::Framed;
+        }
         _ => {}
     }
     info
 }
+
+/// Whether `op` is in ekabuild's private range ([`crate::cas`]).
+pub fn is_private_op(op: Op) -> bool {
+    op.status() == crate::worker::OpStatus::Private
+}
+
+/// Frame size of private responses.
+const PRIVATE_FRAME: usize = 1 << 20;
 
 // ---------------------------------------------------------------------------
 // Argument types
@@ -759,6 +783,9 @@ pub enum Request {
     QueryPathInfos(BTreeSet<StorePath>),
     SubmitOutput(SubmitOutputRequest),
     AddToStoreScanning(AddToStoreScanningRequest),
+    /// An operation of ekabuild's private range: no arguments; its body is
+    /// the framed payload ([`crate::cas`]).
+    Private(Op),
 }
 
 /// A request that couldn't be decoded.
@@ -905,6 +932,7 @@ impl Request {
             Self::QueryPathInfos(_) => Op::QueryPathInfos,
             Self::SubmitOutput(_) => Op::SubmitOutput,
             Self::AddToStoreScanning(_) => Op::AddToStoreScanning,
+            Self::Private(op) => *op,
         }
     }
 
@@ -961,6 +989,8 @@ impl Request {
             | Self::QueryAllValidPaths
             | Self::OptimiseStore
             | Self::QueryActiveBuilds => Ok(()),
+            Self::Private(op) if is_private_op(*op) => Ok(()),
+            Self::Private(_) => Err(ctx.unsupported("a public operation as a private one")),
             Self::SetOptions(s) => s.encode(ctx, w),
             Self::CollectGarbage(o) => o.encode(ctx, w),
             Self::QuerySubstitutablePathInfos(m) => {
@@ -1146,6 +1176,12 @@ impl Request {
                 gc_root: a.string().await?,
             }),
             Op::QueryActiveBuilds => Self::QueryActiveBuilds,
+            Op::CasMissing
+            | Op::CasPushPack
+            | Op::CasAdoptPaths
+            | Op::CasManifests
+            | Op::CasFetch
+            | Op::InventorySince => Self::Private(op),
             Op::HasSubstitutes
             | Op::QueryPathHash
             | Op::QueryReferences
@@ -1286,6 +1322,8 @@ pub enum Response {
     Realisation(Option<UnkeyedRealisation>),
     BuildResult(BuildResult),
     KeyedBuildResults(Vec<KeyedBuildResult>),
+    /// ekabuild's private operations: a framed stream ([`crate::cas`]).
+    Framed(Vec<u8>),
 }
 
 impl Response {
@@ -1339,6 +1377,7 @@ impl Response {
             Self::Realisation(r) => r.encode(ctx, w),
             Self::BuildResult(r) => r.encode(ctx, w),
             Self::KeyedBuildResults(rs) => rs.encode(ctx, w),
+            Self::Framed(data) => write_framed(w, data, PRIVATE_FRAME),
         }
     }
 
@@ -1439,6 +1478,15 @@ impl Response {
             Op::QueryRealisation => Self::Realisation(Option::decode(ctx, r)?),
             Op::BuildDerivation => Self::BuildResult(BuildResult::decode(ctx, r)?),
             Op::BuildPathsWithResults => Self::KeyedBuildResults(Vec::decode(ctx, r)?),
+            Op::CasMissing
+            | Op::CasPushPack
+            | Op::CasAdoptPaths
+            | Op::CasManifests
+            | Op::CasFetch
+            | Op::InventorySince => {
+                let mut f = FramedReader::new(r, u32::MAX.into());
+                Self::Framed(f.read_to_end_bounded(u64::MAX)?)
+            }
             Op::HasSubstitutes
             | Op::QueryPathHash
             | Op::QueryReferences
@@ -1612,6 +1660,12 @@ async fn read_response_raw<R: AsyncRead + Unpin + ?Sized>(
             }
             return Ok(());
         }
+        Op::CasMissing
+        | Op::CasPushPack
+        | Op::CasAdoptPaths
+        | Op::CasManifests
+        | Op::CasFetch
+        | Op::InventorySince => return read_framed_raw(r, limits, out).await,
         Op::HasSubstitutes
         | Op::QueryPathHash
         | Op::QueryReferences
@@ -1626,6 +1680,37 @@ async fn read_response_raw<R: AsyncRead + Unpin + ?Sized>(
         }
     };
     aio::read_shaped(r, shape, limits, out).await
+}
+
+/// A framed stream, copied verbatim (frames and terminator) to `out`, at
+/// most `limits.max_total` bytes in all.
+pub(crate) async fn read_framed_raw<R: AsyncRead + Unpin + ?Sized>(
+    r: &mut R,
+    limits: ReadLimits,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    loop {
+        let n = aio::read_u64(r).await?;
+        out.extend_from_slice(&n.to_le_bytes());
+        if n == 0 {
+            return Ok(());
+        }
+        let total = (out.len() as u64).saturating_add(n);
+        if total > limits.max_total {
+            return Err(WireError::ValueTooLarge {
+                len: total,
+                max: limits.max_total,
+            });
+        }
+        let start = out.len();
+        out.resize(start + n as usize, 0);
+        tokio::io::AsyncReadExt::read_exact(r, &mut out[start..])
+            .await
+            .map_err(|e| match e.kind() {
+                std::io::ErrorKind::UnexpectedEof => WireError::Truncated,
+                _ => WireError::Io(e),
+            })?;
+    }
 }
 
 #[cfg(test)]

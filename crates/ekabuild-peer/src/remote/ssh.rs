@@ -368,19 +368,16 @@ impl Endpoint {
             }
             MachineKind::Local => {
                 // The store as ekabuildd's `--store` reads it: the root
-                // path (or `local`) and the machine's own parameters.
+                // path (or `local`) and the machine's own parameters, with
+                // its features as `system-features`, as upstream's hook
+                // opens it (`completeStoreReference`).
                 let mut store = match &m.store_uri.variant {
                     StoreVariant::Specified { authority, .. } if !authority.is_empty() => {
                         authority.clone()
                     }
                     _ => "local".to_owned(),
                 };
-                let q: Vec<String> = m
-                    .store_uri
-                    .params
-                    .iter()
-                    .map(|(k, v)| format!("{k}={v}"))
-                    .collect();
+                let q: Vec<String> = r.params.iter().map(|(k, v)| format!("{k}={v}")).collect();
                 if !q.is_empty() {
                     store.push('?');
                     store.push_str(&q.join("&"));
@@ -783,7 +780,25 @@ mod tests {
             Transport::Unix("/nix/var/nix/daemon-socket/socket".into())
         );
         let e = Endpoint::for_machine(&machine("/srv/b?a=b"), &opts).unwrap();
-        assert_eq!(argv(&e), ["ekabuildd", "--stdio", "--store", "/srv/b?a=b"]);
+        assert_eq!(
+            argv(&e),
+            [
+                "ekabuildd",
+                "--stdio",
+                "--store",
+                "/srv/b?a=b&system-features="
+            ]
+        );
+        let e = Endpoint::for_machine(&machine("/srv/b - - 1 1 bar,baz qux"), &opts).unwrap();
+        assert_eq!(
+            argv(&e),
+            [
+                "ekabuildd",
+                "--stdio",
+                "--store",
+                "/srv/b?system-features=bar baz qux"
+            ]
+        );
         assert!(Endpoint::for_machine(&machine("http://cache"), &opts).is_err());
     }
 

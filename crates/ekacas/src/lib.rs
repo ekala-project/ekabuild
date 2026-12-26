@@ -50,7 +50,8 @@
 //! - [`fingerprint`]: `CASRoot` text, the `ekacas-1;` fingerprint and
 //!   `CASSig`, with the Ed25519 keys of [`keys`];
 //! - [`listing`]: `EKC1` closure listings;
-//! - [`layout`]: the static HTTP layout.
+//! - [`layout`]: the static HTTP layout;
+//! - [`delta`]: `delta.v1` byte-level deltas between blobs (M4b).
 //!
 //! Every encoding is versioned and canonical: decoders reject any input that
 //! the encoder would not produce byte for byte (zstd-compressed bytes
@@ -62,6 +63,7 @@
 
 pub mod blob;
 pub mod chunking;
+pub mod delta;
 pub mod digest;
 pub mod directory;
 pub mod fingerprint;
@@ -76,6 +78,7 @@ pub mod pack;
 pub mod store_path;
 
 pub use blob::{BlobChunk, BlobIndex, BlobIndexError, BlobVerifier, BlobVerifyError};
+pub use delta::{Delta, DeltaError};
 pub use digest::{BlobDigest, ChunkDigest, DIGEST_LEN, Digest, DigestError, DirectoryDigest};
 pub use directory::{DecodeError, Directory, DirectoryError};
 pub use frame::FrameError;

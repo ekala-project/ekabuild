@@ -10,6 +10,7 @@
 //! | `stage` | inputs over NARs (`AddMultipleToStore`, `ImportPaths`/`AddToStoreNar`), deduplicated per machine |
 //! | `fetch` | copy-back over NARs through the scheduler's [`ImportSink`] |
 //! | `pin` | temp roots on the remote while inputs and outputs are held there (§4.3) |
+//! | `cas` | ekabuildd builders (`ekabuild-cas-1`): staging and copy-back by CAS delta, the inventory journal (§2.4) |
 //!
 //! Home's store is reached through a [`PathSource`] (the daemon implements
 //! it over its store, WP6), and so are other machines when placement
@@ -26,6 +27,7 @@
 //! | the outputs' path infos after the build | [`LostAt::AfterBuild`] |
 //! | a remote `BuildResult` failure | [`RunOutcome::Failed`], upstream's `build of '…' on '…' failed: …`; Determinate's 15 is `OutputRejected` |
 
+mod cas;
 mod fetch;
 mod pin;
 mod pool;
@@ -59,7 +61,8 @@ use futures::stream::BoxStream;
 use parking_lot::{Mutex, RwLock};
 use tokio::time::Instant;
 
-pub use self::serve::ServeExecutor;
+pub use self::cas::{CasSource, PACK_KEYS};
+pub use self::serve::{RemoteJobOptions, ServeExecutor};
 pub use self::ssh::{Endpoint, EndpointOptions, Protocol, SshAuthority, SshOptions, Transport};
 pub use self::worker::WorkerExecutor;
 pub use ekabuild_sched::executor::ImportSink;
@@ -84,6 +87,12 @@ pub trait PathSource: Send + Sync {
 
     /// The NAR of a valid path.
     fn nar(&self, path: StorePath) -> BoxFuture<'static, Result<NarStream, String>>;
+
+    /// The same store as a CAS source, for staging to ekabuildd builders
+    /// by CAS delta (§2.4); `None` (the default): NARs only.
+    fn cas(&self) -> Option<Arc<dyn CasSource>> {
+        None
+    }
 }
 
 /// The machines placement may relay from, by executor id. Shared by every
@@ -129,6 +138,9 @@ pub struct RemoteSettings {
     /// [`StageSource::SelfSubstitute`](ekabuild_sched::place::StageSource)
     /// paths.
     pub use_substitutes: bool,
+    /// `remote-inventory-ttl`: how often an ekabuildd builder's inventory
+    /// journal is followed (`InventorySince`, §3.1).
+    pub inventory_ttl: Duration,
 }
 
 impl Default for RemoteSettings {
@@ -140,6 +152,7 @@ impl Default for RemoteSettings {
             transfer_connections: 2,
             pin_rotate: Duration::from_secs(30 * 60),
             use_substitutes: false,
+            inventory_ttl: Duration::from_secs(600),
         }
     }
 }
@@ -211,10 +224,16 @@ pub fn executor(
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TransferCounters {
     pub staged_paths: u64,
+    /// Bytes sent: NARs, or for CAS staging the keys, packs and manifests.
     pub staged_bytes: u64,
     pub fetched_paths: u64,
+    /// Bytes received: NARs, or for CAS copy-back the manifests and packs.
     pub fetched_bytes: u64,
     pub connections: u64,
+    /// Of `staged_paths`, those staged by CAS delta (§2.4).
+    pub cas_staged_paths: u64,
+    /// Of `fetched_paths`, those copied back by CAS delta.
+    pub cas_fetched_paths: u64,
 }
 
 #[derive(Debug, Default)]
@@ -224,6 +243,8 @@ struct Counters {
     fetched_paths: AtomicU64,
     fetched_bytes: AtomicU64,
     connections: AtomicU64,
+    cas_staged_paths: AtomicU64,
+    cas_fetched_paths: AtomicU64,
 }
 
 /// The cost model's transfer calibration (§3.2).
@@ -233,6 +254,8 @@ struct Calibration {
     c_path: Ewma,
     bw_in: Ewma,
     bw_out: Ewma,
+    /// `ρ(e)`: the share of NAR bytes CAS staging did not send.
+    dedup: Ewma,
 }
 
 impl Calibration {
@@ -247,6 +270,7 @@ impl Calibration {
             c_path: Ewma::new(c_path, 0.2),
             bw_in: Ewma::new(d.bw_in, 0.2),
             bw_out: Ewma::new(d.bw_out, 0.2),
+            dedup: Ewma::new(d.dedup, 0.2),
         }
     }
 
@@ -289,6 +313,8 @@ struct Core {
     counters: Counters,
     /// Paths being uploaded by a staging, for deduplication.
     inflight: stage::Inflight,
+    /// The builder's inventory journal, for ekabuildd builders (§3.1).
+    inv_sync: cas::InventorySync,
     /// Whether the remote trusts us, from the last worker handshake
     /// (`None`: not known yet; `Some(None)`: not reported, before 1.35).
     remote_trust: Mutex<Option<Option<TrustedFlag>>>,
@@ -353,6 +379,7 @@ impl RemoteMachine {
                 calib: Mutex::new(Calibration::new(endpoint.protocol)),
                 counters: Counters::default(),
                 inflight: stage::Inflight::default(),
+                inv_sync: cas::InventorySync::default(),
                 id,
                 uri,
                 spec,
@@ -388,7 +415,29 @@ impl RemoteMachine {
             fetched_paths: c.fetched_paths.load(Ordering::Relaxed),
             fetched_bytes: c.fetched_bytes.load(Ordering::Relaxed),
             connections: c.connections.load(Ordering::Relaxed),
+            cas_staged_paths: c.cas_staged_paths.load(Ordering::Relaxed),
+            cas_fetched_paths: c.cas_fetched_paths.load(Ordering::Relaxed),
         }
+    }
+
+    /// Follow the builder's inventory journal now (`InventorySince`;
+    /// otherwise done by probes every `remote-inventory-ttl`). Returns the
+    /// number of valid paths it reports, or `None` if the machine is not an
+    /// ekabuildd that trusts us.
+    pub async fn sync_inventory(&self) -> Result<Option<usize>, Lost> {
+        let mut conn = self.0.control.get().await?;
+        match cas::sync(&self.0, &mut conn, true).await {
+            Ok(()) => {
+                conn.release();
+                Ok(self.0.inv_sync.position().map(|_| self.0.inv_sync.len()))
+            }
+            Err(e) => Err(self.0.lost(LostAt::Connect, Some(&conn), "querying", e)),
+        }
+    }
+
+    /// The last `(epoch, seq)` of the builder's inventory journal.
+    pub fn inventory_position(&self) -> Option<(u64, u64)> {
+        self.0.inv_sync.position()
     }
 
     /// Close idle connections (a removed machine drains; tests). Pins
@@ -429,8 +478,13 @@ impl Core {
             let ssh::Link { r, w, mut guard } = link;
             let client = match self.endpoint.protocol {
                 Protocol::Worker => {
-                    let cfg =
+                    // Offer ekabuild's CAS operations (§2.4); stock
+                    // daemons ignore the feature.
+                    let mut cfg =
                         ekabuild_wire::client::WorkerClientConfig::new(self.store_dir.clone());
+                    cfg.version = cfg
+                        .version
+                        .with_features([ekabuild_wire::version::FEATURE_EKABUILD_CAS]);
                     ekabuild_wire::client::WorkerClient::handshake(r, w, cfg)
                         .await
                         .map(Client::Worker)
@@ -502,6 +556,7 @@ impl Core {
             c_path: c.c_path.get(),
             bw_in: c.bw_in.get(),
             bw_out: c.bw_out.get(),
+            dedup: c.dedup.get(),
             ..ExecStats::default()
         }
     }
@@ -512,6 +567,9 @@ impl Core {
             return Ok(BTreeSet::new());
         }
         let mut conn = self.control.get().await?;
+        if let Err(e) = cas::sync(&self, &mut conn, false).await {
+            return Err(self.lost(LostAt::Connect, Some(&conn), "querying", e));
+        }
         let set: BTreeSet<StorePath> = paths.iter().cloned().collect();
         let t0 = Instant::now();
         let r = tokio::time::timeout(self.settings.op_timeout, conn.query_valid(&set, false)).await;

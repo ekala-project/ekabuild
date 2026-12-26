@@ -10,11 +10,13 @@
 //!    pins them), ingests the missing directories and blob indexes from
 //!    the manifest, and plans the missing chunks from the manifest's layout
 //!    (level A: also from other CAS caches with the same statement);
-//! 3. refuses plans over budget (level B: narSize; level A: 1.1 × narSize
+//! 3. applies byte deltas (M4b, [`super::delta`]) for files whose base
+//!    blob it holds, when cheaper than their missing chunks;
+//! 4. refuses plans over budget (level B: narSize; level A: 1.1 × narSize
 //!    plus 64 KiB), then fetches in batches of `batch_bytes` through the
 //!    [`CasFetcher`](super::CasFetcher); a pack that is gone makes it
 //!    re-fetch the manifest once;
-//! 4. releases the `max-substitution-jobs` slot (held from the first
+//! 5. releases the `max-substitution-jobs` slot (held from the first
 //!    object request until the last object arrived) and adopts the tree:
 //!    the sink renders the NAR, which must match the signed narHash and
 //!    narSize; a mismatch marks the manifest bad.
@@ -302,10 +304,31 @@ async fn fetch_objects(
         TrustLevel::Bound => alternatives(ctx, cache, m, &path),
         TrustLevel::Hint => Vec::new(),
     };
+
+    // Byte deltas (M4b) for files whose base the local CAS holds; their
+    // chunks are then present, and whatever failed is fetched below.
+    let mut chunk_present = chunk_present.to_vec();
+    let mut planned = 0u64;
+    if ctx.state.config().deltas && !m.layout.deltas().is_empty() {
+        let missing: HashSet<ObjectKey> = objs
+            .chunks
+            .iter()
+            .zip(&chunk_present)
+            .filter(|(_, have)| !**have)
+            .map(|((k, _), _)| *k)
+            .collect();
+        let out = super::delta::apply(ctx.state, cache, m, session, &missing, shown).await;
+        planned += out.bytes;
+        if out.applied > 0 {
+            let keys: Vec<ObjectKey> = objs.chunks.iter().map(|(k, _)| *k).collect();
+            let s = session.clone();
+            chunk_present = blocking(move || s.contains(&keys)).await?;
+        }
+    }
+
     let max_run = ctx.state.config().max_run;
     let mut wants = Vec::new();
-    let mut planned = 0u64;
-    for ((key, len), have) in objs.chunks.iter().zip(chunk_present) {
+    for ((key, len), have) in objs.chunks.iter().zip(&chunk_present) {
         if *have {
             continue;
         }

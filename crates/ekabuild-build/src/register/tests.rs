@@ -161,6 +161,7 @@ impl<'e> Run<'e> {
             signer: &NoSigner,
             log_error: &|_| {},
             try_lock_path: &|_| Some(Box::new(())),
+            lock_path: &|_| Box::new(()),
         };
         register_outputs(&req)
     }

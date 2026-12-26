@@ -193,6 +193,12 @@ pub const STORE_MIGRATIONS: &[Migration] = &[
         name: "cold-tier",
         step: MigrationStep::Sql(STORE_SCHEMA_V3),
     },
+    Migration {
+        domain: STORE_DOMAIN,
+        version: 4,
+        name: "inventory-journal",
+        step: MigrationStep::Sql(crate::inventory::STORE_SCHEMA_V4),
+    },
 ];
 
 /// Inserts object rows on `conn` (insert-or-ignore), e.g. inside a write

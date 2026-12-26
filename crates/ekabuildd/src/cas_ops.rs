@@ -1,0 +1,442 @@
+//! ekabuild's private CAS operations (`ekabuild-cas-1`,
+//! `docs/m5-design.md` §2.4, §4.3): the builder side of CAS transfers
+//! between ekabuildd peers, the home side of staging and copy-back, and
+//! remote leases.
+//!
+//! **Builder side** ([`serve_op`]). A session that negotiated
+//! [`FEATURE_EKABUILD_CAS`] and is trusted may:
+//! - `CasMissing`: ask which objects the store lacks (as M4's
+//!   `cas/v1/push/missing`; committed or pending objects count as present);
+//! - `CasPushPack`: push a published pack: every record is verified and
+//!   stored pending, as `cas/v1/push/pack`;
+//! - `CasAdoptPaths`: make paths valid from their `ekm.v1` manifests,
+//!   references first, through the same adoption as a CAS substitution
+//!   (temp-rooted in the session, locked, every object present, the tree
+//!   re-rendered and checked against the narHash, references valid,
+//!   content addresses checked) but without a signature check, as
+//!   `AddMultipleToStore` with `dontCheckSigs` from a trusted client;
+//! - `CasManifests`, `CasFetch`: read manifests and objects (copy-back);
+//! - `InventorySince`: follow the store's inventory journal
+//!   ([`ekabuild_store::inventory`]).
+//!
+//! **Home side.** [`HomeCas`] is home's store as a
+//! [`CasSource`] for staging; [`CasImporter`] is the import sink's CAS side
+//! for copy-back, which applies the import trust check
+//! ([`crate::remote_import::adopt_remote`]) before anything is adopted.
+//!
+//! **Leases** (§4.3). The temp roots of a session that negotiated
+//! `ekabuild-cas-1` (an orchestrator's pins, and what it staged) are kept
+//! for `remote-pin-lease` (default 15 min) after the connection closes, so
+//! a reconnecting orchestrator finds its inputs and outputs still there.
+//! A shared `--stdio` server of a relocated store does not wait for its
+//! leases before its idle exit (concern log).
+
+use std::sync::{Arc, Weak};
+use std::time::Duration;
+
+use bytes::Bytes;
+use ekabuild_core::StorePath;
+use ekabuild_peer::remote::CasSource;
+use ekabuild_sched::executor::{CasImport, ExecutorId, FetchError, Lost, LostAt, TrustClass};
+use ekabuild_store::objects::{ObjectKind, RawRecord};
+use ekabuild_subst::cas::trust;
+use ekabuild_subst::{PublicKeys, TrustPolicy, VerifiedTree};
+use ekabuild_wire::cas::{self as wcas, InventoryDelta, ObjectKey, PathManifestBody, Reader};
+use ekabuild_wire::daemon::{OpError, Payload};
+use ekabuild_wire::worker::Op;
+use ekacas::pack::{PackBuilder, PackRecords};
+use ekacas::{Digest, PathManifest};
+use futures::future::BoxFuture;
+
+use crate::add::Roots;
+use crate::remote_import::ImportGate;
+use crate::state::{Daemon, op_err};
+
+pub(crate) use ekabuild_wire::version::FEATURE_EKABUILD_CAS;
+
+/// The daemon-only setting for how long a CAS peer's temp roots outlive
+/// its connection (seconds; `0` turns leases off).
+pub(crate) const LEASE_SETTING: &str = "remote-pin-lease";
+/// Its default: 15 minutes (§4.3).
+const DEFAULT_LEASE: Duration = Duration::from_secs(15 * 60);
+
+/// The lease of a CAS peer's temp roots, from `remote-pin-lease`.
+pub(crate) fn lease_duration(d: &Daemon) -> Duration {
+    match d.settings.other.get(LEASE_SETTING) {
+        None => DEFAULT_LEASE,
+        Some(v) => match v.trim().parse::<u64>() {
+            Ok(s) => Duration::from_secs(s),
+            Err(_) => {
+                tracing::warn!("ignoring invalid {LEASE_SETTING} '{v}' (seconds)");
+                DEFAULT_LEASE
+            }
+        },
+    }
+}
+
+/// Keep `roots` for the lease after their session ended (§4.3).
+pub(crate) fn hold_lease(d: &Daemon, roots: Roots) {
+    let lease = lease_duration(d);
+    if lease.is_zero() || roots.roots().is_empty() {
+        return;
+    }
+    let Ok(rt) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    tracing::debug!(
+        "keeping {} temp roots of a CAS peer for {} s",
+        roots.roots().len(),
+        lease.as_secs()
+    );
+    rt.spawn(async move {
+        tokio::time::sleep(lease).await;
+        drop(roots);
+    });
+}
+
+fn key_of(k: &ObjectKey) -> Result<(ObjectKind, Digest), String> {
+    let kind = ObjectKind::from_u8(k[0]).ok_or_else(|| format!("unknown object kind {}", k[0]))?;
+    let mut d = [0u8; 32];
+    d.copy_from_slice(&k[1..]);
+    Ok((kind, Digest::from_bytes(d)))
+}
+
+fn wire_key(kind: ObjectKind, digest: &Digest) -> ObjectKey {
+    let mut k = [0u8; 33];
+    k[0] = kind as u8;
+    k[1..].copy_from_slice(digest.as_bytes());
+    k
+}
+
+/// The keys of `keys` the store lacks.
+fn missing(d: &Daemon, keys: &[ObjectKey]) -> Result<Vec<ObjectKey>, String> {
+    let objects = d.store.objects();
+    let mut out = Vec::new();
+    for k in keys {
+        let (kind, digest) = key_of(k)?;
+        if !objects.contains(digest, kind).map_err(|e| e.to_string())? {
+            out.push(*k);
+        }
+    }
+    Ok(out)
+}
+
+/// Verify and store a published pack's records (pending until a path
+/// commits them). Returns how many were not committed already.
+fn ingest_pack(d: &Daemon, pack: &[u8]) -> Result<usize, String> {
+    let records = PackRecords::published(pack)
+        .map_err(|e| format!("bad pack: {e}"))?
+        .map(|r| r.map(|r| r.bytes))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("bad pack: {e}"))?;
+    let raw: Vec<RawRecord<'_>> = records.into_iter().map(RawRecord).collect();
+    let set = d
+        .store
+        .objects()
+        .ingest_records(&raw)
+        .map_err(|e| format!("bad pack: {e}"))?;
+    Ok(set.len())
+}
+
+/// A published pack of the objects `keys` (each read and verified).
+fn pack_of(d: &Daemon, keys: &[ObjectKey]) -> Result<Vec<u8>, String> {
+    let objects = d.store.objects();
+    let mut b = PackBuilder::published();
+    for k in keys {
+        let (kind, digest) = key_of(k)?;
+        let rec = objects
+            .read_record(digest, kind)
+            .map_err(|e| e.to_string())?;
+        b.push_bytes(&rec);
+    }
+    Ok(b.finish())
+}
+
+/// The manifests and object keys of the valid paths among `paths`. Paths
+/// without one (not valid, no content) are left out.
+fn manifests(d: &Daemon, paths: &[StorePath]) -> Vec<PathManifestBody> {
+    let mut out = Vec::new();
+    for p in paths {
+        let m = match d.store.path_manifest(d.store_dir(), p) {
+            Ok(m) => m,
+            Err(e) => {
+                tracing::debug!("no manifest for '{}': {e}", d.print(p));
+                continue;
+            }
+        };
+        let keys = match ekabuild_store::manifest::object_keys(&m.tree, &m.statement.root) {
+            Ok(k) => k,
+            Err(e) => {
+                tracing::debug!("no manifest for '{}': {e}", d.print(p));
+                continue;
+            }
+        };
+        let manifest = match m.encode() {
+            Ok(b) => b,
+            Err(e) => {
+                tracing::debug!("no manifest for '{}': {e}", d.print(p));
+                continue;
+            }
+        };
+        out.push(PathManifestBody {
+            path: p.clone(),
+            manifest,
+            keys: keys.iter().map(|k| wire_key(k.kind, &k.digest)).collect(),
+        });
+    }
+    out
+}
+
+/// A manifest as the path it describes (signatures, `CASSig`s, root),
+/// without any trust decision.
+fn manifest_path(d: &Daemon, bytes: &[u8]) -> Result<(PathManifest, trust::Assessed), String> {
+    let m = PathManifest::decode(bytes).map_err(|e| format!("bad manifest: {e}"))?;
+    let policy = TrustPolicy {
+        require_sigs: false,
+        keys: PublicKeys::default(),
+    };
+    let a = trust::assess(d.store_dir(), &policy, true, &m).map_err(|e| e.to_string())?;
+    Ok((m, a))
+}
+
+/// Adopt one path whose objects are in the CAS: begin (temp root, lock),
+/// stage and render, compare, commit. `Ok(false)`: it was already valid.
+pub(crate) fn adopt(
+    d: &Arc<Daemon>,
+    roots: &Roots,
+    a: &trust::Assessed,
+) -> Result<bool, AdoptError> {
+    let session = crate::subst::push_session(d, Arc::clone(roots));
+    let shown = d.print(&a.path.info.path);
+    let Some(mut adopt) = session
+        .begin_adopt(&a.path)
+        .map_err(|e| AdoptError::Local(e.to_string()))?
+    else {
+        return Ok(false);
+    };
+    let rendered = adopt
+        .prepare()
+        .map_err(|e| AdoptError::Local(format!("cannot stage '{shown}': {e}")))?;
+    let info = &a.path.info.info;
+    if rendered.nar_hash != info.nar_hash || rendered.nar_size != info.nar_size {
+        return Err(AdoptError::Content(format!(
+            "the objects of '{shown}' render to {} ({} bytes), its statement says {} ({} bytes)",
+            rendered.nar_hash, rendered.nar_size, info.nar_hash, info.nar_size
+        )));
+    }
+    adopt
+        .commit(&VerifiedTree {
+            nar_hash: rendered.nar_hash,
+            nar_size: rendered.nar_size,
+            ca_verified: a.ca_verified,
+        })
+        .map_err(|e| AdoptError::Local(format!("cannot add '{shown}': {e}")))?;
+    Ok(true)
+}
+
+/// Why [`adopt`] failed.
+pub(crate) enum AdoptError {
+    /// The tree is not what the manifest says.
+    Content(String),
+    /// Anything else (staging, a reference, a content address, the DB).
+    Local(String),
+}
+
+/// `CasAdoptPaths` for a trusted peer: no signature check (the peer is
+/// trusted, as with `dontCheckSigs`), every content check.
+/// A manifest that cannot be read fails the whole request (the peer could
+/// not tell which path it was).
+fn adopt_pushed(
+    d: &Arc<Daemon>,
+    roots: &Roots,
+    bodies: &[&[u8]],
+) -> Result<Vec<(StorePath, Option<String>)>, String> {
+    let assessed = bodies
+        .iter()
+        .map(|b| manifest_path(d, b).map(|(_, a)| a))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(assessed
+        .iter()
+        .map(|a| {
+            let r = match adopt(d, roots, a) {
+                Ok(_) => None,
+                Err(AdoptError::Content(e) | AdoptError::Local(e)) => Some(e),
+            };
+            (a.path.info.path.clone(), r)
+        })
+        .collect())
+}
+
+/// The answer to `InventorySince`.
+fn inventory(d: &Daemon, epoch: u64, seq: u64) -> Result<InventoryDelta, String> {
+    let a = d
+        .store
+        .inventory_since(epoch, seq)
+        .map_err(|e| e.to_string())?;
+    Ok(InventoryDelta {
+        epoch: a.epoch,
+        seq: a.seq,
+        full: a.full,
+        added: a.added,
+        removed: a.removed,
+    })
+}
+
+/// Serve one private operation (only called for trusted sessions that
+/// negotiated the feature).
+pub(crate) async fn serve_op(
+    daemon: &Arc<Daemon>,
+    roots: &Roots,
+    op: Op,
+    payload: &mut Payload<'_>,
+) -> Result<Vec<u8>, OpError> {
+    let body = payload
+        .read_to_end_bounded(wcas::MAX_REQUEST)
+        .await
+        .map_err(op_err)?;
+    let d = Arc::clone(daemon);
+    let roots = Arc::clone(roots);
+    tokio::task::spawn_blocking(move || serve_blocking(&d, &roots, op, &body))
+        .await
+        .map_err(|e| OpError::new(format!("internal error: {e}")))?
+        .map_err(OpError::new)
+}
+
+fn serve_blocking(d: &Arc<Daemon>, roots: &Roots, op: Op, body: &[u8]) -> Result<Vec<u8>, String> {
+    let bad = |e: ekabuild_wire::error::WireError| e.to_string();
+    match op {
+        Op::CasMissing => {
+            let mut r = Reader::new(body);
+            let keys = r.keys().map_err(bad)?;
+            r.end().map_err(bad)?;
+            let mut w = wcas::Writer::new();
+            w.keys(&missing(d, &keys)?);
+            Ok(w.finish())
+        }
+        Op::CasPushPack => {
+            let n = ingest_pack(d, body)?;
+            let mut w = wcas::Writer::new();
+            w.u64(n as u64);
+            Ok(w.finish())
+        }
+        Op::CasAdoptPaths => {
+            let bodies = wcas::decode_adopt(body).map_err(bad)?;
+            Ok(wcas::encode_adopted(&adopt_pushed(d, roots, &bodies)?))
+        }
+        Op::CasManifests => {
+            let mut r = Reader::new(body);
+            let paths = r.paths().map_err(bad)?;
+            r.end().map_err(bad)?;
+            Ok(wcas::encode_manifests(&manifests(d, &paths)))
+        }
+        Op::CasFetch => {
+            let mut r = Reader::new(body);
+            let keys = r.keys().map_err(bad)?;
+            r.end().map_err(bad)?;
+            pack_of(d, &keys)
+        }
+        Op::InventorySince => {
+            let mut r = Reader::new(body);
+            let epoch = r.u64().map_err(bad)?;
+            let seq = r.u64().map_err(bad)?;
+            r.end().map_err(bad)?;
+            Ok(inventory(d, epoch, seq)?.encode())
+        }
+        other => Err(format!(
+            "operation {} is not an ekabuild CAS operation",
+            other.name()
+        )),
+    }
+}
+
+// ---------------------------------------------------------------------
+// Home side
+
+/// Runs `f` on a blocking thread with the daemon, if it is still there.
+async fn with_daemon<T: Send + 'static>(
+    d: &Weak<Daemon>,
+    f: impl FnOnce(&Arc<Daemon>) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    let d = d
+        .upgrade()
+        .ok_or_else(|| "the daemon is shutting down".to_owned())?;
+    tokio::task::spawn_blocking(move || f(&d))
+        .await
+        .map_err(|e| format!("internal error: {e}"))?
+}
+
+/// Home's store as a CAS source for staging (§2.4).
+pub(crate) struct HomeCas(pub(crate) Weak<Daemon>);
+
+impl CasSource for HomeCas {
+    fn manifests(
+        &self,
+        paths: Vec<StorePath>,
+    ) -> BoxFuture<'static, Result<Vec<PathManifestBody>, String>> {
+        let d = self.0.clone();
+        Box::pin(async move { with_daemon(&d, move |d| Ok(manifests(d, &paths))).await })
+    }
+
+    fn pack(&self, keys: Vec<ObjectKey>) -> BoxFuture<'static, Result<Bytes, String>> {
+        let d = self.0.clone();
+        Box::pin(async move { with_daemon(&d, move |d| pack_of(d, &keys).map(Bytes::from)).await })
+    }
+}
+
+/// The import sink's CAS side (copy-back by CAS delta, §2.4, §5.2): the
+/// trust gate first, then the adoption.
+pub(crate) struct CasImporter {
+    pub(crate) daemon: Weak<Daemon>,
+    pub(crate) gate: Arc<ImportGate>,
+}
+
+impl CasImport for CasImporter {
+    fn missing(&self, keys: Vec<ObjectKey>) -> BoxFuture<'static, Result<Vec<ObjectKey>, String>> {
+        let d = self.daemon.clone();
+        Box::pin(async move { with_daemon(&d, move |d| missing(d, &keys)).await })
+    }
+
+    fn ingest_pack(&self, pack: Bytes) -> BoxFuture<'static, Result<(), String>> {
+        let d = self.daemon.clone();
+        Box::pin(async move { with_daemon(&d, move |d| ingest_pack(d, &pack).map(drop)).await })
+    }
+
+    fn adopt(
+        &self,
+        from: &ExecutorId,
+        class: TrustClass,
+        path: &StorePath,
+        manifest: Bytes,
+    ) -> BoxFuture<'static, Result<(), FetchError>> {
+        let d = self.daemon.clone();
+        let gate = Arc::clone(&self.gate);
+        let from = from.clone();
+        let path = path.clone();
+        Box::pin(async move {
+            let lost = |m: String| FetchError::Lost(Lost::new(LostAt::AfterBuild, m));
+            let d = d
+                .upgrade()
+                .ok_or_else(|| lost("the daemon is shutting down".into()))?;
+            tokio::task::spawn_blocking(move || {
+                let (_, a) = manifest_path(&d, &manifest)
+                    .map_err(|e| lost(format!("copying '{}' back: {e}", d.print(&path))))?;
+                if a.path.info.path != path {
+                    return Err(FetchError::Rejected(format!(
+                        "'{}' sent the manifest of '{}' for '{}'",
+                        from.0,
+                        d.print(&a.path.info.path),
+                        d.print(&path)
+                    )));
+                }
+                let roots: Roots = Arc::new(d.temp_roots.session("remote-import"));
+                crate::remote_import::adopt_remote(&d, &roots, &gate, &from, class, &a)
+            })
+            .await
+            .map_err(|e| lost(format!("internal error: {e}")))?
+        })
+    }
+}
+
+#[cfg(test)]
+#[path = "cas_ops_tests.rs"]
+mod tests;

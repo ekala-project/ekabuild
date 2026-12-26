@@ -1696,6 +1696,7 @@ async fn run(inner: Arc<Inner>, job: BuildJob, grant: Grant, events: EventSink) 
                         .try_lock(p)
                         .map(|g| -> Box<dyn Send> { Box::new(g) })
                 },
+                lock_path: &|p| Box::new(job.path_locks.lock_blocking(p)),
             };
             let r = register_outputs(&req);
             // Upstream `registerOutputs`: `optimisePath` on each output

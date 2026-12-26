@@ -561,14 +561,28 @@ where
     let mut config = ServerConfig::new(trusted);
     config.store_dir = daemon.store_dir().clone();
     config.daemon_nix_version = NIX_VERSION.to_owned();
+    // ekabuild's private CAS operations for ekabuildd orchestrators
+    // (`docs/m5-design.md` §2.4); C++ clients never offer the feature.
+    config.version = config
+        .version
+        .clone()
+        .with_features([crate::cas_ops::FEATURE_EKABUILD_CAS]);
     let conn = match ServerConnection::handshake(r, w, config).await {
         Ok(c) => c,
         // A client that connects and goes away (e.g. a socket probe).
         Err(ServeError::Wire(_)) => return Ok(()),
         Err(e) => return Err(e.into()),
     };
-    let mut session = Session::new(daemon);
-    match serve_connection(conn, &mut session).await {
+    let cas_peer = conn
+        .version()
+        .has_feature(crate::cas_ops::FEATURE_EKABUILD_CAS);
+    let mut session = Session::new(Arc::clone(&daemon));
+    let res = serve_connection(conn, &mut session).await;
+    if cas_peer {
+        // An orchestrator's pins outlive its connection (§4.3).
+        crate::cas_ops::hold_lease(&daemon, session.roots());
+    }
+    match res {
         Ok(()) => Ok(()),
         // Already reported to the client.
         Err(ServeError::Fatal(_) | ServeError::InputStream(_)) => Ok(()),
