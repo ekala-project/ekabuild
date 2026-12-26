@@ -89,6 +89,12 @@ pub const FEATURE_EKABUILD_CAS: &str = "ekabuild-cas-1";
 /// `CasFetch` instead.
 pub const FEATURE_EKABUILD_CAS_STREAM: &str = "ekabuild-cas-stream-1";
 
+/// ekabuild extension: the peer operations between ekabuildd peers
+/// (`docs/m6-design.md` §2.3; [`crate::peer`]): `PeerHello`, `Ping` and
+/// `InventoryWatch`, opcodes `0x6b10`–`0x6b12`. Independent of
+/// [`FEATURE_EKABUILD_CAS`].
+pub const FEATURE_EKABUILD_PEER: &str = "ekabuild-peer-1";
+
 /// The version at which features are exchanged in the handshake.
 pub const FEATURES_SINCE: VersionNumber = VersionNumber::new(1, 38);
 

@@ -278,6 +278,8 @@ pub static KNOWN_SETTINGS: &[SettingInfo] = &[
     o("peer-relays", &[], false),
     o("peer-allow", &[], true),
     o("peer-max-streams", &[], false),
+    o("peer-pending-quota", &[], false),
+    o("peer-max-ops", &[], false),
 ];
 
 /// Look up a setting by canonical name or alias (exact match, no `extra-`).
@@ -465,8 +467,7 @@ pub enum PeerRelays {
 }
 
 /// A role a peer may hold on this daemon (`peer-allow`,
-/// `docs/m6-design.md` §2.5). WP1 only admits listed peers, as untrusted
-/// sessions; the roles are enforced from WP2 (§8.2).
+/// `docs/m6-design.md` §2.5); enforced per operation by ekabuildd (§8.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum PeerRole {
     /// May run builds here.
@@ -512,8 +513,16 @@ pub struct PeerSettings {
     /// peers admitted inbound; everyone else is refused at the handshake.
     pub allow: Vec<(String, std::collections::BTreeSet<PeerRole>)>,
     /// `peer-max-streams` (default 64, at least 1): concurrent streams
-    /// (sessions) per peer connection.
+    /// (sessions) per peer connection, and per peer node across all its
+    /// connections.
     pub max_streams: u32,
+    /// `peer-pending-quota` (default 8G; `0`: unlimited): CAS bytes a
+    /// peer may have pushed here that no adopted path refers to yet
+    /// (`docs/m6-design.md` §8.3).
+    pub pending_quota: u64,
+    /// `peer-max-ops` (default 60000; `0`: unlimited): operations a peer
+    /// may start per minute, over all its sessions.
+    pub max_ops_per_minute: u64,
 }
 
 impl Default for PeerSettings {
@@ -523,6 +532,8 @@ impl Default for PeerSettings {
             relays: PeerRelays::None,
             allow: Vec::new(),
             max_streams: 64,
+            pending_quota: 8 << 30,
+            max_ops_per_minute: 60_000,
         }
     }
 }
@@ -1028,6 +1039,8 @@ impl DaemonSettings {
                     .filter(|c: &u32| *c >= 1)
                     .ok_or_else(|| ValueError::Int(n.to_owned(), value.to_owned()))?;
             }
+            "peer-pending-quota" => self.peer.pending_quota = parse_int(n, value)?,
+            "peer-max-ops" => self.peer.max_ops_per_minute = parse_int(n, value)?,
             _ => {
                 let joined = tokens(value).collect::<Vec<_>>().join(" ");
                 let entry = self.other.entry(n.to_owned()).or_default();
@@ -1353,6 +1366,13 @@ mod tests {
         assert!(d.set("peer-allow", &a).is_err());
         d.set("peer-max-streams", "8").unwrap();
         assert_eq!(d.peer.max_streams, 8);
+        assert_eq!(d.peer.pending_quota, 8 << 30);
+        assert_eq!(d.peer.max_ops_per_minute, 60_000);
+        d.set("peer-pending-quota", "512M").unwrap();
+        assert_eq!(d.peer.pending_quota, 512 << 20);
+        d.set("peer-max-ops", "0").unwrap();
+        assert_eq!(d.peer.max_ops_per_minute, 0);
+        assert!(d.set("peer-max-ops", "many").is_err());
         assert!(d.set("peer-max-streams", "0").is_err());
         // Daemon-wide: no client may change them.
         for n in [
@@ -1360,6 +1380,8 @@ mod tests {
             "peer-relays",
             "peer-allow",
             "peer-max-streams",
+            "peer-pending-quota",
+            "peer-max-ops",
         ] {
             assert_eq!(lookup(n).unwrap().scope, Scope::Other, "{n}");
         }

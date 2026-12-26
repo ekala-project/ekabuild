@@ -13,18 +13,23 @@
 //!   `ekabuildd --rotate-peer-key` replaces the key (the daemon uses the
 //!   new one from its next start).
 //!
-//! Peer sessions are **never trusted users** (§8.2): they are served as
-//! untrusted clients, whatever `trusted-users` says. WP2 adds the `Peer`
-//! identity, roles and the full authorisation matrix.
+//! Peer sessions are **never trusted users** (§8.2): each stream is served
+//! with a [`crate::peer_auth::PeerSession`] (the node id, its `peer-allow`
+//! roles), which authorises every operation by role and charges the
+//! node's quotas; a node over `peer-max-streams` concurrent sessions (over
+//! all its connections) has the extra stream reset.
 
 use std::sync::{Arc, Weak};
 
 use ekabuild_config::{NixPaths, PeerSettings};
 use ekabuild_peer::iroh::{
-    AllowList, Endpoint, EndpointConfig, EndpointId, IrohConnector, PeerStream, StreamHandler,
-    accept_loop, bind, load_or_create_node_key, node_key_path, rotate_node_key,
+    AllowList, CLOSE_REFUSED, Endpoint, EndpointConfig, EndpointId, IrohConnector, PeerStream,
+    StreamHandler, accept_loop, bind, load_or_create_node_key, node_key_path, rotate_node_key,
 };
 
+use iroh::endpoint::VarInt;
+
+use crate::peer_auth::{PeerRegistry, PeerSession};
 use crate::state::Daemon;
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -36,6 +41,8 @@ pub(crate) struct Mesh {
     settings: PeerSettings,
     key_path: std::path::PathBuf,
     endpoint: std::sync::Mutex<Option<Endpoint>>,
+    /// Per-node session state and quotas (WP2).
+    peers: Arc<PeerRegistry>,
 }
 
 impl Mesh {
@@ -48,7 +55,15 @@ impl Mesh {
             settings: settings.clone(),
             key_path,
             endpoint: std::sync::Mutex::new(None),
+            peers: Arc::new(PeerRegistry::new(settings)),
         }
+    }
+
+    /// A session for `node` (lowercase hex), with its `peer-allow`
+    /// roles; `None` if it has `peer-max-streams` sessions open already.
+    pub(crate) fn open_session(&self, node: &str) -> Option<Arc<PeerSession>> {
+        let roles = self.settings.roles(node).unwrap_or_default();
+        self.peers.open(node, roles, None)
     }
 
     /// Dials `ekabuild://` machines (the M5 pool's transport).
@@ -124,7 +139,8 @@ pub(crate) async fn start(daemon: &Arc<Daemon>) -> Result<(), BoxError> {
     Ok(())
 }
 
-/// One peer stream: a worker-protocol session, untrusted (§8.2).
+/// One peer stream: a worker-protocol session of a [`PeerSession`]
+/// (§8.2).
 async fn session(daemon: Weak<Daemon>, s: PeerStream) {
     let Some(daemon) = daemon.upgrade() else {
         return;
@@ -132,11 +148,20 @@ async fn session(daemon: Weak<Daemon>, s: PeerStream) {
     let PeerStream {
         node,
         recv,
-        send,
+        mut send,
         conn,
     } = s;
+    let Some(peer) = daemon.mesh.open_session(&node.to_string()) else {
+        tracing::warn!(
+            "peer {} has {} sessions open already (peer-max-streams); refusing another",
+            node.fmt_short(),
+            daemon.mesh.settings.max_streams
+        );
+        let _ = send.reset(VarInt::from_u32(CLOSE_REFUSED));
+        return;
+    };
     tracing::debug!("session from peer {node}");
-    if let Err(e) = crate::server::serve(recv, send, daemon, false).await {
+    if let Err(e) = crate::server::serve(recv, send, daemon, false, Some(peer)).await {
         if conn.close_reason().is_some() {
             // The peer went away (or restarted) mid-session.
             tracing::debug!("peer session from {} ended: {e}", node.fmt_short());

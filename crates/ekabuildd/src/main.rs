@@ -24,6 +24,8 @@ mod log;
 mod mesh;
 mod optimise;
 mod peer;
+mod peer_auth;
+mod peer_ops;
 mod recursive;
 mod remote;
 mod remote_import;

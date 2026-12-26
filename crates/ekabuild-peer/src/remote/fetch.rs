@@ -89,7 +89,7 @@ pub(crate) async fn fetch(
     // rest as NARs.
     let mut order = order;
     if let Some(cas_sink) = sink.cas()
-        && super::cas::client(&mut conn).is_some()
+        && super::cas::client(&mut conn, super::cas::READ).is_some()
     {
         let (rest, got) = super::cas::fetch(core, &mut conn, &cas_sink, &order).await?;
         bytes += got;

@@ -15,6 +15,7 @@ use crate::cas::{
     self, BodySource, BoxFuture, CommitWindow, InventoryDelta, MAX_RESPONSE, ObjectKey,
     PathManifestBody, PushSummary, Reader, StreamItem, Writer,
 };
+use crate::peer::{NodeInfo, PeerLoad, WatchRequest};
 use crate::worker::Op;
 
 fn decode<T>(r: crate::error::Result<T>) -> ClientResult<T> {
@@ -122,6 +123,54 @@ where
             .private_call(Op::InventorySince, &w.finish(), MAX_RESPONSE)
             .await?;
         decode(InventoryDelta::decode(&b))
+    }
+}
+
+/// The peer operations (`ekabuild-peer-1`, [`crate::peer`]).
+impl<R, W> WorkerClient<R, W>
+where
+    R: AsyncRead + Unpin + Send,
+    W: AsyncWrite + Unpin + Send,
+{
+    /// `PeerHello`: send `me`, get the daemon's node information and the
+    /// roles this session holds there.
+    pub async fn peer_hello(&mut self, me: &NodeInfo) -> ClientResult<NodeInfo> {
+        let b = self
+            .private_call(Op::PeerHello, &me.encode(), 1 << 20)
+            .await?;
+        decode(NodeInfo::decode(&b))
+    }
+
+    /// `Ping`: the daemon's load.
+    pub async fn ping(&mut self) -> ClientResult<PeerLoad> {
+        let b = self.private_call(Op::Ping, &[], 1 << 10).await?;
+        decode(PeerLoad::decode(&b))
+    }
+
+    /// `InventoryWatch`: the daemon's inventory journal from `req`, then
+    /// every change as it happens; read it with
+    /// [`PrivateStream::next_inventory`]. The stream does not end by
+    /// itself: the session is dedicated to it.
+    pub async fn inventory_watch(
+        &mut self,
+        req: &WatchRequest,
+    ) -> ClientResult<PrivateStream<'_, R>> {
+        self.private_call_stream_response(Op::InventoryWatch, &req.encode())
+            .await
+    }
+}
+
+impl<R: AsyncRead + Unpin> PrivateStream<'_, R> {
+    /// The next `InventoryWatch` entry; `None` if the daemon ended the
+    /// stream. An error breaks the connection.
+    pub async fn next_inventory(&mut self) -> ClientResult<Option<InventoryDelta>> {
+        match self.next_item().await? {
+            None => Ok(None),
+            Some(StreamItem::Record(b)) => decode(crate::peer::decode_watch_entry(&b)).map(Some),
+            Some(StreamItem::Absent(_)) => Err(ClientError::Protocol(
+                "an absent-object entry in an inventory watch".into(),
+            )),
+        }
     }
 }
 

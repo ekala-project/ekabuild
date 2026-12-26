@@ -27,7 +27,12 @@
 //!   a delta of the builder's valid paths (or a full list after a new
 //!   epoch), fed into the machine's [`PathInventory`](ekabuild_sched::place::PathInventory)
 //!   as `Delta` observations, so placement sees what the builder holds
-//!   without probing path by path.
+//!   without probing path by path. For iroh peers an `InventoryWatch`
+//!   pushes the same answers as they happen ([`super::peer`]) and polling
+//!   stops while it runs.
+//! - **Peers** (`docs/m6-design.md` §8.2): a peer session is not trusted,
+//!   so CAS operations are used on it when its `PeerHello` granted the
+//!   role they need ([`STAGE`]: `build`; [`READ`]: `serve`).
 //!
 //! Anything the CAS route cannot move (a source without a CAS, a path
 //! without a manifest, a remote without the feature, an untrusted session,
@@ -42,12 +47,11 @@ use bytes::Bytes;
 use ekabuild_core::StorePath;
 use ekabuild_sched::executor::{CasImport, FetchError, Lost, LostAt};
 use ekabuild_sched::place::ObservedSource;
-use ekabuild_wire::cas::{ObjectKey, PathManifestBody};
+use ekabuild_wire::cas::{InventoryDelta, ObjectKey, PathManifestBody};
 use ekabuild_wire::client::cas::{
     CasLink, PackSink, PackSource, ResumeOptions, TransferError, fetch_resumable, push_resumable,
 };
 use ekabuild_wire::client::{ClientResult, WorkerClient};
-use ekabuild_wire::worker::TrustedFlag;
 use futures::future::BoxFuture;
 use parking_lot::Mutex;
 use tokio::time::Instant;
@@ -74,14 +78,24 @@ pub trait CasSource: Send + Sync {
     fn pack(&self, keys: Vec<ObjectKey>) -> BoxFuture<'static, Result<Bytes, String>>;
 }
 
-/// The worker client of `conn` if CAS operations may be used on it: the
-/// feature was negotiated and the remote trusts us (they are refused to
-/// untrusted clients).
-pub(crate) fn client(conn: &mut RemoteConn) -> Option<&mut WorkerClient<BoxRead, BoxWrite>> {
+/// What a CAS operation needs from the remote session
+/// (`docs/m6-design.md` §8.2): staging needs `build`, reading objects and
+/// inventories `serve`. A trusted session may do both.
+pub(crate) const STAGE: &str = "build";
+pub(crate) const READ: &str = "serve";
+
+/// The worker client of `conn` if CAS operations needing `role` may be
+/// used on it: the feature was negotiated, and the remote trusts us or
+/// granted the role to this peer session (they are refused otherwise).
+pub(crate) fn client<'a>(
+    conn: &'a mut RemoteConn,
+    role: &str,
+) -> Option<&'a mut WorkerClient<BoxRead, BoxWrite>> {
+    if !conn.may(role) {
+        return None;
+    }
     match &mut conn.client {
-        Client::Worker(c) if c.has_cas() && c.remote_trusts_us() == Some(TrustedFlag::Trusted) => {
-            Some(c)
-        }
+        Client::Worker(c) if c.has_cas() => Some(c),
         _ => None,
     }
 }
@@ -91,6 +105,7 @@ pub(crate) fn client(conn: &mut RemoteConn) -> Option<&mut WorkerClient<BoxRead,
 struct Link<'a> {
     core: &'a Core,
     conn: &'a mut RemoteConn,
+    role: &'static str,
 }
 
 impl CasLink for Link<'_> {
@@ -98,7 +113,7 @@ impl CasLink for Link<'_> {
     type W = BoxWrite;
 
     fn client(&mut self) -> Option<&mut WorkerClient<BoxRead, BoxWrite>> {
-        client(self.conn)
+        client(self.conn, self.role)
     }
 
     fn reconnect(&mut self) -> BoxFuture<'_, Result<(), String>> {
@@ -172,18 +187,29 @@ impl InventorySync {
 
 /// `InventorySince` on `conn` if the last sync is older than the TTL (or
 /// `force`). Feeds the machine's inventory. Errors are left to the caller's
-/// next operation on `conn` (a broken connection is not released).
+/// next operation on `conn` (a broken connection is not released). Skipped
+/// (unless forced) while an `InventoryWatch` pushes the inventory
+/// ([`super::peer`]).
 pub(crate) async fn sync(core: &Core, conn: &mut RemoteConn, force: bool) -> ClientResult<()> {
     let now = Instant::now();
-    if !force && !core.inv_sync.due(core.settings.inventory_ttl, now) {
+    if !force && (core.peer.watching() || !core.inv_sync.due(core.settings.inventory_ttl, now)) {
         return Ok(());
     }
-    let Some(c) = client(conn) else {
+    let Some(c) = client(conn, READ) else {
         core.inv_sync.state.lock().unsupported = true;
         return Ok(());
     };
     let (epoch, seq) = core.inv_sync.position().unwrap_or((0, 0));
     let d = c.inventory_since(epoch, seq).await?;
+    apply(core, &d, true, "delta");
+    Ok(())
+}
+
+/// Apply an answer of the builder's journal (`InventorySince`, or an
+/// `InventoryWatch` entry) to the machine's inventory. With `refresh`,
+/// every path the journal says is there is marked fresh again (TTL
+/// ageing); otherwise only the changes are.
+pub(crate) fn apply(core: &Core, d: &InventoryDelta, refresh: bool, how: &str) {
     let now = Instant::now();
     let mut st = core.inv_sync.state.lock();
     if d.full {
@@ -206,20 +232,26 @@ pub(crate) async fn sync(core: &Core, conn: &mut RemoteConn, force: bool) -> Cli
         st.paths.extend(d.added.iter().cloned());
         core.inventory.mark_absent(d.removed.iter(), now);
     }
-    // Every path the journal says is there is fresh again.
-    core.inventory
-        .mark_present(st.paths.iter(), ObservedSource::Delta, now);
+    if refresh || d.full {
+        // Every path the journal says is there is fresh again.
+        core.inventory
+            .mark_present(st.paths.iter(), ObservedSource::Delta, now);
+    } else {
+        core.inventory
+            .mark_present(d.added.iter(), ObservedSource::Delta, now);
+    }
     st.position = Some((d.epoch, d.seq));
     st.last = Some(now);
-    tracing::debug!(
-        "inventory of '{}': {} paths ({}; epoch {:x}, seq {})",
-        core.uri,
-        st.paths.len(),
-        if d.full { "full" } else { "delta" },
-        d.epoch,
-        d.seq
-    );
-    Ok(())
+    if d.full || !d.added.is_empty() || !d.removed.is_empty() {
+        tracing::debug!(
+            "inventory of '{}' ({how}): {} paths ({}; epoch {:x}, seq {})",
+            core.uri,
+            st.paths.len(),
+            if d.full { "full" } else { "delta" },
+            d.epoch,
+            d.seq
+        );
+    }
 }
 
 /// Stage `order` (references first, all invalid on the remote) from
@@ -254,11 +286,15 @@ pub(crate) async fn stage(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    if client(conn).is_none() {
+    if client(conn, STAGE).is_none() {
         return Ok((order.to_vec(), 0));
     }
     let packs: Arc<dyn PackSource> = Arc::new(SourcePacks(Arc::clone(src)));
-    let mut link = Link { core, conn };
+    let mut link = Link {
+        core,
+        conn,
+        role: STAGE,
+    };
     let report = push_resumable(&mut link, &keys, &packs, &ResumeOptions::default())
         .await
         .map_err(|e| match e {
@@ -275,7 +311,7 @@ pub(crate) async fn stage(
             report.bytes
         );
     }
-    let Some(c) = client(conn) else {
+    let Some(c) = client(conn, STAGE) else {
         return Ok((order.to_vec(), sent));
     };
     let with: Vec<&PathManifestBody> = order
@@ -337,7 +373,7 @@ pub(crate) async fn fetch(
             format!("{what} '{}': {e}", core.uri),
         ))
     };
-    let Some(c) = client(conn) else {
+    let Some(c) = client(conn, READ) else {
         return Ok((order.to_vec(), 0));
     };
     let manifests = c
@@ -352,7 +388,11 @@ pub(crate) async fn fetch(
         .into_iter()
         .collect();
     let packs: Arc<dyn PackSink> = Arc::new(ImportPacks(Arc::clone(sink)));
-    let mut link = Link { core, conn };
+    let mut link = Link {
+        core,
+        conn,
+        role: READ,
+    };
     let report = fetch_resumable(&mut link, &keys, &packs, &ResumeOptions::default())
         .await
         .map_err(|e| match e {
@@ -408,7 +448,7 @@ impl CasSource for MachineCas {
         let core = Arc::clone(&self.0);
         Box::pin(async move {
             let mut conn = core.transfer.get().await.map_err(|l| l.reason)?;
-            let Some(c) = client(&mut conn) else {
+            let Some(c) = client(&mut conn, READ) else {
                 conn.release();
                 return Err(format!("'{}' has no CAS", core.uri));
             };
@@ -426,7 +466,7 @@ impl CasSource for MachineCas {
         let core = Arc::clone(&self.0);
         Box::pin(async move {
             let mut conn = core.transfer.get().await.map_err(|l| l.reason)?;
-            let Some(c) = client(&mut conn) else {
+            let Some(c) = client(&mut conn, READ) else {
                 conn.release();
                 return Err(format!("'{}' has no CAS", core.uri));
             };

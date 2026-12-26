@@ -511,19 +511,7 @@ impl ExecutorSet {
         if cands.len() <= 1 {
             return cands.first().copied().unwrap_or(0);
         }
-        let now = Instant::now();
-        let placed = self.queue.placed(cands, job.seq);
-        let scored: Vec<Scored> = cands
-            .iter()
-            .map(|&i| {
-                let (input, free_slots) = self.cost_input(job, i, cands, &placed, now);
-                Scored {
-                    exec: self.m(i).exec.id(),
-                    cost: cost(&input, &self.config),
-                    free_slots,
-                }
-            })
-            .collect();
+        let scored = self.score(job, cands);
         let Some(c) = choose(&scored, &self.config, job.seq) else {
             return cands[0];
         };
@@ -545,6 +533,47 @@ impl ExecutorSet {
         }
         log.push_back(d);
         cands[c.chosen]
+    }
+
+    /// `T(j, e)` for every candidate.
+    fn score(&self, job: &PlaceJob<'_>, cands: &[usize]) -> Vec<Scored> {
+        let now = Instant::now();
+        let placed = self.queue.placed(cands, job.seq);
+        cands
+            .iter()
+            .map(|&i| {
+                let (input, free_slots) = self.cost_input(job, i, cands, &placed, now);
+                Scored {
+                    exec: self.m(i).exec.id(),
+                    cost: cost(&input, &self.config),
+                    free_slots,
+                }
+            })
+            .collect()
+    }
+
+    /// Re-evaluation of a job waiting (tentatively) on `current` (§3.3
+    /// step 3): whether it should be placed again. With hysteresis: only
+    /// when `current` is no longer a candidate, or another candidate's
+    /// `T` beats `current`'s by more than the near-tie window (and by at
+    /// least one debounce period). Without it, waiting jobs of a burst
+    /// flip between executors on every tick, since each move changes the
+    /// others' `W` (the M5 benchmark's fan-out logged ~400 moves/s).
+    pub(crate) fn should_move(&self, job: &PlaceJob<'_>, cands: &[usize], current: usize) -> bool {
+        let Some(k) = cands.iter().position(|&c| c == current) else {
+            return true;
+        };
+        if cands.len() <= 1 {
+            return false;
+        }
+        let scored = self.score(job, cands);
+        let mine = scored[k].cost.total();
+        let best = scored
+            .iter()
+            .map(|s| s.cost.total())
+            .fold(f64::INFINITY, f64::min);
+        let margin = (mine * self.config.tie).max(self.config.debounce.as_secs_f64());
+        best < mine - margin
     }
 
     /// The staging plan for running `job` on remote `i`.

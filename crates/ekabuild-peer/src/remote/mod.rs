@@ -11,6 +11,7 @@
 //! | `fetch` | copy-back over NARs through the scheduler's [`ImportSink`] |
 //! | `pin` | temp roots on the remote while inputs and outputs are held there (§4.3) |
 //! | `cas` | ekabuildd builders (`ekabuild-cas-1`): staging and copy-back by CAS delta, the inventory journal (§2.4) |
+//! | `peer` | ekabuildd peers (`ekabuild-peer-1`, `docs/m6-design.md` §2.3): `PeerHello` per connection, the pushed `InventoryWatch`, `Ping` |
 //!
 //! Home's store is reached through a [`PathSource`] (the daemon implements
 //! it over its store, WP6), and so are other machines when placement
@@ -29,6 +30,7 @@
 
 mod cas;
 mod fetch;
+mod peer;
 mod pin;
 mod pool;
 mod serve;
@@ -213,6 +215,8 @@ pub fn executor(
     relays: Relays,
 ) -> (Arc<dyn Executor>, RemoteMachine) {
     let m = RemoteMachine::new(config, home, relays);
+    // Iroh peers push their inventory from the start (§4.3).
+    peer::ensure_watch(&m.0);
     let e: Arc<dyn Executor> = match m.0.endpoint.protocol {
         Protocol::Worker => Arc::new(WorkerExecutor::from_machine(m.clone())),
         Protocol::Serve => Arc::new(ServeExecutor::from_machine(m.clone())),
@@ -315,6 +319,8 @@ struct Core {
     inflight: stage::Inflight,
     /// The builder's inventory journal, for ekabuildd builders (§3.1).
     inv_sync: cas::InventorySync,
+    /// The peer protocol: hello, inventory watch (M6).
+    peer: peer::PeerState,
     /// Whether the remote trusts us, from the last worker handshake
     /// (`None`: not known yet; `Some(None)`: not reported, before 1.35).
     remote_trust: Mutex<Option<Option<TrustedFlag>>>,
@@ -380,6 +386,7 @@ impl RemoteMachine {
                 counters: Counters::default(),
                 inflight: stage::Inflight::default(),
                 inv_sync: cas::InventorySync::default(),
+                peer: peer::PeerState::default(),
                 id,
                 uri,
                 spec,
@@ -426,6 +433,7 @@ impl RemoteMachine {
     /// ekabuildd that trusts us.
     pub async fn sync_inventory(&self) -> Result<Option<usize>, Lost> {
         let mut conn = self.0.control.get().await?;
+        peer::ensure_watch(&self.0);
         match cas::sync(&self.0, &mut conn, true).await {
             Ok(()) => {
                 conn.release();
@@ -438,6 +446,43 @@ impl RemoteMachine {
     /// The last `(epoch, seq)` of the builder's inventory journal.
     pub fn inventory_position(&self) -> Option<(u64, u64)> {
         self.0.inv_sync.position()
+    }
+
+    /// The paths the builder's journal says it holds, as last applied.
+    pub fn inventory_len(&self) -> usize {
+        self.0.inv_sync.len()
+    }
+
+    /// Whether an `InventoryWatch` pushes the builder's inventory now
+    /// (`docs/m6-design.md` §4.3), and how many entries it delivered.
+    pub fn inventory_watch(&self) -> (bool, u64) {
+        (self.0.peer.watching(), self.0.peer.events())
+    }
+
+    /// The remote's last `PeerHello` answer (ekabuildd peers).
+    pub fn peer_info(&self) -> Option<ekabuild_wire::peer::NodeInfo> {
+        self.0.peer.info().map(|i| (*i).clone())
+    }
+
+    /// `Ping` (`ekabuild-peer-1`): the remote's load; `None` if it does
+    /// not have the feature.
+    pub async fn ping(&self) -> Result<Option<ekabuild_wire::peer::PeerLoad>, Lost> {
+        let mut conn = self.0.control.get().await?;
+        let r = match &mut conn.client {
+            Client::Worker(c) if c.has_peer() => Some(c.ping().await),
+            _ => None,
+        };
+        match r {
+            None => {
+                conn.release();
+                Ok(None)
+            }
+            Some(Ok(l)) => {
+                conn.release();
+                Ok(Some(l))
+            }
+            Some(Err(e)) => Err(self.0.lost(LostAt::Connect, Some(&conn), "pinging", e)),
+        }
     }
 
     /// Close idle connections (a removed machine drains; tests). Pins
@@ -485,6 +530,7 @@ impl Core {
                     cfg.version = cfg.version.with_features([
                         ekabuild_wire::version::FEATURE_EKABUILD_CAS,
                         ekabuild_wire::version::FEATURE_EKABUILD_CAS_STREAM,
+                        ekabuild_wire::version::FEATURE_EKABUILD_PEER,
                     ]);
                     ekabuild_wire::client::WorkerClient::handshake(r, w, cfg)
                         .await
@@ -502,7 +548,9 @@ impl Core {
                     if let Client::Worker(w) = &c {
                         *self.remote_trust.lock() = Some(w.remote_trusts_us());
                     }
-                    Ok(RemoteConn::new(c, guard))
+                    let mut conn = RemoteConn::new(c, guard);
+                    peer::hello(self, &mut conn).await?;
+                    Ok(conn)
                 }
                 Err(e) => {
                     // The child's own message (ssh, a missing program).
@@ -568,6 +616,7 @@ impl Core {
             return Ok(BTreeSet::new());
         }
         let mut conn = self.control.get().await?;
+        peer::ensure_watch(&self);
         if let Err(e) = cas::sync(&self, &mut conn, false).await {
             return Err(self.lost(LostAt::Connect, Some(&conn), "querying", e));
         }

@@ -109,9 +109,11 @@ impl Drop for Daemon {
     }
 }
 
-pub struct Client {
-    pub r: BufReader<OwnedReadHalf>,
-    pub w: OwnedWriteHalf,
+/// A worker-protocol client over a socket connection (or, with
+/// [`Client::handshake_over`], any stream: an iroh peer stream).
+pub struct Client<R = OwnedReadHalf, W = OwnedWriteHalf> {
+    pub r: BufReader<R>,
+    pub w: W,
     pub version: WorkerVersion,
     pub ctx: WireContext,
     pub trusted: Option<TrustedFlag>,
@@ -121,7 +123,22 @@ pub type Outcome = Result<Response, OpError>;
 
 impl Client {
     pub async fn handshake(socket: &Path, local: &WorkerVersion, store_dir: StoreDir) -> Self {
-        let (r, mut w) = UnixStream::connect(socket).await.unwrap().into_split();
+        let (r, w) = UnixStream::connect(socket).await.unwrap().into_split();
+        Self::handshake_over(r, w, local, store_dir).await
+    }
+}
+
+impl<R, W> Client<R, W>
+where
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    pub async fn handshake_over(
+        r: R,
+        mut w: W,
+        local: &WorkerVersion,
+        store_dir: StoreDir,
+    ) -> Self {
         let mut r = BufReader::new(r);
         let mut out = Vec::new();
         write_u64(&mut out, WORKER_MAGIC_1).unwrap();

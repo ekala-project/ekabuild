@@ -1749,7 +1749,7 @@ async fn build_node(
                             seq: ticket.seq(),
                             waiting_in: Some(idx),
                         };
-                        if set.decide(&pj, &cands, false) != idx {
+                        if set.should_move(&pj, &cands, idx) {
                             continue 'admit;
                         }
                     }

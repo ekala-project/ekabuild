@@ -19,6 +19,8 @@ use std::time::Duration;
 
 use ekabuild_core::{StorePath, UnkeyedValidPathInfo};
 use ekabuild_wire::client::{ClientResult, ServeClient, WorkerClient};
+use ekabuild_wire::peer::NodeInfo;
+use ekabuild_wire::worker::TrustedFlag;
 use futures::future::BoxFuture;
 use parking_lot::Mutex;
 use tokio::io::AsyncWrite;
@@ -42,6 +44,11 @@ pub(crate) struct RemoteConn {
     pub(crate) client: Client,
     pub(crate) link: LinkGuard,
     last_used: Instant,
+    /// The remote's `PeerHello` answer on this connection (ekabuildd
+    /// remotes with `ekabuild-peer-1`, `docs/m6-design.md` §2.3): which
+    /// roles the session holds there, so that a peer session that is not
+    /// trusted can still use the CAS operations its roles allow.
+    pub(crate) hello: Option<Arc<NodeInfo>>,
 }
 
 impl std::fmt::Debug for RemoteConn {
@@ -58,6 +65,17 @@ impl RemoteConn {
             client,
             link,
             last_used: Instant::now(),
+            hello: None,
+        }
+    }
+
+    /// Whether the remote lets this connection act as `role` (`build`,
+    /// `serve`): it trusts us, or its `PeerHello` granted the role.
+    pub(crate) fn may(&self, role: &str) -> bool {
+        match &self.client {
+            Client::Worker(c) if c.remote_trusts_us() == Some(TrustedFlag::Trusted) => true,
+            Client::Worker(_) => self.hello.as_ref().is_some_and(|h| h.grants(role)),
+            Client::Serve(_) => false,
         }
     }
 

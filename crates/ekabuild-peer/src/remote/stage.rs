@@ -272,7 +272,7 @@ async fn upload(
         let src = Arc::clone(&by_source[key].0);
         let mut run: Vec<StorePath> = order[i..j].to_vec();
         if let Some(cas_src) = src.cas()
-            && super::cas::client(conn).is_some()
+            && super::cas::client(conn, super::cas::STAGE).is_some()
         {
             let nar: u64 = run.iter().map(|p| infos[p].nar_size).sum();
             let (rest, sent) = super::cas::stage(core, conn, &cas_src, &run, nar).await?;

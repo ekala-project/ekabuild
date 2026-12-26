@@ -21,6 +21,11 @@
 //!
 //! The journal is a hint for placement, never trusted for correctness:
 //! staging always re-queries the remote.
+//!
+//! **Watching** (M6, `InventoryWatch`): a watcher polls
+//! [`Store::inventory_generation`] (an in-memory counter of DB commits)
+//! and reads the journal only after it changed, so pushing deltas to
+//! peers costs no query while the store is quiet.
 
 use std::collections::BTreeMap;
 
@@ -86,6 +91,14 @@ fn u(i: i64) -> u64 {
 }
 
 impl Store {
+    /// A number that changes whenever the metadata DB commits (and so
+    /// whenever the journal may have moved): a free check before
+    /// [`Store::inventory_since`] for a watcher (`InventoryWatch`,
+    /// `docs/m6-design.md` §4.3). Never decreases while the store is open.
+    pub fn inventory_generation(&self) -> u64 {
+        self.db().stats().commits
+    }
+
     /// The journal's epoch and its last `seq`.
     pub fn inventory_position(&self) -> Result<(u64, u64), StoreError> {
         Ok(self.db().read(|r| {

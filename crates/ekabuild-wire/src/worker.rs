@@ -201,6 +201,13 @@ ops! {
     /// ekabuild `ekabuild-cas-stream-1`: some objects as a record stream
     /// after `STDERR_LAST`.
     CasFetchStream = 0x6b07, Private;
+    /// ekabuild `ekabuild-peer-1`: exchange node information.
+    PeerHello = 0x6b10, Private;
+    /// ekabuild `ekabuild-peer-1`: the daemon's load now.
+    Ping = 0x6b11, Private;
+    /// ekabuild `ekabuild-peer-1`: the inventory journal, pushed as it
+    /// changes, after `STDERR_LAST`.
+    InventoryWatch = 0x6b12, Private;
 }
 
 impl Op {
@@ -541,6 +548,8 @@ mod tests {
         assert_eq!(StderrCode::from_u64(0x616c_7473), Some(StderrCode::Last));
         assert_eq!(Op::from_u64(0x6b05), Some(Op::InventorySince));
         assert_eq!(Op::from_u64(0x6b07), Some(Op::CasFetchStream));
+        assert_eq!(Op::from_u64(0x6b12), Some(Op::InventoryWatch));
+        assert_eq!(Op::Ping.status(), OpStatus::Private);
         assert_eq!(Op::CasMissing.status(), OpStatus::Private);
     }
 

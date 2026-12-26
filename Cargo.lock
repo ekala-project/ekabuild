@@ -832,6 +832,7 @@ version = "0.0.0"
 dependencies = [
  "bytes",
  "clap",
+ "ekabuild-sched",
  "futures",
  "http-body-util",
  "hyper",

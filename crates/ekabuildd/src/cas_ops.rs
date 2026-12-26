@@ -4,7 +4,8 @@
 //! remote leases.
 //!
 //! **Builder side** ([`serve_op`]). A session that negotiated
-//! [`FEATURE_EKABUILD_CAS`] and is trusted may:
+//! [`FEATURE_EKABUILD_CAS`] and is trusted, or a peer with the role the
+//! operation needs ([`crate::peer_auth`], `docs/m6-design.md` §8.2), may:
 //! - `CasMissing`: ask which objects the store lacks (as M4's
 //!   `cas/v1/push/missing`; committed or pending objects count as present);
 //! - `CasPushPack`: push a published pack: every record is verified and
@@ -14,7 +15,10 @@
 //!   (temp-rooted in the session, locked, every object present, the tree
 //!   re-rendered and checked against the narHash, references valid,
 //!   content addresses checked) but without a signature check, as
-//!   `AddMultipleToStore` with `dontCheckSigs` from a trusted client;
+//!   `AddMultipleToStore` with `dontCheckSigs` from a trusted client; a
+//!   peer's paths need a content address or a signature by a key in
+//!   `trusted-public-keys`, and its pushes count against
+//!   `peer-pending-quota` until adopted;
 //! - `CasManifests`, `CasFetch`: read manifests and objects (copy-back);
 //! - `InventorySince`: follow the store's inventory journal
 //!   ([`ekabuild_store::inventory`]);
@@ -46,6 +50,7 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use bytes::Bytes;
+use ekabuild_config::DaemonSettings;
 use ekabuild_core::StorePath;
 use ekabuild_peer::remote::CasSource;
 use ekabuild_sched::executor::{CasImport, ExecutorId, FetchError, Lost, LostAt, TrustClass};
@@ -54,16 +59,20 @@ use ekabuild_subst::cas::trust;
 use ekabuild_subst::{PublicKeys, TrustPolicy, VerifiedTree};
 use ekabuild_wire::cas::{self as wcas, InventoryDelta, ObjectKey, PathManifestBody, Reader};
 use ekabuild_wire::daemon::{NarSink, OpError, Payload};
+use ekabuild_wire::peer::NodeInfo;
 use ekabuild_wire::worker::Op;
 use ekacas::pack::{PackBuilder, PackRecords};
 use ekacas::{Digest, PathManifest};
 use futures::future::BoxFuture;
 
 use crate::add::Roots;
+use crate::peer_auth::PeerSession;
 use crate::remote_import::ImportGate;
 use crate::state::{Daemon, op_err};
 
-pub(crate) use ekabuild_wire::version::{FEATURE_EKABUILD_CAS, FEATURE_EKABUILD_CAS_STREAM};
+pub(crate) use ekabuild_wire::version::{
+    FEATURE_EKABUILD_CAS, FEATURE_EKABUILD_CAS_STREAM, FEATURE_EKABUILD_PEER,
+};
 
 /// The daemon-only setting for how long a CAS peer's temp roots outlive
 /// its connection (seconds; `0` turns leases off).
@@ -412,13 +421,17 @@ pub(crate) enum AdoptError {
     Local(String),
 }
 
-/// `CasAdoptPaths` for a trusted peer: no signature check (the peer is
-/// trusted, as with `dontCheckSigs`), every content check.
+/// `CasAdoptPaths`: every content check; for a trusted session no
+/// signature check (as `dontCheckSigs`); for a peer (`keys`), a content
+/// address or a signature by one of `keys` (`docs/m6-design.md` §8.2),
+/// checked on the manifest's statement before anything is staged (a CA
+/// claim is then verified against the rendered tree by the adoption).
 /// A manifest that cannot be read fails the whole request (the peer could
 /// not tell which path it was).
 fn adopt_pushed(
     d: &Arc<Daemon>,
     roots: &Roots,
+    keys: Option<&crate::keys::PublicKeys>,
     bodies: &[&[u8]],
 ) -> Result<Vec<(StorePath, Option<String>)>, String> {
     let assessed = bodies
@@ -428,6 +441,15 @@ fn adopt_pushed(
     Ok(assessed
         .iter()
         .map(|a| {
+            if let Some(keys) = keys
+                && !crate::keys::path_info_is_trusted(d.store_dir(), keys, &a.path.info)
+            {
+                let e = format!(
+                    "cannot add path '{}' because it lacks a signature by a trusted key",
+                    d.print(&a.path.info.path)
+                );
+                return (a.path.info.path.clone(), Some(e));
+            }
             let r = match adopt(d, roots, a) {
                 Ok(_) => None,
                 Err(AdoptError::Content(e) | AdoptError::Local(e)) => Some(e),
@@ -452,16 +474,57 @@ fn inventory(d: &Daemon, epoch: u64, seq: u64) -> Result<InventoryDelta, String>
     })
 }
 
-/// Serve one private operation (only called for trusted sessions that
-/// negotiated the feature).
+/// Who is calling a private operation: a trusted session, or a peer
+/// (`docs/m6-design.md` §8.2) whose roles were checked already.
+#[derive(Clone, Copy)]
+pub(crate) struct Caller<'a> {
+    pub(crate) trusted: bool,
+    pub(crate) peer: Option<&'a Arc<PeerSession>>,
+    /// The session's settings (`trusted-public-keys` for a peer's
+    /// imports).
+    pub(crate) settings: &'a DaemonSettings,
+}
+
+/// A [`StoreSink`] that charges each batch to a peer's pending quota
+/// before storing it (§8.3).
+struct QuotaSink<'a, H: HasObjects> {
+    inner: StoreSink<H>,
+    peer: Option<&'a Arc<PeerSession>>,
+}
+
+impl<H: HasObjects> wcas::PushSink for QuotaSink<'_, H> {
+    fn ingest(
+        &mut self,
+        records: Vec<Vec<u8>>,
+    ) -> wcas::BoxFuture<'_, Result<wcas::IngestCounts, String>> {
+        if let Some(p) = self.peer
+            && let Err(e) = p.reserve(records.iter().map(|r| r.len() as u64).sum())
+        {
+            return Box::pin(async move { Err(e) });
+        }
+        self.inner.ingest(records)
+    }
+
+    fn commit(&mut self) -> wcas::BoxFuture<'_, Result<(), String>> {
+        self.inner.commit()
+    }
+}
+
+/// Serve one private operation (only called for sessions that negotiated
+/// the feature and are trusted, or peers authorised for `op`).
 pub(crate) async fn serve_op(
     daemon: &Arc<Daemon>,
     roots: &Roots,
+    caller: Caller<'_>,
     op: Op,
     payload: &mut Payload<'_>,
 ) -> Result<Vec<u8>, OpError> {
     if op == Op::CasPushStream {
-        let mut sink = StoreSink::new(Arc::clone(daemon));
+        let _t = crate::peer_ops::TransferGuard::new();
+        let mut sink = QuotaSink {
+            inner: StoreSink::new(Arc::clone(daemon)),
+            peer: caller.peer,
+        };
         let sum = wcas::receive_push(payload, &mut sink, wcas::CommitWindow::default())
             .await
             .map_err(OpError::new)?;
@@ -478,12 +541,59 @@ pub(crate) async fn serve_op(
         .read_to_end_bounded(wcas::MAX_REQUEST)
         .await
         .map_err(op_err)?;
+    match op {
+        Op::PeerHello => {
+            let theirs = NodeInfo::decode(&body).map_err(op_err)?;
+            let roles = match caller.peer {
+                Some(p) => p.peer.role_names(),
+                None if caller.trusted => vec!["trusted".to_owned()],
+                None => Vec::new(),
+            };
+            tracing::debug!(
+                "peer hello from {} ({}; {})",
+                caller.peer.map_or("a socket client", |p| p.peer.short()),
+                theirs.version,
+                theirs.systems.join(" ")
+            );
+            return Ok(crate::peer_ops::node_info(daemon, roles).encode());
+        }
+        Op::Ping => {
+            Reader::new(&body).end().map_err(op_err)?;
+            let d = Arc::clone(daemon);
+            return tokio::task::spawn_blocking(move || crate::peer_ops::load(&d).encode())
+                .await
+                .map_err(|e| OpError::new(format!("internal error: {e}")));
+        }
+        Op::CasPushPack => {
+            if let Some(p) = caller.peer {
+                p.reserve(body.len() as u64).map_err(OpError::new)?;
+            }
+        }
+        _ => {}
+    }
+    let _t = matches!(op, Op::CasPushPack | Op::CasFetch).then(crate::peer_ops::TransferGuard::new);
+    // A peer's imports need a content address or a trusted signature
+    // (§8.2); a trusted session adopts as `dontCheckSigs`.
+    let keys = caller
+        .peer
+        .is_some()
+        .then(|| crate::keys::PublicKeys::from_settings(caller.settings));
     let d = Arc::clone(daemon);
     let roots = Arc::clone(roots);
-    tokio::task::spawn_blocking(move || serve_blocking(&d, &roots, op, &body))
-        .await
-        .map_err(|e| OpError::new(format!("internal error: {e}")))?
-        .map_err(OpError::new)
+    let out =
+        tokio::task::spawn_blocking(move || serve_blocking(&d, &roots, keys.as_ref(), op, &body))
+            .await
+            .map_err(|e| OpError::new(format!("internal error: {e}")))?
+            .map_err(OpError::new)?;
+    if op == Op::CasAdoptPaths
+        && let Some(p) = caller.peer
+        && wcas::decode_adopted(&out).is_ok_and(|r| r.iter().any(|(_, e)| e.is_none()))
+    {
+        // What it pushed is referred to now (or was refused and will be
+        // pushed again): its pending bytes are released.
+        p.release();
+    }
+    Ok(out)
 }
 
 /// Serve `CasFetchStream`: the objects `body` asks for, as a record
@@ -494,9 +604,13 @@ pub(crate) async fn serve_stream(
     body: Vec<u8>,
     out: &mut wcas::StreamWriter<NarSink>,
 ) -> Result<(), OpError> {
+    if op == Op::InventoryWatch {
+        return crate::peer_ops::watch(daemon, &body, out).await;
+    }
     if op != Op::CasFetchStream {
         return Err(OpError::unsupported(op));
     }
+    let _t = crate::peer_ops::TransferGuard::new();
     let mut r = Reader::new(&body);
     let keys = r.keys().map_err(op_err)?;
     r.end().map_err(op_err)?;
@@ -505,7 +619,15 @@ pub(crate) async fn serve_stream(
         .map_err(OpError::new)
 }
 
-fn serve_blocking(d: &Arc<Daemon>, roots: &Roots, op: Op, body: &[u8]) -> Result<Vec<u8>, String> {
+/// `keys`: a peer's call; imports need a content address or a signature
+/// by one of these keys.
+fn serve_blocking(
+    d: &Arc<Daemon>,
+    roots: &Roots,
+    keys: Option<&crate::keys::PublicKeys>,
+    op: Op,
+    body: &[u8],
+) -> Result<Vec<u8>, String> {
     let bad = |e: ekabuild_wire::error::WireError| e.to_string();
     match op {
         Op::CasMissing => {
@@ -524,7 +646,9 @@ fn serve_blocking(d: &Arc<Daemon>, roots: &Roots, op: Op, body: &[u8]) -> Result
         }
         Op::CasAdoptPaths => {
             let bodies = wcas::decode_adopt(body).map_err(bad)?;
-            Ok(wcas::encode_adopted(&adopt_pushed(d, roots, &bodies)?))
+            Ok(wcas::encode_adopted(&adopt_pushed(
+                d, roots, keys, &bodies,
+            )?))
         }
         Op::CasManifests => {
             let mut r = Reader::new(body);

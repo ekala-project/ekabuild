@@ -1,0 +1,522 @@
+//! Peer sessions: identity, authorisation and quotas
+//! (`docs/m6-design.md` §8.2, §8.3, M6 WP2).
+//!
+//! A worker-protocol session that arrived over iroh ([`crate::mesh`])
+//! carries a [`Peer`]: the authenticated node id, the roles `peer-allow`
+//! gives it here, and (M6b) the lease it redeemed. A peer is **never a
+//! trusted user** (§8.2): its session is untrusted for every upstream rule
+//! (restricted settings ignored, `dontCheckSigs` cleared, input-addressed
+//! `BuildDerivation` refused), and on top of that:
+//!
+//! - every operation needs a role ([`need`], the table below), checked
+//!   after `startWork` ([`ekabuild_wire::daemon::OpHandler::authorize`]),
+//!   so a refusal is a recoverable error;
+//! - imports (`AddToStore*`, `AddMultipleToStore`, `RegisterDrvOutput`,
+//!   `CasAdoptPaths`) need a content address or a signature by a key in
+//!   this daemon's `trusted-public-keys`, whatever `require-sigs` says;
+//! - the `ekabuild-cas-1`, `ekabuild-cas-stream-1` and `ekabuild-peer-1`
+//!   operations, trusted-only for socket clients (concern 154), are open
+//!   to peers with the right role.
+//!
+//! | Need | Operations |
+//! |---|---|
+//! | any role | `SetOptions`, `SyncWithGC`, `PeerHello`, `Ping` |
+//! | `build` or `serve` | path metadata (`IsValidPath`, `QueryPathInfo`, `QueryValidPaths`, …), `QueryMissing`, `NarFromPath`, `AddTempRoot(s)`, `CasMissing` |
+//! | `build` | `AddToStore`, `AddTextToStore`, `AddToStoreNar`, `AddMultipleToStore`, `BuildPaths`, `BuildPathsWithResults`, `BuildDerivation`, `EnsurePath`, `RegisterDrvOutput`, `CasPushPack`, `CasPushStream`, `CasAdoptPaths` |
+//! | `serve` | `QueryAllValidPaths`, `CasManifests`, `CasFetch`, `CasFetchStream`, `InventorySince`, `InventoryWatch` |
+//! | never | `AddIndirectRoot`, `AddPermRoot`, `FindRoots`, `CollectGarbage`, `OptimiseStore`, `VerifyStore`, `AddSignatures`, `AddBuildLog`, `QueryActiveBuilds`, and the recursive-Nix and removed operations |
+//!
+//! `build` includes the reads a build needs (an orchestrator probes,
+//! pins and copies back outputs by NAR); `serve` adds enumerating the
+//! store and reading its objects. `orchestrate` (honouring grants, §4.2)
+//! has no operation yet (`PeerFetch`, WP5).
+//!
+//! **Quotas** (§8.3), per peer node over all its sessions and
+//! connections: at most `peer-max-streams` concurrent sessions
+//! ([`PeerState::sessions`]; QUIC already caps one connection), at most
+//! `peer-max-ops` operations started per minute, and at most
+//! `peer-pending-quota` bytes of pushed CAS objects not yet adopted
+//! ([`PeerSession::reserve`]). Bytes a session pushed are released when
+//! one of its `CasAdoptPaths` adopts a path, or `remote-pin-lease` after
+//! it ends (when its pending objects lose their temp roots).
+
+use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use ekabuild_config::{PeerRole, PeerSettings};
+use ekabuild_wire::worker::Op;
+use parking_lot::Mutex;
+use tokio::sync::Semaphore;
+use tokio::time::Instant;
+
+/// What an operation needs from a peer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Need {
+    /// Any admitted peer.
+    Any,
+    /// `build` or `serve`.
+    Read,
+    Build,
+    Serve,
+    /// `PeerFetch` (WP5) will need it.
+    #[allow(dead_code)]
+    Orchestrate,
+    /// Never: trusted-user powers, or operations peers have no use for.
+    Never,
+}
+
+/// The table of the module docs.
+pub(crate) fn need(op: Op) -> Need {
+    use Op::*;
+    match op {
+        SetOptions | SyncWithGC | PeerHello | Ping => Need::Any,
+        IsValidPath
+        | QueryReferrers
+        | QueryDeriver
+        | QueryDerivationOutputs
+        | QueryDerivationOutputNames
+        | QueryPathInfo
+        | QueryPathInfos
+        | QueryPathFromHashPart
+        | QuerySubstitutablePathInfo
+        | QuerySubstitutablePathInfos
+        | QueryValidPaths
+        | QuerySubstitutablePaths
+        | QueryValidDerivers
+        | QueryDerivationOutputMap
+        | QueryRealisation
+        | QueryMissing
+        | NarFromPath
+        | AddTempRoot
+        | AddTempRoots
+        | CasMissing => Need::Read,
+        AddToStore
+        | AddTextToStore
+        | AddToStoreNar
+        | AddMultipleToStore
+        | BuildPaths
+        | BuildPathsWithResults
+        | BuildDerivation
+        | EnsurePath
+        | RegisterDrvOutput
+        | CasPushPack
+        | CasPushStream
+        | CasAdoptPaths => Need::Build,
+        QueryAllValidPaths | CasManifests | CasFetch | CasFetchStream | InventorySince
+        | InventoryWatch => Need::Serve,
+        AddIndirectRoot | AddPermRoot | FindRoots | CollectGarbage | OptimiseStore
+        | VerifyStore | AddSignatures | AddBuildLog | QueryActiveBuilds | SubmitOutput
+        | AddToStoreScanning | HasSubstitutes | QueryPathHash | QueryReferences | ExportPath
+        | QueryFailedPaths | ClearFailedPaths | ImportPaths => Need::Never,
+    }
+}
+
+/// Per-node state shared by all of a peer's sessions.
+#[derive(Debug)]
+pub(crate) struct PeerState {
+    /// Concurrent sessions (`peer-max-streams`).
+    pub(crate) sessions: Arc<Semaphore>,
+    /// Pushed CAS bytes not yet adopted (`peer-pending-quota`).
+    pending: AtomicU64,
+    /// Operations started in the current minute (`peer-max-ops`).
+    ops: Mutex<(Instant, u64)>,
+}
+
+/// The per-node states of the daemon's peers, and the quotas.
+#[derive(Debug)]
+pub(crate) struct PeerRegistry {
+    states: Mutex<HashMap<String, Arc<PeerState>>>,
+    max_sessions: u32,
+    pending_quota: u64,
+    max_ops: u64,
+}
+
+impl PeerRegistry {
+    pub(crate) fn new(s: &PeerSettings) -> Self {
+        Self {
+            states: Mutex::new(HashMap::new()),
+            max_sessions: s.max_streams.max(1),
+            pending_quota: s.pending_quota,
+            max_ops: s.max_ops_per_minute,
+        }
+    }
+
+    fn state(&self, node: &str) -> Arc<PeerState> {
+        Arc::clone(
+            self.states
+                .lock()
+                .entry(node.to_owned())
+                .or_insert_with(|| {
+                    Arc::new(PeerState {
+                        sessions: Arc::new(Semaphore::new(self.max_sessions as usize)),
+                        pending: AtomicU64::new(0),
+                        ops: Mutex::new((Instant::now(), 0)),
+                    })
+                }),
+        )
+    }
+
+    /// A session for `node` with `roles` (and a lease, M6b), or `None`
+    /// if the node already has `peer-max-streams` sessions open.
+    pub(crate) fn open(
+        self: &Arc<Self>,
+        node: &str,
+        roles: BTreeSet<PeerRole>,
+        lease: Option<String>,
+    ) -> Option<Arc<PeerSession>> {
+        let state = self.state(node);
+        let permit = Arc::clone(&state.sessions).try_acquire_owned().ok()?;
+        Some(Arc::new(PeerSession {
+            peer: Peer {
+                node: node.to_owned(),
+                roles,
+                lease,
+            },
+            state,
+            registry: Arc::clone(self),
+            mine: AtomicU64::new(0),
+            _permit: permit,
+        }))
+    }
+
+    /// Pending bytes of `node` (tests, status).
+    #[cfg(test)]
+    pub(crate) fn pending(&self, node: &str) -> u64 {
+        self.state(node).pending.load(Ordering::SeqCst)
+    }
+}
+
+/// Who a peer session is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Peer {
+    /// The authenticated node id (lowercase hex).
+    pub(crate) node: String,
+    /// Its roles here (`peer-allow`).
+    pub(crate) roles: BTreeSet<PeerRole>,
+    /// The lease it redeemed (M6b; `serve` is then scoped to the lease
+    /// set). Always `None` until leases exist.
+    pub(crate) lease: Option<String>,
+}
+
+impl Peer {
+    /// The node id as messages show it.
+    pub(crate) fn short(&self) -> &str {
+        &self.node[..self.node.len().min(10)]
+    }
+
+    pub(crate) fn has(&self, role: PeerRole) -> bool {
+        self.roles.contains(&role)
+    }
+
+    /// Whether the roles allow `op` ([`need`]); the refusal message
+    /// otherwise.
+    pub(crate) fn may(&self, op: Op) -> Result<(), String> {
+        let ok = match need(op) {
+            Need::Any => true,
+            Need::Read => self.has(PeerRole::Build) || self.has(PeerRole::Serve),
+            Need::Build => self.has(PeerRole::Build),
+            Need::Serve => self.has(PeerRole::Serve),
+            Need::Orchestrate => self.has(PeerRole::Orchestrate),
+            Need::Never => {
+                return Err(format!(
+                    "peer {} may not use {}: peers are never trusted users",
+                    self.short(),
+                    op.name()
+                ));
+            }
+        };
+        if ok {
+            return Ok(());
+        }
+        let roles = match need(op) {
+            Need::Read => "the 'build' or 'serve' role",
+            Need::Build => "the 'build' role",
+            Need::Serve => "the 'serve' role",
+            _ => "the 'orchestrate' role",
+        };
+        Err(format!(
+            "peer {} may not use {}: it needs {roles} here",
+            self.short(),
+            op.name()
+        ))
+    }
+
+    /// The role names, as `PeerHello` reports them.
+    pub(crate) fn role_names(&self) -> Vec<String> {
+        self.roles.iter().map(|r| r.as_str().to_owned()).collect()
+    }
+}
+
+/// One session of a peer: its identity, and its share of the node's
+/// quotas. Holding it holds one of the node's `peer-max-streams`.
+#[derive(Debug)]
+pub(crate) struct PeerSession {
+    pub(crate) peer: Peer,
+    state: Arc<PeerState>,
+    registry: Arc<PeerRegistry>,
+    /// Pending bytes this session reserved.
+    mine: AtomicU64,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl PeerSession {
+    /// Count one operation against `peer-max-ops`.
+    pub(crate) fn count_op(&self) -> Result<(), String> {
+        let max = self.registry.max_ops;
+        if max == 0 {
+            return Ok(());
+        }
+        let mut w = self.state.ops.lock();
+        let now = Instant::now();
+        if now.saturating_duration_since(w.0) >= Duration::from_secs(60) {
+            *w = (now, 0);
+        }
+        if w.1 >= max {
+            return Err(format!(
+                "peer {} exceeded its operation quota ({max} per minute)",
+                self.peer.short()
+            ));
+        }
+        w.1 += 1;
+        Ok(())
+    }
+
+    /// Reserve `n` pushed bytes against `peer-pending-quota`.
+    pub(crate) fn reserve(&self, n: u64) -> Result<(), String> {
+        let quota = self.registry.pending_quota;
+        let r = self
+            .state
+            .pending
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |p| {
+                let next = p.saturating_add(n);
+                (quota == 0 || next <= quota).then_some(next)
+            });
+        match r {
+            Ok(_) => {
+                self.mine.fetch_add(n, Ordering::SeqCst);
+                Ok(())
+            }
+            Err(p) => Err(format!(
+                "peer {} exceeded its pending quota ({quota} bytes; {p} pending, {n} more pushed)",
+                self.peer.short()
+            )),
+        }
+    }
+
+    /// Release what this session reserved (its pushes were adopted, or
+    /// its lease ended).
+    pub(crate) fn release(&self) {
+        let n = self.mine.swap(0, Ordering::SeqCst);
+        let _ = self
+            .state
+            .pending
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |p| {
+                Some(p.saturating_sub(n))
+            });
+    }
+
+    /// The session ended: release its pending bytes after `lease` (when
+    /// its temp roots go, [`crate::cas_ops::hold_lease`]).
+    pub(crate) fn end(self: Arc<Self>, lease: Duration) {
+        if self.mine.load(Ordering::SeqCst) == 0 || lease.is_zero() {
+            self.release();
+            return;
+        }
+        match tokio::runtime::Handle::try_current() {
+            Ok(rt) => {
+                rt.spawn(async move {
+                    tokio::time::sleep(lease).await;
+                    self.release();
+                });
+            }
+            Err(_) => self.release(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    fn registry(f: impl FnOnce(&mut PeerSettings)) -> Arc<PeerRegistry> {
+        let mut s = PeerSettings::default();
+        f(&mut s);
+        Arc::new(PeerRegistry::new(&s))
+    }
+
+    const NODE: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    fn peer(roles: &[PeerRole]) -> Peer {
+        Peer {
+            node: NODE.into(),
+            roles: roles.iter().copied().collect(),
+            lease: None,
+        }
+    }
+
+    /// Every operation × every role set: allowed, or refused with the
+    /// exact message.
+    #[test]
+    fn authorisation_matrix() {
+        use PeerRole::*;
+        let sets: [&[PeerRole]; 6] = [
+            &[],
+            &[Build],
+            &[Serve],
+            &[Orchestrate],
+            &[Build, Serve],
+            &[Build, Serve, Orchestrate],
+        ];
+        let never = |op: Op| {
+            format!(
+                "peer 0123456789 may not use {}: peers are never trusted users",
+                op.name()
+            )
+        };
+        let needs = |op: Op, what: &str| {
+            format!(
+                "peer 0123456789 may not use {}: it needs {what} here",
+                op.name()
+            )
+        };
+        for &op in Op::ALL {
+            for roles in sets {
+                let p = peer(roles);
+                let has = |r| roles.contains(&r);
+                let want = match need(op) {
+                    Need::Any => Ok(()),
+                    Need::Read if has(Build) || has(Serve) => Ok(()),
+                    Need::Read => Err(needs(op, "the 'build' or 'serve' role")),
+                    Need::Build if has(Build) => Ok(()),
+                    Need::Build => Err(needs(op, "the 'build' role")),
+                    Need::Serve if has(Serve) => Ok(()),
+                    Need::Serve => Err(needs(op, "the 'serve' role")),
+                    Need::Orchestrate if has(Orchestrate) => Ok(()),
+                    Need::Orchestrate => Err(needs(op, "the 'orchestrate' role")),
+                    Need::Never => Err(never(op)),
+                };
+                assert_eq!(p.may(op), want, "{op:?} with {roles:?}");
+            }
+        }
+        // The table itself, spelt out for the operations that matter most
+        // (§8.2): no role grants trusted-user powers.
+        for op in [
+            Op::CollectGarbage,
+            Op::AddPermRoot,
+            Op::AddIndirectRoot,
+            Op::FindRoots,
+            Op::VerifyStore,
+            Op::OptimiseStore,
+            Op::AddSignatures,
+            Op::AddBuildLog,
+            Op::QueryActiveBuilds,
+        ] {
+            assert_eq!(need(op), Need::Never, "{op:?}");
+        }
+        for (op, n) in [
+            (Op::SetOptions, Need::Any),
+            (Op::PeerHello, Need::Any),
+            (Op::Ping, Need::Any),
+            (Op::QueryPathInfo, Need::Read),
+            (Op::NarFromPath, Need::Read),
+            (Op::CasMissing, Need::Read),
+            (Op::BuildDerivation, Need::Build),
+            (Op::BuildPathsWithResults, Need::Build),
+            (Op::AddMultipleToStore, Need::Build),
+            (Op::CasPushPack, Need::Build),
+            (Op::CasPushStream, Need::Build),
+            (Op::CasAdoptPaths, Need::Build),
+            (Op::QueryAllValidPaths, Need::Serve),
+            (Op::CasManifests, Need::Serve),
+            (Op::CasFetch, Need::Serve),
+            (Op::CasFetchStream, Need::Serve),
+            (Op::InventorySince, Need::Serve),
+            (Op::InventoryWatch, Need::Serve),
+        ] {
+            assert_eq!(need(op), n, "{op:?}");
+        }
+        assert_eq!(
+            peer(&[Serve]).may(Op::BuildDerivation).unwrap_err(),
+            "peer 0123456789 may not use BuildDerivation: it needs the 'build' role here"
+        );
+        assert_eq!(
+            peer(&[Build]).may(Op::CasFetch).unwrap_err(),
+            "peer 0123456789 may not use CasFetch: it needs the 'serve' role here"
+        );
+        assert_eq!(
+            peer(&[Build, Serve, Orchestrate])
+                .may(Op::CollectGarbage)
+                .unwrap_err(),
+            "peer 0123456789 may not use CollectGarbage: peers are never trusted users"
+        );
+    }
+
+    #[tokio::test]
+    async fn sessions_per_node_are_limited() {
+        let reg = registry(|s| s.max_streams = 2);
+        let a = reg.open(NODE, BTreeSet::new(), None).unwrap();
+        let b = reg.open(NODE, BTreeSet::new(), None).unwrap();
+        assert!(reg.open(NODE, BTreeSet::new(), None).is_none());
+        // Another node has its own sessions.
+        assert!(reg.open(&"f".repeat(64), BTreeSet::new(), None).is_some());
+        drop(a);
+        let c = reg.open(NODE, BTreeSet::new(), None).unwrap();
+        drop((b, c));
+    }
+
+    #[tokio::test]
+    async fn operation_quota() {
+        let reg = registry(|s| s.max_ops_per_minute = 3);
+        let a = reg.open(NODE, BTreeSet::new(), None).unwrap();
+        let b = reg.open(NODE, BTreeSet::new(), None).unwrap();
+        a.count_op().unwrap();
+        b.count_op().unwrap();
+        a.count_op().unwrap();
+        // Shared by the node's sessions.
+        assert_eq!(
+            b.count_op().unwrap_err(),
+            "peer 0123456789 exceeded its operation quota (3 per minute)"
+        );
+        let unlimited = registry(|s| s.max_ops_per_minute = 0);
+        let u = unlimited.open(NODE, BTreeSet::new(), None).unwrap();
+        for _ in 0..1000 {
+            u.count_op().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn pending_quota() {
+        let reg = registry(|s| s.pending_quota = 100);
+        let a = reg.open(NODE, BTreeSet::new(), None).unwrap();
+        let b = reg.open(NODE, BTreeSet::new(), None).unwrap();
+        a.reserve(60).unwrap();
+        assert_eq!(
+            b.reserve(41).unwrap_err(),
+            "peer 0123456789 exceeded its pending quota (100 bytes; 60 pending, 41 more pushed)"
+        );
+        b.reserve(40).unwrap();
+        assert_eq!(reg.pending(NODE), 100);
+        // Adoption releases the session's own bytes only.
+        a.release();
+        assert_eq!(reg.pending(NODE), 40);
+        b.reserve(60).unwrap();
+        // A session without a lease releases at once when it ends.
+        b.end(Duration::ZERO);
+        assert_eq!(reg.pending(NODE), 0);
+    }
+
+    #[tokio::test]
+    async fn pending_bytes_outlive_the_session_for_the_lease() {
+        let reg = registry(|s| s.pending_quota = 100);
+        let a = reg.open(NODE, BTreeSet::new(), None).unwrap();
+        a.reserve(100).unwrap();
+        a.end(Duration::from_millis(300));
+        let b = reg.open(NODE, BTreeSet::new(), None).unwrap();
+        assert!(b.reserve(1).is_err());
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        b.reserve(100).unwrap();
+    }
+}

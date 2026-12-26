@@ -23,6 +23,7 @@ use tokio::net::{UnixListener, UnixStream};
 
 use crate::cli::{Args, CoexistenceArg, NIX_VERSION};
 use crate::peer;
+use crate::peer_auth::PeerSession;
 use crate::session::Session;
 use crate::state::Daemon;
 use crate::subst::SubstPool;
@@ -566,22 +567,24 @@ async fn handle_connection(
         None => authorize(&daemon, &stream)?,
     };
     let (r, w) = stream.into_split();
-    serve(r, w, daemon, trusted).await
+    serve(r, w, daemon, trusted, None).await
 }
 
 /// One session (`processConnection`); also each peer stream
-/// ([`crate::mesh`]).
+/// ([`crate::mesh`]), with its [`PeerSession`]: a peer is never trusted
+/// (`docs/m6-design.md` §8.2), whatever `trusted` says.
 pub(crate) async fn serve<R, W>(
     r: R,
     w: W,
     daemon: Arc<Daemon>,
     trusted: bool,
+    peer: Option<Arc<PeerSession>>,
 ) -> Result<(), BoxError>
 where
     R: AsyncRead + Send + Unpin + 'static,
     W: AsyncWrite + Send + Unpin + 'static,
 {
-    let mut config = ServerConfig::new(trusted);
+    let mut config = ServerConfig::new(trusted && peer.is_none());
     config.store_dir = daemon.store_dir().clone();
     config.daemon_nix_version = NIX_VERSION.to_owned();
     // ekabuild's private CAS operations for ekabuildd orchestrators
@@ -590,6 +593,9 @@ where
         crate::cas_ops::FEATURE_EKABUILD_CAS,
         // Streamed, resumable transfers (`docs/m6-design.md` §6).
         crate::cas_ops::FEATURE_EKABUILD_CAS_STREAM,
+        // `PeerHello`, `Ping`, `InventoryWatch` (§2.3): for iroh peers,
+        // and ekabuildd orchestrators over ssh.
+        crate::cas_ops::FEATURE_EKABUILD_PEER,
     ]);
     let conn = match ServerConnection::handshake(r, w, config).await {
         Ok(c) => c,
@@ -600,11 +606,18 @@ where
     let cas_peer = conn
         .version()
         .has_feature(crate::cas_ops::FEATURE_EKABUILD_CAS);
-    let mut session = Session::new(Arc::clone(&daemon));
+    let mut session = match peer {
+        Some(p) => Session::for_peer(Arc::clone(&daemon), p),
+        None => Session::new(Arc::clone(&daemon)),
+    };
     let res = serve_connection(conn, &mut session).await;
     if cas_peer {
         // An orchestrator's pins outlive its connection (§4.3).
         crate::cas_ops::hold_lease(&daemon, session.roots());
+    }
+    if let Some(p) = session.peer() {
+        // Its pending pushes count until its temp roots go (§8.3).
+        Arc::clone(p).end(crate::cas_ops::lease_duration(&daemon));
     }
     match res {
         Ok(()) => Ok(()),
@@ -774,6 +787,7 @@ async fn run_stdio(args: &Args, mut paths: NixPaths) -> Result<(), BoxError> {
         tokio::io::stdout(),
         Arc::clone(&daemon),
         trusted,
+        None,
     )
     .await;
     // The session's reply is out; finish the compaction it asked for.

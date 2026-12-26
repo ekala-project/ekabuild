@@ -286,10 +286,19 @@ pub fn choose(cands: &[Scored], cfg: &PlaceConfig, salt: u64) -> Option<Choice> 
             .then(a.cmp(&b))
     });
     let best = cands[order[0]].cost.total();
+    // A near-tie must also be near in `max(W, S)`: the window is relative
+    // to `T`, which `R` dominates, so without this a candidate that must
+    // ship inputs (or wait) for a few seconds ties with one that holds
+    // them, and the free-slot choice gives the affinity away (seen in the
+    // M5 benchmark with the 60 s default estimate).
+    let ws = |i: usize| cands[i].cost.w.max(cands[i].cost.s);
+    let ws_best = ws(order[0]);
+    let ws_limit = ws_best + ws_best.abs() * cfg.tie + NEAR_TIE_ABS;
     let ties: Vec<usize> = order
         .iter()
         .copied()
         .take_while(|&i| cands[i].cost.total() <= best + best.abs() * cfg.tie)
+        .filter(|&i| ws(i) <= ws_limit || cands[i].cost.total() < best)
         .collect();
     let mut chosen = order[0];
     if ties.len() > 1 {
@@ -325,6 +334,9 @@ pub fn choose(cands: &[Scored], cfg: &PlaceConfig, salt: u64) -> Option<Choice> 
     }
     Some(Choice { chosen, runner_up })
 }
+
+/// Seconds of `max(W, S)` by which near-tied candidates may differ.
+const NEAR_TIE_ABS: f64 = 0.5;
 
 /// SplitMix64.
 fn mix(x: u64) -> u64 {
@@ -458,6 +470,39 @@ mod tests {
         };
         for salt in 0..32 {
             let c = choose(&[scored("a", &a, 1), scored("b", &b, 4)], &cfg, salt).unwrap();
+            assert_eq!(c.chosen, 1);
+        }
+    }
+
+    #[test]
+    fn near_ties_keep_affinity() {
+        let cfg = PlaceConfig::default();
+        // Both free; `a` holds the inputs, `b` must ship 2 s worth (T is
+        // within 5% because R = 60 s dominates). `b` has more free slots.
+        let a = input();
+        let b = CostInput {
+            missing_paths: 1.0,
+            missing_bytes: 1.7 * 12.5e6,
+            ..input()
+        };
+        for salt in 0..32 {
+            let c = choose(&[scored("a", &a, 1), scored("b", &b, 4)], &cfg, salt).unwrap();
+            assert_eq!(c.chosen, 0);
+        }
+        // A busy holder against a free one that ships a little: still a
+        // tie, decided by free slots (W, not S, separates them).
+        let busy = CostInput {
+            free_slot: false,
+            earliest_end: 1.0,
+            ..input()
+        };
+        let ship = CostInput {
+            missing_paths: 1.0,
+            missing_bytes: 0.5 * 12.5e6,
+            ..input()
+        };
+        for salt in 0..32 {
+            let c = choose(&[scored("a", &busy, 0), scored("b", &ship, 1)], &cfg, salt).unwrap();
             assert_eq!(c.chosen, 1);
         }
     }

@@ -32,6 +32,7 @@ pub mod codec;
 pub mod daemon;
 pub mod error;
 pub mod legacy;
+pub mod peer;
 pub mod primitives;
 pub mod serve;
 pub mod types;

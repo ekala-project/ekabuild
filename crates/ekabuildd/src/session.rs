@@ -33,6 +33,7 @@ use crate::drv;
 use crate::gc;
 use crate::keys::{self, PublicKeys};
 use crate::log::{self, Captured};
+use crate::peer_auth::PeerSession;
 use crate::state::{Daemon, op_err};
 use crate::subst::SubstCx;
 
@@ -52,6 +53,10 @@ pub(crate) struct Session {
     roots: add::Roots,
     /// Daemon settings merged with the client's `SetOptions`.
     settings: Arc<DaemonSettings>,
+    /// The peer this session serves (`docs/m6-design.md` §8.2), if it
+    /// came over iroh: never trusted, every operation role-checked
+    /// ([`crate::peer_auth`]).
+    peer: Option<Arc<PeerSession>>,
 }
 
 async fn blocking<T, F>(daemon: &Arc<Daemon>, f: F) -> OpResult<T>
@@ -160,7 +165,31 @@ impl Session {
             daemon,
             roots,
             settings,
+            peer: None,
         }
+    }
+
+    /// A session serving `peer` (`docs/m6-design.md` §8.2): its imports
+    /// always need a content address or a trusted signature, as if
+    /// `require-sigs` were set.
+    pub(crate) fn for_peer(daemon: Arc<Daemon>, peer: Arc<PeerSession>) -> Self {
+        let mut s = Self::new(daemon);
+        s.peer = Some(peer);
+        s.settings = Arc::new(s.peer_settings((*s.settings).clone()));
+        s
+    }
+
+    /// A peer's settings: `require-sigs` forced on.
+    fn peer_settings(&self, mut s: DaemonSettings) -> DaemonSettings {
+        if self.peer.is_some() {
+            s.require_sigs = true;
+        }
+        s
+    }
+
+    /// The peer this session serves.
+    pub(crate) fn peer(&self) -> Option<&Arc<PeerSession>> {
+        self.peer.as_ref()
     }
 
     fn keys(&self) -> PublicKeys {
@@ -293,17 +322,33 @@ impl Session {
 }
 
 impl OpHandler for Session {
-    /// ekabuild's private CAS operations (`crate::cas_ops`).
+    /// A peer's operations: the per-minute quota, then its roles
+    /// (`crate::peer_auth`). Other sessions follow the usual rules.
+    fn authorize(&mut self, cx: &OpContext) -> Option<Result<(), OpError>> {
+        let p = self.peer.as_ref()?;
+        let r = p.count_op().and_then(|()| p.peer.may(cx.op));
+        if let Err(e) = &r {
+            tracing::info!("refused: {e}");
+        }
+        Some(r.map_err(OpError::new))
+    }
+
+    /// ekabuild's private operations (`crate::cas_ops`).
     async fn private_op(
         &mut self,
-        _: &OpContext,
+        cx: &OpContext,
         op: ekabuild_wire::worker::Op,
         payload: &mut Payload<'_>,
     ) -> OpResult<Vec<u8>> {
-        crate::cas_ops::serve_op(&self.daemon, &self.roots, op, payload).await
+        let caller = crate::cas_ops::Caller {
+            trusted: cx.trusted,
+            peer: self.peer.as_ref(),
+            settings: &self.settings,
+        };
+        crate::cas_ops::serve_op(&self.daemon, &self.roots, caller, op, payload).await
     }
 
-    /// `CasFetchStream` (`crate::cas_ops`).
+    /// `CasFetchStream`, `InventoryWatch` (`crate::cas_ops`).
     async fn private_stream(
         &mut self,
         _: &OpContext,
@@ -533,7 +578,7 @@ impl OpHandler for Session {
         for i in session.ignored.iter().filter(|i| i.warn_client()) {
             cx.logger.warn(&i.message()).await;
         }
-        self.settings = Arc::new(session.settings);
+        self.settings = Arc::new(self.peer_settings(session.settings));
         Ok(())
     }
 

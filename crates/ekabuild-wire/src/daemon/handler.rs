@@ -504,10 +504,29 @@ pub trait OpHandler: Send {
         unsupported!(AddToStoreScanning)
     }
 
+    /// Authorise the operation `cx.op` for this client, after
+    /// `startWork` and before anything else is decided about it (for
+    /// ekabuildd's peer sessions, `docs/m6-design.md` §8.2):
+    ///
+    /// - `None` (the default): the usual trust rules only;
+    /// - `Some(Ok(()))`: allowed; this also lifts the trusted-only rule of
+    ///   ekabuild's private operations (and only that: every other rule
+    ///   still sees an untrusted client);
+    /// - `Some(Err(e))`: refused with `e`, a recoverable error (the
+    ///   request's payload is consumed first).
+    ///
+    /// Not called for operations refused before `startWork` (unknown or
+    /// unserved opcodes, `AddPermRoot` from an untrusted client).
+    fn authorize(&mut self, cx: &OpContext) -> Option<Result<(), OpError>> {
+        let _ = cx;
+        None
+    }
+
     /// An operation of ekabuild's private range (`ekabuild-cas-1`,
     /// [`crate::cas`]): `payload` is the framed request body; the result
-    /// is the response body. Only called for trusted clients that
-    /// negotiated the feature.
+    /// is the response body. Only called for clients that negotiated the
+    /// feature and are trusted or were authorised
+    /// ([`OpHandler::authorize`]).
     fn private_op(
         &mut self,
         cx: &OpContext,

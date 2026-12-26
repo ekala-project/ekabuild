@@ -297,7 +297,19 @@ async fn perform_op<H: OpHandler>(
 
     logger.start_work().await?;
 
-    // `NarFromPath`: `STDERR_LAST`, then the NAR; any error is fatal.
+    // The handler's own authorisation (peer sessions).
+    let (private_ok, denied) = match handler.authorize(cx) {
+        None => (false, None),
+        Some(Ok(())) => (true, None),
+        Some(Err(e)) => (false, Some(e)),
+    };
+
+    // `NarFromPath`: `STDERR_LAST`, then the NAR; any error is fatal (a
+    // refusal comes before, so it is recoverable).
+    if let (Some(Request::NarFromPath(_)), Some(e)) = (&req, &denied) {
+        logger.stop_work(Err(e)).await?;
+        return Ok(Next::Continue);
+    }
     let req = match req {
         Some(Request::NarFromPath(path)) => {
             logger.stop_work(Ok(&[])).await?;
@@ -338,7 +350,8 @@ async fn perform_op<H: OpHandler>(
     if let Request::Private(op) = &req
         && crate::cas::streams_response(*op)
     {
-        return private_stream(cx, handler, *op, payload, trusted).await;
+        let refusal = denied.or_else(|| late_check(&req, trusted, private_ok));
+        return private_stream(cx, handler, *op, payload, refusal).await;
     }
 
     let is_set_options = matches!(req, Request::SetOptions(_));
@@ -347,7 +360,7 @@ async fn perform_op<H: OpHandler>(
         _ => None,
     };
 
-    let outcome = match late_check(&req, trusted) {
+    let outcome = match denied.or_else(|| late_check(&req, trusted, private_ok)) {
         Some(e) => Err(e),
         None => dispatch(handler, cx, req, &mut payload).await,
     };
@@ -405,7 +418,9 @@ fn missing_dynamic_derivations() -> OpError {
 }
 
 /// Checks upstream makes after `startWork`: recoverable errors.
-fn late_check(req: &Request, trusted: bool) -> Option<OpError> {
+/// `private_ok`: the handler authorised a private operation for an
+/// untrusted client ([`OpHandler::authorize`]).
+fn late_check(req: &Request, trusted: bool, private_ok: bool) -> Option<OpError> {
     match req {
         // `daemon.cc:825-826`: for everyone.
         Request::CollectGarbage(o) if o.ignore_liveness => {
@@ -420,7 +435,7 @@ fn late_check(req: &Request, trusted: bool) -> Option<OpError> {
         Request::QueryActiveBuilds if !trusted => {
             Some(err("you are not privileged to query active builds"))
         }
-        Request::Private(op) if !trusted => Some(OpError::new(format!(
+        Request::Private(op) if !trusted && !private_ok => Some(OpError::new(format!(
             "you are not privileged to use the ekabuild operation {}",
             op.name()
         ))),
@@ -451,10 +466,10 @@ async fn private_stream<H: OpHandler>(
     handler: &mut H,
     op: Op,
     mut payload: Payload<'_>,
-    trusted: bool,
+    refusal: Option<OpError>,
 ) -> Result<Next, ServeError> {
     let logger = &cx.logger;
-    let body = match late_check(&Request::Private(op), trusted) {
+    let body = match refusal {
         Some(e) => Err(e),
         None => payload
             .read_to_end_bounded(crate::cas::MAX_REQUEST)

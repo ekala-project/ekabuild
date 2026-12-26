@@ -97,7 +97,7 @@ pub const OPS: [Op; 8] = [
 /// Whether `op`'s response is a record stream sent after `STDERR_LAST`
 /// while it is produced ([`StreamWriter`]), rather than a buffered body.
 pub fn streams_response(op: Op) -> bool {
-    op == Op::CasFetchStream
+    matches!(op, Op::CasFetchStream | Op::InventoryWatch)
 }
 
 /// Builds a body.
@@ -827,6 +827,7 @@ pub fn check_stream_request(op: Op, body: &[u8]) -> Result<()> {
             r.keys()?;
             r.end()
         }
+        Op::InventoryWatch => crate::peer::WatchRequest::decode(body).map(drop),
         _ => Err(bad("not a streamed operation")),
     }
 }
