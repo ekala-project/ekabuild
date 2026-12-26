@@ -1,0 +1,221 @@
+//! The bodies of the lease operations (`ekabuild-peer-1`, framed as every
+//! private operation): JSON, bounded by the private request limit.
+//!
+//! | Op | Request | Response | Who |
+//! |---|---|---|---|
+//! | `LeaseRedeem` | [`RedeemRequest`] | [`RedeemReply`] | any node admitted for redemption |
+//! | `LeaseStatus` | — | [`StatusReply`] | the node bound to a lease |
+//! | `LeaseAdmin` | [`AdminRequest`] | JSON (per request) | trusted socket clients (`ekabuild lease`) |
+
+use serde::{Deserialize, Serialize};
+
+use super::limits::Limits;
+
+/// `LeaseRedeem` request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RedeemRequest {
+    /// The lease id (hex).
+    pub id: String,
+    /// The secret, base64url without padding.
+    pub secret: String,
+}
+
+/// Why a redemption was refused, or that it was not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RedeemStatus {
+    Ok,
+    /// No such lease, or the secret does not match (indistinguishable).
+    BadSecret,
+    /// Another node redeemed it.
+    AlreadyRedeemed,
+    Expired,
+    Revoked,
+    /// The ticket was tried too often with a wrong secret (§8.3).
+    TooManyAttempts,
+    /// This node holds another live lease from this lender.
+    NodeHasLease,
+}
+
+impl RedeemStatus {
+    /// The borrower's message.
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::Ok => "redeemed",
+            Self::BadSecret => "the lender rejected this ticket's secret",
+            Self::AlreadyRedeemed => {
+                "this lease ticket was already redeemed by another machine (revoke it on the lender \
+                 if that was not you)"
+            }
+            Self::Expired => "this lease has expired",
+            Self::Revoked => "this lease was revoked by the lender",
+            Self::TooManyAttempts => "this lease ticket was tried too often and is locked",
+            Self::NodeHasLease => {
+                "this machine already holds another lease from this lender; revoke it first"
+            }
+        }
+    }
+}
+
+/// `LeaseRedeem` response: the lender's authoritative terms.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RedeemReply {
+    pub status: RedeemStatus,
+    /// Unix seconds.
+    pub expiry: u64,
+    pub limits: Limits,
+    pub systems: Vec<String>,
+    pub features: Vec<String>,
+    /// The lender's Nix signing public keys (`name:base64`).
+    pub signing_keys: Vec<String>,
+}
+
+/// A lease's state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LeaseState {
+    /// Issued, not redeemed yet (lender side).
+    Open,
+    Active,
+    /// No new builds; running ones and copy-back continue until expiry.
+    Draining,
+    Revoked,
+    Expired,
+}
+
+impl LeaseState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Active => "active",
+            Self::Draining => "draining",
+            Self::Revoked => "revoked",
+            Self::Expired => "expired",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "open" => Self::Open,
+            "active" => Self::Active,
+            "draining" => Self::Draining,
+            "revoked" => Self::Revoked,
+            "expired" => Self::Expired,
+            _ => return None,
+        })
+    }
+
+    /// Whether the lease has ended for good.
+    pub fn ended(self) -> bool {
+        matches!(self, Self::Revoked | Self::Expired)
+    }
+}
+
+/// Per-lease counters (no billing, §3.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Usage {
+    /// Build requests served.
+    pub builds: u64,
+    /// Bytes the borrower added (imports and pushes).
+    pub bytes_in: u64,
+    /// Bytes the borrower read (NARs and CAS objects).
+    pub bytes_out: u64,
+    /// Bytes charged to the disk quota.
+    pub disk: u64,
+}
+
+/// `LeaseStatus` response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatusReply {
+    pub id: String,
+    pub state: LeaseState,
+    /// Unix seconds.
+    pub expiry: u64,
+    pub usage: Usage,
+}
+
+/// `LeaseAdmin` request (`ekabuild lease …`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "kebab-case")]
+pub enum AdminRequest {
+    /// Lend: print a ticket.
+    Issue {
+        /// Seconds.
+        duration: u64,
+        jobs: u32,
+        #[serde(default)]
+        cores: u32,
+        #[serde(default)]
+        disk: u64,
+        #[serde(default)]
+        systems: Vec<String>,
+        #[serde(default)]
+        features: Vec<String>,
+        /// Direct addresses to put in the ticket (default: the
+        /// endpoint's).
+        #[serde(default)]
+        addrs: Vec<String>,
+    },
+    /// Borrow: redeem a ticket and add the lease executor.
+    Accept {
+        ticket: String,
+        /// `verified` (default), `untrusted`, `trusted` or
+        /// `trusted-unsigned`.
+        #[serde(default)]
+        trust: Option<String>,
+        /// The executor's speed factor (default 1).
+        #[serde(default)]
+        speed: Option<f32>,
+        /// The lender's signing key for `trusted`, when the ticket has none.
+        #[serde(default)]
+        key: Option<String>,
+    },
+    List,
+    /// End a lease now (either side).
+    Revoke {
+        id: String,
+    },
+    /// No new builds (either side); running ones finish.
+    Drain {
+        id: String,
+    },
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    #[test]
+    fn json_forms() {
+        let r = AdminRequest::Issue {
+            duration: 3600,
+            jobs: 2,
+            cores: 0,
+            disk: 0,
+            systems: vec![],
+            features: vec![],
+            addrs: vec![],
+        };
+        let j = serde_json::to_string(&r).unwrap();
+        assert!(j.starts_with(r#"{"action":"issue","duration":3600"#), "{j}");
+        assert_eq!(serde_json::from_str::<AdminRequest>(&j).unwrap(), r);
+        let m: AdminRequest =
+            serde_json::from_str(r#"{"action":"issue","duration":60,"jobs":1}"#).unwrap();
+        assert!(matches!(m, AdminRequest::Issue { cores: 0, .. }));
+        assert_eq!(
+            serde_json::to_string(&RedeemStatus::AlreadyRedeemed).unwrap(),
+            r#""already-redeemed""#
+        );
+        for s in [
+            LeaseState::Open,
+            LeaseState::Active,
+            LeaseState::Draining,
+            LeaseState::Revoked,
+            LeaseState::Expired,
+        ] {
+            assert_eq!(LeaseState::parse(s.as_str()), Some(s));
+        }
+        assert!(serde_json::from_str::<AdminRequest>(r#"{"action":"steal"}"#).is_err());
+    }
+}

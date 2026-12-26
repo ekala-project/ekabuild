@@ -3,6 +3,11 @@
 //! (`remote/pool.rs`), so a machine's control, job, transfer and pin
 //! connections share one QUIC connection. Opening a stream costs no round
 //! trip; the worker-protocol handshake on it costs one.
+//!
+//! A connector may speak another ALPN and run an initialiser on each new
+//! connection before its streams are used ([`IrohConnector::for_protocol`]):
+//! ekapkgs `ekalease1` leases redeem the ticket on every connection
+//! (`crate::lease::ekalease1`).
 
 use std::collections::HashMap;
 use std::io;
@@ -13,6 +18,7 @@ use std::time::Duration;
 use ::iroh::endpoint::{Connection, RecvStream, SendStream};
 use ::iroh::{Endpoint, EndpointAddr, EndpointId, RelayUrl};
 use ekabuild_config::machines::PeerAddress;
+use futures::future::BoxFuture;
 use parking_lot::Mutex;
 
 use super::endpoint::{ALPN, EndpointConfig, bind};
@@ -47,7 +53,8 @@ impl PeerTarget {
         })
     }
 
-    fn endpoint_addr(&self) -> EndpointAddr {
+    /// The iroh address to dial.
+    pub fn endpoint_addr(&self) -> EndpointAddr {
         let mut a = EndpointAddr::new(self.node);
         for s in &self.addrs {
             a = a.with_ip_addr(*s);
@@ -69,8 +76,15 @@ enum Source {
     Bound(Endpoint),
 }
 
+/// Runs on each new connection before its streams are used (e.g. a lease
+/// redemption); an error closes the connection and fails the dial.
+pub type ConnectInit = Arc<dyn Fn(Connection) -> BoxFuture<'static, io::Result<()>> + Send + Sync>;
+
 struct Inner {
     source: tokio::sync::Mutex<Source>,
+    /// The ALPN dialled ([`ALPN`] unless [`IrohConnector::for_protocol`]).
+    alpn: Vec<u8>,
+    init: Option<ConnectInit>,
     /// One connection per peer, each behind its own lock so that dialling
     /// one peer never waits for another.
     conns: Mutex<HashMap<EndpointId, Arc<tokio::sync::Mutex<Option<Connection>>>>>,
@@ -118,9 +132,23 @@ impl IrohConnector {
         Self::with_source(Source::Bound(endpoint))
     }
 
+    /// A connector dialling from `endpoint` with `alpn`, running `init` on
+    /// each new connection.
+    pub fn for_protocol(endpoint: Endpoint, alpn: &[u8], init: Option<ConnectInit>) -> Self {
+        Self(Arc::new(Inner {
+            source: tokio::sync::Mutex::new(Source::Bound(endpoint)),
+            alpn: alpn.to_vec(),
+            init,
+            conns: Mutex::new(HashMap::new()),
+            connect_timeout: Duration::from_secs(20),
+        }))
+    }
+
     fn with_source(source: Source) -> Self {
         Self(Arc::new(Inner {
             source: tokio::sync::Mutex::new(source),
+            alpn: ALPN.to_vec(),
+            init: None,
             conns: Mutex::new(HashMap::new()),
             connect_timeout: Duration::from_secs(20),
         }))
@@ -161,7 +189,7 @@ impl IrohConnector {
         let ep = self.endpoint().await?;
         let c = tokio::time::timeout(
             self.0.connect_timeout,
-            ep.connect(target.endpoint_addr(), ALPN),
+            ep.connect(target.endpoint_addr(), &self.0.alpn),
         )
         .await
         .map_err(|_| {
@@ -180,6 +208,12 @@ impl IrohConnector {
                 format!("cannot connect to peer {}: {e}", target.node.fmt_short()),
             )
         })?;
+        if let Some(init) = &self.0.init
+            && let Err(e) = init(c.clone()).await
+        {
+            c.close(0u32.into(), b"initialisation failed");
+            return Err(e);
+        }
         *slot = Some(c.clone());
         Ok(c)
     }

@@ -8,6 +8,10 @@
 //!
 //! [`iroh`] is the M6 peer transport (`docs/m6-design.md` §2): node keys,
 //! the endpoint and acceptor, and the connector `ekabuild://` machines use.
+//!
+//! [`lease`] is the M6b lease executor's protocol side (§3): `ekalease2`
+//! and ekapkgs `ekalease1` tickets, redemption, limits and drain.
 
 pub mod iroh;
+pub mod lease;
 pub mod remote;

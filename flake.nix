@@ -7,6 +7,11 @@
     # golden protocol vectors and the functional test suite (LGPL-2.1, used
     # only as test inputs). Keep in sync with EKABUILD_NIX_SRC.
     nix-upstream.url = "github:NixOS/nix/2984107c252701cd23103cdc6b8ac2b229ebe7a9";
+    # nixos-24.11 (final), for the M5 client matrix only (docs/m5-design.md
+    # §8.2, D4, Decision 33): `nixVersions.nix_2_18` (2.18.9) and
+    # `nix_2_24` (2.24.14), substituted once from cache.nixos.org. The
+    # main nixpkgs pin no longer has them. Never used by anything else.
+    nixpkgs-old-nix.url = "github:NixOS/nixpkgs/50ab793786d9de88ee30ec4e4c24fb4236fc2674";
   };
 
   outputs =
@@ -14,6 +19,7 @@
       self,
       nixpkgs,
       nix-upstream,
+      nixpkgs-old-nix,
     }:
     let
       systems = [
@@ -49,6 +55,57 @@
           m3-builds = pkgs.callPackage ./nix/tests/m3-builds.nix args;
           # Needs the network: run its driver outside the build sandbox.
           dogfood = pkgs.callPackage ./nix/tests/dogfood.nix args;
+
+          # M5 WP9 (docs/m5-design.md §8.1): ekabuildd orchestrating remote
+          # builders. Upstream's remote-builds{,-ssh-ng} with the client on
+          # services.ekabuild; a stock + ekabuildd fleet; builder loss;
+          # ekabuildd builders with CAS staging; the client matrix.
+          remote-builds = pkgs.callPackage ./nix/tests/remote-builds.nix { inherit (args) module; };
+          remote-builds-mixed = pkgs.callPackage ./nix/tests/remote-builds.nix {
+            inherit (args) module;
+            builder2 = "ekabuild";
+          };
+          remote-builds-ssh-ng = pkgs.callPackage ./nix/tests/remote-builds-ssh-ng.nix {
+            inherit (args) module;
+          };
+          remote-faults = pkgs.callPackage ./nix/tests/remote-faults.nix { inherit (args) module; };
+          remote-ekabuild = pkgs.callPackage ./nix/tests/remote-ekabuild.nix { inherit (args) module; };
+          # Stock clients 2.18, 2.24, 2.34 and 2.37 against the ekabuildd
+          # orchestrator, with 2.37 (pin) and 2.34 builders.
+          remote-client-matrix = pkgs.callPackage ./nix/tests/remote-client-matrix.nix {
+            inherit (args) module;
+            clients =
+              let
+                old = nixpkgs-old-nix.legacyPackages.${system}.nixVersions;
+              in
+              {
+                "2.18" = old.nix_2_18;
+                "2.24" = old.nix_2_24;
+                "2.34" = pkgs.nix;
+                "2.37" = args.nix-cli;
+              };
+            builderNix = nix-upstream.packages.${system}.nix;
+          };
+
+          # The M5 exit benchmark (docs/m5-design.md §8.3, D1): 3 VMs, shaped
+          # links, ekabuildd vs `nix build --builders` of the pin. Long (about
+          # an hour); not a check. `bench-remote-smoke` is one small round.
+          bench-remote = pkgs.callPackage ./conformance/bench/remote/bench.nix {
+            inherit (args) module;
+            nixPin = nix-upstream.packages.${system}.nix;
+          };
+          bench-remote-smoke = pkgs.callPackage ./conformance/bench/remote/bench.nix {
+            inherit (args) module;
+            nixPin = nix-upstream.packages.${system}.nix;
+            rounds = 1;
+            shape = {
+              mib = 20;
+              fan = 20;
+              stageSleep = 2;
+            };
+            bigMiB = 64;
+            toolchainMiB = 10;
+          };
         };
 
       # The generated units of an owner-mode system with nix.enable.
@@ -224,6 +281,33 @@
             );
           meta.description = "M4a update-delta benchmark: CAS vs NAR transfer for channel bumps, and rollback";
         };
+        # nix run .#bench-remote -- [OUT_DIR]
+        # The M5 exit benchmark (docs/m5-design.md §8.3) outside the build
+        # sandbox: 3 VMs (needs KVM), 5 alternating rounds, about an hour.
+        # Writes runs.jsonl, report.json, report.md and place.log to OUT_DIR
+        # (default ./bench-remote-results). Offline. In the sandbox:
+        # `nix build .#vmTests.<system>.bench-remote -L`.
+        bench-remote = {
+          type = "app";
+          program = pkgs.lib.getExe (
+            pkgs.writeShellApplication {
+              name = "ekabuild-bench-remote";
+              text = ''
+                out=$(realpath -m "''${1:-bench-remote-results}")
+                mkdir -p "$out"
+                export out
+                exec ${self.vmTests.${pkgs.stdenv.hostPlatform.system}.bench-remote.driver}/bin/nixos-test-driver -o "$out"
+              '';
+            }
+          );
+          meta.description = "M5 benchmark: ekabuildd vs nix build --builders on 3 VMs";
+        };
+        # nix run .#placesim -- sweep|log …   (ekabuild-placesim, offline)
+        placesim = {
+          type = "app";
+          program = pkgs.lib.getExe' self.packages.${pkgs.stdenv.hostPlatform.system}.ekabuild "ekabuild-placesim";
+          meta.description = "Offline placement simulator: cost-model sweeps and decision-log summaries";
+        };
         # nix run .#conformance -- [--control] TEST…
         conformance = {
           type = "app";
@@ -322,6 +406,26 @@
           # fallback): sandboxed, fixed-output and failing derivations, then
           # `nix-store --verify --check-contents`. Needs KVM.
           vm-m3-builds = vm.m3-builds;
+
+          # M5 WP9 (docs/m5-design.md §8.1–8.2), ekabuildd as the
+          # orchestrator; all need KVM:
+          # upstream's remote-builds.nix with the client on services.ekabuild
+          # (nix.buildMachines, two stock ssh:// builders, signed imports, an
+          # unsigned machine refused, an unreachable builder skipped);
+          vm-remote-builds = vm.remote-builds;
+          # the same with builder2 an ekabuildd over ssh-ng://;
+          vm-remote-builds-mixed = vm.remote-builds-mixed;
+          # upstream's remote-builds-ssh-ng.nix (setPhase in the log file
+          # only);
+          vm-remote-builds-ssh-ng = vm.remote-builds-ssh-ng;
+          # a builder's session, then the builder itself, lost mid-build;
+          vm-remote-faults = vm.remote-faults;
+          # two ekabuildd builders: CAS staging and deltas, lazy copy-back,
+          # keep-intermediates;
+          vm-remote-ekabuild = vm.remote-ekabuild;
+          # stock clients 2.18, 2.24, 2.34, 2.37 (2.18/2.24 from the
+          # nixpkgs-old-nix input, substituted once).
+          vm-remote-client-matrix = vm.remote-client-matrix;
         }
       );
     };

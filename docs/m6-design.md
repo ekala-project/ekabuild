@@ -220,7 +220,9 @@ The roadmap lists "bao streaming". Bao verifies byte ranges of one large BLAKE3 
 - (b) casita-style slicing as a second codec under `CasFetchStream`: cheaper sender CPU, a new format and verifier.
 - (c) Neither: peers use chunks plus any published deltas only.
 
-**Recommendation: (a).** M4b showed the codec reaches the target; the open question is CPU at lower levels, which the experiment answers. Slicing (b) is reconsidered only if (a) misses its CPU bound. This retires Decision 30's "casita slicing stays M6".
+**Recommendation: (a).** M4b showed the codec reaches the target; the open question is CPU at lower levels, which the experiment answers.
+
+**Experiment (WP8, 2026-12-26; `research/experiments/dedup-results.md`, "M6 peer deltas"): go, with two changes.** The weekly rebuild subset moves as 118 MiB instead of 548 MiB of chunks at zstd **3** (1.18× of M4b's published deltas; 9.5 CPU-seconds, so E5's CPU bound holds on links up to ~200 Mbit/s). Level 9 misses the CPU bound above 37 Mbit/s for 8% fewer bytes, so `peer-delta-level` defaults to 3. Eligibility is targets ≥ 2 KiB (as M4b's publisher): "≥ 256 KiB and ≥ 50% missing" sends 204 MiB and fails E5. The asker's budget is half the raw bytes of the target's missing chunks. Slicing (b) is reconsidered only if (a) misses its CPU bound. This retires Decision 30's "casita slicing stays M6".
 
 ## 8. Security
 

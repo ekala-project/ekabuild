@@ -201,6 +201,9 @@ ops! {
     /// ekabuild `ekabuild-cas-stream-1`: some objects as a record stream
     /// after `STDERR_LAST`.
     CasFetchStream = 0x6b07, Private;
+    /// ekabuild `ekabuild-cas-delta-1`: on-demand byte deltas between
+    /// blobs (`docs/m6-design.md` §7).
+    CasDeltas = 0x6b08, Private;
     /// ekabuild `ekabuild-peer-1`: exchange node information.
     PeerHello = 0x6b10, Private;
     /// ekabuild `ekabuild-peer-1`: the daemon's load now.
@@ -214,6 +217,15 @@ ops! {
     /// ekabuild `ekabuild-peer-1`: fetch some paths directly from another
     /// peer under a grant.
     PeerFetch = 0x6b14, Private;
+    /// ekabuild `ekabuild-peer-1`: redeem a lease ticket's secret
+    /// (`docs/m6-design.md` §3.1).
+    LeaseRedeem = 0x6b20, Private;
+    /// ekabuild `ekabuild-peer-1`: a lease's state, expiry and usage, as
+    /// its lender sees them (§3.2).
+    LeaseStatus = 0x6b21, Private;
+    /// ekabuild `ekabuild-peer-1`: `ekabuild lease` (issue, accept, list,
+    /// revoke, drain); trusted socket clients only.
+    LeaseAdmin = 0x6b22, Private;
 }
 
 impl Op {

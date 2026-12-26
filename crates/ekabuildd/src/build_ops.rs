@@ -572,7 +572,30 @@ impl StoreView for View {
                 .map(|r| ekabuild_sched::place::PathMeta {
                     nar_size: r.info.info.nar_size,
                     references: r.info.info.references,
+                    samples: None,
                 }))
+        })
+    }
+
+    fn path_samples(
+        &self,
+        paths: Vec<StorePath>,
+    ) -> BoxFuture<'static, StoreResult<ekabuild_sched::store::PathSamples>> {
+        blocking(&self.daemon, move |d| {
+            let got = d.store.path_samples(&paths).map_err(|e| e.to_string())?;
+            Ok(got
+                .into_iter()
+                .map(|(p, ks)| {
+                    let ks: Arc<[_]> = ks
+                        .iter()
+                        .map(|s| ekabuild_sched::place::ChunkSample {
+                            key: *s.digest.as_bytes(),
+                            stored_len: s.stored_len,
+                        })
+                        .collect();
+                    (p, ks)
+                })
+                .collect())
         })
     }
 

@@ -593,6 +593,8 @@ where
         crate::cas_ops::FEATURE_EKABUILD_CAS,
         // Streamed, resumable transfers (`docs/m6-design.md` §6).
         crate::cas_ops::FEATURE_EKABUILD_CAS_STREAM,
+        // On-demand byte deltas between peers (§7, M6c).
+        crate::cas_ops::FEATURE_EKABUILD_CAS_DELTA,
         // `PeerHello`, `Ping`, `InventoryWatch` (§2.3): for iroh peers,
         // and ekabuildd orchestrators over ssh.
         crate::cas_ops::FEATURE_EKABUILD_PEER,

@@ -29,7 +29,11 @@
 //! design's server-opened unidirectional stream is a bidirectional stream
 //! opened by the watcher, which works over every transport). A watcher
 //! resumes after a lost session by sending the last `(epoch, seq)` it
-//! applied. `samples` (M6c chunk samples) must be false for now.
+//! applied.
+//!
+//! With `samples` (M6c, §5) each entry is a [`WatchEntry`]: the delta
+//! followed by a [`SampleDelta`] (`±samples`, and the sampled chunk
+//! digests of the `+paths`). The first entry carries the whole sample.
 
 //!
 //! # Grants and direct fetches (§4.2, M6 WP5)
@@ -58,8 +62,9 @@ use crate::error::{Result, WireError};
 /// a dead watcher is noticed by a failed write).
 pub const WATCH_HEARTBEAT: Duration = Duration::from_secs(10);
 
-/// The chunk sample divisor `k` (`docs/m6-design.md` §5): fixed.
-pub const SAMPLE_DIVISOR: u64 = 64;
+/// The chunk sample divisor `k` (`docs/m6-design.md` §5): fixed
+/// ([`ekacas::Digest::is_sampled`]).
+pub const SAMPLE_DIVISOR: u64 = ekacas::SAMPLE_DIVISOR;
 
 fn bad(what: &str) -> WireError {
     WireError::NotSupported(format!("malformed ekabuild peer body: {what}"))
@@ -225,7 +230,7 @@ impl PeerLoad {
 }
 
 /// `InventoryWatch` request: where the watcher is, and whether it wants
-/// chunk samples (M6c; must be false).
+/// chunk samples (M6c, [`SampleDelta`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct WatchRequest {
     pub epoch: u64,
@@ -256,9 +261,145 @@ impl WatchRequest {
     }
 }
 
-/// One `InventoryWatch` entry (the content of a record entry).
+/// One `InventoryWatch` entry (the content of a record entry) of a watch
+/// without samples.
 pub fn decode_watch_entry(record: &[u8]) -> Result<InventoryDelta> {
     InventoryDelta::decode(record)
+}
+
+/// One sampled chunk: its digest and its stored (compressed) size on the
+/// sender.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Sample {
+    pub digest: [u8; 32],
+    pub stored_len: u64,
+}
+
+/// The chunk samples of one `InventoryWatch` entry (M6c,
+/// `docs/m6-design.md` §4.3, §5), when the watch asked for them.
+///
+/// - `added`/`removed` (`±samples`): changes of the sender's store-wide
+///   sample (every sampled chunk object it holds, [`SAMPLE_DIVISOR`]);
+///   with `full`, `added` is the whole sample and `removed` empty. The
+///   first entry of a watch is always `full` (sample positions are not
+///   part of the request).
+/// - `paths`: the sampled chunk digests (`K_p`) of paths in the entry's
+///   `+paths` (on a snapshot, of every valid path), each a subset of the
+///   sample.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SampleDelta {
+    pub full: bool,
+    pub added: Vec<Sample>,
+    pub removed: Vec<[u8; 32]>,
+    pub paths: Vec<(StorePath, Vec<[u8; 32]>)>,
+}
+
+impl SampleDelta {
+    pub fn is_empty(&self) -> bool {
+        !self.full && self.added.is_empty() && self.removed.is_empty() && self.paths.is_empty()
+    }
+}
+
+/// One `InventoryWatch` entry: the inventory delta and, for a watch with
+/// `samples`, the chunk samples. Without samples it is encoded exactly as
+/// an [`InventoryDelta`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WatchEntry {
+    pub inventory: InventoryDelta,
+    pub samples: Option<SampleDelta>,
+}
+
+fn digests(b: &[u8]) -> Result<Vec<[u8; 32]>> {
+    let (ds, rest) = b.as_chunks::<32>();
+    if !rest.is_empty() {
+        return Err(bad("sample digests"));
+    }
+    Ok(ds.to_vec())
+}
+
+impl WatchEntry {
+    pub fn encode(&self) -> Vec<u8> {
+        let i = &self.inventory;
+        let mut w = Writer::new();
+        w.u64(i.epoch)
+            .u64(i.seq)
+            .u64(u64::from(i.full))
+            .paths(i.added.iter())
+            .paths(i.removed.iter());
+        if let Some(s) = &self.samples {
+            let mut added = Vec::with_capacity(s.added.len() * 40);
+            for a in &s.added {
+                added.extend_from_slice(&a.digest);
+                added.extend_from_slice(&a.stored_len.to_le_bytes());
+            }
+            w.u64(u64::from(s.full))
+                .bytes(&added)
+                .bytes(&s.removed.concat())
+                .paths(s.paths.iter().map(|(p, _)| p));
+            for (_, ks) in &s.paths {
+                w.bytes(&ks.concat());
+            }
+        }
+        w.finish()
+    }
+
+    /// Decodes an entry of a watch that asked for samples (`samples`) or
+    /// not.
+    pub fn decode(b: &[u8], samples: bool) -> Result<Self> {
+        if !samples {
+            return Ok(Self {
+                inventory: InventoryDelta::decode(b)?,
+                samples: None,
+            });
+        }
+        let mut r = Reader::new(b);
+        let inventory = InventoryDelta {
+            epoch: r.u64()?,
+            seq: r.u64()?,
+            full: r.u64()? != 0,
+            added: r.paths()?,
+            removed: r.paths()?,
+        };
+        let full = match r.u64()? {
+            0 => false,
+            1 => true,
+            _ => return Err(bad("samples full flag")),
+        };
+        let raw = r.bytes()?;
+        let (recs, rest) = raw.as_chunks::<40>();
+        if !rest.is_empty() {
+            return Err(bad("added samples"));
+        }
+        let added = recs
+            .iter()
+            .map(|c| {
+                let mut digest = [0u8; 32];
+                digest.copy_from_slice(&c[..32]);
+                let mut n = [0u8; 8];
+                n.copy_from_slice(&c[32..]);
+                Sample {
+                    digest,
+                    stored_len: u64::from_le_bytes(n),
+                }
+            })
+            .collect();
+        let removed = digests(r.bytes()?)?;
+        let ps = r.paths()?;
+        let mut paths = Vec::with_capacity(ps.len());
+        for p in ps {
+            paths.push((p, digests(r.bytes()?)?));
+        }
+        r.end()?;
+        Ok(Self {
+            inventory,
+            samples: Some(SampleDelta {
+                full,
+                added,
+                removed,
+                paths,
+            }),
+        })
+    }
 }
 
 /// A grant's longest life (`docs/m6-design.md` §4.2: expiry ≤ 1 h).
@@ -577,6 +718,54 @@ mod tests {
         let mut long = l.encode();
         long.push(0);
         assert!(PeerLoad::decode(&long).is_err());
+    }
+
+    #[test]
+    fn watch_entries_round_trip() {
+        let p = |n: &str| StorePath::from_base_name(&format!("{}-{n}", "b".repeat(32))).unwrap();
+        let inventory = InventoryDelta {
+            epoch: 3,
+            seq: 9,
+            full: false,
+            added: vec![p("x")],
+            removed: vec![p("y")],
+        };
+        let plain = WatchEntry {
+            inventory: inventory.clone(),
+            samples: None,
+        };
+        // Without samples: exactly an `InventoryDelta`.
+        assert_eq!(plain.encode(), inventory.encode());
+        assert_eq!(WatchEntry::decode(&plain.encode(), false).unwrap(), plain);
+        let e = WatchEntry {
+            inventory,
+            samples: Some(SampleDelta {
+                full: true,
+                added: vec![
+                    Sample {
+                        digest: [1; 32],
+                        stored_len: 4000,
+                    },
+                    Sample {
+                        digest: [2; 32],
+                        stored_len: 7,
+                    },
+                ],
+                removed: vec![[3; 32]],
+                paths: vec![(p("x"), vec![[1; 32], [2; 32]]), (p("z"), vec![])],
+            }),
+        };
+        assert_eq!(WatchEntry::decode(&e.encode(), true).unwrap(), e);
+        let empty = WatchEntry {
+            samples: Some(SampleDelta::default()),
+            ..WatchEntry::default()
+        };
+        assert!(empty.samples.as_ref().unwrap().is_empty());
+        assert_eq!(WatchEntry::decode(&empty.encode(), true).unwrap(), empty);
+        let mut long = e.encode();
+        long.push(0);
+        assert!(WatchEntry::decode(&long, true).is_err());
+        assert!(WatchEntry::decode(&plain.encode(), true).is_err());
     }
 
     #[test]

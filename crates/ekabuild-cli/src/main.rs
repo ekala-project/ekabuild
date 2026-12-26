@@ -4,16 +4,18 @@
 //! ekabuild push --to <CACHE> [--key FILE]... [--no-nar] [--no-listing]
 //!               [--store-root DIR] [--delta-base PATH]... PATH...
 //! ekabuild machines [--json] [--state-dir DIR]
+//! ekabuild lease issue|accept|list|revoke|drain …
 //! ```
 //!
 //! See [`push`] and `docs/m4-design.md` §4; [`machines`] and
-//! `docs/m5-design.md` §7.
+//! `docs/m5-design.md` §7; [`lease`] and `docs/m6-design.md` §3.
 
 mod client;
 mod decompose;
 mod deltas;
 mod error;
 mod journal;
+mod lease;
 mod machines;
 mod push;
 mod target;
@@ -48,6 +50,9 @@ resumes an interrupted push.")]
     /// Show the daemon's build machines: slots, health, inventory and
     /// transfers, and the remote-import counters.
     Machines(MachinesArgs),
+    /// Lend build slots to another ekabuildd, or borrow them (tickets).
+    #[command(subcommand)]
+    Lease(lease::LeaseCommand),
 }
 
 #[derive(Debug, clap::Args)]
@@ -113,10 +118,42 @@ fn env_or(name: &str, default: impl FnOnce() -> String) -> String {
         .unwrap_or_else(default)
 }
 
+/// The daemon socket: `$NIX_DAEMON_SOCKET_PATH`, else under
+/// `$NIX_STATE_DIR`.
+fn daemon_socket() -> String {
+    env_or("NIX_DAEMON_SOCKET_PATH", || {
+        let state = env_or("NIX_STATE_DIR", || "/nix/var/nix".to_owned());
+        format!("{state}/daemon-socket/socket")
+    })
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let a = match cli.command {
         Command::Push(a) => a,
+        Command::Lease(cmd) => {
+            let rt = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let socket = PathBuf::from(daemon_socket());
+            return match rt.block_on(lease::run(&socket, cmd)) {
+                Ok(s) => {
+                    print!("{s}");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
         Command::Machines(m) => {
             let dir = m.state_dir.unwrap_or_else(machines::default_state_dir);
             return match machines::run(&dir, m.json) {
@@ -132,10 +169,7 @@ fn main() -> ExitCode {
         }
     };
     let store_dir = env_or("NIX_STORE_DIR", || "/nix/store".to_owned());
-    let socket = env_or("NIX_DAEMON_SOCKET_PATH", || {
-        let state = env_or("NIX_STATE_DIR", || "/nix/var/nix".to_owned());
-        format!("{state}/daemon-socket/socket")
-    });
+    let socket = daemon_socket();
     let opts = push::Options {
         to: a.to,
         keys: a.keys,

@@ -17,7 +17,7 @@ mod connect;
 mod endpoint;
 
 pub use self::accept::{AllowList, PeerStream, StreamHandler, accept_loop};
-pub use self::connect::{IrohConnector, PeerTarget};
+pub use self::connect::{ConnectInit, IrohConnector, PeerTarget};
 pub use self::endpoint::{
     ALPN, CLOSE_REFUSED, EndpointConfig, IDLE_TIMEOUT, KEEP_ALIVE, bind, load_node_key,
     load_or_create_node_key, node_key_path, rotate_node_key,

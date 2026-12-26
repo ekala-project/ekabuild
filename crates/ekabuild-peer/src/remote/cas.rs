@@ -16,6 +16,12 @@
 //!   references first: the import trust check (signatures, content
 //!   addresses, `verified` agreement; Decision 33) comes before anything
 //!   becomes valid at home.
+//! - **Deltas** (`docs/m6-design.md` §7, M6c): before copy-back fetches
+//!   objects, a builder with `ekabuild-cas-delta-1` is asked
+//!   (`CasDeltas`) for byte deltas of the new files against older
+//!   versions home holds ([`CasImport::delta_wants`]); home verifies and
+//!   applies each ([`CasImport::apply_delta`]), and fetches the chunks of
+//!   whatever did not come, or did not verify, as before.
 //! - **Resumption** (`docs/m6-design.md` §6.2): both object transfers
 //!   survive a lost connection: the connection is re-opened, `CasMissing`
 //!   (or home's diff) asked again, and only what is still missing sent
@@ -47,9 +53,11 @@ use bytes::Bytes;
 use ekabuild_core::StorePath;
 use ekabuild_sched::executor::{CasImport, FetchError, Lost, LostAt};
 use ekabuild_sched::place::ObservedSource;
+use ekabuild_wire::cas::DeltaWant;
 use ekabuild_wire::cas::{InventoryDelta, ObjectKey, PathManifestBody};
 use ekabuild_wire::client::cas::{
-    CasLink, PackSink, PackSource, ResumeOptions, TransferError, fetch_resumable, push_resumable,
+    CasLink, DeltaSink, PackSink, PackSource, ResumeOptions, TransferError, fetch_deltas,
+    fetch_resumable, push_resumable,
 };
 use ekabuild_wire::client::{ClientResult, WorkerClient};
 use futures::future::BoxFuture;
@@ -387,6 +395,31 @@ pub(crate) async fn fetch(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
+    if c.has_cas_delta()
+        && let Ok(missing) = sink.missing(keys.clone()).await
+    {
+        let ds: Arc<dyn DeltaSink> = Arc::new(ImportDeltas(Arc::clone(sink)));
+        let bodies = manifests
+            .iter()
+            .map(|m| (m.path.clone(), m.manifest.clone()))
+            .collect();
+        let r = fetch_deltas(c, &ds, bodies, missing).await;
+        received += r.bytes + r.request_bytes;
+        if r.asked > 0 {
+            core.counters
+                .cas_deltas_applied
+                .fetch_add(r.applied, Ordering::Relaxed);
+            tracing::debug!(
+                "copy-back from '{}': {} deltas asked, {} received, {} applied, {} failed ({} bytes)",
+                core.uri,
+                r.asked,
+                r.received,
+                r.applied,
+                r.failed,
+                r.bytes
+            );
+        }
+    }
     let packs: Arc<dyn PackSink> = Arc::new(ImportPacks(Arc::clone(sink)));
     let mut link = Link {
         core,
@@ -478,5 +511,39 @@ impl CasSource for MachineCas {
                 Err(e) => Err(format!("relaying from '{}': {e}", core.uri)),
             }
         })
+    }
+}
+
+/// Home's import sink as the asking side of `CasDeltas` (copy-back).
+struct ImportDeltas(Arc<dyn CasImport>);
+
+impl DeltaSink for ImportDeltas {
+    fn wants(
+        &self,
+        manifests: Vec<(StorePath, Vec<u8>)>,
+        missing: Vec<ObjectKey>,
+    ) -> BoxFuture<'static, Result<Vec<DeltaWant>, String>> {
+        let f = self.0.delta_wants(
+            manifests
+                .into_iter()
+                .map(|(p, m)| (p, Bytes::from(m)))
+                .collect(),
+            missing,
+        );
+        Box::pin(async move {
+            Ok(f.await?
+                .into_iter()
+                .map(|(base, target, budget)| DeltaWant {
+                    base,
+                    target,
+                    budget,
+                })
+                .collect())
+        })
+    }
+
+    fn apply(&self, want: DeltaWant, record: Vec<u8>) -> BoxFuture<'static, Result<(), String>> {
+        self.0
+            .apply_delta((want.base, want.target, want.budget), record)
     }
 }

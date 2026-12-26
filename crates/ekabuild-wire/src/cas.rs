@@ -26,6 +26,7 @@
 //! | [`InventorySince`](Op::InventorySince) | epoch, seq | epoch, seq, full flag, added paths, removed paths |
 //! | [`CasPushStream`](Op::CasPushStream) | a record stream ([`StreamItem`]) | [`PushSummary`] |
 //! | [`CasFetchStream`](Op::CasFetchStream) | keys | a record stream, one entry per key, **streamed** |
+//! | [`CasDeltas`](Op::CasDeltas) | [`DeltaWant`]s: (base, target, budget) | per want: a `delta.v1` record or none |
 //!
 //! # Streamed transfers (`docs/m6-design.md` §6, M6 WP3)
 //!
@@ -83,7 +84,7 @@ pub const MAX_RESPONSE: u64 = 1 << 30;
 pub const PACK_TARGET: u64 = 64 << 20;
 
 /// The private operations, in opcode order.
-pub const OPS: [Op; 8] = [
+pub const OPS: [Op; 9] = [
     Op::CasMissing,
     Op::CasPushPack,
     Op::CasAdoptPaths,
@@ -92,6 +93,7 @@ pub const OPS: [Op; 8] = [
     Op::InventorySince,
     Op::CasPushStream,
     Op::CasFetchStream,
+    Op::CasDeltas,
 ];
 
 /// Whether `op`'s response is a record stream sent after `STDERR_LAST`
@@ -225,6 +227,102 @@ impl<'a> Reader<'a> {
             Err(WireError::TrailingBytes(self.0.len()))
         }
     }
+}
+
+/// Most pairs in one `CasDeltas` request.
+pub const MAX_DELTA_PAIRS: usize = 4096;
+
+/// Largest `CasDeltas` response: once its records reach this, the holder
+/// answers "none" for the remaining pairs (the asker fetches their chunks
+/// or asks again). At least one largest delta record fits.
+pub const MAX_DELTA_RESPONSE: u64 = 2 * ekacas::delta::MAX_DELTA_RECORD_LEN;
+
+/// One pair of a `CasDeltas` request (`docs/m6-design.md` §7, M6c): the
+/// asker holds `base` and lacks chunks of `target`. The holder answers
+/// with a `delta.v1` record from `base` to `target` (`FORMATS.md` §7) of
+/// at most `budget` bytes (what the asker would otherwise fetch), or
+/// "none". The asker verifies everything ([`ekacas::delta::parse_record`],
+/// [`ekacas::Delta::apply`]) and falls back to chunks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DeltaWant {
+    /// The base blob's digest (BLAKE3 of its content).
+    pub base: [u8; 32],
+    /// The target blob's digest.
+    pub target: [u8; 32],
+    /// Largest record worth sending.
+    pub budget: u64,
+}
+
+/// `CasDeltas` request.
+pub fn encode_delta_wants(wants: &[DeltaWant]) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.u64(wants.len() as u64);
+    for d in wants {
+        w.0.extend_from_slice(&d.base);
+        w.0.extend_from_slice(&d.target);
+        w.u64(d.budget);
+    }
+    w.finish()
+}
+
+/// `CasDeltas` request: at most [`MAX_DELTA_PAIRS`] pairs.
+pub fn decode_delta_wants(b: &[u8]) -> Result<Vec<DeltaWant>> {
+    let mut r = Reader::new(b);
+    let n = r.count(72)?;
+    if n > MAX_DELTA_PAIRS {
+        return Err(bad("too many delta pairs"));
+    }
+    let mut out = Vec::with_capacity(n);
+    let digest = |r: &mut Reader<'_>| -> Result<[u8; 32]> {
+        let mut d = [0u8; 32];
+        d.copy_from_slice(r.take(32, "truncated digest")?);
+        Ok(d)
+    };
+    for _ in 0..n {
+        let base = digest(&mut r)?;
+        let target = digest(&mut r)?;
+        let budget = r.u64()?;
+        out.push(DeltaWant {
+            base,
+            target,
+            budget,
+        });
+    }
+    r.end()?;
+    Ok(out)
+}
+
+/// `CasDeltas` response: per want, in order, `0` (none) or `1` and the
+/// delta record.
+pub fn encode_delta_answers(answers: &[Option<Vec<u8>>]) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.u64(answers.len() as u64);
+    for a in answers {
+        match a {
+            None => w.u64(0),
+            Some(rec) => w.u64(1).bytes(rec),
+        };
+    }
+    w.finish()
+}
+
+/// `CasDeltas` response to a request of `n` wants (the records are only
+/// framed here; the asker verifies them).
+pub fn decode_delta_answers(b: &[u8], n: usize) -> Result<Vec<Option<&[u8]>>> {
+    let mut r = Reader::new(b);
+    if r.count(8)? != n {
+        return Err(bad("delta answers do not match the request"));
+    }
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        out.push(match r.u64()? {
+            0 => None,
+            1 => Some(r.bytes()?),
+            _ => return Err(bad("delta answer tag")),
+        });
+    }
+    r.end()?;
+    Ok(out)
 }
 
 /// One path of a `CasManifests` response.
@@ -839,6 +937,39 @@ mod tests {
 
     fn p(n: &str) -> StorePath {
         StorePath::from_base_name(&format!("g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-{n}")).unwrap()
+    }
+
+    #[test]
+    fn delta_bodies() {
+        let wants = vec![
+            DeltaWant {
+                base: [1; 32],
+                target: [2; 32],
+                budget: 4096,
+            },
+            DeltaWant {
+                base: [3; 32],
+                target: [4; 32],
+                budget: 0,
+            },
+        ];
+        let b = encode_delta_wants(&wants);
+        assert_eq!(b.len(), 8 + 2 * 72);
+        assert_eq!(decode_delta_wants(&b).unwrap(), wants);
+        assert!(decode_delta_wants(&b[..b.len() - 1]).is_err());
+        let too_many = vec![wants[0]; MAX_DELTA_PAIRS + 1];
+        assert!(decode_delta_wants(&encode_delta_wants(&too_many)).is_err());
+
+        let answers = vec![Some(b"EKOB-ish".to_vec()), None];
+        let a = encode_delta_answers(&answers);
+        let back = decode_delta_answers(&a, 2).unwrap();
+        assert_eq!(back, vec![Some(&b"EKOB-ish"[..]), None]);
+        // The answers must match the request one to one.
+        assert!(decode_delta_answers(&a, 3).is_err());
+        let mut bad_tag = a.clone();
+        bad_tag[8] = 7;
+        assert!(decode_delta_answers(&bad_tag, 2).is_err());
+        assert!(OPS.contains(&Op::CasDeltas));
     }
 
     #[test]

@@ -71,7 +71,8 @@ use crate::remote_import::ImportGate;
 use crate::state::{Daemon, op_err};
 
 pub(crate) use ekabuild_wire::version::{
-    FEATURE_EKABUILD_CAS, FEATURE_EKABUILD_CAS_STREAM, FEATURE_EKABUILD_PEER,
+    FEATURE_EKABUILD_CAS, FEATURE_EKABUILD_CAS_DELTA, FEATURE_EKABUILD_CAS_STREAM,
+    FEATURE_EKABUILD_PEER,
 };
 
 /// The daemon-only setting for how long a CAS peer's temp roots outlive
@@ -571,14 +572,43 @@ pub(crate) async fn serve_op(
         }
         // Grants and direct fetches (`docs/m6-design.md` §4.2).
         Op::PeerGrant => return crate::peer_fetch::present_grant(daemon, caller.peer, &body).await,
+        // On-demand deltas (§7, M6c), within a grant's targets.
+        Op::CasDeltas => {
+            if let Some(p) = caller.peer
+                && let Some(scope) = p.scoped(op)
+            {
+                crate::peer_fetch::check_scope(p, &scope, op, &body)?;
+            }
+            let wants = wcas::decode_delta_wants(&body).map_err(op_err)?;
+            let _t = crate::peer_ops::TransferGuard::new();
+            let (answers, s) = crate::peer_delta::serve(daemon, &wants).await;
+            tracing::debug!(
+                "CasDeltas: {} pairs, {} sent ({} computed, {} cached)",
+                wants.len(),
+                s.sent,
+                s.computed,
+                s.cached
+            );
+            return Ok(wcas::encode_delta_answers(&answers));
+        }
         Op::PeerFetch => return crate::peer_fetch::fetch(daemon, roots, caller, &body).await,
+        // Leases (§3, M6b).
+        Op::LeaseRedeem => return crate::lease::redeem(daemon, caller.peer, &body).await,
+        Op::LeaseStatus => return crate::lease::status(daemon, caller.peer, &body),
+        Op::LeaseAdmin => return crate::lease::admin(daemon, caller, &body).await,
         _ => {}
     }
-    // A peer reading under a grant stays within it.
+    // A peer reading under a grant stays within it, and one under a lease
+    // within its lease set.
     if let Some(p) = caller.peer
         && let Some(scope) = p.scoped(op)
     {
         crate::peer_fetch::check_scope(p, &scope, op, &body)?;
+    }
+    if let Some(p) = caller.peer
+        && let Some(l) = p.lease_scoped(op)
+    {
+        crate::lease::check_read(daemon, p, l, op, &body).await?;
     }
     let _t = matches!(op, Op::CasPushPack | Op::CasFetch).then(crate::peer_ops::TransferGuard::new);
     // A peer's imports need a content address or a trusted signature
@@ -601,6 +631,13 @@ pub(crate) async fn serve_op(
         // What it pushed is referred to now (or was refused and will be
         // pushed again): its pending bytes are released.
         p.release();
+        // Its pushes were charged to its lease already (M6b).
+        if p.lent().is_some()
+            && let Ok(r) = wcas::decode_adopted(&out)
+        {
+            let ok = r.into_iter().filter(|(_, e)| e.is_none()).map(|(p, _)| p);
+            crate::lease::record(daemon, caller.peer, ok.collect(), false).await;
+        }
     }
     Ok(out)
 }
@@ -618,6 +655,11 @@ pub(crate) async fn serve_stream(
         && let Some(scope) = p.scoped(op)
     {
         crate::peer_fetch::check_scope(p, &scope, op, &body)?;
+    }
+    if let Some(p) = peer
+        && let Some(l) = p.lease_scoped(op)
+    {
+        crate::lease::check_read(daemon, p, l, op, &body).await?;
     }
     if op == Op::InventoryWatch {
         return crate::peer_ops::watch(daemon, &body, out).await;
@@ -741,6 +783,43 @@ impl CasImport for CasImporter {
     fn ingest_pack(&self, pack: Bytes) -> BoxFuture<'static, Result<(), String>> {
         let d = self.daemon.clone();
         Box::pin(async move { with_daemon(&d, move |d| ingest_pack(d, &pack).map(drop)).await })
+    }
+
+    fn delta_wants(
+        &self,
+        manifests: Vec<(StorePath, Bytes)>,
+        missing: Vec<ObjectKey>,
+    ) -> BoxFuture<'static, Result<Vec<ekabuild_sched::executor::DeltaPair>, String>> {
+        let f = crate::peer_delta::Asker::wants_of(
+            &self.daemon,
+            manifests
+                .into_iter()
+                .map(|(p, m)| (p, m.to_vec()))
+                .collect(),
+            missing,
+        );
+        Box::pin(async move {
+            Ok(f.await?
+                .into_iter()
+                .map(|w| (w.base, w.target, w.budget))
+                .collect())
+        })
+    }
+
+    fn apply_delta(
+        &self,
+        (base, target, budget): ekabuild_sched::executor::DeltaPair,
+        record: Vec<u8>,
+    ) -> BoxFuture<'static, Result<(), String>> {
+        crate::peer_delta::Asker::apply_to(
+            &self.daemon,
+            wcas::DeltaWant {
+                base,
+                target,
+                budget,
+            },
+            record,
+        )
     }
 
     fn adopt(

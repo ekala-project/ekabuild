@@ -1,0 +1,9 @@
+level 19: 9214 files with missing chunks; missing raw 1394.0 MiB; chunks at zstd 3 547.5 MiB, at zstd 19 501.1 MiB
+  D3 peer (>=256K, >=50% missing; vs zstd-3 chunks): transfer 179.9 MiB; deltas tried 438, used 438 (445.8 MiB of chunks replaced); sender CPU 689.0 s (largest 118.2 s)
+  every file with a base (vs zstd-3 chunks): transfer 90.2 MiB; deltas tried 9212, used 8857 (546.7 MiB of chunks replaced); sender CPU 1271.9 s (largest 118.2 s)
+  M4b-like (vs zstd-19 chunks, margin 50%): transfer 100.5 MiB; deltas tried 9212, used 8237 (459.7 MiB of chunks replaced); sender CPU 1271.9 s (largest 118.2 s)
+  wall 176s, VmHWM:	 3932924 kB
+  User time (seconds): 1758.27
+  System time (seconds): 31.24
+  Elapsed (wall clock) time (h:mm:ss or m:ss): 2:55.76
+  Maximum resident set size (kbytes): 3932924

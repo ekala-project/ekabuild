@@ -30,9 +30,9 @@ use crate::error::WireError;
 use crate::primitives::{write_bool, write_bytes, write_strings, write_u64};
 use crate::version::{
     FEATURE_ADD_TEMP_ROOTS, FEATURE_ADD_TO_STORE_SCANNING, FEATURE_DISABLE_SET_OPTIONS,
-    FEATURE_EKABUILD_CAS, FEATURE_EKABUILD_CAS_STREAM, FEATURE_EKABUILD_PEER,
-    FEATURE_REALISATION_WITH_PATH, FEATURE_SUBMIT_OUTPUT, FEATURES_SINCE, VersionNumber,
-    WorkerVersion,
+    FEATURE_EKABUILD_CAS, FEATURE_EKABUILD_CAS_DELTA, FEATURE_EKABUILD_CAS_STREAM,
+    FEATURE_EKABUILD_PEER, FEATURE_REALISATION_WITH_PATH, FEATURE_SUBMIT_OUTPUT, FEATURES_SINCE,
+    VersionNumber, WorkerVersion,
 };
 use crate::worker::{
     BuildMode, ClientHandshakeInfo, MINIMUM_HANDSHAKE_VERSION, MINIMUM_PROTOCOL_VERSION,
@@ -707,6 +707,12 @@ where
         self.has_cas() && self.version.has_feature(FEATURE_EKABUILD_CAS_STREAM)
     }
 
+    /// Whether the daemon also negotiated on-demand deltas
+    /// ([`crate::cas`], `ekabuild-cas-delta-1`).
+    pub fn has_cas_delta(&self) -> bool {
+        self.has_cas() && self.version.has_feature(FEATURE_EKABUILD_CAS_DELTA)
+    }
+
     /// Whether the daemon negotiated the peer operations
     /// ([`crate::peer`], `ekabuild-peer-1`).
     pub fn has_peer(&self) -> bool {
@@ -717,7 +723,14 @@ where
         use crate::worker::Op;
         if matches!(
             op,
-            Op::PeerHello | Op::Ping | Op::InventoryWatch | Op::PeerGrant | Op::PeerFetch
+            Op::PeerHello
+                | Op::Ping
+                | Op::InventoryWatch
+                | Op::PeerGrant
+                | Op::PeerFetch
+                | Op::LeaseRedeem
+                | Op::LeaseStatus
+                | Op::LeaseAdmin
         ) {
             if !self.has_peer() {
                 return Err(self.unsupported(op.name(), "needs the ekabuild-peer-1 feature"));
@@ -733,6 +746,9 @@ where
         ) && !self.has_cas_stream()
         {
             return Err(self.unsupported(op.name(), "needs the ekabuild-cas-stream-1 feature"));
+        }
+        if op == crate::worker::Op::CasDeltas && !self.has_cas_delta() {
+            return Err(self.unsupported(op.name(), "needs the ekabuild-cas-delta-1 feature"));
         }
         self.ready()
     }

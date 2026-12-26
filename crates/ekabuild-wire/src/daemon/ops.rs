@@ -35,8 +35,8 @@ use crate::primitives::{
 };
 use crate::version::{
     FEATURE_ADD_TO_STORE_SCANNING, FEATURE_DELETE_DEAD_SPECIFIC_REFERRERS, FEATURE_EKABUILD_CAS,
-    FEATURE_EKABUILD_CAS_STREAM, FEATURE_EKABUILD_PEER, FEATURE_QUERY_ACTIVE_BUILDS,
-    FEATURE_QUERY_PATH_INFOS, VersionNumber, WorkerVersion,
+    FEATURE_EKABUILD_CAS_DELTA, FEATURE_EKABUILD_CAS_STREAM, FEATURE_EKABUILD_PEER,
+    FEATURE_QUERY_ACTIVE_BUILDS, FEATURE_QUERY_PATH_INFOS, VersionNumber, WorkerVersion,
 };
 use crate::worker::{BuildMode, GcAction, Op};
 
@@ -207,12 +207,26 @@ pub fn op_info(op: Op) -> OpInfo {
             info.trust = TrustRequirement::TrustedRecoverable;
             info.input = InputStream::Framed;
         }
+        // On-demand deltas (`docs/m6-design.md` §7): the same rules, under
+        // their own feature.
+        Op::CasDeltas => {
+            info.feature = Some(FEATURE_EKABUILD_CAS_DELTA);
+            info.trust = TrustRequirement::TrustedRecoverable;
+            info.input = InputStream::Framed;
+        }
         // The peer operations (`docs/m6-design.md` §2.3): the same framing
         // and trust rule, under their own feature. A handler that knows
         // its client is a peer may authorise them for an untrusted session
         // ([`super::OpHandler::authorize`]). `InventoryWatch`'s response
         // is a record stream after `STDERR_LAST`.
-        Op::PeerHello | Op::Ping | Op::InventoryWatch | Op::PeerGrant | Op::PeerFetch => {
+        Op::PeerHello
+        | Op::Ping
+        | Op::InventoryWatch
+        | Op::PeerGrant
+        | Op::PeerFetch
+        | Op::LeaseRedeem
+        | Op::LeaseStatus
+        | Op::LeaseAdmin => {
             info.feature = Some(FEATURE_EKABUILD_PEER);
             info.trust = TrustRequirement::TrustedRecoverable;
             info.input = InputStream::Framed;
@@ -1203,11 +1217,15 @@ impl Request {
             | Op::InventorySince
             | Op::CasPushStream
             | Op::CasFetchStream
+            | Op::CasDeltas
             | Op::PeerHello
             | Op::Ping
             | Op::InventoryWatch
             | Op::PeerGrant
-            | Op::PeerFetch => Self::Private(op),
+            | Op::PeerFetch
+            | Op::LeaseRedeem
+            | Op::LeaseStatus
+            | Op::LeaseAdmin => Self::Private(op),
             Op::HasSubstitutes
             | Op::QueryPathHash
             | Op::QueryReferences
@@ -1512,11 +1530,15 @@ impl Response {
             | Op::InventorySince
             | Op::CasPushStream
             | Op::CasFetchStream
+            | Op::CasDeltas
             | Op::PeerHello
             | Op::Ping
             | Op::InventoryWatch
             | Op::PeerGrant
-            | Op::PeerFetch => {
+            | Op::PeerFetch
+            | Op::LeaseRedeem
+            | Op::LeaseStatus
+            | Op::LeaseAdmin => {
                 let mut f = FramedReader::new(r, u32::MAX.into());
                 Self::Framed(f.read_to_end_bounded(u64::MAX)?)
             }
@@ -1701,11 +1723,15 @@ async fn read_response_raw<R: AsyncRead + Unpin + ?Sized>(
         | Op::InventorySince
         | Op::CasPushStream
         | Op::CasFetchStream
+        | Op::CasDeltas
         | Op::PeerHello
         | Op::Ping
         | Op::InventoryWatch
         | Op::PeerGrant
-        | Op::PeerFetch => return read_framed_raw(r, limits, out).await,
+        | Op::PeerFetch
+        | Op::LeaseRedeem
+        | Op::LeaseStatus
+        | Op::LeaseAdmin => return read_framed_raw(r, limits, out).await,
         Op::HasSubstitutes
         | Op::QueryPathHash
         | Op::QueryReferences

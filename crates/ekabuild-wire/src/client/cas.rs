@@ -12,8 +12,9 @@ use tokio::io::{AsyncRead, AsyncWrite};
 
 use super::{ClientError, ClientResult, PrivateStream, WorkerClient};
 use crate::cas::{
-    self, BodySource, BoxFuture, CommitWindow, InventoryDelta, MAX_RESPONSE, ObjectKey,
-    PathManifestBody, PushSummary, Reader, StreamItem, Writer,
+    self, BodySource, BoxFuture, CommitWindow, DeltaWant, InventoryDelta, MAX_DELTA_PAIRS,
+    MAX_DELTA_RESPONSE, MAX_RESPONSE, ObjectKey, PathManifestBody, PushSummary, Reader, StreamItem,
+    Writer,
 };
 use crate::peer::{
     NodeInfo, PeerFetchReport, PeerFetchRequest, PeerLoad, SignedGrant, WatchRequest,
@@ -116,6 +117,19 @@ where
             .await
     }
 
+    /// `CasDeltas`: per want, a `delta.v1` record from its base to its
+    /// target of at most its budget, or `None`. The records are not
+    /// verified here ([`DeltaSink::apply`] does).
+    pub async fn cas_deltas(&mut self, wants: &[DeltaWant]) -> ClientResult<Vec<Option<Vec<u8>>>> {
+        // Room for the framing of every answer besides the records.
+        let max = MAX_DELTA_RESPONSE + 16 * wants.len() as u64 + 8;
+        let b = self
+            .private_call(Op::CasDeltas, &cas::encode_delta_wants(wants), max)
+            .await?;
+        let answers = decode(cas::decode_delta_answers(&b, wants.len()))?;
+        Ok(answers.into_iter().map(|a| a.map(<[u8]>::to_vec)).collect())
+    }
+
     /// `InventorySince`: the remote's valid paths changed since
     /// `(epoch, seq)`, or all of them (epoch 0 asks for everything).
     pub async fn inventory_since(&mut self, epoch: u64, seq: u64) -> ClientResult<InventoryDelta> {
@@ -187,6 +201,23 @@ impl<R: AsyncRead + Unpin> PrivateStream<'_, R> {
         match self.next_item().await? {
             None => Ok(None),
             Some(StreamItem::Record(b)) => decode(crate::peer::decode_watch_entry(&b)).map(Some),
+            Some(StreamItem::Absent(_)) => Err(ClientError::Protocol(
+                "an absent-object entry in an inventory watch".into(),
+            )),
+        }
+    }
+
+    /// The next `InventoryWatch` entry of a watch that asked for chunk
+    /// samples (`samples`) or not; `None` if the daemon ended the stream.
+    pub async fn next_watch_entry(
+        &mut self,
+        samples: bool,
+    ) -> ClientResult<Option<crate::peer::WatchEntry>> {
+        match self.next_item().await? {
+            None => Ok(None),
+            Some(StreamItem::Record(b)) => {
+                decode(crate::peer::WatchEntry::decode(&b, samples)).map(Some)
+            }
             Some(StreamItem::Absent(_)) => Err(ClientError::Protocol(
                 "an absent-object entry in an inventory watch".into(),
             )),
@@ -726,4 +757,111 @@ where
         }
     }
     Ok(rejected)
+}
+
+/// The asking side of on-demand deltas (`CasDeltas`, `docs/m6-design.md`
+/// §7, M6c): the store that lacks a target's chunks and holds an older
+/// version of the file.
+pub trait DeltaSink: Send + Sync {
+    /// The deltas worth asking for the paths `manifests` (encoded
+    /// `ekm.v1`), given the objects of theirs this store lacks: for target
+    /// files with missing chunks, a base blob this store holds (chosen by
+    /// name, [`ekacas::delta_base`]) and a budget below what the missing
+    /// chunks would cost.
+    fn wants(
+        &self,
+        manifests: Vec<(StorePath, Vec<u8>)>,
+        missing: Vec<ObjectKey>,
+    ) -> BoxFuture<'static, Result<Vec<DeltaWant>, String>>;
+
+    /// Verify `record` as the delta of `want`, apply it to the base, check
+    /// the output is the target blob, and store the target's missing
+    /// objects **durably**. An error leaves them missing (they are fetched
+    /// as chunks).
+    fn apply(&self, want: DeltaWant, record: Vec<u8>) -> BoxFuture<'static, Result<(), String>>;
+}
+
+/// What [`fetch_deltas`] did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DeltaReport {
+    /// Pairs asked.
+    pub asked: u64,
+    /// Deltas received.
+    pub received: u64,
+    /// Deltas applied (their targets are stored now).
+    pub applied: u64,
+    /// Deltas that failed verification or could not be applied.
+    pub failed: u64,
+    /// Response bytes (records and framing).
+    pub bytes: u64,
+    /// Request bytes.
+    pub request_bytes: u64,
+}
+
+/// Ask `c` for the deltas `sink` wants for `manifests` and apply them,
+/// before the objects are fetched (whatever a delta stored is then no
+/// longer missing). Never fails the transfer: a refused or failed request
+/// stops asking, a delta that does not verify only leaves its chunks
+/// missing. Requests are cut so that at most [`MAX_DELTA_PAIRS`] pairs
+/// and about half of [`MAX_DELTA_RESPONSE`] of budgets go in one.
+pub async fn fetch_deltas<R, W>(
+    c: &mut WorkerClient<R, W>,
+    sink: &Arc<dyn DeltaSink>,
+    manifests: Vec<(StorePath, Vec<u8>)>,
+    missing: Vec<ObjectKey>,
+) -> DeltaReport
+where
+    R: AsyncRead + Unpin + Send,
+    W: AsyncWrite + Unpin + Send,
+{
+    let mut report = DeltaReport::default();
+    if !c.has_cas_delta() || missing.is_empty() || manifests.is_empty() {
+        return report;
+    }
+    let wants = match sink.wants(manifests, missing).await {
+        Ok(w) => w,
+        Err(e) => {
+            tracing::debug!("no deltas: {e}");
+            return report;
+        }
+    };
+    let mut rest: &[DeltaWant] = &wants;
+    while !rest.is_empty() {
+        let mut n = 0;
+        let mut budget = 0u64;
+        while n < rest.len() && n < MAX_DELTA_PAIRS {
+            let b = rest[n].budget.min(MAX_DELTA_RESPONSE);
+            if n > 0 && budget + b > MAX_DELTA_RESPONSE / 2 {
+                break;
+            }
+            budget += b;
+            n += 1;
+        }
+        let (batch, tail) = rest.split_at(n);
+        rest = tail;
+        report.asked += batch.len() as u64;
+        report.request_bytes += 8 + 72 * batch.len() as u64;
+        let answers = match c.cas_deltas(batch).await {
+            Ok(a) => a,
+            Err(e) => {
+                tracing::debug!("CasDeltas failed, fetching chunks: {e}");
+                break;
+            }
+        };
+        report.bytes += 8;
+        for (want, rec) in batch.iter().zip(answers) {
+            report.bytes += 8;
+            let Some(rec) = rec else { continue };
+            report.received += 1;
+            report.bytes += 8 + rec.len() as u64;
+            match sink.apply(*want, rec).await {
+                Ok(()) => report.applied += 1,
+                Err(e) => {
+                    report.failed += 1;
+                    tracing::warn!("a delta failed, fetching its target's chunks: {e}");
+                }
+            }
+        }
+    }
+    report
 }

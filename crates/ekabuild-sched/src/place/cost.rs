@@ -204,6 +204,13 @@ pub struct CostInput {
     /// each at its own pair's throughput `bw(e'→e)` (`docs/m6-design.md`
     /// §4.1): home's uplink does not bound them.
     pub peer_secs: f64,
+    /// M6c (`docs/m6-design.md` §5): the chunk-sample estimate of the CAS
+    /// bytes (stored, so already compressed) that come over home's link
+    /// for the missing inputs that have samples. When set, those inputs
+    /// are not in `missing_bytes` (which keeps the NAR bytes of missing
+    /// inputs without samples, at `ρ(e)`), and the estimate is used as is
+    /// (`dedup = 0`): it already counts only the chunks `e` lacks.
+    pub missing_cas_bytes: Option<f64>,
     pub stats: ExecStats,
     /// `est(j)`, seconds.
     pub est: f64,
@@ -244,11 +251,14 @@ pub fn cost(i: &CostInput, cfg: &PlaceConfig) -> Cost {
     } else {
         i.earliest_end.max(0.0) + i.queued_work.max(0.0) / f64::from(i.slots.max(1))
     };
-    let s = if i.missing_paths <= 0.0 && i.missing_bytes <= 0.0 && i.peer_secs <= 0.0 {
+    let cas = i.missing_cas_bytes.unwrap_or(0.0).max(0.0);
+    let s = if i.missing_paths <= 0.0 && i.missing_bytes <= 0.0 && i.peer_secs <= 0.0 && cas <= 0.0
+    {
         0.0
     } else {
         let bytes = i.missing_bytes.max(0.0) * (1.0 - i.stats.dedup.clamp(0.0, 1.0))
-            / i.stats.link_compression.max(f64::MIN_POSITIVE);
+            / i.stats.link_compression.max(f64::MIN_POSITIVE)
+            + cas;
         i.stats.c_fixed
             + i.missing_paths.max(0.0) * i.stats.c_path
             + bytes / i.stats.bw_in.max(1.0)
@@ -369,6 +379,7 @@ mod tests {
             missing_paths: 0.0,
             missing_bytes: 0.0,
             peer_secs: 0.0,
+            missing_cas_bytes: None,
             stats: ExecStats::default(),
             est: 60.0,
             speed: 1.0,

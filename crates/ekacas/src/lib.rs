@@ -64,6 +64,7 @@
 pub mod blob;
 pub mod chunking;
 pub mod delta;
+pub mod delta_base;
 pub mod digest;
 pub mod directory;
 pub mod fingerprint;
@@ -79,7 +80,9 @@ pub mod store_path;
 
 pub use blob::{BlobChunk, BlobIndex, BlobIndexError, BlobVerifier, BlobVerifyError};
 pub use delta::{Delta, DeltaError};
-pub use digest::{BlobDigest, ChunkDigest, DIGEST_LEN, Digest, DigestError, DirectoryDigest};
+pub use digest::{
+    BlobDigest, ChunkDigest, DIGEST_LEN, Digest, DigestError, DirectoryDigest, SAMPLE_DIVISOR,
+};
 pub use directory::{DecodeError, Directory, DirectoryError};
 pub use frame::FrameError;
 pub use keys::{KeyError, PublicKey, SecretKey, Signature};

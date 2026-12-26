@@ -199,6 +199,12 @@ pub const STORE_MIGRATIONS: &[Migration] = &[
         name: "inventory-journal",
         step: MigrationStep::Sql(crate::inventory::STORE_SCHEMA_V4),
     },
+    Migration {
+        domain: STORE_DOMAIN,
+        version: 5,
+        name: "chunk-samples",
+        step: MigrationStep::Sql(crate::samples::SAMPLES_SCHEMA),
+    },
 ];
 
 /// Inserts object rows on `conn` (insert-or-ignore), e.g. inside a write

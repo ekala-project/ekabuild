@@ -11,7 +11,9 @@
 //!   [`WATCH_TICK`] and reads the journal only when it changed, so a quiet
 //!   store costs nothing; a heartbeat every
 //!   [`WATCH_HEARTBEAT`](ekabuild_wire::peer::WATCH_HEARTBEAT) finds a
-//!   watcher that went away.
+//!   watcher that went away. With chunk samples (M6c), each entry also
+//!   carries the store's `±samples` and the sampled chunks of its
+//!   `+paths` ([`ekabuild_store::samples`]).
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -20,7 +22,10 @@ use std::time::Duration;
 use ekabuild_config::DaemonSettings;
 use ekabuild_wire::cas::{InventoryDelta, StreamWriter};
 use ekabuild_wire::daemon::{NarSink, OpError};
-use ekabuild_wire::peer::{NodeInfo, PeerLoad, SAMPLE_DIVISOR, WATCH_HEARTBEAT, WatchRequest};
+use ekabuild_wire::peer::{
+    NodeInfo, PeerLoad, SAMPLE_DIVISOR, Sample, SampleDelta, WATCH_HEARTBEAT, WatchEntry,
+    WatchRequest,
+};
 use tokio::time::Instant;
 
 use crate::state::{Daemon, op_err};
@@ -173,31 +178,79 @@ async fn inventory(d: &Arc<Daemon>, epoch: u64, seq: u64) -> Result<InventoryDel
     })
 }
 
+/// The chunk samples to send with an inventory entry `inv`: the `±samples`
+/// since `since` (`None`: the whole sample) and the sampled chunks of
+/// `inv`'s `+paths`. Returns them with the sample journal's position.
+async fn samples(
+    d: &Arc<Daemon>,
+    since: Option<u64>,
+    inv: &InventoryDelta,
+) -> Result<(SampleDelta, u64), OpError> {
+    let d = Arc::clone(d);
+    let added = inv.added.clone();
+    tokio::task::spawn_blocking(move || {
+        let a = d.store.samples_since(since)?;
+        let paths = d.store.path_samples(&added)?;
+        Ok::<_, ekabuild_store::StoreError>((
+            SampleDelta {
+                full: a.full,
+                added: a
+                    .added
+                    .into_iter()
+                    .map(|s| Sample {
+                        digest: *s.digest.as_bytes(),
+                        stored_len: s.stored_len,
+                    })
+                    .collect(),
+                removed: a.removed.iter().map(|d| *d.as_bytes()).collect(),
+                paths: paths
+                    .into_iter()
+                    .map(|(p, ks)| (p, ks.iter().map(|s| *s.digest.as_bytes()).collect()))
+                    .collect(),
+            },
+            a.seq,
+        ))
+    })
+    .await
+    .map_err(|e| OpError::new(format!("internal error: {e}")))?
+    .map_err(op_err)
+}
+
 /// Serve `InventoryWatch` until the watcher goes away (a write fails) or
-/// the daemon stops.
+/// the daemon stops. With `samples` (M6c), every entry also carries the
+/// chunk samples ([`SampleDelta`]); the first one the whole sample.
 pub(crate) async fn watch(
     d: &Arc<Daemon>,
     body: &[u8],
     out: &mut StreamWriter<NarSink>,
 ) -> Result<(), OpError> {
     let req = WatchRequest::decode(body).map_err(op_err)?;
-    if req.samples {
-        // M6c; the request was checked already, so this is fatal.
-        return Err(OpError::new(
-            "InventoryWatch: chunk samples are not supported by this daemon",
-        ));
-    }
     let weak = Arc::downgrade(d);
     let mut seen = d.store.inventory_generation();
     let mut cur = inventory(d, req.epoch, req.seq).await?;
+    let mut sample_seq = 0;
+    let first = WatchEntry {
+        samples: if req.samples {
+            let (s, seq) = samples(d, None, &cur).await?;
+            sample_seq = seq;
+            Some(s)
+        } else {
+            None
+        },
+        inventory: cur.clone(),
+    };
     tracing::debug!(
-        "inventory watch from ({:x}, {}): {} ({} paths)",
+        "inventory watch from ({:x}, {}): {} ({} paths{})",
         req.epoch,
         req.seq,
         if cur.full { "snapshot" } else { "delta" },
-        cur.added.len() + cur.removed.len()
+        cur.added.len() + cur.removed.len(),
+        match &first.samples {
+            Some(s) => format!(", {} chunk samples", s.added.len()),
+            None => String::new(),
+        }
     );
-    out.record(&cur.encode()).await.map_err(op_err)?;
+    out.record(&first.encode()).await.map_err(op_err)?;
     out.flush().await.map_err(op_err)?;
     let mut last_sent = Instant::now();
     loop {
@@ -209,8 +262,22 @@ pub(crate) async fn watch(
         let delta = if now_gen != seen {
             seen = now_gen;
             let next = inventory(&d, cur.epoch, cur.seq).await?;
-            (next.full || !next.added.is_empty() || !next.removed.is_empty() || next.seq != cur.seq)
-                .then_some(next)
+            let smp = if req.samples {
+                let (s, seq) = samples(&d, Some(sample_seq), &next).await?;
+                sample_seq = seq;
+                Some(s)
+            } else {
+                None
+            };
+            (next.full
+                || !next.added.is_empty()
+                || !next.removed.is_empty()
+                || next.seq != cur.seq
+                || smp.as_ref().is_some_and(|s| !s.is_empty()))
+            .then_some(WatchEntry {
+                inventory: next,
+                samples: smp,
+            })
         } else {
             None
         };
@@ -218,16 +285,19 @@ pub(crate) async fn watch(
         let entry = match delta {
             Some(next) => {
                 cur = InventoryDelta {
-                    epoch: next.epoch,
-                    seq: next.seq,
+                    epoch: next.inventory.epoch,
+                    seq: next.inventory.seq,
                     ..InventoryDelta::default()
                 };
                 next
             }
-            None if last_sent.elapsed() >= WATCH_HEARTBEAT => InventoryDelta {
-                epoch: cur.epoch,
-                seq: cur.seq,
-                ..InventoryDelta::default()
+            None if last_sent.elapsed() >= WATCH_HEARTBEAT => WatchEntry {
+                inventory: InventoryDelta {
+                    epoch: cur.epoch,
+                    seq: cur.seq,
+                    ..InventoryDelta::default()
+                },
+                samples: req.samples.then(SampleDelta::default),
             },
             None => continue,
         };

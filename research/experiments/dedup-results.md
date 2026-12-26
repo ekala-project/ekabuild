@@ -339,3 +339,50 @@ This is a first cut at `docs/m4-design.md` §7 step 1, not the WP9 experiment. T
 | E1 ≥ 5× | **Pass**, 6.77× |
 | Rollback fetches 0 bytes | **Pass**, every round |
 | Fallback | Unchanged. Delta failures are per file and fall back to chunks (`ekabuild-subst/tests/cas_cache.rs`: lying base, missing base) |
+
+## M6 peer deltas (M6c WP8, D3, gate E5)
+
+*Run 2026-12-26 on the same workstation (24 threads, ext4 at 88% full), offline from the bench's NAR mirror. The driver is `delta-measure/peer-delta.sh` (unpacks with `delta-measure/unpack.sh`, measures with `crates/ekacas/examples/peer_delta_measure.rs`, which calls the real `ekacas::delta::Delta::compute`); per-level summaries and the level-3 per-file table are in `results/peer-delta/`.*
+
+**Question.** In peer-to-peer staging, a builder holds an older version of an input and a peer holds the new one (and the old one). How much does an on-demand `delta.v1`, computed by the holder, save over sending the chunks the builder lacks, and at what sender CPU? E5 (`docs/m6-design.md` §1.2): the weekly bump's rebuild subset staged peer to peer within **1.5× of M4b's published-delta bytes**, with **sender CPU ≤ 2× the transfer's wall time on 2 cores**.
+
+### Method
+
+- **Receiver** holds the whole R-7d closure (781 paths, 101,523 files, 410,819 chunks). **Holder** holds R-7d and R0's 672 rebuilt paths (60,794 files).
+- Per file of the rebuilt paths, in path order: its chunks the receiver lacks (not in R-7d, not sent earlier in the update) cost their **local-store records at zstd 3**, which is what `CasFetchStream` sends between peers. 9,214 files have missing chunks: 1394 MiB raw, **547.5 MiB of records** (501.1 MiB at the published zstd 19).
+- **Base**: the same file of the R-7d path with the same name, or equal once 16-hex hashes are masked (`ekacas::delta_base`, the rule `ekabuild push --delta-base` uses). 9,212 of the 9,214 files have one.
+- **Delta**: `Delta::compute` (long mode, window over base and target) at zstd 1, 3, 6, 9, 19; its record replaces the chunks when it is smaller. **Sender CPU** is the computing thread's `schedstat` time (BLAKE3 of both blobs included); 12 workers.
+- **M4b reference**: level-19 deltas against zstd-19 chunk records with M4b's 50% margin, i.e. what M4b's publisher would have published for this subset: **100.5 MiB**. (The quick estimate above gave 86.7 MiB of patch data for the same subset, without chunk costs for files left without a delta.)
+
+### Results (rebuild subset; transfer = chunks plus deltas, MiB)
+
+The deployed rule (`ekabuildd/src/peer_delta.rs`): targets of at least 2 KiB, the asker's budget is half the raw bytes of the target's missing chunks, and a delta is used if it fits the budget.
+
+| zstd level | Transfer | vs chunks (547.5) | vs M4b ref. (100.5; E5 ≤ 1.5×) | Sender CPU (7,174 deltas) | Largest one | E5 CPU holds up to (2·bytes/CPU) | Deltas beat chunks up to (2·saved/CPU) |
+|---|---|---|---|---|---|---|---|
+| 1 | 123.1 | 4.45× fewer | 1.22× | 9.0 s | 0.42 s | 27.4 MiB/s (230 Mbit/s) | 94 MiB/s (790 Mbit/s) |
+| **3** | **118.1** | **4.64×** | **1.18×** | **9.5 s** | **0.47 s** | **24.9 MiB/s (209 Mbit/s)** | **90 MiB/s (758 Mbit/s)** |
+| 6 | 114.1 | 4.80× | 1.14× | 28.9 s | 1.6 s | 7.9 MiB/s (66 Mbit/s) | 30 MiB/s (252 Mbit/s) |
+| 9 | 108.4 | 5.05× | 1.08× | 48.8 s | 4.1 s | 4.4 MiB/s (37 Mbit/s) | 18 MiB/s (151 Mbit/s) |
+| 19 | 90.8 | 6.03× | 0.90× | 1271.8 s | 118.2 s | 0.14 MiB/s (1.2 Mbit/s) | 0.7 MiB/s (6 Mbit/s) |
+
+- **Bytes.** Every level is within 1.5× of M4b's reference, and the low levels lose little: level 3 sends 30% more than level 19 for 0.75% of its CPU. A level-3 delta costs about 1.3 ms of CPU per file and 22 ms per MiB of chunks it replaces.
+- **CPU.** The E5 bound (CPU ≤ 2 × the transfer's wall time; two cores can keep up) holds at level 3 on links up to about **200 Mbit/s**, which covers home and WAN links between peers. At level 9 (D3's proposed default) it holds only below 37 Mbit/s, and at level 19 not at all.
+- **On a LAN** (≥ 1 Gbit/s) chunks are as fast: level 3 breaks even with plain chunk transfer near 760 Mbit/s (compute not overlapped with sending). The bytes are still saved; the wall clock is not.
+- **Base choice matters more than level.** D3's proposed eligibility (targets ≥ 256 KiB with ≥ 50% of their chunk bytes missing) sends **204.3 MiB** at level 3 (2.0× the reference: **fails E5**). Small files dominate: 7,174 targets of at least 2 KiB carry the saving, and only 438 qualify under that rule. Targets ≥ 64 KiB give 154.3 MiB (1.5×, at the edge); ≥ 16 KiB give 124.6 MiB.
+- **Budget.** The asker cannot know the holder's record sizes. A budget of half the missing raw bytes loses nothing measurable against the exact record cost (118.2 vs 118.1 MiB); a budget of the raw bytes sends 120.5 MiB.
+- **Memory.** Process peak with 12 workers (which also compressed every missing chunk twice) was 1.7 GB at level 3, 2.3 GB at 9 and 3.9 GB at 19. One delta needs base + target + the zstd tables (the M4b publisher accounts 256 MiB for a level-19 context; this daemon accounts 128 MiB at the default level).
+
+### Verdict (D3, E5)
+
+**Go, at level 3.** On-demand `delta.v1` meets E5's bytes at every level and its CPU bound at level 3 on links up to ~200 Mbit/s: the weekly rebuild subset moves as **118 MiB instead of 548 MiB of chunks (4.6×)**, within 1.18× of M4b's published deltas, for 9.5 CPU-seconds on the holder. Two changes to D3 as written:
+- `peer-delta-level` defaults to **3**, not 9 (9 misses the CPU bound above 37 Mbit/s for 8% fewer bytes).
+- Eligibility is **targets ≥ 2 KiB** (as M4b's publisher), not "≥ 256 KiB and ≥ 50% missing", which fails E5 on bytes.
+
+`CasDeltas` is implemented (`ekabuildd/src/peer_delta.rs`) and used by peer fetches (`PeerFetch`) and copy-back. This is a measurement of the codec on real data; the end-to-end peer run (W5 "bump" of `docs/m6-design.md` §10) is still to come.
+
+**Caveats.**
+- One week, one glibc patch bump; the version-change subset (firefox, rustc, python) was not measured. Its large files (a 250 MB `libxul.so`) are where level 3 against 19 matters most in bytes, and where a single level-19 delta took 10 minutes.
+- CPU was measured with 12 concurrent workers on a 12-core/24-thread machine (SMT shares cores), so a quiet 2-core holder is likely somewhat faster per delta.
+- The holder must hold the base too. A fleet's home does; a peer that only holds the new generation answers "none", and the asker fetches chunks (tested).
+- Receiver CPU (apply, re-chunk, store) is not counted. zstd decoding runs at GB/s, and storing the output costs what storing fetched chunks costs.

@@ -387,6 +387,10 @@ pub trait ImportSink: Send + Sync + 'static {
 /// for the path to be adopted, with the same trust check as
 /// [`ImportSink::import`] first. Object keys are 33 bytes: the object
 /// kind, then its BLAKE3 digest (`ekabuild_wire::cas::ObjectKey`).
+/// A byte delta to ask for (`docs/m6-design.md` §7): base blob digest,
+/// target blob digest, and the largest record worth receiving.
+pub type DeltaPair = ([u8; 32], [u8; 32], u64);
+
 pub trait CasImport: Send + Sync {
     /// Of `keys`, those home's CAS does not have.
     fn missing(&self, keys: Vec<[u8; 33]>) -> BoxFuture<'static, Result<Vec<[u8; 33]>, String>>;
@@ -406,6 +410,33 @@ pub trait CasImport: Send + Sync {
         path: &StorePath,
         manifest: Bytes,
     ) -> BoxFuture<'static, Result<(), FetchError>>;
+
+    /// On-demand deltas (`docs/m6-design.md` §7, M6c): for the paths
+    /// `manifests` (encoded `ekm.v1`), of whose objects home lacks
+    /// `missing`, the `(base blob, target blob, budget)` pairs worth
+    /// asking the remote for (a base home holds; a budget below what the
+    /// target's missing chunks cost). None by default.
+    fn delta_wants(
+        &self,
+        manifests: Vec<(StorePath, Bytes)>,
+        missing: Vec<[u8; 33]>,
+    ) -> BoxFuture<'static, Result<Vec<DeltaPair>, String>> {
+        let _ = (manifests, missing);
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    /// Verify a `delta.v1` record for a pair of [`Self::delta_wants`],
+    /// apply it to the base and store the target's objects durably (not
+    /// valid until a path is adopted with them). An error leaves them
+    /// missing: they are fetched as chunks.
+    fn apply_delta(
+        &self,
+        pair: DeltaPair,
+        record: Vec<u8>,
+    ) -> BoxFuture<'static, Result<(), String>> {
+        let _ = (pair, record);
+        Box::pin(async { Err("deltas are not supported here".to_owned()) })
+    }
 }
 
 /// The remote half of an executor (`docs/m5-design.md` §2.1). All
@@ -448,6 +479,13 @@ pub trait RemoteExecutor: Send + Sync {
     /// remote, bytes per second (`bw(e'→e)`, §4.1); `None` (the default)
     /// before any.
     fn bw_from(&self, _source: &ExecutorId) -> Option<f64> {
+        None
+    }
+
+    /// The remote's chunk sample, if it is an ekabuildd peer that pushes
+    /// one (`InventoryWatch` with samples, `docs/m6-design.md` §5);
+    /// `None` (the default) otherwise: placement uses `ρ(e)`.
+    fn chunk_samples(&self) -> Option<&crate::place::ChunkSamples> {
         None
     }
 }

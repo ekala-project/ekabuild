@@ -61,6 +61,19 @@ impl Digest {
         &self.0
     }
 
+    /// Whether a chunk with this digest is in the chunk sample
+    /// (`docs/m6-design.md` §5; `research/orchestrator.md` §3.2): its first
+    /// eight bytes, little-endian, are below `2⁶⁴ / k`. Every party samples
+    /// the same digests, so samples of different stores can be compared.
+    /// [`SAMPLE_DIVISOR`] is the `k` peers use.
+    pub fn is_sampled(&self, k: u64) -> bool {
+        let mut b = [0u8; 8];
+        b.copy_from_slice(&self.0[..8]);
+        let x = u64::from_le_bytes(b);
+        // x < 2⁶⁴/k  ⇔  x ≤ ⌊(2⁶⁴ − 1)/k⌋ for integers.
+        k != 0 && x <= u64::MAX / k
+    }
+
     /// Lowercase hexadecimal encoding (64 characters).
     pub fn to_hex(&self) -> String {
         HEXLOWER_PERMISSIVE.encode(&self.0)
@@ -221,9 +234,32 @@ impl ChunkDigest {
     }
 }
 
+/// The chunk sample divisor `k` of [`Digest::is_sampled`] that peers use
+/// (`docs/m6-design.md` §5, fixed in `PeerHello`): one chunk in 64.
+pub const SAMPLE_DIVISOR: u64 = 64;
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sample_rule() {
+        let d = |b7: u8| {
+            let mut b = [0xffu8; DIGEST_LEN];
+            b[..7].fill(0xff);
+            b[7] = b7;
+            Digest::from_bytes(b)
+        };
+        // k = 64: 2⁶⁴/64 = 2⁵⁸, i.e. byte 7 (the most significant) < 4.
+        assert!(d(3).is_sampled(SAMPLE_DIVISOR));
+        assert!(!d(4).is_sampled(SAMPLE_DIVISOR));
+        assert!(Digest::from_bytes([0; DIGEST_LEN]).is_sampled(SAMPLE_DIVISOR));
+        assert!(d(0xff).is_sampled(1) && !d(0).is_sampled(0));
+        let n = (0u32..64_000)
+            .filter(|i| Digest::of(&i.to_le_bytes()).is_sampled(SAMPLE_DIVISOR))
+            .count();
+        assert!((800..1200).contains(&n), "{n}");
+    }
 
     /// BLAKE3("") also pinned by casita at
     /// `casita:crates/casita/src/digest.rs:299` and

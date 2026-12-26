@@ -13,7 +13,10 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 
 use super::cost::{CostInput, ExecStats, PlaceConfig, Scored, choose, cost};
-use super::inventory::{Holders, PathMeta, Presence};
+use super::inventory::{
+    ChunkSample, Holders, MIN_SAMPLES, PathMeta, Presence, SAMPLE_K, SampleEstimate, SampleKey,
+    estimate_missing,
+};
 use super::log::Decision;
 use super::machine::Health;
 use super::plan::{StagePath, StageSource, StagingPlan};
@@ -274,6 +277,15 @@ impl ExecutorSet {
         self.members.read().iter().rposition(|m| m.exec.id() == *id)
     }
 
+    /// Whether some member pushes chunk samples (M6c): only then are
+    /// home's samples of a job's inputs worth reading.
+    pub fn wants_samples(&self) -> bool {
+        self.members
+            .read()
+            .iter()
+            .any(|m| m.exec.remote().and_then(|r| r.chunk_samples()).is_some())
+    }
+
     pub fn holders(&self) -> &Holders {
         &self.holders
     }
@@ -349,6 +361,7 @@ impl ExecutorSet {
                 PathMeta {
                     nar_size: o.info.nar_size,
                     references: o.info.references.clone(),
+                    samples: None,
                 },
                 Some(DrvOutput {
                     drv_path: drv_path.clone(),
@@ -421,6 +434,128 @@ impl ExecutorSet {
             .unwrap_or(0)
     }
 
+    /// The staging terms for remote candidate `i`: expected missing
+    /// paths, NAR bytes over home's link, seconds of direct peer fetches,
+    /// the chunk-sample estimate of CAS bytes over home's link (M6c), and
+    /// the calibration.
+    fn remote_ship(
+        &self,
+        job: &PlaceJob<'_>,
+        i: usize,
+        now: Instant,
+    ) -> (f64, f64, f64, Option<f64>, ExecStats) {
+        let m = &self.m(i);
+        let stats = m.exec.remote().map(|r| r.stats()).unwrap_or_default();
+        let mut n = 0.0;
+        // (path, weight, NAR bytes, direct source)
+        let mut missing: Vec<(&StorePath, f64, f64, Option<usize>)> = Vec::new();
+        for p in job.shape.input_closure.iter() {
+            let w = match self.present_on(i, p, now) {
+                Presence::Present => 0.0,
+                Presence::Absent => 1.0,
+                Presence::Unknown => 1.0 - self.config.unknown_present,
+            };
+            if w == 0.0 {
+                continue;
+            }
+            n += w;
+            let src = match self.source_for(job, i, p) {
+                StageSource::Peer(e) => self.index_of(&e),
+                _ => None,
+            };
+            missing.push((p, w, w * self.size_of(job, p) as f64, src));
+        }
+        // M6c (`docs/m6-design.md` §5): with the candidate's chunk sample,
+        // the missing inputs that have samples are costed by the sample
+        // estimate instead of `narSize × (1 − ρ)`. An unknown path counts
+        // whole: if `e` has it, the sample says so.
+        let samples = m
+            .exec
+            .remote()
+            .and_then(|r| r.chunk_samples())
+            .filter(|s| s.is_ready());
+        let mut ks: Vec<Option<Vec<ChunkSample>>> = Vec::new();
+        if samples.is_some() {
+            ks = missing
+                .iter()
+                .map(|(p, ..)| self.samples_of(job, p))
+                .collect();
+            let mut distinct: HashSet<SampleKey> = HashSet::new();
+            for k in ks.iter().flatten() {
+                distinct.extend(k.iter().map(|c| c.key));
+            }
+            if distinct.len() < MIN_SAMPLES {
+                ks.clear();
+            }
+        }
+        let use_samples = !ks.is_empty();
+        let keep = 1.0 - stats.dedup.clamp(0.0, 1.0);
+        let mut bytes = 0.0;
+        let mut cas = 0.0;
+        // NAR bytes (at ρ) and CAS bytes (as is) fetched directly from
+        // each holder (§4.1).
+        let mut direct: HashMap<usize, f64> = HashMap::new();
+        let mut seen: HashSet<SampleKey> = HashSet::new();
+        let mut est = SampleEstimate::default();
+        for (j, &(_, _, b, src)) in missing.iter().enumerate() {
+            let sampled = if use_samples { ks[j].as_ref() } else { None };
+            match (sampled, samples) {
+                (Some(k), Some(s)) => {
+                    let e = s.with(|has| {
+                        estimate_missing(k.iter().filter(|c| seen.insert(c.key)), has, SAMPLE_K)
+                    });
+                    est.needed += e.needed;
+                    est.missing += e.missing;
+                    est.missing_bytes += e.missing_bytes;
+                    match src {
+                        Some(k) => *direct.entry(k).or_default() += e.missing_bytes,
+                        None => cas += e.missing_bytes,
+                    }
+                }
+                _ => match src {
+                    Some(k) => *direct.entry(k).or_default() += b * keep,
+                    None => bytes += b,
+                },
+            }
+        }
+        let peer_secs = direct
+            .iter()
+            .map(|(&k, b)| {
+                let bw = m
+                    .exec
+                    .remote()
+                    .and_then(|r| r.bw_from(&self.m(k).exec.id()))
+                    .unwrap_or(ExecStats::default().bw_in);
+                b / bw.max(1.0)
+            })
+            .sum();
+        if use_samples {
+            tracing::debug!(
+                target: "ekabuild::place",
+                "affinity {} on {}: est=sample n={} missing={} bytes={:.0}",
+                job.drv,
+                m.exec.id().0,
+                est.needed,
+                est.missing,
+                est.missing_bytes
+            );
+        }
+        (n, bytes, peer_secs, use_samples.then_some(cas), stats)
+    }
+
+    /// `K_p`: the sampled chunks of `p`, from home's store if home holds
+    /// it, else from a holder's pushed samples.
+    fn samples_of(&self, job: &PlaceJob<'_>, p: &StorePath) -> Option<Vec<ChunkSample>> {
+        if let Some(k) = job.meta.get(p).and_then(|m| m.samples.as_ref()) {
+            return Some(k.to_vec());
+        }
+        let held = self.holders.get(p)?;
+        held.holders.iter().find_map(|h| {
+            let k = self.index_of(h)?;
+            self.m(k).exec.remote()?.chunk_samples()?.path_samples(p)
+        })
+    }
+
     /// `T(j, e)`'s inputs for candidate `i`.
     fn cost_input(
         &self,
@@ -439,54 +574,19 @@ impl ExecutorSet {
             .saturating_sub(usize::from(job.waiting_in == Some(i)));
         let free_slot = used < slots && waiting == 0;
         let load = self.queue.load(i, job.seq, now);
-        let (missing_paths, missing_bytes, peer_secs, stats) = if m.exec.remote().is_none() {
-            let bytes: u64 = job.home_missing.iter().map(|p| self.size_of(job, p)).sum();
-            (
-                job.home_missing.len() as f64,
-                bytes as f64,
-                0.0,
-                ExecStats::default(),
-            )
-        } else {
-            let stats = m.exec.remote().map(|r| r.stats()).unwrap_or_default();
-            let mut n = 0.0;
-            let mut bytes = 0.0;
-            // Bytes fetched directly from each holder (§4.1).
-            let mut direct: HashMap<usize, f64> = HashMap::new();
-            for p in job.shape.input_closure.iter() {
-                let w = match self.present_on(i, p, now) {
-                    Presence::Present => 0.0,
-                    Presence::Absent => 1.0,
-                    Presence::Unknown => 1.0 - self.config.unknown_present,
-                };
-                if w == 0.0 {
-                    continue;
-                }
-                n += w;
-                let b = w * self.size_of(job, p) as f64;
-                match self.source_for(job, i, p) {
-                    StageSource::Peer(e) => {
-                        if let Some(k) = self.index_of(&e) {
-                            *direct.entry(k).or_default() += b;
-                        }
-                    }
-                    _ => bytes += b,
-                }
-            }
-            let keep = 1.0 - stats.dedup.clamp(0.0, 1.0);
-            let peer_secs = direct
-                .iter()
-                .map(|(&k, b)| {
-                    let bw = m
-                        .exec
-                        .remote()
-                        .and_then(|r| r.bw_from(&self.m(k).exec.id()))
-                        .unwrap_or(ExecStats::default().bw_in);
-                    b * keep / bw.max(1.0)
-                })
-                .sum();
-            (n, bytes, peer_secs, stats)
-        };
+        let (missing_paths, missing_bytes, peer_secs, missing_cas_bytes, stats) =
+            if m.exec.remote().is_none() {
+                let bytes: u64 = job.home_missing.iter().map(|p| self.size_of(job, p)).sum();
+                (
+                    job.home_missing.len() as f64,
+                    bytes as f64,
+                    0.0,
+                    None,
+                    ExecStats::default(),
+                )
+            } else {
+                self.remote_ship(job, i, now)
+            };
         let h = m.health.lock().clone();
         let crowding = if m.exec.remote().is_none() && cpus > 0 {
             (f64::from(used_cpus) / f64::from(cpus)).max(1.0)
@@ -508,6 +608,7 @@ impl ExecutorSet {
             missing_paths,
             missing_bytes,
             peer_secs,
+            missing_cas_bytes,
             stats,
             est: job
                 .shape

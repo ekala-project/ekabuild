@@ -179,12 +179,29 @@ impl Session {
         s
     }
 
-    /// A peer's settings: `require-sigs` forced on.
+    /// A peer's settings: `require-sigs` forced on; a lease's within the
+    /// lender's limits (`crate::lease`).
     fn peer_settings(&self, mut s: DaemonSettings) -> DaemonSettings {
-        if self.peer.is_some() {
+        if let Some(p) = &self.peer {
             s.require_sigs = true;
+            if let Some(l) = p.lent() {
+                l.clamp(&mut s);
+            }
         }
         s
+    }
+
+    /// A slot of the session's lease for one build request (M6b).
+    async fn lease_slot(&self) -> OpResult<Option<tokio::sync::OwnedSemaphorePermit>> {
+        match self.peer.as_ref().and_then(|p| p.lent()) {
+            Some(l) => l.build_slot().await.map(Some).map_err(OpError::new),
+            None => Ok(None),
+        }
+    }
+
+    /// Record paths in the session's lease set (M6b).
+    async fn lease_record(&self, paths: Vec<StorePath>, charge: bool) {
+        crate::lease::record(&self.daemon, self.peer.as_ref(), paths, charge).await;
     }
 
     /// The peer this session serves.
@@ -326,7 +343,10 @@ impl OpHandler for Session {
     /// (`crate::peer_auth`). Other sessions follow the usual rules.
     fn authorize(&mut self, cx: &OpContext) -> Option<Result<(), OpError>> {
         let p = self.peer.as_ref()?;
-        let r = p.count_op().and_then(|()| p.may(cx.op));
+        let r = p
+            .count_op()
+            .and_then(|()| p.may(cx.op))
+            .and_then(|()| p.lent().map_or(Ok(()), |l| l.authorize(cx.op)));
         if let Err(e) = &r {
             tracing::info!("refused: {e}");
         }
@@ -402,7 +422,7 @@ impl OpHandler for Session {
             method,
             ContentAddressMethod::Flat | ContentAddressMethod::Text
         );
-        match (dump == DumpFormat::Nar, flat) {
+        let r = match (dump == DumpFormat::Nar, flat) {
             (true, false) => {
                 add::with_stream(payload, move |r| {
                     add::add_dump(
@@ -463,7 +483,11 @@ impl OpHandler for Session {
                     "NAR"
                 }
             ))),
+        };
+        if let Ok(i) = &r {
+            self.lease_record(vec![i.path.clone()], true).await;
         }
+        r
     }
 
     async fn add_text_to_store(
@@ -473,7 +497,7 @@ impl OpHandler for Session {
     ) -> OpResult<StorePath> {
         let roots = Arc::clone(&self.roots);
         let opt = crate::optimise::auto_optimise(&self.settings);
-        blocking(&self.daemon, move |d| {
+        let r = blocking(&self.daemon, move |d| {
             let text = req.text.into_bytes();
             let size = text.len() as u64;
             Ok(add::add_dump(
@@ -489,11 +513,16 @@ impl OpHandler for Session {
             )?
             .path)
         })
-        .await
+        .await;
+        if let Ok(p) = &r {
+            self.lease_record(vec![p.clone()], true).await;
+        }
+        r
     }
 
     async fn build_paths(&mut self, cx: &OpContext, req: BuildPathsRequest) -> OpResult<()> {
         let targets = build_ops::path_targets(&req.paths);
+        let slot = self.lease_slot().await?;
         let results = build_ops::run(
             &self.request_cx(),
             cx,
@@ -501,6 +530,9 @@ impl OpHandler for Session {
             build_ops::sched_mode(req.mode),
         )
         .await?;
+        drop(slot);
+        self.lease_record(crate::lease::built_paths(&results), true)
+            .await;
         // `Worker::buildPaths`: one failure is re-thrown as itself; with
         // several, the others are logged and the error is "build of …
         // failed".
@@ -516,12 +548,15 @@ impl OpHandler for Session {
     }
 
     async fn ensure_path(&mut self, op: &OpContext, path: StorePath) -> OpResult<()> {
+        let p = path.clone();
         self.with_subst(op, move |cx| {
             cx.substitute(&path)
                 .map(|_| ())
                 .map_err(|(_, msg)| OpError::new(msg))
         })
-        .await
+        .await?;
+        self.lease_record(vec![p], true).await;
+        Ok(())
     }
 
     async fn add_temp_root(&mut self, _: &OpContext, path: StorePath) -> OpResult<()> {
@@ -783,6 +818,7 @@ impl OpHandler for Session {
             build_ops::derivation_target(d, trusted, drv_path, drv)
         })
         .await?;
+        let slot = self.lease_slot().await?;
         let results = build_ops::run(
             &self.request_cx(),
             cx,
@@ -790,6 +826,9 @@ impl OpHandler for Session {
             build_ops::sched_mode(mode),
         )
         .await?;
+        drop(slot);
+        self.lease_record(crate::lease::built_paths(&results), true)
+            .await;
         Ok(results.into_iter().next().flatten().unwrap_or_else(|| {
             BuildResult::failure(BuildFailureStatus::MiscFailure, "the build was cancelled")
         }))
@@ -828,6 +867,15 @@ impl OpHandler for Session {
             }
         })
         .await?;
+        // A lease reads only its lease set (M6b).
+        crate::lease::check_path(
+            &self.daemon,
+            self.peer.as_ref(),
+            ekabuild_wire::worker::Op::NarFromPath,
+            &path,
+        )
+        .await?;
+        let lent = self.peer.as_ref().and_then(|p| p.lent()).cloned();
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(4);
         let d = Arc::clone(&self.daemon);
         let task = tokio::task::spawn_blocking(move || {
@@ -840,6 +888,9 @@ impl OpHandler for Session {
         });
         let mut write_err = None;
         while let Some(chunk) = rx.recv().await {
+            if let Some(l) = &lent {
+                l.read_bytes(chunk.len() as u64);
+            }
             if let Err(e) = sink.write_all(&chunk).await {
                 write_err = Some(op_err(e));
                 break;
@@ -861,8 +912,14 @@ impl OpHandler for Session {
         req: AddToStoreNarRequest,
         payload: &mut Payload<'_>,
     ) -> OpResult<()> {
+        let path = req.info.path.clone();
+        if let Some(l) = self.peer.as_ref().and_then(|p| p.lent()) {
+            l.try_charge(req.info.info.nar_size).map_err(OpError::new)?;
+        }
         self.add_one_nar(req.info, !req.dont_check_sigs, payload)
-            .await
+            .await?;
+        self.lease_record(vec![path], false).await;
+        Ok(())
     }
 
     async fn query_missing(
@@ -920,6 +977,7 @@ impl OpHandler for Session {
         let opt = crate::optimise::auto_optimise(&self.settings);
         let mut batch = Some(add::AddBatch::new(opt));
         let mut failed = None;
+        let mut added = Vec::new();
         loop {
             let info = match reader.next().await.map_err(op_err) {
                 Ok(Some(i)) => i,
@@ -932,6 +990,13 @@ impl OpHandler for Session {
             if let Err(e) = self.check_sigs(&info, !req.dont_check_sigs) {
                 failed = Some(e);
                 break;
+            }
+            if let Some(l) = self.peer.as_ref().and_then(|p| p.lent()) {
+                if let Err(e) = l.try_charge(info.info.nar_size) {
+                    failed = Some(OpError::new(e));
+                    break;
+                }
+                added.push(info.path.clone());
             }
             let d = Arc::clone(&self.daemon);
             let roots = Arc::clone(&self.roots);
@@ -952,6 +1017,9 @@ impl OpHandler for Session {
             Some(mut b) => blocking(&self.daemon, move |d| b.commit(d)).await,
             None => Ok(()),
         };
+        if committed.is_ok() {
+            self.lease_record(added, false).await;
+        }
         match failed {
             Some(e) => Err(e),
             None => committed,
@@ -999,6 +1067,7 @@ impl OpHandler for Session {
         req: BuildPathsRequest,
     ) -> OpResult<Vec<KeyedBuildResult>> {
         let targets = build_ops::path_targets(&req.paths);
+        let slot = self.lease_slot().await?;
         let results = build_ops::run(
             &self.request_cx(),
             cx,
@@ -1006,6 +1075,9 @@ impl OpHandler for Session {
             build_ops::sched_mode(req.mode),
         )
         .await?;
+        drop(slot);
+        self.lease_record(crate::lease::built_paths(&results), true)
+            .await;
         // Cancelled goals are omitted (`entry-points.cc:105-115`).
         Ok(req
             .paths

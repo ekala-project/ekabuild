@@ -192,7 +192,8 @@ impl Store {
         let db = Arc::new(Db::open(
             state_dir.join("db/ekabuild.sqlite"),
             DbOptions {
-                migrations: vec![STORE_MIGRATIONS],
+                // The lease tables are their own domain (M6b).
+                migrations: vec![STORE_MIGRATIONS, crate::lease::LEASE_MIGRATIONS],
                 readers: config.readers.max(1),
                 sync_log: config.sync_log.as_ref().map(|d| d.join(WAL_SYNC_LOG)),
                 ..DbOptions::default()

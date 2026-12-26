@@ -89,6 +89,13 @@ pub const FEATURE_EKABUILD_CAS: &str = "ekabuild-cas-1";
 /// `CasFetch` instead.
 pub const FEATURE_EKABUILD_CAS_STREAM: &str = "ekabuild-cas-stream-1";
 
+/// ekabuild extension: on-demand byte deltas, `CasDeltas`
+/// (`docs/m6-design.md` §7, M6c; [`crate::cas`]), opcode `0x6b08`: the
+/// holder of a target blob computes (or serves cached) a `delta.v1` from a
+/// base blob the asker holds. Only meaningful with [`FEATURE_EKABUILD_CAS`];
+/// without it the asker fetches chunks.
+pub const FEATURE_EKABUILD_CAS_DELTA: &str = "ekabuild-cas-delta-1";
+
 /// ekabuild extension: the peer operations between ekabuildd peers
 /// (`docs/m6-design.md` §2.3; [`crate::peer`]): `PeerHello`, `Ping` and
 /// `InventoryWatch`, opcodes `0x6b10`–`0x6b12`. Independent of

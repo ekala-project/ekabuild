@@ -23,7 +23,7 @@
 //! | any role | `SetOptions`, `SyncWithGC`, `PeerHello`, `Ping`, `PeerGrant` |
 //! | `build` or `serve` | path metadata (`IsValidPath`, `QueryPathInfo`, `QueryValidPaths`, …), `QueryMissing`, `NarFromPath`, `AddTempRoot(s)`, `CasMissing` |
 //! | `build` | `AddToStore`, `AddTextToStore`, `AddToStoreNar`, `AddMultipleToStore`, `BuildPaths`, `BuildPathsWithResults`, `BuildDerivation`, `EnsurePath`, `RegisterDrvOutput`, `CasPushPack`, `CasPushStream`, `CasAdoptPaths` |
-//! | `serve` | `QueryAllValidPaths`, `CasManifests`, `CasFetch`, `CasFetchStream`, `InventorySince`, `InventoryWatch` |
+//! | `serve` | `QueryAllValidPaths`, `CasManifests`, `CasFetch`, `CasFetchStream`, `CasDeltas`, `InventorySince`, `InventoryWatch` |
 //! | `orchestrate` | `PeerFetch` |
 //! | never | `AddIndirectRoot`, `AddPermRoot`, `FindRoots`, `CollectGarbage`, `OptimiseStore`, `VerifyStore`, `AddSignatures`, `AddBuildLog`, `QueryActiveBuilds`, and the recursive-Nix and removed operations |
 //!
@@ -79,7 +79,9 @@ pub(crate) enum Need {
 pub(crate) fn need(op: Op) -> Need {
     use Op::*;
     match op {
-        SetOptions | SyncWithGC | PeerHello | Ping | PeerGrant => Need::Any,
+        SetOptions | SyncWithGC | PeerHello | Ping | PeerGrant | LeaseRedeem | LeaseStatus => {
+            Need::Any
+        }
         PeerFetch => Need::Orchestrate,
         IsValidPath
         | QueryReferrers
@@ -113,12 +115,12 @@ pub(crate) fn need(op: Op) -> Need {
         | CasPushPack
         | CasPushStream
         | CasAdoptPaths => Need::Build,
-        QueryAllValidPaths | CasManifests | CasFetch | CasFetchStream | InventorySince
-        | InventoryWatch => Need::Serve,
+        QueryAllValidPaths | CasManifests | CasFetch | CasFetchStream | CasDeltas
+        | InventorySince | InventoryWatch => Need::Serve,
         AddIndirectRoot | AddPermRoot | FindRoots | CollectGarbage | OptimiseStore
         | VerifyStore | AddSignatures | AddBuildLog | QueryActiveBuilds | SubmitOutput
         | AddToStoreScanning | HasSubstitutes | QueryPathHash | QueryReferences | ExportPath
-        | QueryFailedPaths | ClearFailedPaths | ImportPaths => Need::Never,
+        | QueryFailedPaths | ClearFailedPaths | ImportPaths | LeaseAdmin => Need::Never,
     }
 }
 
@@ -197,6 +199,7 @@ impl PeerRegistry {
             registry: Arc::clone(self),
             mine: AtomicU64::new(0),
             grant: Mutex::new(None),
+            lent: std::sync::OnceLock::new(),
             _permit: permit,
         }))
     }
@@ -281,6 +284,15 @@ pub(crate) struct GrantScope {
 
 /// Operations a grant opens (on its paths and their objects only).
 pub(crate) fn granted_op(op: Op) -> bool {
+    matches!(
+        op,
+        Op::CasManifests | Op::CasFetch | Op::CasFetchStream | Op::CasDeltas
+    )
+}
+
+/// Reads a lease opens on its lease set (`docs/m6-design.md` §3.3):
+/// manifests and objects, not deltas.
+pub(crate) fn lease_op(op: Op) -> bool {
     matches!(op, Op::CasManifests | Op::CasFetch | Op::CasFetchStream)
 }
 
@@ -295,6 +307,8 @@ pub(crate) struct PeerSession {
     mine: AtomicU64,
     /// The grant this session presented (§4.2).
     grant: Mutex<Option<Arc<GrantScope>>>,
+    /// The lease this session's node redeemed (M6b, [`crate::lease`]).
+    lent: std::sync::OnceLock<Arc<crate::lease::Lent>>,
     _permit: tokio::sync::OwnedSemaphorePermit,
 }
 
@@ -314,6 +328,26 @@ impl PeerSession {
         Arc::clone(&self.state)
     }
 
+    /// The lease the session works under, if any.
+    pub(crate) fn lent(&self) -> Option<&Arc<crate::lease::Lent>> {
+        self.lent.get()
+    }
+
+    /// Bind the session to its node's lease.
+    pub(crate) fn set_lent(&self, l: Arc<crate::lease::Lent>) {
+        let _ = self.lent.set(l);
+    }
+
+    /// For a CAS read a lease opens: the lease whose set the arguments
+    /// must stay in (the roles do not allow it, and no grant was
+    /// presented).
+    pub(crate) fn lease_scoped(&self, op: Op) -> Option<&Arc<crate::lease::Lent>> {
+        if !lease_op(op) || self.peer.may(op).is_ok() || self.grant().is_some() {
+            return None;
+        }
+        self.lent()
+    }
+
     /// Record a verified grant (a later one replaces it).
     pub(crate) fn set_grant(&self, g: GrantScope) {
         *self.grant.lock() = Some(Arc::new(g));
@@ -321,11 +355,13 @@ impl PeerSession {
     }
 
     /// Whether the session may use `op`: by its roles, or for the reads a
-    /// grant opens (their arguments are checked against the grant by the
-    /// operation itself, [`Self::scoped`]).
+    /// grant or a lease opens (their arguments are checked against the
+    /// grant or the lease set by the operation itself, [`Self::scoped`],
+    /// [`Self::lease_scoped`]).
     pub(crate) fn may(&self, op: Op) -> Result<(), String> {
         self.peer.may(op).or_else(|e| {
-            if granted_op(op) && self.grant().is_some() {
+            if (granted_op(op) && self.grant().is_some()) || (lease_op(op) && self.lent().is_some())
+            {
                 Ok(())
             } else {
                 Err(e)
@@ -337,6 +373,10 @@ impl PeerSession {
     /// (`serve`), else the grant whose scope its arguments must stay in.
     pub(crate) fn scoped(&self, op: Op) -> Option<Arc<GrantScope>> {
         if !granted_op(op) || self.peer.may(op).is_ok() {
+            return None;
+        }
+        if lease_op(op) && self.grant().is_none() && self.lent().is_some() {
+            // Within the lease set instead (`crate::lease::check_read`).
             return None;
         }
         Some(self.grant().unwrap_or_default())
@@ -375,6 +415,18 @@ impl PeerSession {
             });
         match r {
             Ok(_) => {
+                // A lease's pushes count against its disk quota too.
+                if let Some(l) = self.lent()
+                    && let Err(e) = l.try_charge(n)
+                {
+                    let _ =
+                        self.state
+                            .pending
+                            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |p| {
+                                Some(p.saturating_sub(n))
+                            });
+                    return Err(e);
+                }
                 self.mine.fetch_add(n, Ordering::SeqCst);
                 Ok(())
             }
@@ -515,6 +567,7 @@ mod tests {
             (Op::CasManifests, Need::Serve),
             (Op::CasFetch, Need::Serve),
             (Op::CasFetchStream, Need::Serve),
+            (Op::CasDeltas, Need::Serve),
             (Op::InventorySince, Need::Serve),
             (Op::InventoryWatch, Need::Serve),
         ] {

@@ -1462,6 +1462,16 @@ async fn build_node(
     } else {
         Vec::new()
     };
+    // M6c: home's chunk samples of the closure, when some machine pushes
+    // its own (`docs/m6-design.md` §5).
+    if multi && set.wants_samples() {
+        let have: Vec<StorePath> = meta.keys().cloned().collect();
+        for (p, k) in inner.store.path_samples(have).await? {
+            if let Some(m) = meta.get_mut(&p) {
+                m.samples = Some(k);
+            }
+        }
+    }
     let shape = JobShape {
         system: String::from_utf8_lossy(&drv.platform).into_owned(),
         required_features: options.get_required_system_features(drv_type),

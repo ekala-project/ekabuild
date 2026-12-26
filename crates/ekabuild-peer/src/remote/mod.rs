@@ -315,6 +315,9 @@ pub struct TransferCounters {
     pub cas_staged_paths: u64,
     /// Of `fetched_paths`, those copied back by CAS delta.
     pub cas_fetched_paths: u64,
+    /// Byte deltas (`CasDeltas`, `docs/m6-design.md` §7) applied instead
+    /// of fetching a file's chunks.
+    pub cas_deltas_applied: u64,
     /// Of `staged_paths`/`staged_bytes`, those relayed from another
     /// machine through home (`docs/m5-design.md` §4.1): intermediates on
     /// home's link.
@@ -338,6 +341,7 @@ struct Counters {
     connections: AtomicU64,
     cas_staged_paths: AtomicU64,
     cas_fetched_paths: AtomicU64,
+    cas_deltas_applied: AtomicU64,
     relayed_paths: AtomicU64,
     relayed_bytes: AtomicU64,
     peer_paths: AtomicU64,
@@ -525,6 +529,7 @@ impl RemoteMachine {
             connections: c.connections.load(Ordering::Relaxed),
             cas_staged_paths: c.cas_staged_paths.load(Ordering::Relaxed),
             cas_fetched_paths: c.cas_fetched_paths.load(Ordering::Relaxed),
+            cas_deltas_applied: c.cas_deltas_applied.load(Ordering::Relaxed),
             relayed_paths: c.relayed_paths.load(Ordering::Relaxed),
             relayed_bytes: c.relayed_bytes.load(Ordering::Relaxed),
             peer_paths: c.peer_paths.load(Ordering::Relaxed),
@@ -663,6 +668,7 @@ impl Core {
                     cfg.version = cfg.version.with_features([
                         ekabuild_wire::version::FEATURE_EKABUILD_CAS,
                         ekabuild_wire::version::FEATURE_EKABUILD_CAS_STREAM,
+                        ekabuild_wire::version::FEATURE_EKABUILD_CAS_DELTA,
                         ekabuild_wire::version::FEATURE_EKABUILD_PEER,
                     ]);
                     ekabuild_wire::client::WorkerClient::handshake(r, w, cfg)
@@ -1250,6 +1256,10 @@ macro_rules! remote_executor_impl {
                     .get(source)
                     .filter(|e| e.samples() > 0)
                     .map(|e| e.get())
+            }
+
+            fn chunk_samples(&self) -> Option<&ekabuild_sched::place::ChunkSamples> {
+                self.machine.0.peer.chunk_samples()
             }
         }
     };

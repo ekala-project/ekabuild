@@ -26,10 +26,15 @@ use super::endpoint::{ALPN, CLOSE_REFUSED};
 /// admitted too, but only to present a grant: their sessions hold no role
 /// and the daemon closes a connection that has not presented a valid grant
 /// soon (as a lease redemption, §8.1).
+///
+/// With [`AllowList::admit_for_redemption`] (the daemon lent a lease that
+/// is not redeemed yet, §3.1), other nodes are admitted to redeem it, under
+/// the same rule.
 #[derive(Clone, Default)]
 pub struct AllowList {
     ids: Arc<RwLock<BTreeSet<EndpointId>>>,
     grants: Arc<AtomicBool>,
+    redeem: Arc<AtomicBool>,
 }
 
 impl std::fmt::Debug for AllowList {
@@ -45,6 +50,7 @@ impl AllowList {
         Self {
             ids: Arc::new(RwLock::new(ids.into_iter().collect())),
             grants: Arc::default(),
+            redeem: Arc::default(),
         }
     }
 
@@ -57,6 +63,10 @@ impl AllowList {
         self.ids.write().insert(id);
     }
 
+    pub fn remove(&self, id: &EndpointId) {
+        self.ids.write().remove(id);
+    }
+
     /// Whether `id` is in the list.
     pub fn contains(&self, id: &EndpointId) -> bool {
         self.ids.read().contains(id)
@@ -67,10 +77,17 @@ impl AllowList {
         self.grants.store(on, Ordering::SeqCst);
     }
 
+    /// Admit unknown nodes to redeem a lease (see the type's docs).
+    pub fn admit_for_redemption(&self, on: bool) {
+        self.redeem.store(on, Ordering::SeqCst);
+    }
+
     /// Whether a connection from `id` is accepted: it is listed, or
-    /// unknown nodes may present grants.
+    /// unknown nodes may present grants or redeem a lease.
     pub fn admits(&self, id: &EndpointId) -> bool {
-        self.contains(id) || self.grants.load(Ordering::SeqCst)
+        self.contains(id)
+            || self.grants.load(Ordering::SeqCst)
+            || self.redeem.load(Ordering::SeqCst)
     }
 }
 

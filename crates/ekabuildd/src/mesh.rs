@@ -20,6 +20,11 @@
 //!   them presented a valid grant. The node key also signs the grants this
 //!   daemon issues as an orchestrator.
 //!
+//! - **Leases** (§3, [`crate::lease`]): while a lent lease is open,
+//!   unknown nodes are admitted to redeem it (`LeaseRedeem`), closed after
+//!   [`GRANT_DEADLINE`] unless they did; the node that redeemed it is then
+//!   admitted, and its sessions hold role `build` within the lease.
+//!
 //! Peer sessions are **never trusted users** (§8.2): each stream is served
 //! with a [`crate::peer_auth::PeerSession`] (the node id, its `peer-allow`
 //! roles), which authorises every operation by role and charges the
@@ -62,6 +67,8 @@ pub(crate) struct Mesh {
     /// Grant nonces seen, with their subject and expiry (§8.1: a nonce is
     /// never honoured for another grant).
     pub(crate) nonces: parking_lot::Mutex<HashMap<[u8; 16], SeenGrant>>,
+    /// Leases lent and borrowed (M6b).
+    pub(crate) leases: crate::lease::LeaseBook,
 }
 
 /// A grant whose nonce was seen: its encoding and expiry.
@@ -80,7 +87,18 @@ impl Mesh {
             peers: Arc::new(PeerRegistry::new(settings)),
             node_key: std::sync::OnceLock::new(),
             nonces: parking_lot::Mutex::new(HashMap::new()),
+            leases: crate::lease::LeaseBook::default(),
         }
+    }
+
+    /// The listening endpoint, once it is up.
+    pub(crate) fn endpoint(&self) -> Option<Endpoint> {
+        crate::state::lock(&self.endpoint).clone()
+    }
+
+    /// Whether `node` has a `peer-allow` entry.
+    pub(crate) fn has_allow_entry(&self, node: &str) -> bool {
+        self.settings.roles(node).is_some()
     }
 
     /// The node key (created if there is none): this daemon's identity,
@@ -111,9 +129,22 @@ impl Mesh {
 
     /// A session for `node` (lowercase hex), with its `peer-allow`
     /// roles; `None` if it has `peer-max-streams` sessions open already.
+    /// A node without one that holds a live lease here gets `build`
+    /// within the lease (M6b).
     pub(crate) fn open_session(&self, node: &str) -> Option<Arc<PeerSession>> {
-        let roles = self.settings.roles(node).unwrap_or_default();
-        self.peers.open(node, roles, None)
+        let roles = self.settings.roles(node);
+        if roles.is_none()
+            && let Some(l) = self.leases.bound(node)
+        {
+            let s = self.peers.open(
+                node,
+                [PeerRole::Build].into_iter().collect(),
+                Some(l.id().to_owned()),
+            )?;
+            s.set_lent(l);
+            return Some(s);
+        }
+        self.peers.open(node, roles.unwrap_or_default(), None)
     }
 
     /// Dials `ekabuild://` machines (the M5 pool's transport).
@@ -169,6 +200,8 @@ fn allowed(s: &PeerSettings) -> Vec<EndpointId> {
 pub(crate) async fn start(daemon: &Arc<Daemon>) -> Result<(), BoxError> {
     let mesh = &daemon.mesh;
     if mesh.settings.listen.is_empty() {
+        // Borrowed leases still come back (they dial out).
+        crate::lease::start(daemon, None);
         return Ok(());
     }
     let cfg = endpoint_config(&mesh.key_path, &mesh.settings, true)()?;
@@ -184,6 +217,7 @@ pub(crate) async fn start(daemon: &Arc<Daemon>) -> Result<(), BoxError> {
     );
     mesh.connector.set_endpoint(ep.clone()).await;
     *crate::state::lock(&mesh.endpoint) = Some(ep.clone());
+    crate::lease::start(daemon, Some(allow.clone()));
     let weak = Arc::downgrade(daemon);
     let handler: StreamHandler = Arc::new(move |s: PeerStream| Box::pin(session(weak.clone(), s)));
     tokio::spawn(accept_loop(ep, allow, handler));
@@ -212,14 +246,22 @@ async fn session(daemon: Weak<Daemon>, s: PeerStream) {
         return;
     };
     tracing::debug!("session from peer {node}");
-    if daemon.mesh.settings.roles(&node.to_string()).is_none() {
-        // Admitted only to present a grant (§4.2): closed unless the node
-        // did so in time.
+    if let Some(l) = peer.lent() {
+        // Closed when the lease ends (M6b).
+        l.track(conn.clone());
+    } else if daemon.mesh.settings.roles(&node.to_string()).is_none() {
+        // Admitted only to present a grant (§4.2) or redeem a lease
+        // (§3.1): closed unless the node did so in time.
         let state = peer.node_state();
         let c = conn.clone();
+        let weak = Arc::downgrade(&daemon);
+        let id = node.to_string();
         tokio::spawn(async move {
             tokio::time::sleep(GRANT_DEADLINE).await;
-            if !state.granted() {
+            let leased = weak
+                .upgrade()
+                .is_some_and(|d| d.mesh.leases.bound(&id).is_some());
+            if !state.granted() && !leased {
                 tracing::info!(
                     "closing the connection of peer {}: no valid grant",
                     node.fmt_short()

@@ -21,7 +21,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use ekabuild_wire::peer::{NodeInfo, WATCH_HEARTBEAT, WatchRequest};
+use ekabuild_sched::place::{ChunkSample, ChunkSamples};
+use ekabuild_wire::cas::InventoryDelta;
+use ekabuild_wire::peer::{
+    NodeInfo, SAMPLE_DIVISOR, SampleDelta, WATCH_HEARTBEAT, WatchEntry, WatchRequest,
+};
 use parking_lot::Mutex;
 use tokio::time::Instant;
 
@@ -45,6 +49,10 @@ pub(crate) struct PeerState {
     watching: AtomicBool,
     /// Entries the watch applied (deltas and heartbeats).
     events: AtomicU64,
+    /// The watch asks for chunk samples (the peer samples as we do).
+    sampling: AtomicBool,
+    /// The peer's chunk sample (M6c, `docs/m6-design.md` §5).
+    samples: ChunkSamples,
 }
 
 impl PeerState {
@@ -58,6 +66,13 @@ impl PeerState {
 
     pub(crate) fn events(&self) -> u64 {
         self.events.load(Ordering::SeqCst)
+    }
+
+    /// The peer's chunk sample once the watch asks for one.
+    pub(crate) fn chunk_samples(&self) -> Option<&ChunkSamples> {
+        self.sampling
+            .load(Ordering::SeqCst)
+            .then_some(&self.samples)
     }
 }
 
@@ -79,11 +94,18 @@ pub(crate) async fn hello(core: &Core, conn: &mut RemoteConn) -> Result<(), Stri
     if !c.has_peer() {
         return Ok(());
     }
-    let info = Arc::new(
-        c.peer_hello(&our_info(core))
-            .await
-            .map_err(|e| format!("peer hello: {e}"))?,
-    );
+    let info = match c.peer_hello(&our_info(core)).await {
+        Ok(i) => Arc::new(i),
+        // An ekabuildd that does not take us as a peer (an untrusted
+        // socket or ssh session, e.g. behind an ekapkgs lease's
+        // `--force-untrusted`) refuses the operation, recoverably: the
+        // connection is a plain worker-protocol one.
+        Err(ekabuild_wire::client::ClientError::Remote(e)) => {
+            tracing::debug!("'{}' refused peer hello: {}", core.uri, e.msg);
+            return Ok(());
+        }
+        Err(e) => return Err(format!("peer hello: {e}")),
+    };
     tracing::debug!(
         "'{}' is {} ({}), roles here: {}",
         core.uri,
@@ -161,25 +183,34 @@ async fn run_watch(weak: Weak<Core>) {
 /// Follow one watch stream on `conn` until it breaks. `Ok(true)`: it
 /// delivered entries before ending.
 async fn watch_on(weak: &Weak<Core>, conn: &mut RemoteConn) -> Result<bool, String> {
-    let Client::Worker(c) = &mut conn.client else {
-        return Err("not a worker-protocol connection".into());
-    };
     let (epoch, seq, ttl) = {
         let core = weak.upgrade().ok_or("the machine was removed")?;
         let (e, s) = core.inv_sync.position().unwrap_or((0, 0));
         (e, s, core.settings.inventory_ttl)
     };
+    // Chunk samples (M6c) when the peer samples with our `k`.
+    let samples = conn
+        .hello
+        .as_ref()
+        .is_some_and(|h| h.sample_divisor == SAMPLE_DIVISOR);
     let req = WatchRequest {
         epoch,
         seq,
-        samples: false,
+        samples,
+    };
+    let Client::Worker(c) = &mut conn.client else {
+        return Err("not a worker-protocol connection".into());
     };
     let mut stream = c.inventory_watch(&req).await.map_err(|e| e.to_string())?;
     let mut got = false;
     let mut refreshed = Instant::now();
     loop {
-        let next = tokio::time::timeout(WATCH_HEARTBEAT * 3, stream.next_inventory()).await;
-        let d = match next {
+        let next =
+            tokio::time::timeout(WATCH_HEARTBEAT * 3, stream.next_watch_entry(samples)).await;
+        let WatchEntry {
+            inventory: d,
+            samples: smp,
+        } = match next {
             Err(_) => return Err("the watch went silent".into()),
             Ok(Err(e)) => return Err(e.to_string()),
             Ok(Ok(None)) => return Ok(got),
@@ -195,8 +226,34 @@ async fn watch_on(weak: &Weak<Core>, conn: &mut RemoteConn) -> Result<bool, Stri
             refreshed = Instant::now();
         }
         super::cas::apply(&core, &d, refresh, "watch");
+        if let Some(smp) = smp {
+            apply_samples(&core, &d, smp);
+        }
         got = true;
         core.peer.watching.store(true, Ordering::SeqCst);
         core.peer.events.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// Apply the chunk samples of a watch entry to the machine's sample.
+fn apply_samples(core: &Core, d: &InventoryDelta, s: SampleDelta) {
+    if s.is_empty() && d.removed.is_empty() {
+        return;
+    }
+    core.peer.sampling.store(true, Ordering::SeqCst);
+    let full = s.full;
+    let n = s.added.len();
+    core.peer.samples.apply(
+        full,
+        s.added.into_iter().map(|a| ChunkSample {
+            key: a.digest,
+            stored_len: a.stored_len,
+        }),
+        s.removed,
+        s.paths,
+        d.removed.iter().cloned(),
+    );
+    if full {
+        tracing::debug!("chunk sample of '{}': {n} sampled chunks", core.uri);
     }
 }

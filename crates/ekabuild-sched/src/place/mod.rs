@@ -14,7 +14,10 @@ mod set;
 pub use cost::{
     Choice, Cost, CostInput, Ewma, ExecStats, KeepIntermediates, PlaceConfig, Scored, choose, cost,
 };
-pub use inventory::{Held, Holders, Observed, ObservedSource, PathInventory, PathMeta, Presence};
+pub use inventory::{
+    ChunkSample, ChunkSamples, Held, Holders, MIN_SAMPLES, Observed, ObservedSource, PathInventory,
+    PathMeta, Presence, SAMPLE_K, SampleEstimate, SampleKey, estimate_missing,
+};
 pub use log::Decision;
 pub use machine::{Health, MachineSpec};
 pub use plan::{StagePath, StageSource, StagingPlan};

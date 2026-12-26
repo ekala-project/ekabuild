@@ -1,8 +1,11 @@
 //! Path inventories (`docs/m5-design.md` §3.1; OR §3.2–3.3, §6 (a)): what
 //! each remote holds, and which remote-only outputs exist (Decision 8's
-//! `AvailableRemote`).
+//! `AvailableRemote`). M6c (`docs/m6-design.md` §5): the chunk samples an
+//! ekabuildd peer pushes ([`ChunkSamples`]) and the missing-bytes
+//! estimate built on them ([`estimate_missing`]).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 use std::time::Duration;
 
 use ekabuild_core::{DrvOutput, StorePath};
@@ -16,6 +19,191 @@ use crate::executor::ExecutorId;
 pub struct PathMeta {
     pub nar_size: u64,
     pub references: BTreeSet<StorePath>,
+    /// The path's sampled chunks at home (`K_p`, M6c), when known.
+    pub samples: Option<Arc<[ChunkSample]>>,
+}
+
+/// A sampled chunk's BLAKE3 digest (`ekacas::Digest::is_sampled`).
+pub type SampleKey = [u8; 32];
+
+/// One sampled chunk and its stored (compressed) size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ChunkSample {
+    pub key: SampleKey,
+    pub stored_len: u64,
+}
+
+/// The sample divisor `k` every party uses (`docs/m6-design.md` §5).
+pub const SAMPLE_K: u64 = 64;
+
+/// Below this many sampled chunks in a job's needed set the estimate's
+/// error (∝ 1/√n) is too large; placement uses `ρ(e)` (§5).
+pub const MIN_SAMPLES: usize = 32;
+
+#[derive(Debug, Default)]
+struct SampleState {
+    /// Whether a full sample was received (and not invalidated since).
+    ready: bool,
+    present: HashMap<SampleKey, u64>,
+    /// Sampled chunks of the paths the peer pushed (`+paths`).
+    paths: HashMap<StorePath, Arc<[SampleKey]>>,
+    /// Bumped by every change, for caches.
+    generation: u64,
+}
+
+/// An ekabuildd peer's chunk sample (`InventoryWatch` with `samples`):
+/// the sampled chunks its CAS holds, and the sampled chunks of the paths
+/// it holds. A hint for placement like the path inventory.
+#[derive(Debug, Default)]
+pub struct ChunkSamples {
+    state: RwLock<SampleState>,
+}
+
+impl ChunkSamples {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Whether a full sample has arrived: until then nothing is estimated.
+    pub fn is_ready(&self) -> bool {
+        self.state.read().ready
+    }
+
+    /// Sampled chunks the peer holds.
+    pub fn len(&self) -> usize {
+        self.state.read().present.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Changes whenever the sample does.
+    pub fn generation(&self) -> u64 {
+        self.state.read().generation
+    }
+
+    /// Apply a pushed entry: with `full`, `added` and `paths` replace
+    /// everything; otherwise they are changes. `gone` are paths the peer no
+    /// longer holds (its `−paths`).
+    pub fn apply(
+        &self,
+        full: bool,
+        added: impl IntoIterator<Item = ChunkSample>,
+        removed: impl IntoIterator<Item = SampleKey>,
+        paths: impl IntoIterator<Item = (StorePath, Vec<SampleKey>)>,
+        gone: impl IntoIterator<Item = StorePath>,
+    ) {
+        let mut st = self.state.write();
+        if full {
+            st.present.clear();
+            st.paths.clear();
+            st.ready = true;
+        }
+        for c in added {
+            st.present.insert(c.key, c.stored_len);
+        }
+        for k in removed {
+            st.present.remove(&k);
+        }
+        for p in gone {
+            st.paths.remove(&p);
+        }
+        for (p, ks) in paths {
+            st.paths.insert(p, ks.into());
+        }
+        st.generation += 1;
+    }
+
+    /// Optimistically, after a staging: these chunks are there now.
+    pub fn mark_present(&self, chunks: impl IntoIterator<Item = ChunkSample>) {
+        let mut st = self.state.write();
+        for c in chunks {
+            st.present.insert(c.key, c.stored_len);
+        }
+        st.generation += 1;
+    }
+
+    /// A lost watch or a new epoch: nothing is estimated until the next
+    /// full sample.
+    pub fn invalidate(&self) {
+        let mut st = self.state.write();
+        st.ready = false;
+        st.generation += 1;
+    }
+
+    pub fn contains(&self, key: &SampleKey) -> bool {
+        self.state.read().present.contains_key(key)
+    }
+
+    /// The sampled chunks of `path` as the peer pushed them, with the
+    /// peer's stored sizes (`K_p` for a path home does not hold).
+    pub fn path_samples(&self, path: &StorePath) -> Option<Vec<ChunkSample>> {
+        let st = self.state.read();
+        let ks = st.paths.get(path)?;
+        Some(
+            ks.iter()
+                .filter_map(|k| {
+                    st.present.get(k).map(|&stored_len| ChunkSample {
+                        key: *k,
+                        stored_len,
+                    })
+                })
+                .collect(),
+        )
+    }
+
+    /// Run `f` with a membership test that holds the read lock once.
+    pub fn with<R>(&self, f: impl FnOnce(&dyn Fn(&SampleKey) -> bool) -> R) -> R {
+        let st = self.state.read();
+        f(&|k| st.present.contains_key(k))
+    }
+}
+
+/// A sample estimate of missing CAS bytes (`docs/m6-design.md` §5).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct SampleEstimate {
+    /// `k · Σ stored_size(c)` over the needed sampled chunks `c` the
+    /// executor lacks.
+    pub missing_bytes: f64,
+    /// Distinct sampled chunks in the needed set (`n`; the relative error
+    /// is about `1/√n`).
+    pub needed: usize,
+    /// Of those, the ones the executor lacks.
+    pub missing: usize,
+}
+
+impl SampleEstimate {
+    /// Whether the estimate has enough samples to be used ([`MIN_SAMPLES`]).
+    pub fn usable(&self) -> bool {
+        self.needed >= MIN_SAMPLES
+    }
+}
+
+/// `est_missing_bytes(N, e) = k · Σ_{c ∈ N ∩ S, c ∉ sample(e)} stored(c)`
+/// (OR §3.2): `needed` are the sampled chunks of the job's missing inputs
+/// (`K_p` for each), counted once each however many paths share them;
+/// `has` is the executor's sample. Unbiased for the stored bytes of the
+/// missing chunks, because sampling is uniform in the digest.
+pub fn estimate_missing<'a>(
+    needed: impl IntoIterator<Item = &'a ChunkSample>,
+    has: impl Fn(&SampleKey) -> bool,
+    k: u64,
+) -> SampleEstimate {
+    let mut seen: HashSet<SampleKey> = HashSet::new();
+    let mut e = SampleEstimate::default();
+    for c in needed {
+        if !seen.insert(c.key) {
+            continue;
+        }
+        e.needed += 1;
+        if !has(&c.key) {
+            e.missing += 1;
+            e.missing_bytes += c.stored_len as f64;
+        }
+    }
+    e.missing_bytes *= k as f64;
+    e
 }
 
 /// How an inventory entry was learnt.
@@ -227,6 +415,127 @@ impl Holders {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
+
+    /// SplitMix64, for uniform pseudo-random digests.
+    fn mix(x: u64) -> u64 {
+        let mut z = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    /// A generated store: chunk `i` of universe `seed` has a uniform
+    /// digest and a stored size of 1–64 KiB (FastCDC-like bounds).
+    fn chunk(seed: u64, i: u64) -> (SampleKey, u64) {
+        let mut k = [0u8; 32];
+        for (j, part) in k.chunks_mut(8).enumerate() {
+            part.copy_from_slice(&mix(seed ^ mix(i * 4 + j as u64)).to_le_bytes());
+        }
+        let size = 1024 + mix(seed.wrapping_add(i).wrapping_mul(31)) % (63 * 1024);
+        (k, size)
+    }
+
+    /// The sample rule (`ekacas::Digest::is_sampled`, k = 64).
+    fn sampled(k: &SampleKey) -> bool {
+        let mut b = [0u8; 8];
+        b.copy_from_slice(&k[..8]);
+        u64::from_le_bytes(b) <= u64::MAX / SAMPLE_K
+    }
+
+    /// One trial: `n` needed chunks, each held by the executor with
+    /// probability `held`. Returns (estimate, exact missing bytes).
+    fn trial(seed: u64, n: u64, held: f64) -> (SampleEstimate, f64) {
+        let mut exact = 0.0;
+        let mut needed = Vec::new();
+        let mut has: HashSet<SampleKey> = HashSet::new();
+        for i in 0..n {
+            let (key, stored_len) = chunk(seed, i);
+            let holds = (mix(seed ^ 0x5555 ^ i) as f64 / u64::MAX as f64) < held;
+            if holds {
+                has.insert(key);
+            } else {
+                exact += stored_len as f64;
+            }
+            if sampled(&key) {
+                needed.push(ChunkSample { key, stored_len });
+            }
+        }
+        // Duplicates (shared chunks of several paths) count once.
+        let dup = needed.first().copied();
+        needed.extend(dup);
+        (
+            estimate_missing(&needed, |k| has.contains(k), SAMPLE_K),
+            exact,
+        )
+    }
+
+    #[test]
+    fn estimate_is_unbiased() {
+        // Mean relative error over many generated stores: no bias beyond
+        // the noise of the mean (σ ≈ 7%/√300 ≈ 0.4%).
+        let trials = 300;
+        let mut sum = 0.0;
+        for seed in 0..trials {
+            let (e, exact) = trial(seed, 20_000, 0.6);
+            assert!(e.usable());
+            sum += (e.missing_bytes - exact) / exact;
+        }
+        let bias = sum / trials as f64;
+        assert!(bias.abs() < 0.02, "bias {bias}");
+    }
+
+    proptest! {
+        /// The estimate is within 6σ of the exact missing bytes, where
+        /// σ ≈ √((1 + cv²) / m) relative for m sampled missing chunks
+        /// (cv ≤ 0.6 for sizes uniform in 1–64 KiB); it falls back below
+        /// [`MIN_SAMPLES`].
+        #[test]
+        fn estimate_error_is_bounded(seed in any::<u64>(), n in 100u64..40_000, held in 0.0f64..0.95) {
+            let (e, exact) = trial(seed, n, held);
+            prop_assert_eq!(e.usable(), e.needed >= MIN_SAMPLES);
+            let m = (n as f64 * (1.0 - held) / SAMPLE_K as f64).max(1.0);
+            if e.usable() && m >= 16.0 {
+                let sigma = (1.36 / m).sqrt();
+                let rel = (e.missing_bytes - exact).abs() / exact;
+                prop_assert!(rel < 6.0 * sigma, "rel {} sigma {} m {}", rel, sigma, m);
+            }
+            if exact == 0.0 {
+                prop_assert_eq!(e.missing_bytes, 0.0);
+            }
+        }
+    }
+
+    #[test]
+    fn samples_apply_and_invalidate() {
+        let s = ChunkSamples::new();
+        assert!(!s.is_ready());
+        let c = |i: u8, n: u64| ChunkSample {
+            key: [i; 32],
+            stored_len: n,
+        };
+        let p = |n: &str| StorePath::from_base_name(&format!("{}-{n}", "1".repeat(32))).unwrap();
+        s.apply(
+            true,
+            [c(1, 10), c(2, 20)],
+            [],
+            [(p("a"), vec![[1; 32], [9; 32]])],
+            [],
+        );
+        assert!(s.is_ready() && s.len() == 2 && s.contains(&[2; 32]));
+        // Per-path samples carry the peer's sizes; unknown keys drop.
+        assert_eq!(s.path_samples(&p("a")), Some(vec![c(1, 10)]));
+        s.apply(false, [c(3, 30)], [[1; 32]], [], [p("a")]);
+        assert!(!s.contains(&[1; 32]) && s.contains(&[3; 32]));
+        assert_eq!(s.path_samples(&p("a")), None);
+        let g = s.generation();
+        s.mark_present([c(4, 1)]);
+        assert!(s.contains(&[4; 32]) && s.generation() > g);
+        s.invalidate();
+        assert!(!s.is_ready());
+        s.apply(true, [c(5, 5)], [], [], []);
+        assert!(s.is_ready() && s.len() == 1);
+    }
 
     fn p(n: &str) -> StorePath {
         StorePath::from_base_name(&format!("{}-{n}", "0".repeat(32))).unwrap()

@@ -19,8 +19,8 @@ use ekabuild_core::{
     HashAlgo, StorePath, UnkeyedValidPathInfo,
 };
 use ekabuild_sched::place::{
-    ExecStats, KeepIntermediates, MachineSpec, PathInventory, PathMeta, PlaceConfig, StageSource,
-    StagingPlan,
+    ChunkSample, ChunkSamples, ExecStats, KeepIntermediates, MachineSpec, PathInventory, PathMeta,
+    PlaceConfig, StageSource, StagingPlan,
 };
 use ekabuild_sched::{
     BuildEvent, BuildJob, EventSink, Executor, ExecutorId, ExecutorSet, FetchError, Grant,
@@ -97,6 +97,8 @@ struct FakeRemote {
     plans: Mutex<Vec<StagingPlan>>,
     /// Runs left whose `Peer`/`Relay` sources are lost at staging.
     lose_holders: AtomicUsize,
+    /// Its chunk sample (M6c), once one was applied.
+    chunks: ChunkSamples,
 }
 
 impl FakeRemote {
@@ -156,6 +158,7 @@ impl FakeRemote {
             peer: std::sync::atomic::AtomicBool::new(false),
             plans: Mutex::new(Vec::new()),
             lose_holders: AtomicUsize::new(0),
+            chunks: ChunkSamples::new(),
         })
     }
 
@@ -376,6 +379,10 @@ impl RemoteExecutor for FakeRemote {
             .load(Ordering::SeqCst)
             .then(|| format!("node-{}", self.name))
     }
+
+    fn chunk_samples(&self) -> Option<&ChunkSamples> {
+        self.chunks.is_ready().then_some(&self.chunks)
+    }
 }
 
 /// A scheduler over the local fake executor and fake remotes.
@@ -455,6 +462,7 @@ fn source(store: &FakeStore, name: &str, size: u64) -> StorePath {
         PathMeta {
             nar_size: size,
             references: BTreeSet::new(),
+            samples: None,
         },
     );
     p
@@ -477,6 +485,63 @@ async fn affinity_follows_the_inputs() {
     let d = f.sched.executors().decisions();
     let line = d.last().unwrap().to_string();
     assert!(line.starts_with("place ") && line.contains(" -> r2 ") && line.contains("alt=r1"));
+}
+
+/// M6c (`docs/m6-design.md` §5): after a mass rebuild no machine holds
+/// the input *path*, but one holds most of its *chunks* (yesterday's
+/// generation): with chunk samples placement picks it; without, the
+/// machines tie.
+#[tokio::test(start_paused = true)]
+async fn chunk_samples_pick_the_chunk_richer_machine() {
+    let key = |i: u32| {
+        let mut k = [0u8; 32];
+        k[..4].copy_from_slice(&i.to_le_bytes());
+        k
+    };
+    let chunks: Vec<ChunkSample> = (0..200)
+        .map(|i| ChunkSample {
+            key: key(i),
+            stored_len: 40_000,
+        })
+        .collect();
+    for first_rich in [false, true] {
+        let store = Arc::new(FakeStore::default());
+        let src = sp("big");
+        store.add_valid(&src);
+        store.meta.lock().insert(
+            src.clone(),
+            PathMeta {
+                nar_size: 1_000_000_000,
+                references: BTreeSet::new(),
+                samples: Some(chunks.clone().into()),
+            },
+        );
+        let rich = FakeRemote::new("rich", 1, 1.0);
+        // More free slots: without samples, the near-tie goes to `poor`.
+        let poor = FakeRemote::new("poor", 2, 1.0);
+        // `rich` holds 90% of the chunks, `poor` 10%; neither the path.
+        let held = |n: usize| chunks.iter().take(n).copied().collect::<Vec<_>>();
+        rich.chunks.apply(true, held(180), [], [], []);
+        poor.chunks.apply(true, held(20), [], [], []);
+        let remotes = if first_rich {
+            vec![rich, poor]
+        } else {
+            vec![poor, rich]
+        };
+        let f = Fleet::new(1, remotes, store);
+        let x = f.store.drv("x", &[], &[&src]);
+        assert_eq!(f.build(&[&x], no_local()).await, vec![BUILT]);
+        let r = usize::from(!first_rich);
+        assert_eq!(f.remotes[r].name, "rich");
+        assert_eq!(f.remotes[r].built("x"), 1);
+        let d = f.sched.executors().decisions();
+        let line = d.last().unwrap().to_string();
+        assert!(line.contains(" -> rich "), "{line}");
+    }
+    // Too few samples (< 32): no estimate, the ρ path (a tie).
+    let few: Vec<ChunkSample> = chunks.iter().take(31).copied().collect();
+    let e = ekabuild_sched::place::estimate_missing(&few, |_| false, 64);
+    assert!(!e.usable());
 }
 
 /// The affine machine is busy: wait for it when shipping costs more than

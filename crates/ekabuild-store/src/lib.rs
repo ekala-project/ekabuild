@@ -27,6 +27,9 @@
 //! - M5 (`docs/m5-design.md` §2.4): the [`inventory`] journal of valid
 //!   paths ([`Store::inventory_since`]) that ekabuildd builders serve to
 //!   their orchestrators.
+//! - M6c (`docs/m6-design.md` §5): [`samples`], the chunk samples that
+//!   peers push with their inventories ([`Store::samples_since`],
+//!   [`Store::path_samples`]).
 //!
 //! See `docs/m1-design.md`.
 
@@ -41,6 +44,7 @@ mod import;
 mod index_db;
 mod ingest;
 pub mod inventory;
+pub mod lease;
 pub mod manifest;
 mod materialise;
 pub mod objects;
@@ -50,6 +54,7 @@ pub mod powerloss;
 mod read_only;
 pub mod recovery;
 mod render;
+pub mod samples;
 mod store;
 mod syncfs;
 pub mod testutil;

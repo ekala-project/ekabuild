@@ -30,7 +30,9 @@ use ekabuild_core::StorePath;
 use ekabuild_peer::iroh::{EndpointId, IrohConnector, PeerTarget};
 use ekabuild_peer::remote::grant::verify_grant;
 use ekabuild_wire::cas::{self as wcas, ObjectKey, Reader};
-use ekabuild_wire::client::cas::{CasLink, PackSink, ResumeOptions, fetch_resumable};
+use ekabuild_wire::client::cas::{
+    CasLink, DeltaSink, PackSink, ResumeOptions, fetch_deltas, fetch_resumable,
+};
 use ekabuild_wire::client::{WorkerClient, WorkerClientConfig};
 use ekabuild_wire::daemon::OpError;
 use ekabuild_wire::peer::{FetchStatus, PeerFetchReport, PeerFetchRequest, SignedGrant};
@@ -179,6 +181,12 @@ pub(crate) fn check_scope(
                 return Err(outside("an object"));
             }
         }
+        Op::CasDeltas => {
+            let wants = wcas::decode_delta_wants(body).map_err(op_err)?;
+            if !crate::peer_delta::targets_in(&wants, &scope.keys) {
+                return Err(outside("a delta target"));
+            }
+        }
         _ => return Err(outside("the operation")),
     }
     Ok(())
@@ -210,6 +218,7 @@ impl SourceLink {
         cfg.version = cfg.version.with_features([
             ekabuild_wire::version::FEATURE_EKABUILD_CAS,
             ekabuild_wire::version::FEATURE_EKABUILD_CAS_STREAM,
+            ekabuild_wire::version::FEATURE_EKABUILD_CAS_DELTA,
             ekabuild_wire::version::FEATURE_EKABUILD_PEER,
         ]);
         let mut c = tokio::time::timeout(
@@ -403,9 +412,28 @@ pub(crate) async fn fetch(
         }
     }
 
-    // The objects, resumably.
+    // Deltas from older versions this store holds (§7, M6c), then the
+    // objects still missing, resumably.
     let keys: Vec<ObjectKey> = keys.into_iter().collect();
     let sink: Arc<dyn PackSink> = Arc::new(LocalPacks(Arc::downgrade(daemon)));
+    if let Some(c) = link.client.as_mut()
+        && c.has_cas_delta()
+        && let Ok(missing) = sink.missing(keys.clone()).await
+    {
+        let ds: Arc<dyn DeltaSink> = Arc::new(crate::peer_delta::Asker(Arc::downgrade(daemon)));
+        let r = fetch_deltas(c, &ds, bodies.clone(), missing).await;
+        report.bytes += r.bytes + r.request_bytes;
+        if r.asked > 0 {
+            tracing::debug!(
+                "peer fetch from {}: {} deltas asked, {} applied, {} failed ({} bytes)",
+                short(&req.source.node),
+                r.asked,
+                r.applied,
+                r.failed,
+                r.bytes
+            );
+        }
+    }
     match fetch_resumable(&mut link, &keys, &sink, &ResumeOptions::default()).await {
         Ok(t) => {
             report.bytes += t.bytes + t.key_bytes;

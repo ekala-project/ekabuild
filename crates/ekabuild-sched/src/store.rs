@@ -15,6 +15,9 @@ use futures::future::BoxFuture;
 /// thrown inside a goal (the whole operation fails).
 pub type StoreResult<T> = Result<T, String>;
 
+/// Sampled chunks of paths ([`StoreView::path_samples`]).
+pub type PathSamples = Vec<(StorePath, Arc<[crate::place::ChunkSample]>)>;
+
 /// The store as the scheduler sees it. Methods return `'static` futures so
 /// that implementations can move blocking work to a blocking thread.
 pub trait StoreView: Send + Sync + 'static {
@@ -75,6 +78,14 @@ pub trait StoreView: Send + Sync + 'static {
     ) -> BoxFuture<'static, StoreResult<Option<crate::place::PathMeta>>> {
         let _ = path;
         Box::pin(futures::future::ready(Ok(None)))
+    }
+
+    /// The sampled chunks (`K_p`, `docs/m6-design.md` §5) of those of
+    /// `paths` that are valid with content here, for the chunk-level
+    /// placement estimate. The default knows none (placement uses `ρ`).
+    fn path_samples(&self, paths: Vec<StorePath>) -> BoxFuture<'static, StoreResult<PathSamples>> {
+        let _ = paths;
+        Box::pin(futures::future::ready(Ok(Vec::new())))
     }
 
     /// `writeDerivation` of a resolved derivation, before it is built

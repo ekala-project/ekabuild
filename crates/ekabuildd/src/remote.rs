@@ -22,6 +22,11 @@
 //!   one machine is staged to another, it applies the import gate to the
 //!   holder's path info, countersigns it with `remote-upload-secret-key-file`,
 //!   and signs the grant for a direct fetch with its node key.
+//! - **Leases** (`docs/m6-design.md` §3, [`crate::lease`]): a borrowed
+//!   lease is executor `lease:<id>` ([`RemoteBuilders::add_lease`]), an
+//!   iroh worker-protocol machine among the daemon's own, behind a gate
+//!   that stops placement on a draining or ending lease, until it is
+//!   retired ([`RemoteBuilders::remove_lease`]).
 //! - **Status**: `<ekabuild state>/remote/machines.json`, rewritten when it
 //!   changes, is what `ekabuild machines` prints; `QueryActiveBuilds` lists
 //!   remote builds with their `machine`.
@@ -41,9 +46,10 @@ use ekabuild_config::LoadedMachines;
 use ekabuild_config::RemoteBuildSettings;
 use ekabuild_config::machines::{BuilderPolicy, Machine, MachineKind, MachineTrust};
 use ekabuild_core::{DrvOutput, StoreDir, StorePath, UnkeyedValidPathInfo};
+use ekabuild_peer::iroh::{IrohConnector, PeerTarget};
 use ekabuild_peer::remote::{
-    EndpointOptions, Granter, MachineConfig, NarStream, PathSource, Relays, RemoteJobOptions,
-    RemoteMachine, RemoteSettings, SshOptions,
+    Endpoint, EndpointOptions, Granter, MachineConfig, NarStream, PathSource, Protocol, Relays,
+    RemoteJobOptions, RemoteMachine, RemoteSettings, SshOptions, Transport,
 };
 use ekabuild_sched::executor::{
     BuildEvent, EventSink, Executor, ExecutorId, FetchError, ImportSink, JobShape, Rejection,
@@ -83,6 +89,72 @@ struct Entry {
     trust: MachineTrust,
     /// Among the daemon's machines now.
     daemon: bool,
+    /// A borrowed lease's executor: among the daemon's machines until the
+    /// lease ends, whatever `builders` says.
+    lease: bool,
+}
+
+/// A borrowed lease as a machine ([`RemoteBuilders::add_lease`]).
+pub(crate) struct LeaseMachine {
+    /// The lease id; the executor is `lease:<id>`.
+    pub(crate) id: String,
+    pub(crate) target: PeerTarget,
+    pub(crate) connector: IrohConnector,
+    pub(crate) systems: BTreeSet<String>,
+    pub(crate) features: BTreeSet<String>,
+    pub(crate) jobs: u32,
+    pub(crate) speed: f32,
+    pub(crate) trust: MachineTrust,
+    /// Pinned `builder-keys` (`--trust trusted`).
+    pub(crate) keys: Vec<String>,
+    /// Override of `remote-transfer-connections`.
+    pub(crate) transfer_connections: Option<usize>,
+    /// Whether a job may be placed on the lease now (drain, §3.2).
+    pub(crate) gate: Arc<dyn Fn(&JobShape) -> bool + Send + Sync>,
+}
+
+/// A lease executor: the machine's, refusing jobs its gate refuses.
+struct LeaseGate {
+    inner: Arc<dyn Executor>,
+    gate: Arc<dyn Fn(&JobShape) -> bool + Send + Sync>,
+}
+
+impl Executor for LeaseGate {
+    fn id(&self) -> ExecutorId {
+        self.inner.id()
+    }
+
+    fn class(&self) -> TrustClass {
+        self.inner.class()
+    }
+
+    fn eligible(&self, job: &JobShape) -> Result<(), Rejection> {
+        if !(self.gate)(job) {
+            return Err(Rejection::default());
+        }
+        self.inner.eligible(job)
+    }
+
+    fn pool(&self) -> &TokenPool {
+        self.inner.pool()
+    }
+
+    fn remote(&self) -> Option<&dyn RemoteExecutor> {
+        self.inner.remote()
+    }
+
+    fn spec(&self) -> Option<&MachineSpec> {
+        self.inner.spec()
+    }
+
+    fn run(
+        &self,
+        job: BuildJob,
+        grant: Grant,
+        events: EventSink,
+    ) -> BoxFuture<'static, RunOutcome> {
+        self.inner.run(job, grant, events)
+    }
 }
 
 #[derive(Default)]
@@ -290,6 +362,10 @@ impl RemoteBuilders {
         // set still names them (those are retired when they are replaced).
         let mut gone = Vec::new();
         for (k, e) in st.by_key.iter_mut() {
+            if e.lease {
+                idx.insert(e.idx);
+                continue;
+            }
             let now_daemon = keep.contains(k);
             if e.daemon && !now_daemon {
                 gone.push(k.clone());
@@ -369,9 +445,119 @@ impl RemoteBuilders {
                 line: m.clone(),
                 trust,
                 daemon: false,
+                lease: false,
             },
         );
         Ok((key, idx))
+    }
+
+    /// Add a borrowed lease's executor `lease:<id>` to the daemon's
+    /// machines (`docs/m6-design.md` §3.1).
+    pub(crate) fn add_lease(&self, l: LeaseMachine) -> Result<usize, String> {
+        let key = format!("lease:{}", l.id);
+        let mut st = lock(&self.state);
+        if let Some(e) = st.by_key.get(&key) {
+            return Ok(e.idx);
+        }
+        let class = crate::remote_import::class_of(l.trust);
+        let mut settings = self.settings.clone();
+        if let Some(n) = l.transfer_connections {
+            settings.transfer_connections = n;
+        }
+        let config = MachineConfig {
+            id: ExecutorId(key.clone()),
+            uri: key.clone(),
+            spec: MachineSpec {
+                systems: l.systems.clone(),
+                supported_features: l.features.clone(),
+                mandatory_features: BTreeSet::new(),
+                max_jobs: l.jobs.max(1),
+                speed_factor: f64::from(l.speed),
+                class,
+            },
+            endpoint: Endpoint {
+                transport: Transport::Iroh {
+                    target: l.target.clone(),
+                    connector: l.connector,
+                },
+                command: Vec::new(),
+                env: Vec::new(),
+                protocol: Protocol::Worker,
+            },
+            store_dir: self.store_dir.clone(),
+            settings,
+        };
+        // For the status only.
+        let line = Machine::new(
+            &format!("ekabuild://{}", l.target.node),
+            l.systems,
+            None,
+            l.jobs.max(1),
+            l.speed,
+            l.features,
+            BTreeSet::new(),
+            String::new(),
+        )
+        .map_err(|e| e.to_string())?;
+        let (import, warnings) = MachineImport::new(key.clone(), l.trust).with_keys(&l.keys);
+        for w in warnings {
+            eprintln!("warning: {w}");
+        }
+        let (exec, machine) =
+            ekabuild_peer::remote::executor(config, Arc::clone(&self.home), self.relays.clone());
+        self.gate.set_machine(ExecutorId(key.clone()), import);
+        self.relays.insert_machine(&machine);
+        let gated: Arc<dyn Executor> = Arc::new(LeaseGate {
+            inner: exec,
+            gate: l.gate,
+        });
+        let tracked: Arc<dyn Executor> = Arc::new(Tracked {
+            inner: gated,
+            uri: key.clone(),
+            gate: Arc::clone(&self.gate),
+            active: Arc::clone(&self.active),
+            next: Arc::clone(&self.next_run),
+            local_platforms: Arc::clone(&self.local_platforms),
+            log: self.log.clone(),
+        });
+        let idx = self.set.add_remote(tracked, f64::from(l.speed));
+        st.by_key.insert(
+            key,
+            Entry {
+                idx,
+                machine,
+                line,
+                trust: l.trust,
+                daemon: false,
+                lease: true,
+            },
+        );
+        let defaults: BTreeSet<usize> = st
+            .by_key
+            .values()
+            .filter(|e| e.daemon || e.lease)
+            .map(|e| e.idx)
+            .collect();
+        self.set.set_default_remotes(defaults);
+        Ok(idx)
+    }
+
+    /// Retire a lease's executor (it ended): its running jobs finish or
+    /// are lost, nothing new is placed.
+    pub(crate) fn remove_lease(&self, id: &str) {
+        let key = format!("lease:{id}");
+        let mut st = lock(&self.state);
+        if let Some(e) = st.by_key.remove(&key) {
+            self.retire(&e);
+            self.relays.remove(e.machine.id());
+        }
+        let defaults: BTreeSet<usize> = st
+            .by_key
+            .values()
+            .filter(|e| e.daemon || e.lease)
+            .map(|e| e.idx)
+            .collect();
+        self.set.set_default_remotes(defaults);
     }
 
     fn retire(&self, e: &Entry) {
@@ -420,7 +606,7 @@ impl RemoteBuilders {
                         Some(MachineKind::Serve) => "serve",
                         _ => "worker",
                     },
-                    "source": if e.daemon { "daemon" } else { "client" },
+                    "source": if e.lease { "lease" } else if e.daemon { "daemon" } else { "client" },
                     "systems": join(&m.system_types),
                     "maxJobs": m.max_jobs,
                     "speedFactor": m.speed_factor,
