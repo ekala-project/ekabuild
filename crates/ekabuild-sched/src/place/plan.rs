@@ -1,4 +1,5 @@
-//! What placement hands a remote executor (`docs/m5-design.md` §4.1).
+//! What placement hands a remote executor (`docs/m5-design.md` §4.1;
+//! `docs/m6-design.md` §4.1).
 
 use ekabuild_core::StorePath;
 
@@ -14,6 +15,21 @@ pub enum StageSource {
     /// Valid only on another executor: relayed through home without
     /// registering it there.
     Relay(ExecutorId),
+    /// Valid only on another executor, and both are ekabuildd peers: the
+    /// executor fetches it directly from that one under a grant
+    /// (`docs/m6-design.md` §4.1, §4.2), so the bytes never pass home. The
+    /// executor falls back to [`StageSource::Relay`] if that fails.
+    Peer(ExecutorId),
+}
+
+impl StageSource {
+    /// The other executor the path comes from, if any.
+    pub fn holder(&self) -> Option<&ExecutorId> {
+        match self {
+            Self::Relay(e) | Self::Peer(e) => Some(e),
+            Self::SelfSubstitute | Self::Home => None,
+        }
+    }
 }
 
 /// One path to make present on the executor.

@@ -17,6 +17,17 @@
 //! ekabuildd), a run goes by CAS delta instead ([`super::cas`]); whatever
 //! that cannot move still goes as NARs.
 //!
+//! **Intermediates** (paths held only by another machine,
+//! `docs/m6-design.md` §4): home first applies its import rule to the
+//! holder's path infos and countersigns them ([`super::grant::Granter`]).
+//! For a [`StageSource::Peer`] run the machine then fetches the paths
+//! directly from the holder ([`super::direct`]); what it cannot get that
+//! way, and every [`StageSource::Relay`] run, is relayed through home
+//! with the countersignatures added (to the NARs' infos, and to the
+//! manifests of a CAS relay). A holder that cannot even say what the paths
+//! are is reported in [`Lost::holders_lost`], so the scheduler drops it
+//! and rebuilds what no holder is left for.
+//!
 //! **Deduplication.** Concurrent stagings to one machine share uploads: a
 //! path being uploaded by one staging is not uploaded by another, which
 //! waits for it and re-probes.
@@ -26,17 +37,22 @@ use std::io;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use ekabuild_core::{StorePath, UnkeyedValidPathInfo, ValidPathInfo};
-use ekabuild_sched::executor::{BuildEvent, EventSink, Lost, LostAt};
+use bytes::Bytes;
+use ekabuild_core::{Signature, StorePath, UnkeyedValidPathInfo, ValidPathInfo};
+use ekabuild_sched::executor::{BuildEvent, EventSink, ExecutorId, Lost, LostAt};
 use ekabuild_sched::place::{ObservedSource, StageSource, StagingPlan};
+use ekabuild_wire::cas::{ObjectKey, PathManifestBody};
 use ekabuild_wire::client::ClientResult;
 use ekabuild_wire::worker::TrustedFlag;
+use futures::future::BoxFuture;
 use futures::{StreamExt, TryStreamExt};
 use parking_lot::Mutex;
 use tokio::sync::watch;
 use tokio::time::Instant;
 use tokio_util::io::StreamReader;
 
+use super::cas::CasSource;
+use super::grant::Granter;
 use super::pool::{Client, RemoteConn};
 use super::{Core, NarStream, PathSource, topo_sort};
 
@@ -105,16 +121,67 @@ fn lazy_nar(src: Arc<dyn PathSource>, path: StorePath) -> LazyNar {
     StreamReader::new(s)
 }
 
+/// Why a staging failed.
+#[derive(Debug)]
+pub(crate) enum StageError {
+    /// Retry (elsewhere): a connection, a holder that went away.
+    Lost(Lost),
+    /// An intermediate failed home's import rule, or the machine refused
+    /// what its holder sent (`docs/m6-design.md` §4.2): rebuilding or
+    /// re-placing would not help. The build fails with this message.
+    Rejected(String),
+}
+
+impl From<Lost> for StageError {
+    fn from(l: Lost) -> Self {
+        Self::Lost(l)
+    }
+}
+
+impl StageError {
+    /// As a [`Lost`] at staging (the scheduler's `stage`, which retries:
+    /// the run then stages again and fails with the rejection).
+    pub(crate) fn into_lost(self) -> Lost {
+        match self {
+            Self::Lost(l) => l,
+            Self::Rejected(m) => Lost::new(LostAt::Staging, m),
+        }
+    }
+}
+
+/// What one staging moved, by link (`docs/m6-design.md` §1.2 E1: the
+/// home-link bytes of a build).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StageBytes {
+    /// Sent from home's own store over home's link.
+    pub home: u64,
+    /// Intermediates relayed from another machine through home (both of
+    /// home's links).
+    pub relayed: u64,
+    /// Intermediates the machine fetched directly from their holders (not
+    /// on home's links).
+    pub peer: u64,
+}
+
+impl StageBytes {
+    fn add(&mut self, o: StageBytes) {
+        self.home += o.home;
+        self.relayed += o.relayed;
+        self.peer += o.peer;
+    }
+}
+
 /// Make `plan`'s closure valid on the machine.
 pub(crate) async fn stage(
     core: &Arc<Core>,
     plan: &StagingPlan,
     events: &EventSink,
-) -> Result<(), Lost> {
+) -> Result<StageBytes, StageError> {
+    let mut moved = StageBytes::default();
     let mut all: BTreeSet<StorePath> = plan.closure.iter().cloned().collect();
     all.extend(plan.missing.iter().map(|m| m.path.clone()));
     if all.is_empty() {
-        return Ok(());
+        return Ok(moved);
     }
     let sources: HashMap<&StorePath, &StageSource> =
         plan.missing.iter().map(|m| (&m.path, &m.source)).collect();
@@ -127,9 +194,15 @@ pub(crate) async fn stage(
                 .await
             {
                 Ok(Ok(v)) => v,
-                Ok(Err(e)) => return Err(core.lost(LostAt::Staging, Some(&conn), "querying", e)),
+                Ok(Err(e)) => {
+                    return Err(core
+                        .lost(LostAt::Staging, Some(&conn), "querying", e)
+                        .into());
+                }
                 Err(_) => {
-                    return Err(core.lost(LostAt::Staging, Some(&conn), "querying", "timed out"));
+                    return Err(core
+                        .lost(LostAt::Staging, Some(&conn), "querying", "timed out")
+                        .into());
                 }
             };
         core.calib.lock().c_fixed.update(t0.elapsed().as_secs_f64());
@@ -137,16 +210,16 @@ pub(crate) async fn stage(
         let missing: Vec<StorePath> = all.difference(&valid).cloned().collect();
         if missing.is_empty() {
             conn.release();
-            return Ok(());
+            return Ok(moved);
         }
         let (claim, theirs) = core.inflight.claim(&missing);
         if theirs.is_empty() || round == MAX_ROUNDS {
-            upload(core, &mut conn, &missing, &sources, events).await?;
+            moved.add(upload(core, &mut conn, &missing, &sources, events).await?);
             conn.release();
             drop(claim);
             core.inventory
                 .mark_present(all.iter(), ObservedSource::Staged, Instant::now());
-            return Ok(());
+            return Ok(moved);
         }
         // Someone else is uploading part of it: let them finish (without
         // holding claims they might wait for), then look again.
@@ -159,7 +232,49 @@ pub(crate) async fn stage(
     Err(Lost::new(
         LostAt::Staging,
         format!("copying inputs to '{}': gave up", core.uri),
-    ))
+    )
+    .into())
+}
+
+/// The paths of one source.
+struct Group {
+    src: Arc<dyn PathSource>,
+    paths: Vec<StorePath>,
+    /// The machine holding them (relays and direct fetches).
+    holder: Option<ExecutorId>,
+    /// Fetched directly by the machine ([`StageSource::Peer`]).
+    direct: bool,
+}
+
+/// A CAS source whose manifests get home's countersignatures added
+/// (relaying an intermediate by CAS, `docs/m6-design.md` §4.2).
+struct Countersigned {
+    inner: Arc<dyn CasSource>,
+    sigs: Arc<HashMap<StorePath, BTreeSet<Signature>>>,
+    granter: Arc<dyn Granter>,
+}
+
+impl CasSource for Countersigned {
+    fn manifests(
+        &self,
+        paths: Vec<StorePath>,
+    ) -> BoxFuture<'static, Result<Vec<PathManifestBody>, String>> {
+        let f = self.inner.manifests(paths);
+        let (sigs, granter) = (Arc::clone(&self.sigs), Arc::clone(&self.granter));
+        Box::pin(async move {
+            let mut ms = f.await?;
+            for m in &mut ms {
+                if let Some(s) = sigs.get(&m.path) {
+                    m.manifest = granter.add_signatures(&m.manifest, s)?;
+                }
+            }
+            Ok(ms)
+        })
+    }
+
+    fn pack(&self, keys: Vec<ObjectKey>) -> BoxFuture<'static, Result<Bytes, String>> {
+        self.inner.pack(keys)
+    }
 }
 
 /// Upload `missing` (all invalid on the remote) from their sources.
@@ -169,7 +284,7 @@ async fn upload(
     missing: &[StorePath],
     sources: &HashMap<&StorePath, &StageSource>,
     events: &EventSink,
-) -> Result<(), Lost> {
+) -> Result<StageBytes, StageError> {
     let lost = |m: String| {
         Lost::new(
             LostAt::Staging,
@@ -198,46 +313,115 @@ async fn upload(
         todo.retain(|p| !got.contains(p));
     }
     if todo.is_empty() {
-        return Ok(());
+        return Ok(StageBytes::default());
     }
 
     // Path infos from each source.
-    let mut by_source: BTreeMap<String, (Arc<dyn PathSource>, Vec<StorePath>)> = BTreeMap::new();
+    let mut by_source: BTreeMap<String, Group> = BTreeMap::new();
     let mut src_key: HashMap<StorePath, String> = HashMap::new();
+    let holder_lost = |e: &ExecutorId, paths: &[StorePath], why: String| {
+        lost(why).with_holders_lost(paths.iter().map(|p| (p.clone(), e.clone())).collect())
+    };
     for p in &todo {
-        let (key, src) = match source_of(p) {
-            StageSource::Relay(e) => {
-                let s = core
-                    .relays
-                    .get(&e)
-                    .ok_or_else(|| lost(format!("'{}' is gone", e.0)))?;
-                (format!("relay:{}", e.0), s)
+        let (key, src, holder, direct) = match source_of(p) {
+            StageSource::Relay(e) | StageSource::Peer(e) => {
+                let direct = matches!(source_of(p), StageSource::Peer(_));
+                let s = core.relays.get(&e).ok_or_else(|| {
+                    holder_lost(&e, std::slice::from_ref(p), format!("'{}' is gone", e.0))
+                })?;
+                let kind = if direct { "peer" } else { "relay" };
+                (format!("{kind}:{}", e.0), s, Some(e), direct)
             }
             StageSource::Home | StageSource::SelfSubstitute => {
-                ("home".to_owned(), Arc::clone(&core.home))
+                ("home".to_owned(), Arc::clone(&core.home), None, false)
             }
         };
         by_source
             .entry(key.clone())
-            .or_insert_with(|| (src, Vec::new()))
-            .1
+            .or_insert_with(|| Group {
+                src,
+                paths: Vec::new(),
+                holder,
+                direct,
+            })
+            .paths
             .push(p.clone());
         src_key.insert(p.clone(), key);
     }
     let mut infos: HashMap<StorePath, UnkeyedValidPathInfo> = HashMap::new();
-    for (src, paths) in by_source.values() {
-        let got = src.path_infos(paths.clone()).await.map_err(&lost)?;
-        for p in paths {
-            let i = got.get(p).ok_or_else(|| {
-                lost(format!(
+    for g in by_source.values() {
+        let got = match g.src.path_infos(g.paths.clone()).await {
+            Ok(got) => got,
+            // A holder that cannot even describe its paths is gone.
+            Err(e) => match &g.holder {
+                Some(h) => return Err(holder_lost(h, &g.paths, e).into()),
+                None => return Err(lost(e).into()),
+            },
+        };
+        for p in &g.paths {
+            let Some(i) = got.get(p) else {
+                let why = format!(
                     "'{}' is not valid at {}",
                     core.store_dir.display(p),
-                    src.name()
-                ))
-            })?;
+                    g.src.name()
+                );
+                return Err(match &g.holder {
+                    Some(h) => holder_lost(h, std::slice::from_ref(p), why),
+                    None => lost(why),
+                }
+                .into());
+            };
             infos.insert(p.clone(), i.clone());
         }
     }
+
+    // Intermediates (`docs/m6-design.md` §4.2): home's import rule on the
+    // holder's infos, then its countersignature. A refusal fails a direct
+    // fetch; a relay goes on as in M5 (the machine checks for itself).
+    let granter = core.relays.granter();
+    let mut added: HashMap<StorePath, BTreeSet<Signature>> = HashMap::new();
+    if let Some(gr) = &granter {
+        for g in by_source.values() {
+            let Some(h) = &g.holder else {
+                continue;
+            };
+            let class = core
+                .relays
+                .holder(h)
+                .map_or(ekabuild_sched::executor::TrustClass::Trusted, |x| x.class);
+            let before: Vec<ValidPathInfo> = g
+                .paths
+                .iter()
+                .map(|p| ValidPathInfo {
+                    path: p.clone(),
+                    info: infos[p].clone(),
+                })
+                .collect();
+            match gr.countersign(h, class, before) {
+                Ok(after) => {
+                    for v in after {
+                        let new: BTreeSet<Signature> = v
+                            .info
+                            .sigs
+                            .difference(&infos[&v.path].sigs)
+                            .cloned()
+                            .collect();
+                        if !new.is_empty() {
+                            added.insert(v.path.clone(), new);
+                        }
+                        infos.insert(v.path, v.info);
+                    }
+                }
+                Err(why) if g.direct => return Err(StageError::Rejected(why)),
+                Err(why) => tracing::debug!(
+                    "relaying from '{}' to '{}' without a countersignature: {why}",
+                    h.0,
+                    core.uri
+                ),
+            }
+        }
+    }
+    let added = Arc::new(added);
 
     let order = topo_sort(&todo, |p| {
         infos
@@ -258,10 +442,13 @@ async fn upload(
         core.uri
     );
 
-    // One upload per run of paths from the same source: by CAS delta when
-    // the source and the remote both can (§2.4), the rest as NARs.
+    // One upload per run of paths from the same source: directly from a
+    // peer holder (§4.2 of `docs/m6-design.md`), else by CAS delta when the
+    // source and the remote both can (§2.4), the rest as NARs.
     let t0 = Instant::now();
     let mut wire_bytes = 0u64;
+    let mut peer_paths = 0u64;
+    let mut moved = StageBytes::default();
     let mut i = 0;
     while i < order.len() {
         let key = &src_key[&order[i]];
@@ -269,21 +456,66 @@ async fn upload(
         while j < order.len() && src_key[&order[j]] == *key {
             j += 1;
         }
-        let src = Arc::clone(&by_source[key].0);
+        let g = &by_source[key];
+        let src = Arc::clone(&g.src);
         let mut run: Vec<StorePath> = order[i..j].to_vec();
+        if g.direct
+            && let Some(h) = &g.holder
+        {
+            let holder = core
+                .relays
+                .holder(h)
+                .ok_or_else(|| holder_lost(h, &run, format!("'{}' is gone", h.0)))?;
+            let d = super::direct::fetch(core, conn, h, &holder, &run, &infos, &added).await?;
+            peer_paths += d.done.len() as u64;
+            moved.peer += d.bytes;
+            run = d.fallback;
+            if run.is_empty() {
+                i = j;
+                continue;
+            }
+        }
+        let relayed = g.holder.is_some();
+        let before = wire_bytes;
+        let n_run = run.len() as u64;
         if let Some(cas_src) = src.cas()
             && super::cas::client(conn, super::cas::STAGE).is_some()
         {
+            let cas_src: Arc<dyn CasSource> = match &granter {
+                Some(gr) if relayed && !added.is_empty() => Arc::new(Countersigned {
+                    inner: cas_src,
+                    sigs: Arc::clone(&added),
+                    granter: Arc::clone(gr),
+                }),
+                _ => cas_src,
+            };
             let nar: u64 = run.iter().map(|p| infos[p].nar_size).sum();
             let (rest, sent) = super::cas::stage(core, conn, &cas_src, &run, nar).await?;
             wire_bytes += sent;
             run = rest;
         }
+        if relayed {
+            core.counters
+                .relayed_paths
+                .fetch_add(n_run, Ordering::Relaxed);
+        }
         if run.is_empty() {
+            if relayed {
+                moved.relayed += wire_bytes - before;
+                core.counters
+                    .relayed_bytes
+                    .fetch_add(wire_bytes - before, Ordering::Relaxed);
+            }
             i = j;
             continue;
         }
         wire_bytes += run.iter().map(|p| infos[p].nar_size).sum::<u64>();
+        if relayed {
+            moved.relayed += wire_bytes - before;
+            core.counters
+                .relayed_bytes
+                .fetch_add(wire_bytes - before, Ordering::Relaxed);
+        }
         let items: Vec<(ValidPathInfo, LazyNar)> = run
             .iter()
             .map(|p| {
@@ -301,15 +533,18 @@ async fn upload(
             .map_err(|e| core.lost(LostAt::Staging, Some(conn), "copying inputs to", e))?;
         i = j;
     }
-    let n = order.len() as u64;
+    let n = order.len() as u64 - peer_paths;
     core.counters.staged_paths.fetch_add(n, Ordering::Relaxed);
     core.counters
         .staged_bytes
         .fetch_add(wire_bytes, Ordering::Relaxed);
-    core.calib
-        .lock()
-        .transfer(true, n, wire_bytes, t0.elapsed().as_secs_f64());
-    Ok(())
+    if n > 0 {
+        core.calib
+            .lock()
+            .transfer(true, n, wire_bytes, t0.elapsed().as_secs_f64());
+    }
+    moved.home = wire_bytes - moved.relayed;
+    Ok(moved)
 }
 
 /// Upload `items` (references first) on `conn`.

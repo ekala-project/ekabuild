@@ -115,7 +115,10 @@ pub(super) async fn prepare(
             })
             .collect(),
     };
-    super::stage::stage(core, &plan, events).await
+    super::stage::stage(core, &plan, events)
+        .await
+        .map(drop)
+        .map_err(super::stage::StageError::into_lost)
 }
 
 /// Build `job` on `conn`.

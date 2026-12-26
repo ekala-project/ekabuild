@@ -1657,6 +1657,21 @@ async fn build_node(
         // Placement and admission; re-evaluated when the interested
         // requests change and, with a choice, on every tick.
         let (idx, grant) = 'admit: loop {
+            if multi {
+                // Inputs whose every holder was lost (a staging source
+                // gone, `docs/m6-design.md` §4.2): their producers are
+                // rebuilt and the outputs copied home (the `Rebuild`
+                // transition), then the job is placed again.
+                let orphans = orphaned(&inner, &shape.input_closure).await?;
+                if !orphans.is_empty() {
+                    if let Some(f) =
+                        ensure_home(&inner, Parent::Node(cx.id), &orphans, Some(&drv_path)).await?
+                    {
+                        return Ok(f);
+                    }
+                    home_missing = missing_at_home(&inner, &shape.input_closure).await?;
+                }
+            }
             let p = policy.borrow_and_update().clone();
             if needs_agreement && static_cands(&p).is_empty() {
                 let v = verify.lock();
@@ -1761,7 +1776,9 @@ async fn build_node(
                     } => {
                         stage = None;
                         if let Err(l) = r {
-                            set.lost(idx);
+                            if !drop_lost_holders(&set, idx, &l) {
+                                set.lost(idx);
+                            }
                             lost += 1;
                             if lost > inner.config.max_lost_retries {
                                 return Ok(failure(
@@ -1955,8 +1972,12 @@ async fn build_node(
             }
             Monitored::Done(crate::RunOutcome::Lost(l)) => {
                 // Re-placed with the executor penalised (§6); a failed
-                // connect excludes it for this job.
-                set.lost(idx);
+                // connect excludes it for this job. When a staging source
+                // was lost instead, that holder is dropped (and an input
+                // no holder is left for is rebuilt), not the executor.
+                if !drop_lost_holders(&set, idx, &l) {
+                    set.lost(idx);
+                }
                 if l.at == LostAt::Connect {
                     excluded.insert(idx);
                 }
@@ -2099,6 +2120,50 @@ async fn input_closure(
 }
 
 /// The paths of `closure` that are only on remote holders.
+/// Closure paths that were held remotely, whose holders are all gone,
+/// and that are not valid at home.
+async fn orphaned(inner: &Inner, closure: &[StorePath]) -> Result<Vec<StorePath>, String> {
+    let mut out = Vec::new();
+    if inner.executors.holders().is_empty() {
+        return Ok(out);
+    }
+    for p in closure {
+        if inner
+            .executors
+            .holders()
+            .get(p)
+            .is_some_and(|h| h.holders.is_empty())
+            && !inner.store.is_valid(p).await?
+        {
+            out.push(p.clone());
+        }
+    }
+    Ok(out)
+}
+
+/// Drop the holders a staging to `idx` could not read from
+/// (`l.holders_lost`); those paths are not on `idx` either (the plan
+/// marked them present optimistically). Whether there were any (then `idx`
+/// is not at fault).
+fn drop_lost_holders(set: &crate::ExecutorSet, idx: usize, l: &Lost) -> bool {
+    for (p, e) in &l.holders_lost {
+        tracing::info!(
+            "'{}' could not deliver '{p}' for staging; dropping it as a holder",
+            e.0
+        );
+        set.holders().drop_holder(p, e);
+    }
+    if let Some(exec) = set.get(idx)
+        && let Some(r) = exec.remote()
+    {
+        r.inventory().mark_absent(
+            l.holders_lost.iter().map(|(p, _)| p),
+            tokio::time::Instant::now(),
+        );
+    }
+    !l.holders_lost.is_empty()
+}
+
 async fn missing_at_home(
     inner: &Inner,
     closure: &[StorePath],

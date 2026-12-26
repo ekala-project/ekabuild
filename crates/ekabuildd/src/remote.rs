@@ -17,6 +17,11 @@
 //! - **Imports** go through one daemon-wide [`ImportGate`]
 //!   (`remote_import.rs`). Every `BuiltRemote` is recorded as a claim
 //!   ([`ImportGate::claim`]) for `verified` agreement.
+//! - **Intermediates between peers** (`docs/m6-design.md` §4.2): the
+//!   daemon is the executors' [`Granter`]: before an intermediate held by
+//!   one machine is staged to another, it applies the import gate to the
+//!   holder's path info, countersigns it with `remote-upload-secret-key-file`,
+//!   and signs the grant for a direct fetch with its node key.
 //! - **Status**: `<ekabuild state>/remote/machines.json`, rewritten when it
 //!   changes, is what `ekabuild machines` prints; `QueryActiveBuilds` lists
 //!   remote builds with their `machine`.
@@ -37,8 +42,8 @@ use ekabuild_config::RemoteBuildSettings;
 use ekabuild_config::machines::{BuilderPolicy, Machine, MachineKind, MachineTrust};
 use ekabuild_core::{DrvOutput, StoreDir, StorePath, UnkeyedValidPathInfo};
 use ekabuild_peer::remote::{
-    EndpointOptions, MachineConfig, NarStream, PathSource, Relays, RemoteJobOptions, RemoteMachine,
-    RemoteSettings, SshOptions,
+    EndpointOptions, Granter, MachineConfig, NarStream, PathSource, Relays, RemoteJobOptions,
+    RemoteMachine, RemoteSettings, SshOptions,
 };
 use ekabuild_sched::executor::{
     BuildEvent, EventSink, Executor, ExecutorId, FetchError, ImportSink, JobShape, Rejection,
@@ -215,11 +220,13 @@ impl RemoteBuilders {
             iroh: Some(daemon.mesh.connector()),
         };
         let settings = remote_settings(&daemon.settings.remote, use_substitutes);
+        let relays = Relays::default();
+        relays.set_granter(Arc::new(DaemonGranter::new(daemon, Arc::clone(&gate))));
         let me = Arc::new(Self {
             daemon: Arc::downgrade(daemon),
             set,
             gate,
-            relays: Relays::default(),
+            relays,
             home: Arc::new(Home(Arc::downgrade(daemon))),
             endpoint,
             settings,
@@ -342,8 +349,8 @@ impl RemoteBuilders {
         let speed = config.spec.speed_factor;
         let (exec, machine) =
             ekabuild_peer::remote::executor(config, Arc::clone(&self.home), self.relays.clone());
-        self.gate.set_machine(id.clone(), import);
-        self.relays.insert(id, machine.source());
+        self.gate.set_machine(id, import);
+        self.relays.insert_machine(&machine);
         let tracked: Arc<dyn Executor> = Arc::new(Tracked {
             inner: exec,
             uri,
@@ -445,7 +452,33 @@ impl RemoteBuilders {
                         // (ekabuildd remotes, §2.4).
                         "casStagedPaths": c.cas_staged_paths,
                         "casFetchedPaths": c.cas_fetched_paths,
+                        // Intermediates (`docs/m6-design.md` §4): relayed
+                        // through home (on its links), or fetched by this
+                        // machine directly from their holder (not).
+                        "relayedPaths": c.relayed_paths,
+                        "relayedBytes": c.relayed_bytes,
+                        "peerPaths": c.peer_paths,
+                        "peerBytes": c.peer_bytes,
+                        "peerFallbacks": c.peer_fallbacks,
                     },
+                    "pairBandwidth": e
+                        .machine
+                        .pair_bandwidths()
+                        .into_iter()
+                        .map(|(k, bw)| (k.0, serde_json::json!(bw)))
+                        .collect::<serde_json::Map<_, _>>(),
+                    // E1: the bytes each build's inputs took, by link.
+                    "builds": e
+                        .machine
+                        .build_transfers()
+                        .iter()
+                        .map(|(d, b)| serde_json::json!({
+                            "derivation": self.store_dir.display(d),
+                            "homeBytes": b.home,
+                            "relayedBytes": b.relayed,
+                            "peerBytes": b.peer,
+                        }))
+                        .collect::<Vec<_>>(),
                     "running": running
                         .iter()
                         .filter(|a| a.machine == e.machine.uri())
@@ -469,6 +502,16 @@ impl RemoteBuilders {
                 "cpus": {"total": cpus, "used": used_cpus},
             },
             "machines": machines,
+            // E1 (`docs/m6-design.md` §1.2): intermediate bytes on home's
+            // links, and direct fetches that fell back to a relay.
+            "homeLink": {
+                "relayedBytes": st
+                    .by_key
+                    .values()
+                    .map(|e| e.machine.counters().relayed_bytes)
+                    .sum::<u64>(),
+                "relayFallbacks": self.relays.relay_fallbacks(),
+            },
             "imports": {
                 "bySignature": i.by_signature,
                 "byContentAddress": i.by_ca,
@@ -764,6 +807,99 @@ impl ImportSink for Sink {
             daemon: self.daemon.clone(),
             gate: Arc::clone(&self.gate),
         }))
+    }
+}
+
+/// Home's side of intermediates moving between machines
+/// (`docs/m6-design.md` §4.2): the import gate on the holder's path info,
+/// the countersignature with `remote-upload-secret-key-file`, and grants
+/// signed with the node key.
+struct DaemonGranter {
+    daemon: Weak<Daemon>,
+    gate: Arc<ImportGate>,
+    store_dir: StoreDir,
+    upload_key: Option<ekabuild_subst::SecretKey>,
+}
+
+impl DaemonGranter {
+    fn new(daemon: &Arc<Daemon>, gate: Arc<ImportGate>) -> Self {
+        let f = &daemon.settings.remote.upload_secret_key_file;
+        let upload_key = (!f.is_empty())
+            .then(|| match std::fs::read_to_string(f) {
+                Ok(t) => ekabuild_subst::SecretKey::parse(t.trim())
+                    .map_err(|e| eprintln!("warning: remote-upload-secret-key-file '{f}': {e}"))
+                    .ok(),
+                Err(e) => {
+                    eprintln!("warning: reading remote-upload-secret-key-file '{f}': {e}");
+                    None
+                }
+            })
+            .flatten();
+        Self {
+            daemon: Arc::downgrade(daemon),
+            gate,
+            store_dir: daemon.store_dir().clone(),
+            upload_key,
+        }
+    }
+}
+
+impl Granter for DaemonGranter {
+    fn countersign(
+        &self,
+        source: &ExecutorId,
+        class: TrustClass,
+        infos: Vec<ekabuild_core::ValidPathInfo>,
+    ) -> Result<Vec<ekabuild_core::ValidPathInfo>, String> {
+        infos
+            .into_iter()
+            .map(|mut info| {
+                self.gate.check(source, class, &info)?;
+                if let Some(k) = &self.upload_key {
+                    let fp = crate::keys::fingerprint(&self.store_dir, &info);
+                    info.info
+                        .sigs
+                        .insert(ekabuild_subst::signing::sign_detached(k, fp.as_bytes()));
+                }
+                Ok(info)
+            })
+            .collect()
+    }
+
+    fn grant(
+        &self,
+        subject: ekabuild_peer::iroh::EndpointId,
+        source: ekabuild_peer::iroh::EndpointId,
+        paths: Vec<StorePath>,
+    ) -> Result<ekabuild_wire::peer::SignedGrant, String> {
+        let d = self
+            .daemon
+            .upgrade()
+            .ok_or_else(|| "the daemon is shutting down".to_owned())?;
+        let key = d.mesh.node_key()?;
+        Ok(ekabuild_peer::remote::grant::sign_grant(
+            &key,
+            subject,
+            source,
+            paths,
+            ekabuild_peer::remote::grant::GRANT_TTL,
+        ))
+    }
+
+    fn add_signatures(
+        &self,
+        manifest: &[u8],
+        sigs: &BTreeSet<ekabuild_core::Signature>,
+    ) -> Result<Vec<u8>, String> {
+        let mut m =
+            ekacas::PathManifest::decode(manifest).map_err(|e| format!("bad manifest: {e}"))?;
+        for s in sigs {
+            m.sigs.insert(ekacas::keys::Signature {
+                key_name: s.key_name.clone(),
+                sig: s.sig.clone(),
+            });
+        }
+        m.encode().map_err(|e| e.to_string())
     }
 }
 

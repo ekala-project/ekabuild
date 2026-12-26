@@ -6,6 +6,7 @@
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use ::iroh::Endpoint;
 use ::iroh::EndpointId;
@@ -19,33 +20,57 @@ use super::endpoint::{ALPN, CLOSE_REFUSED};
 
 /// The node ids admitted inbound (`peer-allow`). Shared: changing it
 /// affects new connections at once.
+///
+/// With [`AllowList::admit_for_grants`] (a daemon that honours some
+/// orchestrator's grants, `docs/m6-design.md` §4.2), other nodes are
+/// admitted too, but only to present a grant: their sessions hold no role
+/// and the daemon closes a connection that has not presented a valid grant
+/// soon (as a lease redemption, §8.1).
 #[derive(Clone, Default)]
-pub struct AllowList(Arc<RwLock<BTreeSet<EndpointId>>>);
+pub struct AllowList {
+    ids: Arc<RwLock<BTreeSet<EndpointId>>>,
+    grants: Arc<AtomicBool>,
+}
 
 impl std::fmt::Debug for AllowList {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_set()
-            .entries(self.0.read().iter().map(|k| k.fmt_short().to_string()))
+            .entries(self.ids.read().iter().map(|k| k.fmt_short().to_string()))
             .finish()
     }
 }
 
 impl AllowList {
     pub fn new(ids: impl IntoIterator<Item = EndpointId>) -> Self {
-        Self(Arc::new(RwLock::new(ids.into_iter().collect())))
+        Self {
+            ids: Arc::new(RwLock::new(ids.into_iter().collect())),
+            grants: Arc::default(),
+        }
     }
 
     /// Replace the admitted node ids.
     pub fn set(&self, ids: impl IntoIterator<Item = EndpointId>) {
-        *self.0.write() = ids.into_iter().collect();
+        *self.ids.write() = ids.into_iter().collect();
     }
 
     pub fn insert(&self, id: EndpointId) {
-        self.0.write().insert(id);
+        self.ids.write().insert(id);
     }
 
+    /// Whether `id` is in the list.
     pub fn contains(&self, id: &EndpointId) -> bool {
-        self.0.read().contains(id)
+        self.ids.read().contains(id)
+    }
+
+    /// Admit unknown nodes to present a grant (see the type's docs).
+    pub fn admit_for_grants(&self, on: bool) {
+        self.grants.store(on, Ordering::SeqCst);
+    }
+
+    /// Whether a connection from `id` is accepted: it is listed, or
+    /// unknown nodes may present grants.
+    pub fn admits(&self, id: &EndpointId) -> bool {
+        self.contains(id) || self.grants.load(Ordering::SeqCst)
     }
 }
 
@@ -53,7 +78,7 @@ impl EndpointHooks for AllowList {
     async fn after_handshake<'a>(&'a self, conn: &'a Connection) -> AfterHandshakeOutcome {
         // Only inbound connections are checked: outbound ones go to the
         // node id we dialled, which TLS has just authenticated.
-        if conn.side() == Side::Client || self.contains(&conn.remote_id()) {
+        if conn.side() == Side::Client || self.admits(&conn.remote_id()) {
             return AfterHandshakeOutcome::Accept;
         }
         tracing::warn!(
@@ -98,7 +123,7 @@ pub async fn accept_loop(endpoint: Endpoint, allow: AllowList, handler: StreamHa
             // The hook refused it already; this guards an endpoint bound
             // without it.
             let node = conn.remote_id();
-            if !allow.contains(&node) || conn.alpn() != ALPN {
+            if !allow.admits(&node) || conn.alpn() != ALPN {
                 conn.close(VarInt::from_u32(CLOSE_REFUSED), b"node not allowed");
                 return;
             }

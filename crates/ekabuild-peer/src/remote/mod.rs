@@ -12,6 +12,8 @@
 //! | `pin` | temp roots on the remote while inputs and outputs are held there (§4.3) |
 //! | `cas` | ekabuildd builders (`ekabuild-cas-1`): staging and copy-back by CAS delta, the inventory journal (§2.4) |
 //! | `peer` | ekabuildd peers (`ekabuild-peer-1`, `docs/m6-design.md` §2.3): `PeerHello` per connection, the pushed `InventoryWatch`, `Ping` |
+//! | [`grant`] | grants and countersigned path infos (`docs/m6-design.md` §4.2): the daemon's [`Granter`] |
+//! | `direct` | staging an intermediate directly from the peer holding it (`PeerFetch`, §4.1), with relay fallback |
 //!
 //! Home's store is reached through a [`PathSource`] (the daemon implements
 //! it over its store, WP6), and so are other machines when placement
@@ -29,7 +31,9 @@
 //! | a remote `BuildResult` failure | [`RunOutcome::Failed`], upstream's `build of '…' on '…' failed: …`; Determinate's 15 is `OutputRejected` |
 
 mod cas;
+mod direct;
 mod fetch;
+pub mod grant;
 mod peer;
 mod pin;
 mod pool;
@@ -64,6 +68,11 @@ use parking_lot::{Mutex, RwLock};
 use tokio::time::Instant;
 
 pub use self::cas::{CasSource, PACK_KEYS};
+pub use self::grant::Granter;
+pub use self::stage::StageBytes;
+
+/// Builds whose staging bytes [`RemoteMachine::build_transfers`] keeps.
+const BUILDS_KEPT: usize = 256;
 pub use self::serve::{RemoteJobOptions, ServeExecutor};
 pub use self::ssh::{Endpoint, EndpointOptions, Protocol, SshAuthority, SshOptions, Transport};
 pub use self::worker::WorkerExecutor;
@@ -97,29 +106,97 @@ pub trait PathSource: Send + Sync {
     }
 }
 
-/// The machines placement may relay from, by executor id. Shared by every
-/// remote executor of a daemon; WP6 keeps it in sync with the executor
-/// set.
+/// The machines placement may stage from, by executor id: relayed through
+/// home ([`StageSource::Relay`](ekabuild_sched::place::StageSource)), or
+/// fetched directly by the target when both are iroh peers
+/// ([`StageSource::Peer`](ekabuild_sched::place::StageSource),
+/// `docs/m6-design.md` §4.1), under a grant from the daemon's [`Granter`].
+/// Shared by every remote executor of a daemon; WP6 keeps it in sync with
+/// the executor set.
 #[derive(Clone, Default)]
-pub struct Relays(Arc<RwLock<HashMap<ExecutorId, Arc<dyn PathSource>>>>);
+pub struct Relays(Arc<RelaysInner>);
+
+#[derive(Default)]
+struct RelaysInner {
+    holders: RwLock<HashMap<ExecutorId, Holder>>,
+    granter: RwLock<Option<Arc<dyn Granter>>>,
+    /// Direct fetches that fell back to a relay (`remote/relay-fallbacks`).
+    fallbacks: AtomicU64,
+}
+
+/// A machine paths can be staged from.
+#[derive(Clone)]
+pub(crate) struct Holder {
+    pub(crate) source: Arc<dyn PathSource>,
+    pub(crate) class: TrustClass,
+    /// Where an iroh peer is dialled, for direct fetches.
+    pub(crate) peer: Option<crate::iroh::PeerTarget>,
+}
 
 impl std::fmt::Debug for Relays {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_list().entries(self.0.read().keys()).finish()
+        f.debug_list()
+            .entries(self.0.holders.read().keys())
+            .finish()
     }
 }
 
 impl Relays {
+    /// A relay source (class `trusted`, not a peer).
     pub fn insert(&self, id: ExecutorId, source: Arc<dyn PathSource>) {
-        self.0.write().insert(id, source);
+        self.0.holders.write().insert(
+            id,
+            Holder {
+                source,
+                class: TrustClass::Trusted,
+                peer: None,
+            },
+        );
+    }
+
+    /// A machine: its relay source, its class, and for an `ekabuild://`
+    /// machine its address for direct fetches.
+    pub fn insert_machine(&self, m: &RemoteMachine) {
+        self.0.holders.write().insert(
+            m.id().clone(),
+            Holder {
+                source: m.source(),
+                class: m.0.class(),
+                peer: m.peer_target(),
+            },
+        );
     }
 
     pub fn remove(&self, id: &ExecutorId) {
-        self.0.write().remove(id);
+        self.0.holders.write().remove(id);
     }
 
     pub fn get(&self, id: &ExecutorId) -> Option<Arc<dyn PathSource>> {
-        self.0.read().get(id).cloned()
+        self.0.holders.read().get(id).map(|h| Arc::clone(&h.source))
+    }
+
+    pub(crate) fn holder(&self, id: &ExecutorId) -> Option<Holder> {
+        self.0.holders.read().get(id).cloned()
+    }
+
+    /// Home's grants and countersignatures (the daemon's import gate);
+    /// without one, direct fetches are not used.
+    pub fn set_granter(&self, g: Arc<dyn Granter>) {
+        *self.0.granter.write() = Some(g);
+    }
+
+    pub(crate) fn granter(&self) -> Option<Arc<dyn Granter>> {
+        self.0.granter.read().clone()
+    }
+
+    /// Direct fetches that fell back to relaying through home (E1 wants
+    /// 0).
+    pub fn relay_fallbacks(&self) -> u64 {
+        self.0.fallbacks.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn count_fallback(&self) {
+        self.0.fallbacks.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -238,6 +315,18 @@ pub struct TransferCounters {
     pub cas_staged_paths: u64,
     /// Of `fetched_paths`, those copied back by CAS delta.
     pub cas_fetched_paths: u64,
+    /// Of `staged_paths`/`staged_bytes`, those relayed from another
+    /// machine through home (`docs/m5-design.md` §4.1): intermediates on
+    /// home's link.
+    pub relayed_paths: u64,
+    pub relayed_bytes: u64,
+    /// Paths this machine fetched directly from another peer
+    /// (`docs/m6-design.md` §4.2), and the bytes it reported: not on
+    /// home's link, and not in `staged_bytes`.
+    pub peer_paths: u64,
+    pub peer_bytes: u64,
+    /// Direct fetches to this machine that fell back to a relay.
+    pub peer_fallbacks: u64,
 }
 
 #[derive(Debug, Default)]
@@ -249,6 +338,11 @@ struct Counters {
     connections: AtomicU64,
     cas_staged_paths: AtomicU64,
     cas_fetched_paths: AtomicU64,
+    relayed_paths: AtomicU64,
+    relayed_bytes: AtomicU64,
+    peer_paths: AtomicU64,
+    peer_bytes: AtomicU64,
+    peer_fallbacks: AtomicU64,
 }
 
 /// The cost model's transfer calibration (§3.2).
@@ -321,6 +415,11 @@ struct Core {
     inv_sync: cas::InventorySync,
     /// The peer protocol: hello, inventory watch (M6).
     peer: peer::PeerState,
+    /// `bw(e'→e)`: throughput of direct fetches from each source peer to
+    /// this machine (`docs/m6-design.md` §4.1), from `PeerFetch` reports.
+    pair_bw: Mutex<HashMap<ExecutorId, Ewma>>,
+    /// The staging bytes of the last builds here, by link.
+    builds: Mutex<std::collections::VecDeque<(StorePath, StageBytes)>>,
     /// Whether the remote trusts us, from the last worker handshake
     /// (`None`: not known yet; `Some(None)`: not reported, before 1.35).
     remote_trust: Mutex<Option<Option<TrustedFlag>>>,
@@ -387,6 +486,8 @@ impl RemoteMachine {
                 inflight: stage::Inflight::default(),
                 inv_sync: cas::InventorySync::default(),
                 peer: peer::PeerState::default(),
+                pair_bw: Mutex::new(HashMap::new()),
+                builds: Mutex::new(std::collections::VecDeque::new()),
                 id,
                 uri,
                 spec,
@@ -424,7 +525,39 @@ impl RemoteMachine {
             connections: c.connections.load(Ordering::Relaxed),
             cas_staged_paths: c.cas_staged_paths.load(Ordering::Relaxed),
             cas_fetched_paths: c.cas_fetched_paths.load(Ordering::Relaxed),
+            relayed_paths: c.relayed_paths.load(Ordering::Relaxed),
+            relayed_bytes: c.relayed_bytes.load(Ordering::Relaxed),
+            peer_paths: c.peer_paths.load(Ordering::Relaxed),
+            peer_bytes: c.peer_bytes.load(Ordering::Relaxed),
+            peer_fallbacks: c.peer_fallbacks.load(Ordering::Relaxed),
         }
+    }
+
+    /// Where an `ekabuild://` machine is dialled (direct fetches from it,
+    /// `docs/m6-design.md` §4.2).
+    pub fn peer_target(&self) -> Option<crate::iroh::PeerTarget> {
+        match &self.0.endpoint.transport {
+            Transport::Iroh { target, .. } => Some(target.clone()),
+            _ => None,
+        }
+    }
+
+    /// The staging bytes of the last builds on this machine (at most
+    /// 256), by link: `docs/m6-design.md` E1's home-link bytes per build.
+    pub fn build_transfers(&self) -> Vec<(StorePath, StageBytes)> {
+        self.0.builds.lock().iter().cloned().collect()
+    }
+
+    /// The measured throughput of direct fetches from each source to this
+    /// machine, bytes per second (`bw(e'→e)`).
+    pub fn pair_bandwidths(&self) -> Vec<(ExecutorId, f64)> {
+        self.0
+            .pair_bw
+            .lock()
+            .iter()
+            .filter(|(_, e)| e.samples() > 0)
+            .map(|(k, e)| (k.clone(), e.get()))
+            .collect()
     }
 
     /// Follow the builder's inventory journal now (`InventorySince`;
@@ -598,6 +731,38 @@ impl Core {
         self.spec.class
     }
 
+    /// Note what staging `drv` moved, by link (E1's per-build home-link
+    /// bytes).
+    fn record_build(&self, drv: &StorePath, moved: StageBytes) {
+        if moved != StageBytes::default() {
+            tracing::info!(
+                target: "ekabuild::transfer",
+                "inputs of '{}' on '{}': {} bytes from home, {} relayed through home, {} peer to peer",
+                self.store_dir.display(drv),
+                self.uri,
+                moved.home,
+                moved.relayed,
+                moved.peer
+            );
+        }
+        let mut b = self.builds.lock();
+        if b.len() >= BUILDS_KEPT {
+            b.pop_front();
+        }
+        b.push_back((drv.clone(), moved));
+    }
+
+    /// The node id of an `ekabuild://` machine that can fetch directly
+    /// from other peers: home has a granter to authorise it.
+    fn peer_node(&self) -> Option<String> {
+        match &self.endpoint.transport {
+            Transport::Iroh { target, .. } if self.relays.granter().is_some() => {
+                Some(target.node.to_string())
+            }
+            _ => None,
+        }
+    }
+
     fn stats(&self) -> ExecStats {
         let c = self.calib.lock();
         ExecStats {
@@ -656,9 +821,10 @@ impl Core {
             Ok(g) => g,
             Err(l) => return RunOutcome::Lost(l),
         };
-        if let Err(l) = stage::stage(&self, &plan, &events).await {
-            return RunOutcome::Lost(l);
-        }
+        let mut moved = match stage::stage(&self, &plan, &events).await {
+            Ok(m) => m,
+            Err(e) => return staging_failed(e, started),
+        };
         if self.endpoint.protocol == Protocol::Worker
             && let Err(l) = worker::prepare(&self, &job, &events).await
         {
@@ -698,8 +864,13 @@ impl Core {
                             self.store_dir.display(&job.drv_path),
                             self.uri
                         );
-                        if let Err(l) = stage::stage(&self, &plan, &events).await {
-                            return RunOutcome::Lost(l);
+                        match stage::stage(&self, &plan, &events).await {
+                            Ok(m) => {
+                                moved.home += m.home;
+                                moved.relayed += m.relayed;
+                                moved.peer += m.peer;
+                            }
+                            Err(e) => return staging_failed(e, started),
                         }
                         continue;
                     }
@@ -721,6 +892,7 @@ impl Core {
         };
         // The builder has exited.
         drop(grant.take());
+        self.record_build(&job.drv_path, moved);
         let t = timings(started, Some(&result.timings));
         let success = match result.outcome {
             BuildOutcome::Failure(f) => {
@@ -828,6 +1000,17 @@ impl Core {
             Instant::now(),
         );
         Ok(outs)
+    }
+}
+
+/// The outcome of a failed staging: lost (re-placed), or a rejected
+/// intermediate (`docs/m6-design.md` §4.2), which fails the build.
+fn staging_failed(e: stage::StageError, started: i64) -> RunOutcome {
+    match e {
+        stage::StageError::Lost(l) => RunOutcome::Lost(l),
+        stage::StageError::Rejected(m) => {
+            RunOutcome::Failed(misc_failure(m), timings(started, None))
+        }
     }
 }
 
@@ -1029,7 +1212,12 @@ macro_rules! remote_executor_impl {
             ) -> futures::future::BoxFuture<'static, Result<(), ekabuild_sched::executor::Lost>>
             {
                 let core = std::sync::Arc::clone(&self.machine.0);
-                Box::pin(async move { super::stage::stage(&core, &plan, &events).await })
+                Box::pin(async move {
+                    super::stage::stage(&core, &plan, &events)
+                        .await
+                        .map(drop)
+                        .map_err(super::stage::StageError::into_lost)
+                })
             }
 
             fn fetch(
@@ -1048,6 +1236,20 @@ macro_rules! remote_executor_impl {
 
             fn stats(&self) -> ekabuild_sched::place::ExecStats {
                 self.machine.0.stats()
+            }
+
+            fn peer_node(&self) -> Option<String> {
+                self.machine.0.peer_node()
+            }
+
+            fn bw_from(&self, source: &ekabuild_sched::executor::ExecutorId) -> Option<f64> {
+                self.machine
+                    .0
+                    .pair_bw
+                    .lock()
+                    .get(source)
+                    .filter(|e| e.samples() > 0)
+                    .map(|e| e.get())
             }
         }
     };

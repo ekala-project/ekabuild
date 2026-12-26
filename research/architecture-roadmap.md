@@ -218,6 +218,14 @@ Each milestone ends in something usable and is gated by the conformance phase sh
   - Rollback still fetches 0 bytes.
   - Costs: publisher CPU (concern 159), more range requests (concern 158), and manifests are now 9% of the weekly transfer (concern 129).
 
+**M5 status (2026-12-26): implemented (WP1–WP9; WP10 optional, not done); VM tests and client matrix pass; benchmark: ROADMAP_BENCH** ([docs/m5-design.md](../docs/m5-design.md), [docs/m5-results.md](../docs/m5-results.md), [docs/concerns.md](../docs/concerns.md) 134–157, 162–165, 170–173):
+- In-daemon remote executors (`ssh-ng://`, `ssh://`, `unix://`, local paths) under the one scheduler, affinity placement (`T = max(W, S) + R + B + Π`), lazy copy-back, per-machine trust classes and signature-checked import, `ekabuild-cas-1` CAS staging and copy-back between ekabuildd machines.
+- **VM tests** (`checks.*.vm-remote-*`, KVM): upstream's `remote-builds{,-ssh-ng}` with the client on `services.ekabuild`; a stock + ekabuildd fleet; builder loss mid-build (session killed, VM crashed); ekabuildd builders (an 8 MiB input re-staged after a one-byte edit sends ~60 KB). All pass, with zero unchecked imports.
+- **Client matrix:** stock 2.18.9, 2.24.14, 2.34.8 and 2.37 clients against the ekabuildd orchestrator, with 2.37 (`ssh-ng`) and 2.34 (`ssh`) builders; all pass. 2.18 and 2.24 come from the flake input `nixpkgs-old-nix`.
+- **Benchmark** (3 VMs, 100 Mbit/s shaped home link, 5 alternating rounds): ROADMAP_TABLE
+- Fixed on the way (concern 171): re-placement thrash of waiting jobs in bursts, and near-ties that gave data affinity away.
+- Open: owner-mode orchestration on a shared store is not VM-tested (concern 170); `verified` pairs and iptables faults are not VM-tested (concern 172); `post-build-hook` for remote builds (concern 163).
+
 **Critical path:** M0 → M1 → M2 → M3 makes a trustworthy drop-in. M4 is the headline feature and can start, for its `ekacas` and publisher parts, in parallel with M3.
 
 ## 6. Risks

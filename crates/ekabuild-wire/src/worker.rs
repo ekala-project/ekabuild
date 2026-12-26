@@ -208,6 +208,12 @@ ops! {
     /// ekabuild `ekabuild-peer-1`: the inventory journal, pushed as it
     /// changes, after `STDERR_LAST`.
     InventoryWatch = 0x6b12, Private;
+    /// ekabuild `ekabuild-peer-1`: present an orchestrator's grant to read
+    /// some paths here (`docs/m6-design.md` §4.2).
+    PeerGrant = 0x6b13, Private;
+    /// ekabuild `ekabuild-peer-1`: fetch some paths directly from another
+    /// peer under a grant.
+    PeerFetch = 0x6b14, Private;
 }
 
 impl Op {

@@ -15,7 +15,9 @@ use crate::cas::{
     self, BodySource, BoxFuture, CommitWindow, InventoryDelta, MAX_RESPONSE, ObjectKey,
     PathManifestBody, PushSummary, Reader, StreamItem, Writer,
 };
-use crate::peer::{NodeInfo, PeerLoad, WatchRequest};
+use crate::peer::{
+    NodeInfo, PeerFetchReport, PeerFetchRequest, PeerLoad, SignedGrant, WatchRequest,
+};
 use crate::worker::Op;
 
 fn decode<T>(r: crate::error::Result<T>) -> ClientResult<T> {
@@ -157,6 +159,24 @@ where
     ) -> ClientResult<PrivateStream<'_, R>> {
         self.private_call_stream_response(Op::InventoryWatch, &req.encode())
             .await
+    }
+
+    /// `PeerGrant`: present an orchestrator's grant, after which this
+    /// session may read the granted paths' manifests and objects
+    /// (`docs/m6-design.md` §4.2 step 4).
+    pub async fn peer_grant(&mut self, grant: &SignedGrant) -> ClientResult<()> {
+        self.private_call(Op::PeerGrant, &grant.encode(), 1 << 10)
+            .await
+            .map(drop)
+    }
+
+    /// `PeerFetch`: have the daemon fetch paths directly from another
+    /// peer under a grant; its per-path report.
+    pub async fn peer_fetch(&mut self, req: &PeerFetchRequest) -> ClientResult<PeerFetchReport> {
+        let b = self
+            .private_call(Op::PeerFetch, &req.encode(), 64 << 20)
+            .await?;
+        decode(PeerFetchReport::decode(&b))
     }
 }
 

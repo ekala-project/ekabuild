@@ -910,3 +910,548 @@ async fn build_placed_on_the_peer_holding_its_input() {
         "{log}"
     );
 }
+
+// ---------------------------------------------------------------------
+// M6 WP5: peer-to-peer intermediates (grants, countersigning, `PeerFetch`,
+// relay fallback, holders lost)
+
+use ekabuild_core::BuildResult;
+use ekabuild_core::derivation::InputNode;
+
+/// A Nix signing key pair: (`name:secret`, `name:public`).
+fn nix_key(name: &str) -> (String, String) {
+    let seed: [u8; 32] = SecretKey::generate().to_bytes();
+    let sk = ekabuild_subst::SecretKey::from_seed(name, &seed);
+    let pk = sk.to_public_key().unwrap().to_string_repr();
+    (sk.to_string_repr(), pk)
+}
+
+/// Write `text` to `dir/name`; its path.
+fn write_file(dir: &Path, name: &str, text: &str) -> String {
+    let p = dir.join(name);
+    std::fs::write(&p, text).unwrap();
+    p.to_str().unwrap().to_owned()
+}
+
+/// What differs between the WP5 meshes.
+#[derive(Clone, Copy)]
+struct MeshOpts {
+    /// B honours home's grants (`orchestrate`).
+    b_orchestrate: bool,
+    /// B signs its outputs (with a key home trusts).
+    b_signs: bool,
+    /// The machines' supported features steer the stages (`on-a` on A,
+    /// `on-b` on B); without, neither has any.
+    features: bool,
+}
+
+/// Home (`max-jobs = 0`, logging to a file) and two iroh peers A and B.
+/// Home holds an upload key that A and B trust; A signs its outputs with a
+/// key home trusts. A and B grant home `build`, `serve` and (A always, B
+/// per `opts`) `orchestrate`; neither lists the other.
+struct Mesh3 {
+    _dir: tempfile::TempDir,
+    home: Peer,
+    a: Peer,
+    b: Peer,
+    a_line: String,
+    b_line: String,
+}
+
+impl Mesh3 {
+    fn start(opts: MeshOpts) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let mut home = Peer::new(&dir.path().join("home"));
+        let mut a = Peer::new(&dir.path().join("a"));
+        let mut b = Peer::new(&dir.path().join("b"));
+        let home_id = home.key("--peer-id");
+        let a_id = a.key("--peer-id");
+        let b_id = b.key("--peer-id");
+        let (ap, bp) = (free_udp_port(), free_udp_port());
+        let keys = dir.path().join("keys");
+        std::fs::create_dir_all(&keys).unwrap();
+        let (up_sk, up_pk) = nix_key("home-upload-1");
+        let (a_sk, a_pk) = nix_key("peer-a-1");
+        let (b_sk, b_pk) = nix_key("peer-b-1");
+        let up = write_file(&keys, "upload.sec", &up_sk);
+        let a_sec = write_file(&keys, "a.sec", &a_sk);
+        let b_sec = write_file(&keys, "b.sec", &b_sk);
+        let fa = if opts.features { "on-a" } else { "-" };
+        let fb = if opts.features { "on-b" } else { "-" };
+        a.start(&format!(
+            "peer-listen = 127.0.0.1:{ap}\npeer-allow = {home_id}=build,serve,orchestrate\n\
+             max-jobs = 1\nbuilders =\nsystem-features = on-a\n\
+             trusted-public-keys = {up_pk}\nsecret-key-files = {a_sec}\n"
+        ));
+        // Without `orchestrate` for home, B honours another node's grants,
+        // so A is admitted and its grant (by home) refused.
+        let b_roles = if opts.b_orchestrate {
+            "build,serve,orchestrate".to_owned()
+        } else {
+            format!("build,serve {}=orchestrate", SecretKey::generate().public())
+        };
+        let b_signs = if opts.b_signs {
+            format!("secret-key-files = {b_sec}\n")
+        } else {
+            String::new()
+        };
+        b.start(&format!(
+            "peer-listen = 127.0.0.1:{bp}\npeer-allow = {home_id}={b_roles}\n\
+             max-jobs = 1\nbuilders =\nsystem-features = on-b\n\
+             trusted-public-keys = {up_pk}\n{b_signs}"
+        ));
+        let a_line = format!("ekabuild://{a_id}?addr=127.0.0.1:{ap} x86_64-linux - 1 1 {fa} -");
+        let b_line = format!("ekabuild://{b_id}?addr=127.0.0.1:{bp} x86_64-linux - 1 1 {fb} -");
+        home.start_logged(
+            &format!(
+                "max-jobs = 0\nbuilders = {a_line} ; {b_line}\n\
+                 trusted-public-keys = {a_pk} {b_pk}\n\
+                 remote-upload-secret-key-file = {up}\n"
+            ),
+            Some("warn,ekabuild::transfer=info,ekabuild_peer::remote=debug,ekabuildd=info,ekabuild_sched=info"),
+        );
+        Self {
+            _dir: dir,
+            home,
+            a,
+            b,
+            a_line,
+            b_line,
+        }
+    }
+
+    /// Home's machine status (`remote/machines.json`), once it reports
+    /// `pred`.
+    fn status(&self, pred: impl Fn(&serde_json::Value) -> bool) -> serde_json::Value {
+        let file = self
+            .home
+            .dir
+            .join("root/nix/var/nix/ekabuild/remote/machines.json");
+        let t0 = Instant::now();
+        loop {
+            if let Ok(t) = std::fs::read_to_string(&file)
+                && let Ok(v) = serde_json::from_str::<serde_json::Value>(&t)
+                && pred(&v)
+            {
+                return v;
+            }
+            assert!(
+                t0.elapsed() < Duration::from_secs(30),
+                "status never matched: {}\n{}",
+                std::fs::read_to_string(&file).unwrap_or_default(),
+                self.home.log()
+            );
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+}
+
+/// The machine of `status` whose id starts with `line`'s URI.
+fn machine<'a>(status: &'a serde_json::Value, line: &str) -> &'a serde_json::Value {
+    let uri = line.split_whitespace().next().unwrap();
+    let node = uri.split('?').next().unwrap();
+    status["machines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"].as_str().unwrap().starts_with(node))
+        .unwrap_or_else(|| panic!("no machine {node} in {status}"))
+}
+
+/// A derivation running `script`, requiring `features`, with `inputs`
+/// (other derivations, output `out`).
+fn pipeline_drv(name: &str, script: &str, features: &str, inputs: &[&Derivation]) -> Derivation {
+    let store_dir = StoreDir::default();
+    let mut d = derivation(name, "");
+    d.args = vec![b"-c".as_slice().into(), script.as_bytes().into()];
+    if !features.is_empty() {
+        d.env.insert(
+            b"requiredSystemFeatures".as_slice().into(),
+            features.as_bytes().into(),
+        );
+    }
+    let mut known: BTreeMap<StorePath, Derivation> = BTreeMap::new();
+    for i in inputs {
+        let p = i.store_path(&store_dir).unwrap();
+        d.inputs.drvs.insert(p.clone(), InputNode::outputs(["out"]));
+        known.insert(p, (*i).clone());
+    }
+    for o in d.outputs.values_mut() {
+        *o = DerivationOutput::Deferred;
+    }
+    d.env
+        .insert(b"out".as_slice().into(), b"".as_slice().into());
+    let read = |p: &StorePath| -> Result<Derivation, DerivationError> {
+        known
+            .get(p)
+            .cloned()
+            .ok_or_else(|| DerivationError::Read(p.to_string()))
+    };
+    let cache = MaskedHashCache::default();
+    Masker {
+        store_dir: &store_dir,
+        read: &read,
+        cache: &cache,
+        xp: ExperimentalFeatures::default(),
+    }
+    .fill_in_output_paths(&mut d)
+    .unwrap();
+    d
+}
+
+fn out_of(d: &Derivation) -> StorePath {
+    let DerivationOutput::InputAddressed { path } = &d.outputs["out"] else {
+        panic!("{d:?}")
+    };
+    path.clone()
+}
+
+/// Upload `d` (its input derivations first).
+async fn upload_drv(c: &mut Client, d: &Derivation, inputs: &[&Derivation]) -> StorePath {
+    for i in inputs {
+        Box::pin(upload_drv(c, i, &[])).await;
+    }
+    let text = String::from_utf8(d.to_aterm(&StoreDir::default()).unwrap()).unwrap();
+    let refs: BTreeSet<StorePath> = d.inputs.drvs.keys().cloned().collect();
+    match c
+        .call(&Request::AddTextToStore(AddTextToStoreRequest {
+            name: format!("{}.drv", d.name),
+            text,
+            references: refs,
+        }))
+        .await
+        .unwrap()
+    {
+        Response::Path(p) => {
+            assert_eq!(p, d.store_path(&StoreDir::default()).unwrap());
+            p
+        }
+        r => panic!("{r:?}"),
+    }
+}
+
+/// Build `drv_path`'s `out`.
+async fn build_drv(c: &mut Client, drv_path: &StorePath) -> BuildResult {
+    let req = Request::BuildPathsWithResults(BuildPathsRequest {
+        paths: vec![DerivedPath::built(drv_path.clone(), OutputsSpec::All)],
+        mode: BuildMode::Normal,
+    });
+    let (log, r) = tokio::time::timeout(Duration::from_secs(240), c.call_logged(&req))
+        .await
+        .expect("the build timed out");
+    let Response::KeyedBuildResults(mut r) = r.unwrap() else {
+        panic!("{log}")
+    };
+    let r = r.remove(0).result;
+    if !matches!(r.outcome, BuildOutcome::Success(_)) {
+        eprintln!("build log of '{drv_path}':\n{log}");
+    }
+    r
+}
+
+fn sandbox_shell() -> bool {
+    if std::env::var_os("EKABUILD_SANDBOX_SHELL").is_none_or(|v| v.is_empty()) {
+        eprintln!("skipping: EKABUILD_SANDBOX_SHELL is not set (no /bin/sh in the sandbox)");
+        return false;
+    }
+    true
+}
+
+/// Lines of stage 1's output.
+const LINES: usize = 131_072;
+
+/// The two-stage pipeline: stage 1 (about 6 MiB of pseudo-random numbers,
+/// written by shell builtins only: the sandbox has nothing but `/bin/sh`)
+/// needs `on-b`; stage 2 (its line count, no reference to it) needs `on-a`.
+fn pipeline(features: bool, tag: &str) -> (Derivation, Derivation) {
+    let (fa, fb) = if features { ("on-a", "on-b") } else { ("", "") };
+    let s1 = pipeline_drv(
+        &format!("stage1-{tag}"),
+        &format!(
+            "x=7; i=0; while [ $i -lt {LINES} ]; do \
+             a=$(( (x * 1103515245 + 12345) % 2147483648 )); \
+             b=$(( (a * 1103515245 + 12345) % 2147483648 )); \
+             c=$(( (b * 1103515245 + 12345) % 2147483648 )); \
+             x=$(( (c * 1103515245 + 12345) % 2147483648 )); \
+             printf '%d %d %d %d\n' $a $b $c $x; i=$((i + 1)); done > $out"
+        ),
+        fb,
+        &[],
+    );
+    let shown = StoreDir::default().display(&out_of(&s1));
+    let s2 = pipeline_drv(
+        &format!("stage2-{tag}"),
+        &format!("n=0; while read l; do n=$((n + 1)); done < {shown}; echo $n > $out"),
+        fa,
+        &[&s1],
+    );
+    (s1, s2)
+}
+
+fn real(p: &Peer, path: &StorePath) -> PathBuf {
+    p.dir
+        .join("root")
+        .join(StoreDir::default().display(path).trim_start_matches('/'))
+}
+
+/// E1 (`docs/m6-design.md` §1.2): stage 1 builds on B, stage 2 on A and
+/// consumes stage 1's output. A fetches it directly from B under home's
+/// grant: **no intermediate byte crosses home's links** (relayed bytes 0,
+/// no fallback, nothing copied back from B, the intermediate never valid
+/// at home), and stage 2's output arrives home signed by A.
+#[tokio::test(flavor = "multi_thread")]
+async fn intermediates_go_peer_to_peer() {
+    if !sandbox_shell() {
+        return;
+    }
+    let m = Mesh3::start(MeshOpts {
+        b_orchestrate: true,
+        b_signs: true,
+        features: true,
+    });
+    let (s1, s2) = pipeline(true, "e1");
+    let mut c = m.home.connect().await;
+    let drv = upload_drv(&mut c, &s2, &[&s1]).await;
+    let r = build_drv(&mut c, &drv).await;
+    let BuildOutcome::Success(s) = &r.outcome else {
+        panic!("{r:?}\n{}", m.home.log())
+    };
+    let out = &s.built_outputs["out"].out_path;
+    let (o1, o2) = (out_of(&s1), out_of(&s2));
+    assert_eq!(out, &o2);
+    assert_eq!(
+        std::fs::read_to_string(real(&m.home, &o2)).unwrap(),
+        format!("{LINES}\n")
+    );
+    // Built where they had to be; the intermediate reached A, not home.
+    assert!(real(&m.b, &o1).exists() && real(&m.a, &o1).exists());
+    assert!(real(&m.a, &o2).exists() && !real(&m.b, &o2).exists());
+    assert!(!c.is_valid(&o1).await, "the intermediate came home");
+    assert!(!real(&m.home, &o1).exists());
+
+    // The counters (§1.2 E1).
+    // (The file is rewritten every 2 s: wait for the copy-back.)
+    let st = m.status(|v| {
+        v["machines"].as_array().is_some_and(|ms| {
+            ms.iter().any(|x| {
+                x["transfer"]["fetchedPaths"] == 1
+                    && x["builds"].as_array().is_some_and(|b| !b.is_empty())
+            })
+        })
+    });
+    assert_eq!(st["homeLink"]["relayedBytes"], 0, "{st}");
+    assert_eq!(st["homeLink"]["relayFallbacks"], 0, "{st}");
+    let (ma, mb) = (machine(&st, &m.a_line), machine(&st, &m.b_line));
+    assert_eq!(ma["transfer"]["relayedBytes"], 0, "{st}");
+    assert_eq!(ma["transfer"]["peerPaths"], 1, "{st}");
+    assert!(
+        ma["transfer"]["peerBytes"].as_u64().unwrap() >= 1 << 20,
+        "{st}"
+    );
+    assert_eq!(ma["transfer"]["peerFallbacks"], 0, "{st}");
+    // Nothing was copied back from B; only stage 2's output from A.
+    assert_eq!(mb["transfer"]["fetchedPaths"], 0, "{st}");
+    assert_eq!(mb["transfer"]["fetchedBytes"], 0, "{st}");
+    assert_eq!(ma["transfer"]["fetchedPaths"], 1, "{st}");
+    assert!(
+        ma["transfer"]["fetchedBytes"].as_u64().unwrap() < 1 << 20,
+        "{st}"
+    );
+    // Per build: stage 2's inputs took no byte of home's link.
+    let b2 = ma["builds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["derivation"].as_str().unwrap().ends_with("stage2-e1.drv"))
+        .unwrap_or_else(|| panic!("{st}"));
+    assert_eq!(b2["relayedBytes"], 0, "{st}");
+    assert_eq!(b2["homeBytes"], 0, "{st}");
+    assert!(b2["peerBytes"].as_u64().unwrap() >= 1 << 20, "{st}");
+    // `bw(B→A)` was learnt for the cost model.
+    let bw = &ma["pairBandwidth"];
+    assert!(
+        bw.as_object()
+            .unwrap()
+            .values()
+            .all(|v| v.as_f64().unwrap() > 0.0)
+            && !bw.as_object().unwrap().is_empty(),
+        "{st}"
+    );
+
+    // The final output came home signed by A, checked by signature.
+    let Response::PathInfo(Some(info)) = c.call(&Request::QueryPathInfo(o2.clone())).await.unwrap()
+    else {
+        panic!()
+    };
+    assert!(
+        info.sigs.iter().any(|s| s.key_name == "peer-a-1"),
+        "{:?}",
+        info.sigs
+    );
+    assert_eq!(st["imports"]["unchecked"], 0, "{st}");
+    assert!(st["imports"]["bySignature"].as_u64().unwrap() >= 1, "{st}");
+    // A adopted the intermediate under its own rule: home's
+    // countersignature (A does not trust B's key).
+    let mut ca = m.a.connect().await;
+    let Response::PathInfo(Some(i1)) = ca.call(&Request::QueryPathInfo(o1.clone())).await.unwrap()
+    else {
+        panic!()
+    };
+    assert!(
+        i1.sigs.iter().any(|s| s.key_name == "home-upload-1"),
+        "{:?}",
+        i1.sigs
+    );
+    let log = m.home.log();
+    assert!(log.contains("peer to peer"), "{log}");
+}
+
+/// B does not honour home's grants (home has no `orchestrate` there), so it
+/// refuses the grant A presents: home falls back to relaying the
+/// intermediate (counted), with its countersignature so that A still
+/// accepts it. (A node B does not know at all is refused at the handshake
+/// when no node has `orchestrate` there:
+/// `peer_sessions_are_untrusted_and_strangers_refused`.)
+#[tokio::test(flavor = "multi_thread")]
+async fn refused_grant_falls_back_to_a_relay() {
+    if !sandbox_shell() {
+        return;
+    }
+    let m = Mesh3::start(MeshOpts {
+        b_orchestrate: false,
+        b_signs: true,
+        features: true,
+    });
+    let (s1, s2) = pipeline(true, "refused");
+    let mut c = m.home.connect().await;
+    let drv = upload_drv(&mut c, &s2, &[&s1]).await;
+    let r = build_drv(&mut c, &drv).await;
+    assert!(
+        matches!(r.outcome, BuildOutcome::Success(_)),
+        "{r:?}\n{}",
+        m.home.log()
+    );
+    let st = m.status(|v| v["homeLink"]["relayFallbacks"] == 1);
+    let ma = machine(&st, &m.a_line);
+    assert_eq!(ma["transfer"]["peerPaths"], 0, "{st}");
+    assert_eq!(ma["transfer"]["peerFallbacks"], 1, "{st}");
+    assert_eq!(ma["transfer"]["relayedPaths"], 1, "{st}");
+    assert!(
+        ma["transfer"]["relayedBytes"].as_u64().unwrap() >= 1 << 20,
+        "{st}"
+    );
+    assert!(
+        st["homeLink"]["relayedBytes"].as_u64().unwrap() >= 1 << 20,
+        "{st}"
+    );
+    assert!(real(&m.a, &out_of(&s1)).exists());
+    assert!(!c.is_valid(&out_of(&s1)).await);
+    let log = m.home.log();
+    assert!(
+        log.contains("through home") && log.contains("grant refused: grants by node"),
+        "{log}"
+    );
+}
+
+/// An intermediate that B did not sign, from a strict machine: home
+/// refuses to vouch for it (Decision 33), so it is never fetched or
+/// relayed, and the consumer fails with the import refusal.
+#[tokio::test(flavor = "multi_thread")]
+async fn unsigned_intermediate_from_a_strict_machine_is_refused() {
+    if !sandbox_shell() {
+        return;
+    }
+    let m = Mesh3::start(MeshOpts {
+        b_orchestrate: true,
+        b_signs: false,
+        features: true,
+    });
+    let (s1, s2) = pipeline(true, "unsigned");
+    let mut c = m.home.connect().await;
+    let drv = upload_drv(&mut c, &s2, &[&s1]).await;
+    let r = build_drv(&mut c, &drv).await;
+    let BuildOutcome::Failure(f) = &r.outcome else {
+        panic!("{r:?}")
+    };
+    assert_eq!(
+        f.status,
+        ekabuild_core::BuildFailureStatus::MiscFailure,
+        "{f:?}"
+    );
+    let b_uri = m.b_line.split_whitespace().next().unwrap();
+    let want = "lacks a valid signature by a key trusted for that machine";
+    assert!(
+        f.msg.contains(want) && f.msg.contains(b_uri.split('?').next().unwrap()),
+        "{f:?}"
+    );
+    let o1 = out_of(&s1);
+    assert!(real(&m.b, &o1).exists());
+    assert!(!real(&m.a, &o1).exists(), "A got the unsigned intermediate");
+    assert!(!c.is_valid(&o1).await);
+    let st = m.status(|v| v["machines"].is_array());
+    assert_eq!(st["homeLink"]["relayedBytes"], 0, "{st}");
+    assert_eq!(machine(&st, &m.a_line)["transfer"]["peerPaths"], 0, "{st}");
+}
+
+/// B is lost after building stage 1 (E3): A cannot fetch from it, nor can
+/// home relay from it, so B is dropped as the holder and stage 1 is
+/// rebuilt on A (re-placed); stage 2 then completes. No partial path is
+/// valid anywhere.
+#[tokio::test(flavor = "multi_thread")]
+async fn lost_holder_is_rebuilt_elsewhere() {
+    if !sandbox_shell() {
+        return;
+    }
+    let mut m = Mesh3::start(MeshOpts {
+        b_orchestrate: true,
+        b_signs: true,
+        features: false,
+    });
+    let (s1, s2) = pipeline(false, "lost");
+    let (o1, o2) = (out_of(&s1), out_of(&s2));
+    // Another consumer of stage 1, so that stage 1 is built on B and stays
+    // there (only the consumer's output is wanted at home).
+    let shown = StoreDir::default().display(&o1);
+    let probe = pipeline_drv(
+        "probe-lost",
+        &format!("n=0; while read l; do n=$((n + 1)); done < {shown}; echo $n > $out"),
+        "",
+        &[&s1],
+    );
+    let mut c = m.home.connect().await;
+    // Both on B only (this client's own machines, D3).
+    c.call(&common::set_options(&[
+        ("builders", m.b_line.as_str()),
+        ("max-jobs", "0"),
+    ]))
+    .await
+    .unwrap();
+    let dp = upload_drv(&mut c, &probe, &[&s1]).await;
+    let r = build_drv(&mut c, &dp).await;
+    assert!(matches!(r.outcome, BuildOutcome::Success(_)), "{r:?}");
+    assert!(real(&m.b, &o1).exists());
+    assert!(!c.is_valid(&o1).await);
+    // B goes away for good.
+    m.b.stop();
+    // Stage 2 on A only.
+    let mut c = m.home.connect().await;
+    c.call(&common::set_options(&[
+        ("builders", m.a_line.as_str()),
+        ("max-jobs", "0"),
+    ]))
+    .await
+    .unwrap();
+    let d2 = upload_drv(&mut c, &s2, &[&s1]).await;
+    let r = build_drv(&mut c, &d2).await;
+    let BuildOutcome::Success(_) = &r.outcome else {
+        panic!("{r:?}\n{}", m.home.log())
+    };
+    assert_eq!(
+        std::fs::read_to_string(real(&m.home, &o2)).unwrap(),
+        format!("{LINES}\n")
+    );
+    // Rebuilt on A (and copied home for the rebuild's demand).
+    assert!(real(&m.a, &o1).exists());
+    let log = m.home.log();
+    assert!(log.contains("dropping it as a holder"), "{log}");
+}

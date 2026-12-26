@@ -269,6 +269,11 @@ pub struct Lost {
     pub at: LostAt,
     /// For the warning and, after the last retry, the failure message.
     pub reason: String,
+    /// Staging could not read these paths from these holders (another
+    /// executor gone, `docs/m6-design.md` §4.2): the scheduler drops them
+    /// as holders, and rebuilds a path no holder is left for, instead of
+    /// blaming the executor that was being staged.
+    pub holders_lost: Vec<(StorePath, ExecutorId)>,
 }
 
 impl Lost {
@@ -276,7 +281,14 @@ impl Lost {
         Self {
             at,
             reason: reason.into(),
+            holders_lost: Vec::new(),
         }
+    }
+
+    /// With the holders that could not deliver.
+    pub fn with_holders_lost(mut self, lost: Vec<(StorePath, ExecutorId)>) -> Self {
+        self.holders_lost = lost;
+        self
     }
 }
 
@@ -423,4 +435,19 @@ pub trait RemoteExecutor: Send + Sync {
 
     /// The transfer calibration for the cost model.
     fn stats(&self) -> ExecStats;
+
+    /// The remote's peer node id (lowercase hex) if it is an ekabuildd
+    /// peer that can fetch directly from other peers
+    /// ([`StageSource::Peer`](crate::place::StageSource::Peer),
+    /// `docs/m6-design.md` §4.1); `None` (the default) otherwise.
+    fn peer_node(&self) -> Option<String> {
+        None
+    }
+
+    /// The measured throughput of direct fetches from `source` to this
+    /// remote, bytes per second (`bw(e'→e)`, §4.1); `None` (the default)
+    /// before any.
+    fn bw_from(&self, _source: &ExecutorId) -> Option<f64> {
+        None
+    }
 }

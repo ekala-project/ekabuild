@@ -13,6 +13,8 @@
 //! | [`PeerHello`](crate::worker::Op::PeerHello) | the caller's [`NodeInfo`] | the daemon's [`NodeInfo`], with the roles the caller holds there |
 //! | [`Ping`](crate::worker::Op::Ping) | empty | [`PeerLoad`] |
 //! | [`InventoryWatch`](crate::worker::Op::InventoryWatch) | [`WatchRequest`] | a record stream after `STDERR_LAST`, **open-ended**: one [`InventoryDelta`] per record entry |
+//! | [`PeerGrant`](crate::worker::Op::PeerGrant) | a [`SignedGrant`] | empty: the session may now read the granted paths and their objects |
+//! | [`PeerFetch`](crate::worker::Op::PeerFetch) | [`PeerFetchRequest`] | [`PeerFetchReport`] |
 //!
 //! # `InventoryWatch` (§4.3)
 //!
@@ -29,7 +31,25 @@
 //! resumes after a lost session by sending the last `(epoch, seq)` it
 //! applied. `samples` (M6c chunk samples) must be false for now.
 
+//!
+//! # Grants and direct fetches (§4.2, M6 WP5)
+//!
+//! An orchestrator lets peer *e* (the subject) read some paths from peer
+//! *e'* (the source) with a [`Grant`] signed by its node key. It sends *e*
+//! `PeerFetch` with the grant, *e'*'s address and the paths' fingerprints
+//! (path, narHash, narSize, references) with the orchestrator's
+//! countersignatures ([`FetchItem`]). *e* dials *e'*, presents the grant
+//! (`PeerGrant`), reads the manifests and objects (`CasManifests`,
+//! `CasFetchStream`), and adopts the paths locally with the
+//! countersignatures added; it answers with a per-path [`FetchStatus`]
+//! and the bytes and time it took (the orchestrator's per-pair
+//! throughput). Signing and checking grants is the caller's (the wire
+//! crate has no keys): [`Grant::message`] is what is signed.
+
+use std::collections::BTreeSet;
 use std::time::Duration;
+
+use ekabuild_core::{Hash, HashFormat, Signature, StorePath};
 
 use crate::cas::{InventoryDelta, Reader, Writer};
 use crate::error::{Result, WireError};
@@ -241,6 +261,276 @@ pub fn decode_watch_entry(record: &[u8]) -> Result<InventoryDelta> {
     InventoryDelta::decode(record)
 }
 
+/// A grant's longest life (`docs/m6-design.md` §4.2: expiry ≤ 1 h).
+pub const GRANT_MAX_TTL: Duration = Duration::from_secs(3600);
+
+/// The clock skew a grant's expiry tolerates (§8.1).
+pub const GRANT_SKEW: Duration = Duration::from_secs(300);
+
+/// What [`Grant::message`] starts with, so that a grant signature can never
+/// be mistaken for any other signature by a node key.
+const GRANT_DOMAIN: &[u8] = b"ekabuild-grant-1\0";
+
+fn get_key(r: &mut Reader<'_>, what: &str) -> Result<[u8; 32]> {
+    r.bytes()?.try_into().map_err(|_| bad(what))
+}
+
+/// An orchestrator's permission for `subject` to read `paths` from
+/// `source` (`docs/m6-design.md` §4.2). Node ids are ed25519 public keys.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Grant {
+    /// The orchestrator that signs it.
+    pub issuer: [u8; 32],
+    /// The peer that may read (the authenticated node of the session that
+    /// presents it).
+    pub subject: [u8; 32],
+    /// The peer that serves (the one the grant is presented to).
+    pub source: [u8; 32],
+    pub paths: Vec<StorePath>,
+    /// Unix seconds.
+    pub expiry: u64,
+    pub nonce: [u8; 16],
+}
+
+impl Grant {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = Writer::new();
+        w.bytes(&self.issuer)
+            .bytes(&self.subject)
+            .bytes(&self.source)
+            .paths(self.paths.iter())
+            .u64(self.expiry)
+            .bytes(&self.nonce);
+        w.finish()
+    }
+
+    pub fn decode(b: &[u8]) -> Result<Self> {
+        let mut r = Reader::new(b);
+        let g = Self {
+            issuer: get_key(&mut r, "grant issuer")?,
+            subject: get_key(&mut r, "grant subject")?,
+            source: get_key(&mut r, "grant source")?,
+            paths: r.paths()?,
+            expiry: r.u64()?,
+            nonce: r.bytes()?.try_into().map_err(|_| bad("grant nonce"))?,
+        };
+        r.end()?;
+        Ok(g)
+    }
+
+    /// The bytes the issuer signs.
+    pub fn message(&self) -> Vec<u8> {
+        let mut m = GRANT_DOMAIN.to_vec();
+        m.extend(self.encode());
+        m
+    }
+
+    /// Whether the grant has expired at `now` (unix seconds), with
+    /// [`GRANT_SKEW`]; also refuses an expiry further away than
+    /// [`GRANT_MAX_TTL`] (plus skew), which no honest issuer sets.
+    pub fn check_time(&self, now: u64) -> std::result::Result<(), String> {
+        let skew = GRANT_SKEW.as_secs();
+        if self.expiry.saturating_add(skew) < now {
+            return Err(format!("the grant expired {} s ago", now - self.expiry));
+        }
+        if self.expiry > now.saturating_add(GRANT_MAX_TTL.as_secs() + skew) {
+            return Err("the grant's expiry is too far in the future".to_owned());
+        }
+        Ok(())
+    }
+}
+
+/// A [`Grant`] with the issuer's ed25519 signature over [`Grant::message`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignedGrant {
+    pub grant: Grant,
+    pub signature: [u8; 64],
+}
+
+impl SignedGrant {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = Writer::new();
+        w.bytes(&self.grant.encode()).bytes(&self.signature);
+        w.finish()
+    }
+
+    pub fn decode(b: &[u8]) -> Result<Self> {
+        let mut r = Reader::new(b);
+        let grant = Grant::decode(r.bytes()?)?;
+        let signature = r.bytes()?.try_into().map_err(|_| bad("grant signature"))?;
+        r.end()?;
+        Ok(Self { grant, signature })
+    }
+}
+
+/// Where the subject dials the source.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FetchSource {
+    pub node: [u8; 32],
+    /// Direct addresses (`HOST:PORT`).
+    pub addrs: Vec<String>,
+    pub relay: Option<String>,
+}
+
+/// One path of a `PeerFetch`: the fields of its `1;` fingerprint, which
+/// the orchestrator checked against its import rule, and the signatures
+/// the subject adds to the source's own (the orchestrator's
+/// countersignature, `docs/m6-design.md` §4.2 step 2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FetchItem {
+    pub path: StorePath,
+    pub nar_hash: Hash,
+    pub nar_size: u64,
+    pub references: BTreeSet<StorePath>,
+    pub sigs: BTreeSet<Signature>,
+}
+
+/// `PeerFetch` request: the paths in the order to adopt them (references
+/// first).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerFetchRequest {
+    pub grant: SignedGrant,
+    pub source: FetchSource,
+    pub items: Vec<FetchItem>,
+}
+
+impl PeerFetchRequest {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = Writer::new();
+        w.bytes(&self.grant.encode()).bytes(&self.source.node);
+        w.u64(self.source.addrs.len() as u64);
+        for a in &self.source.addrs {
+            w.bytes(a.as_bytes());
+        }
+        match &self.source.relay {
+            Some(r) => w.u64(1).bytes(r.as_bytes()),
+            None => w.u64(0),
+        };
+        w.u64(self.items.len() as u64);
+        for i in &self.items {
+            w.path(&i.path)
+                .bytes(i.nar_hash.to_string_as(HashFormat::Nix32, true).as_bytes())
+                .u64(i.nar_size)
+                .paths(i.references.iter());
+            w.u64(i.sigs.len() as u64);
+            for s in &i.sigs {
+                w.bytes(s.to_string().as_bytes());
+            }
+        }
+        w.finish()
+    }
+
+    pub fn decode(b: &[u8]) -> Result<Self> {
+        let mut r = Reader::new(b);
+        let grant = SignedGrant::decode(r.bytes()?)?;
+        let node = get_key(&mut r, "source node")?;
+        let addrs = get_strings(&mut r)?;
+        let relay = match r.u64()? {
+            0 => None,
+            1 => Some(get_string(&mut r)?),
+            _ => return Err(bad("relay flag")),
+        };
+        let n = r.u64()?;
+        let mut items = Vec::new();
+        for _ in 0..n {
+            let path = r.path()?;
+            let nar_hash =
+                Hash::parse_any_prefixed(&get_string(&mut r)?).map_err(|_| bad("narHash"))?;
+            let nar_size = r.u64()?;
+            let references = r.paths()?.into_iter().collect();
+            let mut sigs = BTreeSet::new();
+            for s in get_strings(&mut r)? {
+                sigs.insert(Signature::parse(&s).map_err(|_| bad("signature"))?);
+            }
+            items.push(FetchItem {
+                path,
+                nar_hash,
+                nar_size,
+                references,
+                sigs,
+            });
+        }
+        r.end()?;
+        Ok(Self {
+            grant,
+            source: FetchSource { node, addrs, relay },
+            items,
+        })
+    }
+}
+
+/// What became of one path of a `PeerFetch`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FetchStatus {
+    /// Valid on the subject now (or already was).
+    Done,
+    /// The source could not be reached, refused the grant, or broke off:
+    /// the orchestrator may relay the path instead.
+    Unreachable(String),
+    /// The source sent something that is not the path the orchestrator
+    /// vouched for (another fingerprint, a tree that does not render to
+    /// its narHash), or the subject's own import rule refused it.
+    Rejected(String),
+}
+
+/// `PeerFetch` response.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PeerFetchReport {
+    pub results: Vec<(StorePath, FetchStatus)>,
+    /// Manifest, key and object bytes received from the source (every
+    /// attempt).
+    pub bytes: u64,
+    /// Wall time of the transfer, microseconds.
+    pub micros: u64,
+    /// Reconnections to the source.
+    pub resumes: u64,
+}
+
+impl PeerFetchReport {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = Writer::new();
+        w.u64(self.results.len() as u64);
+        for (p, st) in &self.results {
+            w.path(p);
+            match st {
+                FetchStatus::Done => w.u64(0).bytes(b""),
+                FetchStatus::Unreachable(m) => w.u64(1).bytes(m.as_bytes()),
+                FetchStatus::Rejected(m) => w.u64(2).bytes(m.as_bytes()),
+            };
+        }
+        w.u64(self.bytes).u64(self.micros).u64(self.resumes);
+        w.finish()
+    }
+
+    pub fn decode(b: &[u8]) -> Result<Self> {
+        let mut r = Reader::new(b);
+        let n = r.u64()?;
+        let mut results = Vec::new();
+        for _ in 0..n {
+            let p = r.path()?;
+            let tag = r.u64()?;
+            let m = get_string(&mut r)?;
+            results.push((
+                p,
+                match tag {
+                    0 => FetchStatus::Done,
+                    1 => FetchStatus::Unreachable(m),
+                    2 => FetchStatus::Rejected(m),
+                    _ => return Err(bad("fetch status")),
+                },
+            ));
+        }
+        let rep = Self {
+            results,
+            bytes: r.u64()?,
+            micros: r.u64()?,
+            resumes: r.u64()?,
+        };
+        r.end()?;
+        Ok(rep)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
@@ -287,5 +577,64 @@ mod tests {
         let mut long = l.encode();
         long.push(0);
         assert!(PeerLoad::decode(&long).is_err());
+    }
+
+    #[test]
+    fn grants_and_fetches_round_trip() {
+        let p = |n: &str| StorePath::from_base_name(&format!("{}-{n}", "a".repeat(32))).unwrap();
+        let g = Grant {
+            issuer: [1; 32],
+            subject: [2; 32],
+            source: [3; 32],
+            paths: vec![p("x"), p("y")],
+            expiry: 1_000_000,
+            nonce: [7; 16],
+        };
+        assert_eq!(Grant::decode(&g.encode()).unwrap(), g);
+        assert!(g.message().starts_with(b"ekabuild-grant-1\0"));
+        let sg = SignedGrant {
+            grant: g.clone(),
+            signature: [9; 64],
+        };
+        assert_eq!(SignedGrant::decode(&sg.encode()).unwrap(), sg);
+        // Expiry with skew, and an absurd expiry.
+        assert!(g.check_time(1_000_000 + 299).is_ok());
+        assert!(g.check_time(1_000_000 + 301).is_err());
+        assert!(g.check_time(1_000_000 - 3600).is_ok());
+        assert!(g.check_time(1_000_000 - 3600 - 301).is_err());
+
+        let hash =
+            Hash::parse_any_prefixed("sha256:1b8m03r63zqhnjf7l5wnldhh7c134ap5vpj0850ymkq1iyzicy5s")
+                .unwrap();
+        let req = PeerFetchRequest {
+            grant: sg,
+            source: FetchSource {
+                node: [3; 32],
+                addrs: vec!["127.0.0.1:7461".into()],
+                relay: Some("https://relay.example/".into()),
+            },
+            items: vec![FetchItem {
+                path: p("y"),
+                nar_hash: hash,
+                nar_size: 120,
+                references: [p("x"), p("y")].into(),
+                sigs: [Signature::parse("home-1:AAAA").unwrap()].into(),
+            }],
+        };
+        assert_eq!(PeerFetchRequest::decode(&req.encode()).unwrap(), req);
+        let rep = PeerFetchReport {
+            results: vec![
+                (p("x"), FetchStatus::Done),
+                (p("y"), FetchStatus::Unreachable("gone".into())),
+                (p("y"), FetchStatus::Rejected("bad".into())),
+            ],
+            bytes: 10,
+            micros: 20,
+            resumes: 1,
+        };
+        assert_eq!(PeerFetchReport::decode(&rep.encode()).unwrap(), rep);
+        let mut long = rep.encode();
+        long.push(0);
+        assert!(PeerFetchReport::decode(&long).is_err());
     }
 }

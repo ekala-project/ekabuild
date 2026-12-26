@@ -212,7 +212,7 @@ pub fn op_info(op: Op) -> OpInfo {
         // its client is a peer may authorise them for an untrusted session
         // ([`super::OpHandler::authorize`]). `InventoryWatch`'s response
         // is a record stream after `STDERR_LAST`.
-        Op::PeerHello | Op::Ping | Op::InventoryWatch => {
+        Op::PeerHello | Op::Ping | Op::InventoryWatch | Op::PeerGrant | Op::PeerFetch => {
             info.feature = Some(FEATURE_EKABUILD_PEER);
             info.trust = TrustRequirement::TrustedRecoverable;
             info.input = InputStream::Framed;
@@ -1205,7 +1205,9 @@ impl Request {
             | Op::CasFetchStream
             | Op::PeerHello
             | Op::Ping
-            | Op::InventoryWatch => Self::Private(op),
+            | Op::InventoryWatch
+            | Op::PeerGrant
+            | Op::PeerFetch => Self::Private(op),
             Op::HasSubstitutes
             | Op::QueryPathHash
             | Op::QueryReferences
@@ -1512,7 +1514,9 @@ impl Response {
             | Op::CasFetchStream
             | Op::PeerHello
             | Op::Ping
-            | Op::InventoryWatch => {
+            | Op::InventoryWatch
+            | Op::PeerGrant
+            | Op::PeerFetch => {
                 let mut f = FramedReader::new(r, u32::MAX.into());
                 Self::Framed(f.read_to_end_bounded(u64::MAX)?)
             }
@@ -1699,7 +1703,9 @@ async fn read_response_raw<R: AsyncRead + Unpin + ?Sized>(
         | Op::CasFetchStream
         | Op::PeerHello
         | Op::Ping
-        | Op::InventoryWatch => return read_framed_raw(r, limits, out).await,
+        | Op::InventoryWatch
+        | Op::PeerGrant
+        | Op::PeerFetch => return read_framed_raw(r, limits, out).await,
         Op::HasSubstitutes
         | Op::QueryPathHash
         | Op::QueryReferences

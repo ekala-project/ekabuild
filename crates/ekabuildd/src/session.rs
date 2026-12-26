@@ -326,7 +326,7 @@ impl OpHandler for Session {
     /// (`crate::peer_auth`). Other sessions follow the usual rules.
     fn authorize(&mut self, cx: &OpContext) -> Option<Result<(), OpError>> {
         let p = self.peer.as_ref()?;
-        let r = p.count_op().and_then(|()| p.peer.may(cx.op));
+        let r = p.count_op().and_then(|()| p.may(cx.op));
         if let Err(e) = &r {
             tracing::info!("refused: {e}");
         }
@@ -356,7 +356,7 @@ impl OpHandler for Session {
         body: Vec<u8>,
         out: &mut ekabuild_wire::cas::StreamWriter<ekabuild_wire::daemon::NarSink>,
     ) -> OpResult<()> {
-        crate::cas_ops::serve_stream(&self.daemon, op, body, out).await
+        crate::cas_ops::serve_stream(&self.daemon, self.peer.as_ref(), op, body, out).await
     }
 
     async fn is_valid_path(&mut self, _: &OpContext, path: StorePath) -> OpResult<bool> {

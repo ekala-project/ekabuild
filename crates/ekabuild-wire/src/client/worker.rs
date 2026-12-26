@@ -715,7 +715,10 @@ where
 
     fn check_private(&self, op: crate::worker::Op) -> ClientResult<()> {
         use crate::worker::Op;
-        if matches!(op, Op::PeerHello | Op::Ping | Op::InventoryWatch) {
+        if matches!(
+            op,
+            Op::PeerHello | Op::Ping | Op::InventoryWatch | Op::PeerGrant | Op::PeerFetch
+        ) {
             if !self.has_peer() {
                 return Err(self.unsupported(op.name(), "needs the ekabuild-peer-1 feature"));
             }

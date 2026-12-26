@@ -20,16 +20,25 @@
 //!
 //! | Need | Operations |
 //! |---|---|
-//! | any role | `SetOptions`, `SyncWithGC`, `PeerHello`, `Ping` |
+//! | any role | `SetOptions`, `SyncWithGC`, `PeerHello`, `Ping`, `PeerGrant` |
 //! | `build` or `serve` | path metadata (`IsValidPath`, `QueryPathInfo`, `QueryValidPaths`, …), `QueryMissing`, `NarFromPath`, `AddTempRoot(s)`, `CasMissing` |
 //! | `build` | `AddToStore`, `AddTextToStore`, `AddToStoreNar`, `AddMultipleToStore`, `BuildPaths`, `BuildPathsWithResults`, `BuildDerivation`, `EnsurePath`, `RegisterDrvOutput`, `CasPushPack`, `CasPushStream`, `CasAdoptPaths` |
 //! | `serve` | `QueryAllValidPaths`, `CasManifests`, `CasFetch`, `CasFetchStream`, `InventorySince`, `InventoryWatch` |
+//! | `orchestrate` | `PeerFetch` |
 //! | never | `AddIndirectRoot`, `AddPermRoot`, `FindRoots`, `CollectGarbage`, `OptimiseStore`, `VerifyStore`, `AddSignatures`, `AddBuildLog`, `QueryActiveBuilds`, and the recursive-Nix and removed operations |
 //!
 //! `build` includes the reads a build needs (an orchestrator probes,
 //! pins and copies back outputs by NAR); `serve` adds enumerating the
-//! store and reading its objects. `orchestrate` (honouring grants, §4.2)
-//! has no operation yet (`PeerFetch`, WP5).
+//! store and reading its objects. `orchestrate` lets a node have this
+//! daemon fetch paths directly from another peer (`PeerFetch`), and makes
+//! the grants it signs honoured here (§4.2, [`crate::peer_fetch`]).
+//!
+//! **Grants** (§4.2). A session that presented a valid grant
+//! ([`PeerSession::grant`]) may also read the granted paths' manifests and
+//! the objects they name (`CasManifests`, `CasFetch`, `CasFetchStream`),
+//! nothing else, whatever its roles. A node with no `peer-allow` entry is
+//! admitted only for that, when some node here has `orchestrate`
+//! ([`crate::mesh`]).
 //!
 //! **Quotas** (§8.3), per peer node over all its sessions and
 //! connections: at most `peer-max-streams` concurrent sessions
@@ -60,8 +69,7 @@ pub(crate) enum Need {
     Read,
     Build,
     Serve,
-    /// `PeerFetch` (WP5) will need it.
-    #[allow(dead_code)]
+    /// `PeerFetch`.
     Orchestrate,
     /// Never: trusted-user powers, or operations peers have no use for.
     Never,
@@ -71,7 +79,8 @@ pub(crate) enum Need {
 pub(crate) fn need(op: Op) -> Need {
     use Op::*;
     match op {
-        SetOptions | SyncWithGC | PeerHello | Ping => Need::Any,
+        SetOptions | SyncWithGC | PeerHello | Ping | PeerGrant => Need::Any,
+        PeerFetch => Need::Orchestrate,
         IsValidPath
         | QueryReferrers
         | QueryDeriver
@@ -122,6 +131,15 @@ pub(crate) struct PeerState {
     pending: AtomicU64,
     /// Operations started in the current minute (`peer-max-ops`).
     ops: Mutex<(Instant, u64)>,
+    /// One of its sessions presented a valid grant (§4.2): a node without
+    /// a `peer-allow` entry stays admitted.
+    granted: std::sync::atomic::AtomicBool,
+}
+
+impl PeerState {
+    pub(crate) fn granted(&self) -> bool {
+        self.granted.load(Ordering::SeqCst)
+    }
 }
 
 /// The per-node states of the daemon's peers, and the quotas.
@@ -153,6 +171,7 @@ impl PeerRegistry {
                         sessions: Arc::new(Semaphore::new(self.max_sessions as usize)),
                         pending: AtomicU64::new(0),
                         ops: Mutex::new((Instant::now(), 0)),
+                        granted: std::sync::atomic::AtomicBool::new(false),
                     })
                 }),
         )
@@ -177,6 +196,7 @@ impl PeerRegistry {
             state,
             registry: Arc::clone(self),
             mine: AtomicU64::new(0),
+            grant: Mutex::new(None),
             _permit: permit,
         }))
     }
@@ -249,6 +269,21 @@ impl Peer {
     }
 }
 
+/// What a grant presented on a session lets it read (§4.2): the granted
+/// paths valid here, and the objects their manifests name.
+#[derive(Debug, Default)]
+pub(crate) struct GrantScope {
+    pub(crate) paths: BTreeSet<ekabuild_core::StorePath>,
+    pub(crate) keys: std::collections::HashSet<ekabuild_wire::cas::ObjectKey>,
+    /// Unix seconds.
+    pub(crate) expiry: u64,
+}
+
+/// Operations a grant opens (on its paths and their objects only).
+pub(crate) fn granted_op(op: Op) -> bool {
+    matches!(op, Op::CasManifests | Op::CasFetch | Op::CasFetchStream)
+}
+
 /// One session of a peer: its identity, and its share of the node's
 /// quotas. Holding it holds one of the node's `peer-max-streams`.
 #[derive(Debug)]
@@ -258,10 +293,55 @@ pub(crate) struct PeerSession {
     registry: Arc<PeerRegistry>,
     /// Pending bytes this session reserved.
     mine: AtomicU64,
+    /// The grant this session presented (§4.2).
+    grant: Mutex<Option<Arc<GrantScope>>>,
     _permit: tokio::sync::OwnedSemaphorePermit,
 }
 
 impl PeerSession {
+    /// The session's grant, if it presented one that has not expired.
+    pub(crate) fn grant(&self) -> Option<Arc<GrantScope>> {
+        let g = self.grant.lock().clone()?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        (g.expiry + ekabuild_wire::peer::GRANT_SKEW.as_secs() >= now).then_some(g)
+    }
+
+    /// The node's shared state (the admission check of nodes without a
+    /// `peer-allow` entry: [`PeerState::granted`]).
+    pub(crate) fn node_state(&self) -> Arc<PeerState> {
+        Arc::clone(&self.state)
+    }
+
+    /// Record a verified grant (a later one replaces it).
+    pub(crate) fn set_grant(&self, g: GrantScope) {
+        *self.grant.lock() = Some(Arc::new(g));
+        self.state.granted.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether the session may use `op`: by its roles, or for the reads a
+    /// grant opens (their arguments are checked against the grant by the
+    /// operation itself, [`Self::scoped`]).
+    pub(crate) fn may(&self, op: Op) -> Result<(), String> {
+        self.peer.may(op).or_else(|e| {
+            if granted_op(op) && self.grant().is_some() {
+                Ok(())
+            } else {
+                Err(e)
+            }
+        })
+    }
+
+    /// For an operation a grant opens: `None` if the roles allow it anyway
+    /// (`serve`), else the grant whose scope its arguments must stay in.
+    pub(crate) fn scoped(&self, op: Op) -> Option<Arc<GrantScope>> {
+        if !granted_op(op) || self.peer.may(op).is_ok() {
+            return None;
+        }
+        Some(self.grant().unwrap_or_default())
+    }
+
     /// Count one operation against `peer-max-ops`.
     pub(crate) fn count_op(&self) -> Result<(), String> {
         let max = self.registry.max_ops;
@@ -419,6 +499,8 @@ mod tests {
         for (op, n) in [
             (Op::SetOptions, Need::Any),
             (Op::PeerHello, Need::Any),
+            (Op::PeerGrant, Need::Any),
+            (Op::PeerFetch, Need::Orchestrate),
             (Op::Ping, Need::Any),
             (Op::QueryPathInfo, Need::Read),
             (Op::NarFromPath, Need::Read),

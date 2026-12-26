@@ -439,27 +439,53 @@ impl ExecutorSet {
             .saturating_sub(usize::from(job.waiting_in == Some(i)));
         let free_slot = used < slots && waiting == 0;
         let load = self.queue.load(i, job.seq, now);
-        let (missing_paths, missing_bytes, stats) = if m.exec.remote().is_none() {
+        let (missing_paths, missing_bytes, peer_secs, stats) = if m.exec.remote().is_none() {
             let bytes: u64 = job.home_missing.iter().map(|p| self.size_of(job, p)).sum();
             (
                 job.home_missing.len() as f64,
                 bytes as f64,
+                0.0,
                 ExecStats::default(),
             )
         } else {
+            let stats = m.exec.remote().map(|r| r.stats()).unwrap_or_default();
             let mut n = 0.0;
             let mut bytes = 0.0;
+            // Bytes fetched directly from each holder (§4.1).
+            let mut direct: HashMap<usize, f64> = HashMap::new();
             for p in job.shape.input_closure.iter() {
                 let w = match self.present_on(i, p, now) {
                     Presence::Present => 0.0,
                     Presence::Absent => 1.0,
                     Presence::Unknown => 1.0 - self.config.unknown_present,
                 };
+                if w == 0.0 {
+                    continue;
+                }
                 n += w;
-                bytes += w * self.size_of(job, p) as f64;
+                let b = w * self.size_of(job, p) as f64;
+                match self.source_for(job, i, p) {
+                    StageSource::Peer(e) => {
+                        if let Some(k) = self.index_of(&e) {
+                            *direct.entry(k).or_default() += b;
+                        }
+                    }
+                    _ => bytes += b,
+                }
             }
-            let stats = m.exec.remote().map(|r| r.stats()).unwrap_or_default();
-            (n, bytes, stats)
+            let keep = 1.0 - stats.dedup.clamp(0.0, 1.0);
+            let peer_secs = direct
+                .iter()
+                .map(|(&k, b)| {
+                    let bw = m
+                        .exec
+                        .remote()
+                        .and_then(|r| r.bw_from(&self.m(k).exec.id()))
+                        .unwrap_or(ExecStats::default().bw_in);
+                    b * keep / bw.max(1.0)
+                })
+                .sum();
+            (n, bytes, peer_secs, stats)
         };
         let h = m.health.lock().clone();
         let crowding = if m.exec.remote().is_none() && cpus > 0 {
@@ -481,6 +507,7 @@ impl ExecutorSet {
             slots,
             missing_paths,
             missing_bytes,
+            peer_secs,
             stats,
             est: job
                 .shape
@@ -553,12 +580,13 @@ impl ExecutorSet {
     }
 
     /// Re-evaluation of a job waiting (tentatively) on `current` (§3.3
-    /// step 3): whether it should be placed again. With hysteresis: only
-    /// when `current` is no longer a candidate, or another candidate's
-    /// `T` beats `current`'s by more than the near-tie window (and by at
-    /// least one debounce period). Without it, waiting jobs of a burst
-    /// flip between executors on every tick, since each move changes the
-    /// others' `W` (the M5 benchmark's fan-out logged ~400 moves/s).
+    /// step 3): whether it should be placed again. Only when `current` is
+    /// no longer a candidate, or another candidate can start it *now*
+    /// (a free slot, `W = 0`) and its `T` beats `current`'s by more than
+    /// the near-tie window (and by at least one debounce period). Without
+    /// this, the waiting jobs of a burst all saw the same shorter queue at
+    /// once, moved there together, and moved back on the next tick (the
+    /// M5 benchmark's fan-out logged ~420 moves/s for 200 builds).
     pub(crate) fn should_move(&self, job: &PlaceJob<'_>, cands: &[usize], current: usize) -> bool {
         let Some(k) = cands.iter().position(|&c| c == current) else {
             return true;
@@ -570,35 +598,63 @@ impl ExecutorSet {
         let mine = scored[k].cost.total();
         let best = scored
             .iter()
+            .filter(|s| s.free_slots > 0 && s.cost.w <= 0.0)
             .map(|s| s.cost.total())
             .fold(f64::INFINITY, f64::min);
         let margin = (mine * self.config.tie).max(self.config.debounce.as_secs_f64());
         best < mine - margin
     }
 
+    /// Where remote `i` gets `p` from (§4.1 of `docs/m6-design.md`): home
+    /// if it is valid there; else from a holder, directly when both are
+    /// ekabuildd peers ([`StageSource::Peer`], preferring a usable holder
+    /// that is a peer), relayed through home otherwise.
+    fn source_for(&self, job: &PlaceJob<'_>, i: usize, p: &StorePath) -> StageSource {
+        if !job.home_missing.contains(p) {
+            return StageSource::Home;
+        }
+        let me = self.m(i).exec.id();
+        let Some(held) = self.holders.get(p) else {
+            return StageSource::Home;
+        };
+        let others: Vec<ExecutorId> = held.holders.into_iter().filter(|e| *e != me).collect();
+        let direct = self
+            .m(i)
+            .exec
+            .remote()
+            .and_then(|r| r.peer_node())
+            .is_some();
+        let now = Instant::now();
+        if direct {
+            let peer = others.iter().find(|e| {
+                self.index_of(e).is_some_and(|k| {
+                    let m = self.m(k);
+                    m.exec.remote().and_then(|r| r.peer_node()).is_some()
+                        && !m.health.lock().quarantined(now)
+                })
+            });
+            if let Some(e) = peer {
+                return StageSource::Peer(e.clone());
+            }
+        }
+        others
+            .into_iter()
+            .next()
+            .map_or(StageSource::Home, StageSource::Relay)
+    }
+
     /// The staging plan for running `job` on remote `i`.
     pub(crate) fn plan(&self, job: &PlaceJob<'_>, i: usize) -> StagingPlan {
         let now = Instant::now();
-        let me = self.m(i).exec.id();
         let missing = job
             .shape
             .input_closure
             .iter()
             .filter(|p| self.present_on(i, p, now) != Presence::Present)
-            .map(|p| {
-                let source = if job.home_missing.contains(p) {
-                    self.holders
-                        .get(p)
-                        .and_then(|h| h.holders.into_iter().find(|e| *e != me))
-                        .map_or(StageSource::Home, StageSource::Relay)
-                } else {
-                    StageSource::Home
-                };
-                StagePath {
-                    path: p.clone(),
-                    source,
-                    nar_size: self.size_of(job, p),
-                }
+            .map(|p| StagePath {
+                path: p.clone(),
+                source: self.source_for(job, i, p),
+                nar_size: self.size_of(job, p),
             })
             .collect();
         StagingPlan {

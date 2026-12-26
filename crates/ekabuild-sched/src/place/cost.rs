@@ -197,7 +197,13 @@ pub struct CostInput {
     /// Expected missing paths and NAR bytes (unknown entries weighted by
     /// [`PlaceConfig::unknown_present`]).
     pub missing_paths: f64,
+    /// Of those, the NAR bytes that come over home's link (from home, or
+    /// relayed through it), at [`ExecStats::bw_in`].
     pub missing_bytes: f64,
+    /// Seconds to fetch the rest directly from the peers holding them,
+    /// each at its own pair's throughput `bw(e'→e)` (`docs/m6-design.md`
+    /// §4.1): home's uplink does not bound them.
+    pub peer_secs: f64,
     pub stats: ExecStats,
     /// `est(j)`, seconds.
     pub est: f64,
@@ -238,12 +244,15 @@ pub fn cost(i: &CostInput, cfg: &PlaceConfig) -> Cost {
     } else {
         i.earliest_end.max(0.0) + i.queued_work.max(0.0) / f64::from(i.slots.max(1))
     };
-    let s = if i.missing_paths <= 0.0 && i.missing_bytes <= 0.0 {
+    let s = if i.missing_paths <= 0.0 && i.missing_bytes <= 0.0 && i.peer_secs <= 0.0 {
         0.0
     } else {
         let bytes = i.missing_bytes.max(0.0) * (1.0 - i.stats.dedup.clamp(0.0, 1.0))
             / i.stats.link_compression.max(f64::MIN_POSITIVE);
-        i.stats.c_fixed + i.missing_paths.max(0.0) * i.stats.c_path + bytes / i.stats.bw_in.max(1.0)
+        i.stats.c_fixed
+            + i.missing_paths.max(0.0) * i.stats.c_path
+            + bytes / i.stats.bw_in.max(1.0)
+            + i.peer_secs.max(0.0)
     };
     let r = i.est.max(0.0) / i.speed.max(1e-3) * i.crowding.max(1.0);
     let b = i.copy_back_bytes.max(0.0) / i.stats.bw_out.max(1.0);
@@ -359,6 +368,7 @@ mod tests {
             slots: 1,
             missing_paths: 0.0,
             missing_bytes: 0.0,
+            peer_secs: 0.0,
             stats: ExecStats::default(),
             est: 60.0,
             speed: 1.0,
@@ -505,6 +515,32 @@ mod tests {
             let c = choose(&[scored("a", &busy, 0), scored("b", &ship, 1)], &cfg, salt).unwrap();
             assert_eq!(c.chosen, 1);
         }
+    }
+
+    #[test]
+    fn peer_transfers_do_not_use_homes_uplink() {
+        let cfg = PlaceConfig::default();
+        // 1 GB: 80 s over home's 100 Mbit/s, 8 s from a peer at 1 Gbit/s.
+        let relayed = CostInput {
+            missing_paths: 1.0,
+            missing_bytes: 1e9,
+            ..input()
+        };
+        let direct = CostInput {
+            missing_paths: 1.0,
+            peer_secs: 1e9 / 125e6,
+            ..input()
+        };
+        let (r, d) = (cost(&relayed, &cfg), cost(&direct, &cfg));
+        assert!((r.s - d.s - 72.0).abs() < 1e-6, "{r:?} {d:?}");
+        assert!(d.s > 8.0);
+        let c = choose(
+            &[scored("r", &relayed, 1), scored("d", &direct, 1)],
+            &cfg,
+            0,
+        )
+        .unwrap();
+        assert_eq!(c.chosen, 1);
     }
 
     #[test]

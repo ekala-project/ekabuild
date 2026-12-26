@@ -91,6 +91,12 @@ struct FakeRemote {
     salt: Mutex<u8>,
     /// Runs left to fail with `TransientFailure`.
     transient: AtomicUsize,
+    /// An ekabuildd peer (direct fetches, `StageSource::Peer`).
+    peer: std::sync::atomic::AtomicBool,
+    /// The staging plans of its runs.
+    plans: Mutex<Vec<StagingPlan>>,
+    /// Runs left whose `Peer`/`Relay` sources are lost at staging.
+    lose_holders: AtomicUsize,
 }
 
 impl FakeRemote {
@@ -147,6 +153,9 @@ impl FakeRemote {
             built: Mutex::new(Vec::new()),
             salt: Mutex::new(0),
             transient: AtomicUsize::new(0),
+            peer: std::sync::atomic::AtomicBool::new(false),
+            plans: Mutex::new(Vec::new()),
+            lose_holders: AtomicUsize::new(0),
         })
     }
 
@@ -250,6 +259,22 @@ impl Executor for FakeRemote {
                 return RunOutcome::Lost(Lost::new(LostAt::Connect, "connection refused"));
             }
             let plan = job.staging.clone().unwrap();
+            me.plans.lock().push(plan.clone());
+            let gone: Vec<(StorePath, ExecutorId)> = plan
+                .missing
+                .iter()
+                .filter_map(|m| m.source.holder().map(|e| (m.path.clone(), e.clone())))
+                .collect();
+            if !gone.is_empty()
+                && me
+                    .lose_holders
+                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                    .is_ok()
+            {
+                return RunOutcome::Lost(
+                    Lost::new(LostAt::Staging, "the holder is gone").with_holders_lost(gone),
+                );
+            }
             me.stage_now(&plan);
             // Every input must be there now.
             for p in &plan.closure {
@@ -344,6 +369,12 @@ impl RemoteExecutor for FakeRemote {
 
     fn stats(&self) -> ExecStats {
         ExecStats::default()
+    }
+
+    fn peer_node(&self) -> Option<String> {
+        self.peer
+            .load(Ordering::SeqCst)
+            .then(|| format!("node-{}", self.name))
     }
 }
 
@@ -716,6 +747,63 @@ async fn staging_plan_sources() {
     // Only b was shipped.
     assert_eq!(f.remotes[0].staged_bytes.load(Ordering::SeqCst), 20);
     let _ = StageSource::Home;
+}
+
+/// `docs/m6-design.md` §4.1: an intermediate held by another machine is
+/// fetched directly when both are peers, relayed otherwise.
+#[tokio::test(start_paused = true)]
+async fn intermediates_come_from_peers_directly() {
+    for peers in [true, false] {
+        let store = Arc::new(FakeStore::default());
+        let b = FakeRemote::with_features("b", 1, 1.0, &["on-b"], &[]);
+        let a = FakeRemote::with_features("a", 1, 1.0, &["on-a"], &[]);
+        a.peer.store(peers, Ordering::SeqCst);
+        b.peer.store(peers, Ordering::SeqCst);
+        let f = Fleet::new(0, vec![b, a], store);
+        let x = f.store.drv("x", &[], &[]);
+        f.store.set_env(&x, "requiredSystemFeatures", "on-b");
+        let y = f.store.drv("y", &[&x], &[]);
+        f.store.set_env(&y, "requiredSystemFeatures", "on-a");
+        assert_eq!(f.build(&[&y], no_local()).await, vec![BUILT]);
+        let plans = f.remotes[1].plans.lock().clone();
+        let src = plans
+            .iter()
+            .flat_map(|p| p.missing.iter())
+            .find(|m| m.path == out_path("x", "out"))
+            .map(|m| m.source.clone())
+            .unwrap();
+        let id = ExecutorId("b".into());
+        if peers {
+            assert_eq!(src, StageSource::Peer(id));
+        } else {
+            assert_eq!(src, StageSource::Relay(id));
+        }
+        // The intermediate never came home.
+        assert!(!f.store.is_valid_now(&out_path("x", "out")));
+    }
+}
+
+/// E3: the holder of an intermediate is lost while it is staged to the
+/// consumer's machine: it is dropped as a holder, the producer is rebuilt
+/// and its output copied home, and the consumer runs.
+#[tokio::test(start_paused = true)]
+async fn a_lost_holder_rebuilds_the_intermediate() {
+    let store = Arc::new(FakeStore::default());
+    let b = FakeRemote::with_features("b", 1, 1.0, &["on-b"], &[]);
+    let a = FakeRemote::with_features("a", 1, 1.0, &["on-a"], &[]);
+    a.peer.store(true, Ordering::SeqCst);
+    b.peer.store(true, Ordering::SeqCst);
+    a.lose_holders.store(1, Ordering::SeqCst);
+    let f = Fleet::new(0, vec![b, a], store);
+    let x = f.store.drv("x", &[], &[]);
+    f.store.set_env(&x, "requiredSystemFeatures", "on-b");
+    let y = f.store.drv("y", &[&x], &[]);
+    f.store.set_env(&y, "requiredSystemFeatures", "on-a");
+    assert_eq!(f.build(&[&y], no_local()).await, vec![BUILT]);
+    assert_eq!(f.remotes[0].built("x"), 2);
+    assert_eq!(f.remotes[1].built("y"), 1);
+    // Rebuilt, then home for the rebuild (the `Rebuild` transition).
+    assert!(f.store.is_valid_now(&out_path("x", "out")));
 }
 
 // ---------------------------------------------------------------------

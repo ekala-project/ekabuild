@@ -129,7 +129,7 @@ fn wire_key(kind: ObjectKind, digest: &Digest) -> ObjectKey {
 }
 
 /// The keys of `keys` the store lacks.
-fn missing(d: &Daemon, keys: &[ObjectKey]) -> Result<Vec<ObjectKey>, String> {
+pub(crate) fn missing(d: &Daemon, keys: &[ObjectKey]) -> Result<Vec<ObjectKey>, String> {
     let objects = d.store.objects();
     let mut out = Vec::new();
     for k in keys {
@@ -143,7 +143,7 @@ fn missing(d: &Daemon, keys: &[ObjectKey]) -> Result<Vec<ObjectKey>, String> {
 
 /// Verify and store a published pack's records, then commit them (pack
 /// sync, then index rows). Returns how many were not committed already.
-fn ingest_pack(d: &Daemon, pack: &[u8]) -> Result<usize, String> {
+pub(crate) fn ingest_pack(d: &Daemon, pack: &[u8]) -> Result<usize, String> {
     let records = PackRecords::published(pack)
         .map_err(|e| format!("bad pack: {e}"))?
         .map(|r| r.map(|r| r.bytes))
@@ -333,7 +333,7 @@ fn pack_of(d: &Daemon, keys: &[ObjectKey]) -> Result<Vec<u8>, String> {
 
 /// The manifests and object keys of the valid paths among `paths`. Paths
 /// without one (not valid, no content) are left out.
-fn manifests(d: &Daemon, paths: &[StorePath]) -> Vec<PathManifestBody> {
+pub(crate) fn manifests(d: &Daemon, paths: &[StorePath]) -> Vec<PathManifestBody> {
     let mut out = Vec::new();
     for p in paths {
         let m = match d.store.path_manifest(d.store_dir(), p) {
@@ -428,7 +428,7 @@ pub(crate) enum AdoptError {
 /// claim is then verified against the rendered tree by the adoption).
 /// A manifest that cannot be read fails the whole request (the peer could
 /// not tell which path it was).
-fn adopt_pushed(
+pub(crate) fn adopt_pushed(
     d: &Arc<Daemon>,
     roots: &Roots,
     keys: Option<&crate::keys::PublicKeys>,
@@ -569,7 +569,16 @@ pub(crate) async fn serve_op(
                 p.reserve(body.len() as u64).map_err(OpError::new)?;
             }
         }
+        // Grants and direct fetches (`docs/m6-design.md` §4.2).
+        Op::PeerGrant => return crate::peer_fetch::present_grant(daemon, caller.peer, &body).await,
+        Op::PeerFetch => return crate::peer_fetch::fetch(daemon, roots, caller, &body).await,
         _ => {}
+    }
+    // A peer reading under a grant stays within it.
+    if let Some(p) = caller.peer
+        && let Some(scope) = p.scoped(op)
+    {
+        crate::peer_fetch::check_scope(p, &scope, op, &body)?;
     }
     let _t = matches!(op, Op::CasPushPack | Op::CasFetch).then(crate::peer_ops::TransferGuard::new);
     // A peer's imports need a content address or a trusted signature
@@ -600,10 +609,16 @@ pub(crate) async fn serve_op(
 /// stream read from the store as it is sent.
 pub(crate) async fn serve_stream(
     daemon: &Arc<Daemon>,
+    peer: Option<&Arc<PeerSession>>,
     op: Op,
     body: Vec<u8>,
     out: &mut wcas::StreamWriter<NarSink>,
 ) -> Result<(), OpError> {
+    if let Some(p) = peer
+        && let Some(scope) = p.scoped(op)
+    {
+        crate::peer_fetch::check_scope(p, &scope, op, &body)?;
+    }
     if op == Op::InventoryWatch {
         return crate::peer_ops::watch(daemon, &body, out).await;
     }
@@ -680,7 +695,7 @@ fn serve_blocking(
 // Home side
 
 /// Runs `f` on a blocking thread with the daemon, if it is still there.
-async fn with_daemon<T: Send + 'static>(
+pub(crate) async fn with_daemon<T: Send + 'static>(
     d: &Weak<Daemon>,
     f: impl FnOnce(&Arc<Daemon>) -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {

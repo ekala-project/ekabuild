@@ -25,6 +25,7 @@ mod mesh;
 mod optimise;
 mod peer;
 mod peer_auth;
+mod peer_fetch;
 mod peer_ops;
 mod recursive;
 mod remote;

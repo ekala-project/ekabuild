@@ -13,18 +13,28 @@
 //!   `ekabuildd --rotate-peer-key` replaces the key (the daemon uses the
 //!   new one from its next start).
 //!
+//! - **Grants** (§4.2, [`crate::peer_fetch`]): when some `peer-allow`
+//!   node has `orchestrate`, nodes without an entry are admitted too, to
+//!   present that orchestrator's grants: their sessions hold no role, and
+//!   their connection is closed after [`GRANT_DEADLINE`] unless one of
+//!   them presented a valid grant. The node key also signs the grants this
+//!   daemon issues as an orchestrator.
+//!
 //! Peer sessions are **never trusted users** (§8.2): each stream is served
 //! with a [`crate::peer_auth::PeerSession`] (the node id, its `peer-allow`
 //! roles), which authorises every operation by role and charges the
 //! node's quotas; a node over `peer-max-streams` concurrent sessions (over
 //! all its connections) has the extra stream reset.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Weak};
+use std::time::Duration;
 
-use ekabuild_config::{NixPaths, PeerSettings};
+use ekabuild_config::{NixPaths, PeerRole, PeerSettings};
 use ekabuild_peer::iroh::{
     AllowList, CLOSE_REFUSED, Endpoint, EndpointConfig, EndpointId, IrohConnector, PeerStream,
-    StreamHandler, accept_loop, bind, load_or_create_node_key, node_key_path, rotate_node_key,
+    SecretKey, StreamHandler, accept_loop, bind, load_or_create_node_key, node_key_path,
+    rotate_node_key,
 };
 
 use iroh::endpoint::VarInt;
@@ -33,6 +43,10 @@ use crate::peer_auth::{PeerRegistry, PeerSession};
 use crate::state::Daemon;
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
+/// How long a node without a `peer-allow` entry may stay connected
+/// without presenting a valid grant.
+pub(crate) const GRANT_DEADLINE: Duration = Duration::from_secs(30);
 
 /// The daemon's iroh side.
 #[derive(Debug)]
@@ -43,7 +57,15 @@ pub(crate) struct Mesh {
     endpoint: std::sync::Mutex<Option<Endpoint>>,
     /// Per-node session state and quotas (WP2).
     peers: Arc<PeerRegistry>,
+    /// The node key, once read.
+    node_key: std::sync::OnceLock<SecretKey>,
+    /// Grant nonces seen, with their subject and expiry (§8.1: a nonce is
+    /// never honoured for another grant).
+    pub(crate) nonces: parking_lot::Mutex<HashMap<[u8; 16], SeenGrant>>,
 }
+
+/// A grant whose nonce was seen: its encoding and expiry.
+pub(crate) type SeenGrant = (Vec<u8>, u64);
 
 impl Mesh {
     /// The connector only; nothing is read or bound until needed.
@@ -56,7 +78,35 @@ impl Mesh {
             key_path,
             endpoint: std::sync::Mutex::new(None),
             peers: Arc::new(PeerRegistry::new(settings)),
+            node_key: std::sync::OnceLock::new(),
+            nonces: parking_lot::Mutex::new(HashMap::new()),
         }
+    }
+
+    /// The node key (created if there is none): this daemon's identity,
+    /// and what signs its grants.
+    pub(crate) fn node_key(&self) -> Result<SecretKey, String> {
+        if let Some(k) = self.node_key.get() {
+            return Ok(k.clone());
+        }
+        let k = load_or_create_node_key(&self.key_path)
+            .map_err(|e| format!("node key '{}': {e}", self.key_path.display()))?;
+        Ok(self.node_key.get_or_init(|| k).clone())
+    }
+
+    /// Whether `node` (lowercase hex) has `orchestrate` here.
+    pub(crate) fn orchestrates(&self, node: &str) -> bool {
+        self.settings
+            .roles(node)
+            .is_some_and(|r| r.contains(&PeerRole::Orchestrate))
+    }
+
+    /// Whether some node's grants are honoured here.
+    fn honours_grants(&self) -> bool {
+        self.settings
+            .allow
+            .iter()
+            .any(|(_, r)| r.contains(&PeerRole::Orchestrate))
     }
 
     /// A session for `node` (lowercase hex), with its `peer-allow`
@@ -123,6 +173,7 @@ pub(crate) async fn start(daemon: &Arc<Daemon>) -> Result<(), BoxError> {
     }
     let cfg = endpoint_config(&mesh.key_path, &mesh.settings, true)()?;
     let allow = AllowList::new(allowed(&mesh.settings));
+    allow.admit_for_grants(mesh.honours_grants());
     let ep = bind(&cfg, Some(allow.clone())).await?;
     let bound: Vec<String> = ep.bound_sockets().iter().map(ToString::to_string).collect();
     eprintln!(
@@ -161,6 +212,22 @@ async fn session(daemon: Weak<Daemon>, s: PeerStream) {
         return;
     };
     tracing::debug!("session from peer {node}");
+    if daemon.mesh.settings.roles(&node.to_string()).is_none() {
+        // Admitted only to present a grant (§4.2): closed unless the node
+        // did so in time.
+        let state = peer.node_state();
+        let c = conn.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(GRANT_DEADLINE).await;
+            if !state.granted() {
+                tracing::info!(
+                    "closing the connection of peer {}: no valid grant",
+                    node.fmt_short()
+                );
+                c.close(VarInt::from_u32(CLOSE_REFUSED), b"no grant");
+            }
+        });
+    }
     if let Err(e) = crate::server::serve(recv, send, daemon, false, Some(peer)).await {
         if conn.close_reason().is_some() {
             // The peer went away (or restarted) mid-session.
