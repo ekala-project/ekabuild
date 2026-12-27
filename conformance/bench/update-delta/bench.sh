@@ -47,6 +47,18 @@
 # Usage:
 #   bench.sh [--scenarios daily,daily-b,weekly,e1] [--work DIR] [--keep]
 #            [--no-rollback] [--rollback-runs N] [--json FILE] [--no-deltas]
+#            [--profile DIR] [--nar-baseline] [--no-update]
+#
+# --profile DIR   `perf record` the client daemon (needs `perf`, or $PERF)
+#                 while it realises A (the cold closure) and during the first
+#                 rollback round; flat reports per symbol and per thread name
+#                 go to DIR/<scenario>-{cold,rollback}.txt (docs/m7-design.md
+#                 §4, WP11).
+# --nar-baseline  throughput mode: before the CAS run, a fresh daemon
+#                 realises A as NARs from the mirror (served over loopback
+#                 by the same server), the stock path on the same fixture;
+#                 reported as `nar_a_time_s` beside the CAS `a_time_s`.
+# --no-update     skip realising B (cold closure and rollback only).
 #
 # By default the caches carry byte deltas and the M4b targets apply
 # (docs/m4-design.md §1, D1: weekly and E1 >= 5x, daily >= 2x); with
@@ -73,6 +85,9 @@ rollback=1
 rollback_runs=3
 json_out=
 deltas=1
+profile_dir=
+nar_baseline=
+update=1
 while [ $# -gt 0 ]; do
   case $1 in
     --scenarios) scenarios=$2; shift 2 ;;
@@ -82,7 +97,10 @@ while [ $# -gt 0 ]; do
     --rollback-runs) rollback_runs=$2; shift 2 ;;
     --json) json_out=$2; shift 2 ;;
     --no-deltas) deltas=; shift ;;
-    *) echo "usage: bench.sh [--scenarios LIST] [--work DIR] [--keep] [--no-rollback] [--rollback-runs N] [--json FILE] [--no-deltas]" >&2; exit 2 ;;
+    --profile) profile_dir=$2; shift 2 ;;
+    --nar-baseline) nar_baseline=1; shift ;;
+    --no-update) update=; shift ;;
+    *) echo "usage: bench.sh [--scenarios LIST] [--work DIR] [--keep] [--no-rollback] [--rollback-runs N] [--json FILE] [--no-deltas] [--profile DIR] [--nar-baseline] [--no-update]" >&2; exit 2 ;;
   esac
 done
 
@@ -99,6 +117,42 @@ cleanup() {
   fi
 }
 trap cleanup EXIT
+
+if [ -n "$profile_dir" ]; then
+  mkdir -p "$profile_dir"
+  profile_dir=$(cd "$profile_dir" && pwd)
+  : "${PERF:=$(command -v perf || true)}"
+  [ -n "$PERF" ] || { echo "--profile needs perf (or \$PERF)" >&2; exit 2; }
+fi
+# perf_start NAME PID / perf_stop NAME: a flat profile of the daemon.
+perf_pid=
+perf_start() {
+  [ -n "$profile_dir" ] || return 0
+  "$PERF" record -q -F "${PERF_FREQ:-499}" ${PERF_CALLERS:+--call-graph dwarf,16384} -p "$2" -o "$work/perf-$1.data" 2> "$work/perf-$1.log" &
+  perf_pid=$!
+  sleep 0.5
+}
+perf_stop() {
+  [ -n "$profile_dir" ] && [ -n "$perf_pid" ] || return 0
+  kill -INT "$perf_pid" 2>/dev/null || true
+  wait "$perf_pid" 2>/dev/null || true
+  perf_pid=
+  # (head closes the pipes early: no pipefail here.)
+  (
+    set +o pipefail
+    echo "## by thread name"
+    "$PERF" report -i "$work/perf-$1.data" --stdio --sort comm 2>/dev/null | grep -v '^#' | grep -v '^$' | head -20
+    echo "## by symbol"
+    "$PERF" report -i "$work/perf-$1.data" --stdio --sort sym 2>/dev/null | grep -v '^#' | grep -v '^$' | head -60
+    echo "## by thread name, symbol"
+    "$PERF" report -i "$work/perf-$1.data" --stdio --sort comm,sym 2>/dev/null | grep -v '^#' | grep -v '^$' | head -60
+    if [ -n "${PERF_CALLERS:-}" ]; then
+      echo "## callers of the top symbols"
+      "$PERF" report -i "$work/perf-$1.data" --stdio --no-children -G --percent-limit 3 2>/dev/null | grep -v '^$' | head -400
+    fi
+  ) > "$profile_dir/$1.txt" || true
+  rm -f "$work/perf-$1.data"
+}
 
 log() { echo "[$(date +%T)] $*" >&2; }
 now() { date +%s.%N; }
@@ -365,24 +419,54 @@ cas-min-free = 0"
     stock_bytes=$(awk -F'\t' '{ s += $2 } END { print s + 0 }' "$fixture/$e1_name/stock.tsv")
   fi
 
+  local t0 t1
+  local nar_a_time=null nar_a_cpu=null
+  if [ -n "$nar_baseline" ] && [ "$cachename" = "$channel_name" ]; then
+    # The stock path on the same fixture: NARs from the mirror, over the
+    # same loopback server.
+    local nurl
+    serve nixos-mirror; nurl=$url
+    serve "$cachename"
+    local nd=$work/nar-$name
+    log "$name: NAR baseline: realising A from the mirror"
+    start_daemon "$nd" "substituters = $nurl
+trusted-public-keys = $cache_nixos_key
+cas-min-free = 0"
+    t0=$(now)
+    # shellcheck disable=SC2046
+    client "$nd/socket" nix-store -r $(cat "$aroots") > /dev/null
+    t1=$(now)
+    nar_a_cpu=$(cpu_s "$(cat "$nd/pid")")
+    nar_a_time=$(awk -v a="$t0" -v b="$t1" 'BEGIN { printf "%.2f", b - a }')
+    stop_daemon "$nd"
+    remove_dir "$nd"
+    sync
+  fi
+
   reset_stats "$url"
   log "$name: realising A (cold closure)"
-  local t0 t1
+  local dpid0; dpid0=$(cat "$d/pid")
+  perf_start "$name-cold" "$dpid0"
   t0=$(now)
   # shellcheck disable=SC2046
   client "$d/socket" nix-store -r $(cat "$aroots") > /dev/null
   t1=$(now)
+  perf_stop "$name-cold"
+  local a_cpu; a_cpu=$(cpu_s "$dpid0")
   local sa; sa=$(stats "$url")
   local a_time; a_time=$(awk -v a="$t0" -v b="$t1" 'BEGIN { printf "%.2f", b - a }')
 
+  local sb='{"total":{"bytes":0,"requests":0,"not_found":0},"pack":{"bytes":0,"ranges":0},"nar":{"bytes":0,"requests":0},"manifest":{"bytes":0,"requests":0},"narinfo":{"bytes":0},"listing":{"bytes":0}}' b_time=null
+  if [ -n "$update" ]; then
   reset_stats "$url"
   log "$name: realising B (the update)"
   t0=$(now)
   # shellcheck disable=SC2046
   client "$d/socket" nix-store -r $(cat "$broots") > /dev/null
   t1=$(now)
-  local sb; sb=$(stats "$url")
-  local b_time; b_time=$(awk -v a="$t0" -v b="$t1" 'BEGIN { printf "%.2f", b - a }')
+  sb=$(stats "$url")
+  b_time=$(awk -v a="$t0" -v b="$t1" 'BEGIN { printf "%.2f", b - a }')
+  fi
   local counters_b
   counters_b=$(cat "$d/chroot/nix/var/nix/ekabuild/cas/substitution" 2>/dev/null || echo)
 
@@ -407,10 +491,12 @@ cas-min-free = 0"
       gc_out=$(client "$d/socket" nix-store --gc 2>&1 | tail -1)
       sync
       c0=$(cpu_s "$dpid")
+      [ "$k" != 0 ] || perf_start "$name-rollback" "$dpid"
       t0=$(now)
       # shellcheck disable=SC2046
       client "$d/socket" nix-store -r $(cat "$aroots") > /dev/null
       t1=$(now)
+      [ "$k" != 0 ] || perf_stop "$name-rollback"
       c1=$(cpu_s "$dpid")
       times+=("$(awk -v a="$t0" -v b="$t1" 'BEGIN { printf "%.2f", b - a }')")
       cpus+=("$(awk -v a="$c0" -v b="$c1" 'BEGIN { printf "%.2f", b - a }')")
@@ -434,12 +520,14 @@ cas-min-free = 0"
     --argjson budget "$budget" --argjson stock_n "$stock_n" --argjson stock "$stock_bytes" \
     --argjson a "$sa" --argjson b "$sb" --argjson r "$sr" \
     --argjson a_time "$a_time" --argjson b_time "$b_time" --argjson r_time "$r_time" \
+    --argjson a_cpu "$a_cpu" --argjson nar_a_time "$nar_a_time" --argjson nar_a_cpu "$nar_a_cpu" \
     --argjson r_times "$r_times" --argjson r_cpus "$r_cpus" \
     --arg counters_b "$counters_b" --arg counters_end "$counters_end" --arg gc "$gc_out" \
     --argjson fallback_lines "$fallback_lines" \
     '{name: $name, deltas: $deltas, prediction_mib: $pred, min_ratio: $minratio, rollback_budget_s: $budget,
       stock_paths: $stock_n, stock_bytes: $stock,
-      a: $a, a_time_s: $a_time, b: $b, b_time_s: $b_time,
+      a: $a, a_time_s: $a_time, a_daemon_cpu_s: $a_cpu,
+      nar_a_time_s: $nar_a_time, nar_a_daemon_cpu_s: $nar_a_cpu, b: $b, b_time_s: $b_time,
       rollback: $r, rollback_time_s: $r_time, rollback_times_s: $r_times,
       rollback_daemon_cpu_s: $r_cpus, gc: $gc,
       counters_after_b: $counters_b, counters_end: $counters_end,
@@ -471,10 +559,12 @@ summarise() {
     "  stock (FileSize)      \(.stock_bytes | mib) MiB\n" +
     "  cas transfer          \(.cas_bytes | mib) MiB  (pack \(.b.pack.bytes | mib), manifest \(.b.manifest.bytes | mib), narinfo \(.b.narinfo.bytes | mib), listing \(.b.listing.bytes | mib), nar \(.b.nar.bytes | mib))\n" +
     "  requests              \(.b.total.requests) (pack ranges \(.b.pack.ranges), manifests \(.b.manifest.requests), 404s \(.b.total.not_found))\n" +
-    "  stock / cas           \(.ratio * 100 | round / 100)x  (gate >= \(.min_ratio)x: \(if .gate.ratio then "PASS" else "FAIL" end))\n" +
+    "  stock / cas           \((.ratio // 0) * 100 | round / 100)x  (gate >= \(.min_ratio)x: \(if .gate.ratio then "PASS" else "FAIL" end))\n" +
     "  data / prediction     \(.vs_prediction * 1000 | round / 1000)  (\(.prediction_mib) MiB; gate <= 1.10: \(if .gate.prediction then "PASS" else "FAIL" end))\n" +
     "  metadata share        \(.meta_share * 1000 | round / 10)%  (gate <= 3%: \(if .gate.metadata then "PASS" else "FAIL" end))\n" +
-    "  wall time: A \(.a_time_s) s (\(.a.total.bytes | mib) MiB), B \(.b_time_s) s\n" +
+    "  wall time: A \(.a_time_s) s (\(.a.total.bytes | mib) MiB, daemon CPU \(.a_daemon_cpu_s) s), B \(.b_time_s) s\n" +
+    (if .nar_a_time_s == null then "" else
+    "  NAR baseline (A)      \(.nar_a_time_s) s (daemon CPU \(.nar_a_daemon_cpu_s) s); CAS / NAR \(.a_time_s / .nar_a_time_s * 100 | round / 100)x\n" end) +
     (if .rollback == null then "" else
     "  rollback              \(.rollback.total.bytes) bytes, \(.rollback.total.requests) requests, \(.rollback_time_s) s median of \(.rollback_times_s) (budget \(.rollback_budget_s) s: \(if .gate.rollback_bytes and .gate.rollback_time then "PASS" else "FAIL" end))\n" +
     "  rollback daemon CPU   \(.rollback_daemon_cpu_s) s\n" +

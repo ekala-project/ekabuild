@@ -87,6 +87,34 @@
             builderNix = nix-upstream.packages.${system}.nix;
           };
 
+          # M6 WP9 (docs/m6-design.md §9.3): ekabuildd peers over iroh.
+          # E1 (intermediates never over home's links) and E5 (a peer
+          # delta) on home + 2 peers;
+          peers = pkgs.callPackage ./nix/tests/peers.nix { inherit (args) module; };
+          # E2/E3: a peer fetch cut three times (link drop, receiver and
+          # sender killed), a peer lost mid-build;
+          peer-faults = pkgs.callPackage ./nix/tests/peer-faults.nix { inherit (args) module; };
+          # M6b: lease issue/accept/build/drain/revoke between VMs, and an
+          # ekapkgs `ekalease1` lender (the pin's nix daemon behind the
+          # test lender).
+          lease = pkgs.callPackage ./nix/tests/lease.nix {
+            inherit (args) module;
+            nixPin = nix-upstream.packages.${system}.nix;
+            inherit (self.packages.${system}) ekabuild;
+          };
+
+          # W5 "bump" (docs/m6-design.md §9.4, E4 with Decision 35): chunk-
+          # vs path-level placement on 4 VMs over the M4 channel fixture
+          # (shared from the host: `nix run .#bench-peers`, not a check).
+          bench-peers-path = pkgs.callPackage ./conformance/bench/peers/bench.nix {
+            inherit (args) module;
+            mode = "path";
+          };
+          bench-peers-sample = pkgs.callPackage ./conformance/bench/peers/bench.nix {
+            inherit (args) module;
+            mode = "sample";
+          };
+
           # The M5 exit benchmark (docs/m5-design.md §8.3, D1): 3 VMs, shaped
           # links, ekabuildd vs `nix build --builders` of the pin. Long (about
           # an hour); not a check. `bench-remote-smoke` is one small round.
@@ -146,6 +174,87 @@
           grep -q '^DelegateSubgroup=supervisor' $out/ekabuild.service
           grep -q 'ekabuildd --coexistence owner' $out/ekabuild.service
           grep -q '^ListenStream=/nix/var/nix/daemon-socket/socket' $out/ekabuild.socket
+        '';
+
+      # The peer options (M6 WP9): a peer with a node key, roles, relays,
+      # an upload key and lending renders the settings, the key install
+      # and the firewall; bad values fail their assertions.
+      modulePeerUnits =
+        pkgs:
+        let
+          system = pkgs.stdenv.hostPlatform.system;
+          evalWith =
+            peer:
+            nixpkgs.lib.nixosSystem {
+              inherit system;
+              modules = [
+                self.nixosModules.ekabuild
+                {
+                  services.ekabuild = {
+                    enable = true;
+                    storeDir = "/ekabuild/nix/store";
+                    stateDir = "/ekabuild/nix/var/nix";
+                    logDir = "/ekabuild/nix/var/log/nix";
+                    socketPath = "/run/ekabuild/socket";
+                    inherit peer;
+                  };
+                  fileSystems."/" = {
+                    device = "none";
+                    fsType = "tmpfs";
+                  };
+                  boot.loader.grub.enable = false;
+                  system.stateVersion = "26.11";
+                }
+              ];
+            };
+          id = nixpkgs.lib.fixedWidthString 64 "a" "";
+          failed = peer: map (a: a.message) (builtins.filter (a: !a.assertion) (evalWith peer).config.assertions);
+          good = evalWith {
+            listen = [
+              "0.0.0.0:7461"
+              "[::]:7461"
+            ];
+            allow.${id} = [
+              "build"
+              "orchestrate"
+            ];
+            relays = [ "https://relay.example.org" ];
+            nodeKeyFile = "/run/keys/node.key";
+            uploadKeyFile = "/run/keys/upload.sec";
+            openFirewall = true;
+            lease.lend = true;
+          };
+          inherit (good.config.systemd) units;
+          bad = {
+            hostName = failed { listen = [ "localhost:7461" ]; };
+            nodeId = failed {
+              listen = [ "0.0.0.0:7461" ];
+              allow.short = [ "build" ];
+            };
+            noListen = failed { allow.${id} = [ "serve" ]; };
+            storeKey = failed { nodeKeyFile = "${builtins.storeDir}/x-node.key"; };
+            relay = failed { relays = [ "relay.example.org" ]; };
+          };
+          lib = nixpkgs.lib;
+          goodFailed = failed {
+            listen = [ "0.0.0.0:7461" ];
+            lease.lend = true;
+          };
+        in
+        assert lib.assertMsg (goodFailed == [ ]) (lib.concatLines goodFailed);
+        assert lib.all (v: v != [ ]) (lib.attrValues bad);
+        assert good.config.networking.firewall.allowedUDPPorts == [ 7461 ];
+        pkgs.runCommand "ekabuild-module-peer-units" { } ''
+          mkdir $out
+          cp ${units."ekabuild.service".unit}/ekabuild.service $out/
+          cp ${good.config.environment.etc."ekabuild/nix.conf".source} $out/nix.conf
+          grep -q '^peer-listen = 0.0.0.0:7461 \[::\]:7461$' $out/nix.conf
+          grep -q '^peer-allow = ${id}=build,orchestrate$' $out/nix.conf
+          grep -q '^peer-relays = https://relay.example.org$' $out/nix.conf
+          grep -q '^remote-upload-secret-key-file = /run/keys/upload.sec$' $out/nix.conf
+          grep -q '^remote-pin-lease = 15m$' $out/nix.conf
+          grep -q '^sandbox-fallback = false$' $out/nix.conf
+          grep -q 'install -D -m 0600 -o ekabuild -g ekabuild /run/keys/node.key /ekabuild/nix/var/nix/ekabuild/peer/node.key' $out/ekabuild.service
         '';
     in
     {
@@ -302,6 +411,42 @@
           );
           meta.description = "M5 benchmark: ekabuildd vs nix build --builders on 3 VMs";
         };
+        # nix run .#bench-peers -- [OUT_DIR]
+        # W5 (docs/m6-design.md §9.4): 4 VMs, the M4 channel fixture
+        # (`$EKABUILD_BENCH_FIXTURE`, default ~/.cache/ekabuild-bench, from
+        # `bench-update-delta`) shared into the VMs; path- vs chunk-level
+        # placement. Writes w5.json, w5.md and the placement logs.
+        bench-peers = {
+          type = "app";
+          program = pkgs.lib.getExe (
+            pkgs.writeShellApplication {
+              name = "ekabuild-bench-peers";
+              text = ''
+                out=$(realpath -m "''${1:-bench-peers-results}")
+                mkdir -p "$out"
+                export out
+                export EKABUILD_BENCH_FIXTURE="''${EKABUILD_BENCH_FIXTURE:-$HOME/.cache/ekabuild-bench}"
+                test -e "$EKABUILD_BENCH_FIXTURE/channel/nix-cache-info" || {
+                  echo "no channel fixture in $EKABUILD_BENCH_FIXTURE (run bench-update-delta once)" >&2
+                  exit 1
+                }
+                for mode in path sample; do
+                  rm -rf "$out/vm-$mode"; mkdir -p "$out/vm-$mode"
+                  case $mode in
+                    path) driver=${self.vmTests.${pkgs.stdenv.hostPlatform.system}.bench-peers-path.driver} ;;
+                    sample) driver=${self.vmTests.${pkgs.stdenv.hostPlatform.system}.bench-peers-sample.driver} ;;
+                  esac
+                  # The VMs' disk images go to $XDG_RUNTIME_DIR, a small
+                  # tmpfs: keep them on disk instead.
+                  (cd "$out/vm-$mode" && XDG_RUNTIME_DIR="$out/vm-$mode" "$driver/bin/nixos-test-driver" -o "$out")
+                  rm -rf "$out/vm-$mode"
+                done
+                ${pkgs.python3}/bin/python3 ${./conformance/bench/peers/report.py} "$out"
+              '';
+            }
+          );
+          meta.description = "W5: chunk- vs path-level placement over a channel bump on 4 VMs";
+        };
         # nix run .#placesim -- sweep|log …   (ekabuild-placesim, offline)
         placesim = {
           type = "app";
@@ -402,6 +547,9 @@
           # masked, socket taken over, fd store) without booting.
           module-owner-units = moduleOwnerUnits pkgs;
 
+          # The peer and lease options render and assert (M6 WP9).
+          module-peer-units = modulePeerUnits pkgs;
+
           # Builds through the socket with the namespace sandbox on (no
           # fallback): sandboxed, fixed-output and failing derivations, then
           # `nix-store --verify --check-contents`. Needs KVM.
@@ -426,6 +574,24 @@
           # stock clients 2.18, 2.24, 2.34, 2.37 (2.18/2.24 from the
           # nixpkgs-old-nix input, substituted once).
           vm-remote-client-matrix = vm.remote-client-matrix;
+
+          # M6 WP9 (docs/m6-design.md §9.3), all need KVM: home + 2 peers
+          # over iroh (E1 counters, a peer delta: E5);
+          vm-peers = vm.peers;
+          # fault injection: a cut peer fetch resumes (E2), builds survive
+          # a lost peer (E3);
+          vm-peer-faults = vm.peer-faults;
+          # leases between VMs and an ekalease1 lender.
+          vm-lease = vm.lease;
+
+          # The peer difftest (M6 gate): every probe built on two
+          # ekabuildd peers over iroh vs the C++ daemon locally; outputs,
+          # statuses and logs identical, no intermediate over home's link.
+          difftest-ekabuild-peers = (difftestFor pkgs).check { candidate = "ekabuild-peers"; };
+          difftest-ekabuild-peers-sandbox = (difftestFor pkgs).check {
+            candidate = "ekabuild-peers";
+            sandbox = true;
+          };
         }
       );
     };

@@ -18,8 +18,8 @@ use ekabuild_store::check::check_invariants;
 use ekabuild_store::manifest::{object_keys, render_manifest, tree_of};
 use ekabuild_store::objects::{ObjectError, RawRecord};
 use ekabuild_store::{
-    AddNar, AdoptFailure, AdoptPath, CompactOptions, NarDigest, STORE_MIGRATIONS, Store,
-    StoreConfig, StoreError, delete_paths_to_cold, make_tree_writable,
+    AddNar, AdoptFailure, AdoptOutcome, AdoptPath, CompactOptions, NarDigest, STORE_MIGRATIONS,
+    Store, StoreConfig, StoreError, delete_paths_to_cold, make_tree_writable,
 };
 use ekacas::PathManifest;
 use ekacas::pack::{PackBuilder, PackRecords};
@@ -461,6 +461,89 @@ fn adopt_tree_checks() {
 /// GC by liveness → cold (metadata kept, never valid) → re-materialised
 /// with no download → valid; `DeleteSpecific` leaves no cold row;
 /// compaction prunes cold rows with their dead roots.
+/// The group commit of [`Store::submit_staged`] (M7 WP11, concern 96): a
+/// chain submitted before any of it is valid becomes valid in closure
+/// order (one batch, or the referrer in a later one); a failed path fails
+/// its referrers whether they are in its batch or a later one.
+#[test]
+fn queued_group_commit() {
+    let tmp = ekabuild_store::testutil::TestDir::new().unwrap();
+    let store_dir = tmp.path().join("store");
+    fs::create_dir_all(&store_dir).unwrap();
+    let src = open(&tmp.path().join("src"));
+    let dst = open(&tmp.path().join("dst"));
+    let (a, b, c, d) = (sp(30), sp(31), sp(32), sp(33));
+    let (na, nb, nc, nd) = (nar(30), nar(31), nar(32), nar(33));
+    add(&src, &a, &na, &[], &[]);
+    add(&src, &b, &nb, std::slice::from_ref(&a), &[]);
+    add(&src, &c, &nc, &[], &[]);
+    add(&src, &d, &nd, std::slice::from_ref(&c), &[]);
+    let root = |p: &StorePath| src.root_node(p).unwrap().unwrap();
+    for p in [&a, &b, &c, &d] {
+        let pack = publish_pack(&src, p);
+        let recs: Vec<_> = PackRecords::published(&pack)
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        let raw: Vec<RawRecord<'_>> = recs.iter().map(RawRecord::from).collect();
+        dst.objects().ingest_verified_records(&raw).unwrap();
+    }
+    let stage = |info: ValidPathInfo, p: &StorePath| {
+        dst.stage_tree(&store_dir, AdoptPath::new(info, root(p)))
+            .unwrap()
+    };
+
+    // a then b (b refers to a); b's ticket is waited for first, from
+    // another thread, while neither is valid.
+    let ta = dst.submit_staged(stage(info_of(&a, &na, &[]), &a));
+    let tb = dst.submit_staged(stage(info_of(&b, &nb, std::slice::from_ref(&a)), &b));
+    std::thread::scope(|s| {
+        let wb = s.spawn(|| dst.wait_staged(tb).unwrap());
+        assert_eq!(wb.join().unwrap(), AdoptOutcome::Adopted);
+        assert_eq!(dst.wait_staged(ta).unwrap(), AdoptOutcome::Adopted);
+    });
+    assert!(is_valid(&dst, &a) && is_valid(&dst, &b));
+    // Again: already valid.
+    let t = dst.submit_staged(stage(info_of(&a, &na, &[]), &a));
+    assert_eq!(dst.wait_staged(t).unwrap(), AdoptOutcome::AlreadyValid);
+
+    // c renders to a different NAR than its statement says: it fails, and
+    // so does d, which refers to it, though d is committed in a later
+    // batch.
+    let mut bad_c = info_of(&c, &nc, &[]);
+    bad_c.info.nar_size += 1;
+    let tc = dst.submit_staged(stage(bad_c, &c));
+    assert!(matches!(
+        dst.wait_staged(tc).unwrap(),
+        AdoptOutcome::Failed(AdoptFailure::NarMismatch { .. })
+    ));
+    let td = dst.submit_staged(stage(info_of(&d, &nd, std::slice::from_ref(&c)), &d));
+    assert_eq!(
+        dst.wait_staged(td).unwrap(),
+        AdoptOutcome::Failed(AdoptFailure::Reference(c.clone()))
+    );
+    // In one batch too.
+    let mut bad_c = info_of(&c, &nc, &[]);
+    bad_c.info.nar_size += 1;
+    let tc = dst.submit_staged(stage(bad_c, &c));
+    let td = dst.submit_staged(stage(info_of(&d, &nd, std::slice::from_ref(&c)), &d));
+    assert!(matches!(
+        dst.wait_staged(td).unwrap(),
+        AdoptOutcome::Failed(AdoptFailure::Reference(_))
+    ));
+    assert!(matches!(
+        dst.wait_staged(tc).unwrap(),
+        AdoptOutcome::Failed(AdoptFailure::NarMismatch { .. })
+    ));
+    assert!(!is_valid(&dst, &c) && !is_valid(&dst, &d));
+    assert!(!store_dir.join(c.base_name()).exists());
+    assert!(!store_dir.join(d.base_name()).exists());
+    assert!(staging_leftovers(&store_dir).is_empty());
+
+    let ch = check_invariants(&dst, Some(&store_dir)).unwrap();
+    assert!(ch.is_clean(), "{:?}", ch.problems);
+}
+
 #[test]
 fn cold_tier_lifecycle() {
     let tmp = ekabuild_store::testutil::TestDir::new().unwrap();

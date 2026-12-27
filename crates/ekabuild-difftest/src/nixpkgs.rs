@@ -353,7 +353,11 @@ impl SampleRun {
             // Its workers ignore `--store` in socket mode; `NIX_REMOTE` is
             // the default of the `store` setting.
             Backend::Cpp => env.push(("NIX_REMOTE".into(), chroot)),
-            Backend::Ekabuild => extra_args = vec!["--store".into(), chroot],
+            // The sample has no peers variant: `ekabuild-peers` is the
+            // home daemon alone here.
+            Backend::Ekabuild | Backend::EkabuildPeers => {
+                extra_args = vec!["--store".into(), chroot];
+            }
         }
         Daemon::spawn(
             backend,

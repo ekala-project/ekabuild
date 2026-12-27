@@ -43,12 +43,13 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::io::{self, Write};
+use std::io::{self, BufWriter, Read, Write};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::Path;
 
 use ekabuild_core::StorePath;
 use ekabuild_db::{Durability, PathState};
+use ekabuild_nar::{NarHasher, NarWriter};
 use ekacas::Node;
 use parking_lot::Mutex;
 use rayon::prelude::*;
@@ -132,10 +133,28 @@ pub(crate) struct Staged {
     pub(crate) failures: HashMap<usize, String>,
     /// Whether each path's root is a directory.
     pub(crate) root_is_dir: Vec<bool>,
+    /// With hashing ([`Store::stage_in`] given `render`): each path's NAR
+    /// hash and size, computed from the very bytes staged (`None` if its
+    /// staging failed).
+    pub(crate) rendered: Vec<Option<NarDigest>>,
 }
 
-/// The last check of [`Store::stage_and_publish_checked`].
-pub(crate) type BeforePublish<'a> = &'a mut dyn FnMut(&HashSet<usize>) -> HashMap<usize, String>;
+/// The last check of [`Store::stage_and_publish_checked`]: the indexes
+/// that failed staging and, with hashing, each path's rendered NAR.
+pub(crate) type BeforePublish<'a> =
+    &'a mut dyn FnMut(&HashSet<usize>, &[Option<NarDigest>]) -> HashMap<usize, String>;
+
+/// What staging one path while rendering its NAR wrote.
+#[derive(Debug, Default)]
+struct RenderCounts {
+    files: u64,
+    bytes: u64,
+    symlinks: u64,
+    dirs: u64,
+}
+
+/// The NAR sink of a staging render: SHA-256 and size only.
+type HashSink = NarWriter<BufWriter<NarHasher<io::Sink>>>;
 
 fn errno_io(e: rustix::io::Errno) -> io::Error {
     e.into()
@@ -311,26 +330,31 @@ impl Store {
         store_fd: BorrowedFd<'_>,
         report: &mut MaterialiseReport,
     ) -> Result<Vec<StorePath>, StoreError> {
-        self.stage_and_publish_checked(todo, store_dir, store_fd, report, &mut |_| HashMap::new())
+        self.stage_and_publish_checked(todo, store_dir, store_fd, report, None, &mut |_, _| {
+            HashMap::new()
+        })
     }
 
     /// [`stage_and_publish`](Self::stage_and_publish) with a last check
     /// once everything is staged and synced, before anything is published:
     /// `before_publish` gets the indexes (into `todo`) that failed staging
-    /// and returns more failures by index (e.g. a narHash mismatch); those
-    /// paths are not published, and their staged trees are removed.
+    /// (and, with `render`, each path's NAR as staged) and returns more
+    /// failures by index (e.g. a narHash mismatch); those paths are not
+    /// published, and their staged trees are removed.
     pub(crate) fn stage_and_publish_checked(
         &self,
         todo: &[(StorePath, Node)],
         store_dir: &Path,
         store_fd: BorrowedFd<'_>,
         report: &mut MaterialiseReport,
+        render: Option<&[u64]>,
         before_publish: BeforePublish<'_>,
     ) -> Result<Vec<StorePath>, StoreError> {
         let batch = StoreTmpDir::new(store_dir)
             .map_err(StoreError::io("create a staging directory in", store_dir))?;
         let batch_path = batch.path();
-        let result = self.stage_and_publish_in(todo, batch.fd(), store_fd, report, before_publish);
+        let result =
+            self.stage_and_publish_in(todo, batch.fd(), store_fd, report, render, before_publish);
         // Whatever was not published (failed paths) goes, still locked.
         let cleanup = batch
             .remove()
@@ -355,12 +379,13 @@ impl Store {
         batch_fd: BorrowedFd<'_>,
         store_fd: BorrowedFd<'_>,
         report: &mut MaterialiseReport,
+        render: Option<&[u64]>,
         before_publish: BeforePublish<'_>,
     ) -> Result<Vec<StorePath>, StoreError> {
-        let staged = self.stage_in(todo, batch_fd, report)?;
+        let staged = self.stage_in(todo, batch_fd, report, render)?;
         let mut failures = staged.failures;
         let failed: HashSet<usize> = failures.keys().copied().collect();
-        for (i, reason) in before_publish(&failed) {
+        for (i, reason) in before_publish(&failed, &staged.rendered) {
             failures.entry(i).or_insert(reason);
         }
         self.publish_from(
@@ -376,12 +401,23 @@ impl Store {
     /// Phases 1–4 (see the [module docs](self)): stage every path of
     /// `todo` under `batch_fd`, then `syncfs`. Per-path failures are in the
     /// result.
+    ///
+    /// With `render` (one size hint per path, e.g. its narSize), each path
+    /// is instead staged **while its NAR is rendered** into SHA-256, from
+    /// the same verified reads (`docs/m4-design.md` §2.7 step 4; concern
+    /// 106: the narHash check used to read and decompress every object a
+    /// second time). A path is staged by one thread, in NAR order; paths
+    /// run in parallel, largest first, so the largest is not the tail.
     pub(crate) fn stage_in(
         &self,
         todo: &[(StorePath, Node)],
         batch_fd: BorrowedFd<'_>,
         report: &mut MaterialiseReport,
+        render: Option<&[u64]>,
     ) -> Result<Staged, StoreError> {
+        if let Some(sizes) = render {
+            return self.stage_rendering(todo, batch_fd, report, sizes);
+        }
         let failures: Mutex<HashMap<usize, String>> = Mutex::new(HashMap::new());
         let fail = |i: usize, reason: String| {
             failures.lock().entry(i).or_insert(reason);
@@ -463,7 +499,213 @@ impl Store {
         Ok(Staged {
             failures: failures.into_inner(),
             root_is_dir: plans.iter().map(|p| p.root_is_dir).collect(),
+            rendered: Vec::new(),
         })
+    }
+
+    /// [`stage_in`](Self::stage_in) with `render`.
+    fn stage_rendering(
+        &self,
+        todo: &[(StorePath, Node)],
+        batch_fd: BorrowedFd<'_>,
+        report: &mut MaterialiseReport,
+        sizes: &[u64],
+    ) -> Result<Staged, StoreError> {
+        let mut order: Vec<usize> = (0..todo.len()).collect();
+        order.sort_by_key(|&i| std::cmp::Reverse(sizes.get(i).copied().unwrap_or(0)));
+        type Out = Result<(RenderCounts, NarDigest), StoreError>;
+        let results: Vec<Mutex<Option<Out>>> = todo.iter().map(|_| Mutex::new(None)).collect();
+        // Started strictly in `order` (rayon's splitting would leave the
+        // second largest path behind the largest on one thread).
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let workers = rayon::current_num_threads().min(todo.len()).max(1);
+        (0..workers).into_par_iter().for_each(|_| {
+            loop {
+                let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(&i) = order.get(k) else { break };
+                let (p, root) = &todo[i];
+                let r = self.stage_render_path(p.base_name().as_bytes(), root, batch_fd);
+                *results[i].lock() = Some(r);
+            }
+        });
+        let mut staged = Staged::default();
+        for (i, ((_, root), r)) in todo.iter().zip(results).enumerate() {
+            staged
+                .root_is_dir
+                .push(matches!(root, Node::Directory { .. }));
+            match r.into_inner() {
+                Some(Ok((c, digest))) => {
+                    report.files += c.files;
+                    report.bytes += c.bytes;
+                    report.symlinks += c.symlinks;
+                    report.dirs += c.dirs;
+                    staged.rendered.push(Some(digest));
+                }
+                Some(Err(e)) => {
+                    staged.failures.insert(i, format!("staging: {e}"));
+                    staged.rendered.push(None);
+                }
+                None => {
+                    staged.failures.insert(i, "not staged".to_owned());
+                    staged.rendered.push(None);
+                }
+            }
+        }
+        self.syncfs(batch_fd)
+            .map_err(StoreError::io("syncfs", "staging directory"))?;
+        Ok(staged)
+    }
+
+    /// Stages one path as `name` under `batch_fd` while rendering its NAR.
+    fn stage_render_path(
+        &self,
+        name: &[u8],
+        root: &Node,
+        batch_fd: BorrowedFd<'_>,
+    ) -> Result<(RenderCounts, NarDigest), StoreError> {
+        let sink = BufWriter::with_capacity(256 * 1024, NarHasher::new(io::sink()));
+        let mut w = NarWriter::new(sink)?;
+        let mut counts = RenderCounts::default();
+        let mut buf = vec![0u8; 256 * 1024];
+        self.stage_render_node(
+            &mut w,
+            root,
+            batch_fd,
+            name,
+            name,
+            true,
+            &mut counts,
+            &mut buf,
+        )?;
+        let sink = w.finish()?;
+        let hasher = sink
+            .into_inner()
+            .map_err(|e| StoreError::io("hash", "rendered NAR")(e.into_error()))?;
+        let (_, hash, size) = hasher.finish();
+        Ok((counts, NarDigest { hash, size }))
+    }
+
+    /// One node of [`stage_render_path`](Self::stage_render_path): `name`
+    /// in `parent_fd` (`rel` relative to the batch dir, for messages).
+    #[allow(clippy::too_many_arguments)]
+    fn stage_render_node(
+        &self,
+        w: &mut HashSink,
+        node: &Node,
+        parent_fd: BorrowedFd<'_>,
+        name: &[u8],
+        rel: &[u8],
+        is_root: bool,
+        counts: &mut RenderCounts,
+        buf: &mut [u8],
+    ) -> Result<(), StoreError> {
+        let lossy = || String::from_utf8_lossy(rel).into_owned();
+        match node {
+            Node::Symlink { target } => {
+                symlinkat(target.as_bytes(), parent_fd, name)
+                    .map_err(|e| StoreError::io("symlink", lossy())(e.into()))?;
+                utimensat(
+                    parent_fd,
+                    name,
+                    &canonical_times(),
+                    AtFlags::SYMLINK_NOFOLLOW,
+                )
+                .map_err(|e| StoreError::io("utimensat", lossy())(e.into()))?;
+                w.symlink(target.as_bytes())?;
+                counts.symlinks += 1;
+            }
+            Node::File {
+                digest,
+                size,
+                executable,
+            } => {
+                let fd = openat(
+                    parent_fd,
+                    name,
+                    OFlags::WRONLY
+                        | OFlags::CREATE
+                        | OFlags::EXCL
+                        | OFlags::NOFOLLOW
+                        | OFlags::CLOEXEC,
+                    Mode::from_raw_mode(0o600),
+                )
+                .map_err(|e| StoreError::io("create", lossy())(e.into()))?;
+                let mut file = File::from(fd);
+                let mut reader = self.objects().read_file(*digest)?;
+                if reader.size() != *size {
+                    return Err(StoreError::Other(format!(
+                        "blob {digest} has {} bytes, node says {size}",
+                        reader.size()
+                    )));
+                }
+                w.file(*executable, *size)?;
+                let mut n = 0u64;
+                loop {
+                    let k = match reader.read(buf) {
+                        Ok(0) => break,
+                        Ok(k) => k,
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(e) => return Err(StoreError::io("read", digest.to_string())(e)),
+                    };
+                    file.write_all(&buf[..k])
+                        .map_err(StoreError::io("write", lossy()))?;
+                    w.write_all(&buf[..k])
+                        .map_err(StoreError::io("render", digest.to_string()))?;
+                    n += k as u64;
+                }
+                if n != *size {
+                    return Err(StoreError::Other(format!(
+                        "blob {digest} yielded {n} bytes, expected {size}"
+                    )));
+                }
+                let mode = if *executable { 0o555 } else { 0o444 };
+                fchmod(&file, Mode::from_raw_mode(mode))
+                    .map_err(|e| StoreError::io("chmod", lossy())(e.into()))?;
+                futimens(&file, &canonical_times())
+                    .map_err(|e| StoreError::io("futimens", lossy())(e.into()))?;
+                counts.files += 1;
+                counts.bytes += n;
+            }
+            Node::Directory { digest, size } => {
+                let dir = self.objects().get_directory(*digest)?;
+                if dir.size() != *size {
+                    return Err(StoreError::Other(format!(
+                        "directory {digest}: node says size {size}, object has {}",
+                        dir.size()
+                    )));
+                }
+                mkdirat(parent_fd, name, Mode::from_raw_mode(0o700))
+                    .map_err(|e| StoreError::io("mkdir", lossy())(errno_io(e)))?;
+                let fd = open_subdir(parent_fd, name).map_err(StoreError::io("open", lossy()))?;
+                counts.dirs += 1;
+                w.directory()?;
+                for (child_name, child) in dir.iter() {
+                    let child_name = child_name.as_bytes();
+                    w.entry(child_name)?;
+                    let child_rel = join_rel(rel, child_name);
+                    self.stage_render_node(
+                        w,
+                        child,
+                        fd.as_fd(),
+                        child_name,
+                        &child_rel,
+                        false,
+                        counts,
+                        buf,
+                    )?;
+                }
+                w.end_directory()?;
+                // Children first; the root keeps 0700 until it is
+                // published (`publish_from`).
+                if !is_root {
+                    fchmod(&fd, Mode::from_raw_mode(0o555))
+                        .map_err(|e| StoreError::io("chmod", lossy())(e.into()))?;
+                    futimens(&fd, &canonical_times())
+                        .map_err(|e| StoreError::io("futimens", lossy())(e.into()))?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Phase 5: publish every staged path of `todo` (under `batch_fd`)

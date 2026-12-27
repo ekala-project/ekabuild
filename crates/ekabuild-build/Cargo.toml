@@ -21,6 +21,8 @@ rustix = { workspace = true, features = ["fs", "process", "pty", "termios"] }
 # local executor and logs (WP6)
 ekabuild-sched.workspace = true
 ekabuild-sandbox.workspace = true
+# the anchor user namespace fd for the helper (M7a, Decision 24)
+ekabuild-sys.workspace = true
 bzip2.workspace = true
 futures.workspace = true
 parking_lot.workspace = true

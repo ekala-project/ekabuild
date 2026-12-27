@@ -232,6 +232,15 @@ pub(crate) struct Outcome {
     /// Mean |estimate − exact| / exact over sample-estimated decisions
     /// with exact > 0.
     pub(crate) est_error: f64,
+    /// The error bound (Decision 35): every usable estimate of every
+    /// candidate with at least 16 sampled missing chunks (`m`), as
+    /// `|estimate − exact| / exact` in units of `σ = √(1.36 / m)`, the
+    /// bound of the estimator's property test (`ekabuild-sched`
+    /// `estimate_error_is_bounded`, which requires < 6σ).
+    pub(crate) bound_checked: usize,
+    pub(crate) beyond_3_sigma: usize,
+    pub(crate) beyond_6_sigma: usize,
+    pub(crate) max_sigmas: f64,
 }
 
 struct Machine {
@@ -334,6 +343,14 @@ pub(crate) fn simulate(
                     |k| sampled_idx.get(k).is_some_and(|&o| m.cas[o]),
                     SAMPLE_K,
                 );
+                if policy == Policy::Sample && est.usable() && est.missing >= 16 && exact > 0 {
+                    let rel = (est.missing_bytes - exact as f64).abs() / exact as f64;
+                    let z = rel / (1.36 / est.missing as f64).sqrt();
+                    out.bound_checked += 1;
+                    out.beyond_3_sigma += usize::from(z > 3.0);
+                    out.beyond_6_sigma += usize::from(z > 6.0);
+                    out.max_sigmas = out.max_sigmas.max(z);
+                }
                 let (missing_bytes, cas, dedup) = match policy {
                     Policy::Path => (nar as f64, None, m.rho.get()),
                     Policy::Sample if est.usable() => {
@@ -524,9 +541,11 @@ pub(crate) fn run(a: &AffinityArgs) -> Result<(), String> {
         );
     }
     println!(
-        "| seed | policy | MiB shipped | makespan s | jobs A/B/C | sample decisions | mean est err |"
+        "| seed | policy | MiB shipped | makespan s | jobs A/B/C | sample decisions | mean est err | estimates checked / > 3σ / > 6σ (max) |"
     );
-    println!("|---|---|---|---|---|---|---|");
+    println!("|---|---|---|---|---|---|---|---|");
+    let mut per_seed: Vec<(u64, u64)> = Vec::new();
+    let mut bound = (0usize, 0usize, 0usize, 0f64);
     let mut totals: HashMap<&str, (u64, f64)> = HashMap::new();
     for seed in 0..a.seeds {
         let jobs: Vec<Vec<usize>> = (0..a.jobs as u64)
@@ -546,8 +565,29 @@ pub(crate) fn run(a: &AffinityArgs) -> Result<(), String> {
             let t = totals.entry(name).or_default();
             t.0 += o.bytes;
             t.1 += o.makespan;
+            match p {
+                Policy::Path => per_seed.push((o.bytes, 0)),
+                Policy::Sample => {
+                    if let Some(s) = per_seed.last_mut() {
+                        s.1 = o.bytes;
+                    }
+                    bound.0 += o.bound_checked;
+                    bound.1 += o.beyond_3_sigma;
+                    bound.2 += o.beyond_6_sigma;
+                    bound.3 = bound.3.max(o.max_sigmas);
+                }
+                _ => {}
+            }
+            let checked = if p == Policy::Sample {
+                format!(
+                    "{} / {} / {} ({:.1}σ)",
+                    o.bound_checked, o.beyond_3_sigma, o.beyond_6_sigma, o.max_sigmas
+                )
+            } else {
+                "-".to_owned()
+            };
             println!(
-                "| {seed} | {name} | {:.1} | {:.1} | {}/{}/{} | {} | {:.1}% |",
+                "| {seed} | {name} | {:.1} | {:.1} | {}/{}/{} | {} | {:.1}% | {checked} |",
                 o.bytes as f64 / (1 << 20) as f64,
                 o.makespan,
                 o.per_exec[0],
@@ -569,6 +609,31 @@ pub(crate) fn run(a: &AffinityArgs) -> Result<(), String> {
         pb as f64 / (sb.max(1)) as f64,
         pm / n,
         sm / n
+    );
+    // Decision 35's E4: chunk-level never ships more than path-level,
+    // and the estimator stays within its error bound.
+    let more: Vec<f64> = per_seed
+        .iter()
+        .filter(|(p, s)| s > p)
+        .map(|(p, s)| (*s as f64 / (*p).max(1) as f64 - 1.0) * 100.0)
+        .collect();
+    println!(
+        "E4 (Decision 35): sample ships more bytes than path on {} of {} seeds{}; \
+         estimator: {} estimates checked, {} beyond 3σ, {} beyond 6σ (max {:.1}σ)",
+        more.len(),
+        per_seed.len(),
+        if more.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " (by up to {:.1}%)",
+                more.iter().copied().fold(0.0f64, f64::max)
+            )
+        },
+        bound.0,
+        bound.1,
+        bound.2,
+        bound.3
     );
     Ok(())
 }

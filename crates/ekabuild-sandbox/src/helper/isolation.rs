@@ -30,9 +30,30 @@ use crate::{Isolation, NamespaceSpec, SANDBOX_GID, SANDBOX_UID};
 /// Stage 1, before stage 2 is spawned (§4.2 stage 1 steps 3–5). Stage 2
 /// then starts as PID 1 of the new PID namespace, with every capability of
 /// the new user namespace in its ambient set.
-pub(super) fn enter(isolation: &Isolation) -> Result<(), String> {
+///
+/// `anchored`: stage 1 is already root in the anchor user namespace (M7a,
+/// [`super::userns`]). The other namespaces then belong to the anchor, no
+/// user namespace is created here (stage 2 makes the builder's nested one
+/// after `pivot_root`) and no ambient capabilities are needed: stage 2 is
+/// root there and keeps its capabilities across `exec`.
+pub(super) fn enter(isolation: &Isolation, anchored: bool) -> Result<(), String> {
     match isolation {
         Isolation::None => Ok(()),
+        Isolation::Namespaces(ns) if anchored => {
+            let mut flags = UnshareFlags::NEWNS
+                | UnshareFlags::NEWPID
+                | UnshareFlags::NEWIPC
+                | UnshareFlags::NEWUTS;
+            if ns.private_network {
+                flags |= UnshareFlags::NEWNET;
+            }
+            if ns.cgroup_namespace {
+                flags |= UnshareFlags::NEWCGROUP;
+            }
+            ekabuild_sys::sandbox::unshare(flags)
+                .map_err(|e| format!("cannot create the sandbox namespaces: {e}"))?;
+            setup_mounts(ns)
+        }
         Isolation::Namespaces(ns) => {
             let mut flags = UnshareFlags::NEWUSER
                 | UnshareFlags::NEWNS

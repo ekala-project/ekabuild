@@ -7,7 +7,7 @@
 
 use std::ffi::OsStr;
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::AsFd;
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
@@ -29,7 +29,7 @@ pub(super) fn run(parent: &OsStr) -> ! {
     let Ok(mut status) = status else {
         std::process::exit(EXIT_SETUP_FAILED)
     };
-    match setup(parent) {
+    match setup(parent, &mut status) {
         Ok(mut cmd) => {
             // Fails (EPIPE) if stage 1 died before our PR_SET_PDEATHSIG: the
             // builder must not run unsupervised.
@@ -80,12 +80,11 @@ fn set_personality(p: &crate::Personality) -> Result<(), String> {
     Ok(())
 }
 
-/// Everything up to the `exec`; returns the builder's command.
-fn setup(parent: &OsStr) -> Result<Command, String> {
-    // Die with stage 1. Checked against the pid stage 1 passed, for the race
-    // where it died before the prctl. As PID 1 of a new PID namespace our
-    // parent is outside it and `getppid` is 0; the `READY` write to stage 1
-    // then catches that race.
+/// Die with stage 1. Checked against the pid stage 1 passed, for the race
+/// where it died before the prctl. As PID 1 of a new PID namespace our
+/// parent is outside it and `getppid` is 0; the `READY` write to stage 1
+/// then catches that race.
+fn die_with_parent(parent: &OsStr) -> Result<(), String> {
     rustix::process::set_parent_process_death_signal(Some(Signal::KILL))
         .map_err(|e| format!("PR_SET_PDEATHSIG: {e}"))?;
     let expected = parent.to_str().and_then(|s| s.parse::<i32>().ok());
@@ -94,12 +93,20 @@ fn setup(parent: &OsStr) -> Result<Command, String> {
     if expected.is_none() || (expected != actual && !(own_pid_ns && actual.is_none())) {
         return Err("sandbox stage 1 exited before stage 2 started".into());
     }
+    Ok(())
+}
 
+/// Everything up to the `exec`; returns the builder's command.
+fn setup(parent: &OsStr, status: &mut File) -> Result<Command, String> {
+    die_with_parent(parent)?;
+
+    // The spec is one line; with M7a's id map, stage 1 answers on the same
+    // pipe later ([`super::userns::become_build_user`]).
+    let mut input = BufReader::new(std::io::stdin().lock());
     let mut buf = Vec::new();
-    std::io::stdin()
-        .lock()
+    (&mut input)
         .take(MAX_SPEC_BYTES)
-        .read_to_end(&mut buf)
+        .read_until(b'\n', &mut buf)
         .map_err(|e| format!("reading the sandbox spec: {e}"))?;
     let spec: SandboxSpec =
         serde_json::from_slice(&buf).map_err(|e| format!("parsing the sandbox spec: {e}"))?;
@@ -110,6 +117,12 @@ fn setup(parent: &OsStr) -> Result<Command, String> {
     rustix::process::setsid().map_err(|e| format!("creating a new session: {e}"))?;
 
     isolation::prepare_root(&spec.isolation)?;
+
+    if let Some(map) = &spec.id_map {
+        super::userns::become_build_user(map, status, &mut input)?;
+        // Changing credentials cleared the parent-death signal.
+        die_with_parent(parent)?;
+    }
 
     std::env::set_current_dir(&spec.cwd)
         .map_err(|e| format!("changing into {}: {e}", spec.cwd.display()))?;

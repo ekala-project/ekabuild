@@ -44,8 +44,14 @@
 //! `sandbox-fallback` is set, with a warning per build) the builder runs
 //! as the daemon uid with only the [`Hardening`] (BE §3.10).
 //!
-//! **Build uids** come from a [`UidBroker`] (Decision 26). The only one is
-//! [`SingleUid`]: every build runs as the daemon's own uid.
+//! **Build uids** come from a [`UidBroker`] (Decision 26): [`SingleUid`],
+//! where every build runs as the daemon's own uid, or
+//! [`crate::uids::NewUidMap`] (M7a), where each sandboxed build runs as its
+//! own slot of the daemon's subordinate range through the anchor user
+//! namespace: the helper gets the anchor fd and an [`IdMap`], hands the
+//! build dir and the chroot to the slot before the build and everything
+//! back to the daemon afterwards. Unsandboxed builds still run as the
+//! daemon uid (nothing else could write the store).
 //!
 //! **Recursive Nix** (`recursive-nix`, `builder-rpc-v0`): the build gets a
 //! daemon socket in its build directory, served by the
@@ -68,7 +74,9 @@ use ekabuild_core::path_info::UnkeyedValidPathInfo;
 use ekabuild_core::store_path::{StoreDir, StorePath};
 use ekabuild_core::{BuildFailure, BuildFailureStatus, BuildTimings, UnkeyedRealisation};
 use ekabuild_db::PathState;
-use ekabuild_sandbox::{Hardening, Isolation, Personality, Report, SPEC_VERSION, SandboxSpec};
+use ekabuild_sandbox::{
+    Hardening, IdMap, Isolation, Personality, Report, SPEC_VERSION, SandboxSpec,
+};
 use ekabuild_sched::{
     BuildEvent, BuildJob, BuildMode as SchedMode, BuiltOutputs, EventSink, Executor, ExecutorId,
     Grant, JobShape, Rejection, RunFailure, RunOutcome, TokenPool,
@@ -110,38 +118,7 @@ pub const LVL_TALKATIVE: u64 = 4;
 pub const ACT_POST_BUILD_HOOK: u64 = 110;
 pub const RES_POST_BUILD_LOG_LINE: u64 = 107;
 
-/// The uid and gid a build runs as on the host.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BuildUid {
-    pub uid: u32,
-    pub gid: u32,
-}
-
-/// Where build uids come from (Decision 26). Later: `NewUidMap` (per-build
-/// subuids) and `PrivHelper`.
-pub trait UidBroker: Send + Sync + std::fmt::Debug + 'static {
-    /// A uid for one build; released when dropped.
-    fn acquire(&self) -> Result<BuildUid, String>;
-    /// `canonicalisePathMetaData`'s uid range for outputs: `None` accepts
-    /// any owner (upstream without build users).
-    fn uid_range(&self, uid: BuildUid) -> Option<(u32, u32)> {
-        let _ = uid;
-        None
-    }
-}
-
-/// Every build runs as the daemon's own uid (upstream single-user mode).
-#[derive(Debug, Clone, Copy, Default)]
-pub struct SingleUid;
-
-impl UidBroker for SingleUid {
-    fn acquire(&self) -> Result<BuildUid, String> {
-        Ok(BuildUid {
-            uid: rustix::process::geteuid().as_raw(),
-            gid: rustix::process::getegid().as_raw(),
-        })
-    }
-}
+pub use crate::uids::{BuildUid, SingleUid, UidBroker, UidLease};
 
 /// `sandbox`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -565,7 +542,8 @@ struct Prepared {
     spec: SandboxSpec,
     log: LogFile,
     drv_type: DerivationType,
-    uid: BuildUid,
+    /// Held until the helper is gone and the build's files are back.
+    uid: UidLease,
     /// The recursive daemon's context and socket.
     recursive: Option<(Arc<RestrictionContext>, std::os::unix::net::UnixListener)>,
     sandbox_status: SandboxStatus,
@@ -652,7 +630,12 @@ fn prepare(
         ));
     }
 
-    let uid = inner.uids.acquire().map_err(misc)?;
+    let uid = if use_chroot {
+        inner.uids.acquire(options.use_uid_range(drv_type))
+    } else {
+        inner.uids.acquire_unsandboxed()
+    }
+    .map_err(misc)?;
 
     // Initial outputs; delete present-but-invalid ones.
     let mut known: BTreeMap<String, Option<KnownOutput>> = BTreeMap::new();
@@ -915,6 +898,7 @@ fn prepare(
 
     // The chroot (`ChrootDerivationBuilder::prepareSandbox`).
     let mut chroot = None;
+    let mut chroot_root = None;
     let mut output_locations = BTreeMap::new();
     let isolation = if use_chroot {
         let parent = c
@@ -934,6 +918,7 @@ fn prepare(
                 ))
             })?;
         chroot = Some(parent);
+        chroot_root = Some(root.clone());
         let hook_paths = if settings.pre_build_hook.is_empty() {
             PathsInChroot::new()
         } else {
@@ -1009,6 +994,35 @@ fn prepare(
         Isolation::None
     };
 
+    // M7a: the build's slot in the anchor namespace, and what to hand it.
+    let (userns_fd, id_map) = match (&uid.userns, &chroot, &chroot_root) {
+        (Some(fd), Some(parent), Some(root)) => {
+            use std::os::fd::AsRawFd;
+            let mut give = vec![layout.tmp_dir.clone()];
+            // Upstream `chownToBuilder`s the files it writes for the builder.
+            give.extend(benv.extra_files.keys().map(|n| layout.tmp_dir.join(n)));
+            if drv.is_builtin() {
+                give.push(layout.tmp_dir.join(BUILTIN_CONTEXT_FILE));
+            }
+            if recursive.is_some() {
+                give.push(layout.tmp_dir.join(crate::recursive::SOCKET_NAME));
+            }
+            let store_rel = sd.as_str().trim_start_matches('/');
+            (
+                Some(fd.as_raw_fd()),
+                Some(IdMap {
+                    uid: uid.id.uid,
+                    gid: uid.id.gid,
+                    count: uid.count,
+                    give,
+                    give_group: vec![root.clone(), root.join(store_rel)],
+                    hand_back: vec![parent.clone(), build_dir.top().to_owned()],
+                }),
+            )
+        }
+        _ => (None, None),
+    };
+
     let spec = SandboxSpec {
         version: SPEC_VERSION,
         builder,
@@ -1026,6 +1040,8 @@ fn prepare(
         timeout_secs: None,
         lifeline: true,
         control: control.is_some(),
+        userns_fd,
+        id_map,
     };
 
     let log = LogFile::create(&c.log, &job.drv_path).map_err(|e| misc(e.to_string()))?;
@@ -1231,6 +1247,9 @@ struct Running {
     chroot: Option<PathBuf>,
     /// Destroyed once the helper is gone.
     cgroup: Option<crate::cgroup::BuildCgroup>,
+    /// The build's uid slot: free only once the helper (which hands the
+    /// build's files back) is gone.
+    lease: Option<UidLease>,
 }
 
 impl Running {
@@ -1250,6 +1269,7 @@ impl Drop for Running {
         let dir = self.build_dir.take();
         let chroot = self.chroot.take();
         let cgroup = self.cgroup.take();
+        let lease = self.lease.take();
         if child.is_none() && dir.is_none() && chroot.is_none() && cgroup.is_none() {
             return;
         }
@@ -1268,6 +1288,7 @@ impl Drop for Running {
                     if let Some(c) = chroot {
                         let _ = ekabuild_sandbox::chroot::remove_chroot(&c);
                     }
+                    drop(lease);
                 })
                 .await;
             });
@@ -1388,6 +1409,10 @@ async fn run(inner: Arc<Inner>, job: BuildJob, grant: Grant, events: EventSink) 
         },
     };
     let mut cmd = tokio::process::Command::new(&inner.config.helper);
+    if let (Some(fd), Some(_)) = (&uid.userns, &spec.userns_fd) {
+        // The anchor namespace, at the number the spec names.
+        ekabuild_sys::sandbox::keep_fd_on_exec(cmd.as_std_mut(), Arc::clone(fd));
+    }
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::from(slave))
@@ -1457,7 +1482,10 @@ async fn run(inner: Arc<Inner>, job: BuildJob, grant: Grant, events: EventSink) 
         build_dir: Some(build_dir),
         chroot,
         cgroup,
+        lease: None,
     };
+    let canon_uid_range = inner.uids.uid_range(&uid);
+    running.lease = Some(uid);
     let (tx, mut rx) = mpsc::unbounded_channel();
     let reader = std::thread::Builder::new()
         .name("build-log".into())
@@ -1535,6 +1563,8 @@ async fn run(inner: Arc<Inner>, job: BuildJob, grant: Grant, events: EventSink) 
         (None, None) => None,
     };
     let setup_error = setup_error.or_else(|| report.as_ref().and_then(|r| r.setup_error.clone()));
+    // M7a: files the helper could not hand back are not the daemon's.
+    let hand_back_error = report.as_ref().and_then(|r| r.hand_back_error.clone());
 
     let build_dir = running.build_dir.take();
     let chroot = running.chroot.take();
@@ -1586,6 +1616,16 @@ async fn run(inner: Arc<Inner>, job: BuildJob, grant: Grant, events: EventSink) 
         return failed(
             build_dir,
             misc(format!("{m}\nwhile setting up the build environment")),
+        )
+        .await;
+    }
+    if let Some(e) = hand_back_error {
+        return failed(
+            build_dir,
+            misc(format!(
+                "handing the files of '{}' back from its build uid: {e}",
+                c.store_dir.display(&job.drv_path)
+            )),
         )
         .await;
     }
@@ -1682,7 +1722,7 @@ async fn run(inner: Arc<Inner>, job: BuildJob, grant: Grant, events: EventSink) 
                 added_paths: &added_paths,
                 output_locations: &output_locations,
                 canon: CanonOptions {
-                    uid_range: inner.uids.uid_range(uid),
+                    uid_range: canon_uid_range,
                     ignored_acls: c.ignored_acls.clone(),
                 },
                 register_realisations: c.xp.ca_derivations && !drv_type.is_impure(),

@@ -1,6 +1,7 @@
 //! Store-level crash and power-loss safety: SIGKILL a child that ingests
 //! and materialises (and, M4, migrates a v2 DB, sends paths to the cold
-//! tier and back, and adopts trees from verbatim records), cut packs and the WAL back to random lengths at or
+//! tier and back, and adopts trees from verbatim records; M7, in queued
+//! group commits of chains), cut packs and the WAL back to random lengths at or
 //! above their durable extents, reopen and check every invariant. Also the
 //! open-time recovery of index rows that point past the end of a pack.
 
@@ -140,6 +141,9 @@ fn child_main(dir: &Path, seed: u64, park_after: Option<u64>) {
         if n.is_multiple_of(4) {
             batch_chain(&store, &src, &target, n);
         }
+        if n.is_multiple_of(3) {
+            queued_chain(&store, &cache, &src, &target, n);
+        }
         done += 1;
         fs::write(progress_file(dir, seed), done.to_string()).unwrap();
         if park_after.is_some_and(|k| done >= k) {
@@ -240,6 +244,75 @@ fn cas_substitute(store: &Store, cache: &Store, src: &Path, target: &Path, n: u6
     drop(lease);
 }
 
+/// The records of a tree built in `cache` (as a cache would publish
+/// them), with its root node and NAR digest.
+fn published_tree(cache: &Store, root: &Path, m: u64) -> (Vec<u8>, ekacas::Node, NarDigest) {
+    let nar = ekabuild_nar::dump_path(root, Vec::new()).unwrap();
+    let ing = cache.ingest_nar(&nar[..], None).unwrap();
+    let node = ing.root().clone();
+    cache
+        .register_ingested(
+            ing,
+            &Registration::new(
+                sp(m),
+                Some(UnkeyedValidPathInfo::new(UnkeyedValidPathInfo::dummy_hash())),
+            ),
+        )
+        .unwrap();
+    let tree = tree_of(cache.objects(), &node).unwrap();
+    let mut pack = PackBuilder::published();
+    for k in object_keys(&tree, &node).unwrap() {
+        pack.push_bytes(&cache.objects().read_record(k.digest, k.kind).unwrap());
+    }
+    (pack.finish(), node, digest_of(&nar))
+}
+
+/// Batched adoption (M7 WP11, concern 96): a chain of three
+/// CAS-substituted paths, each referring to the previous one, staged,
+/// then submitted in closure order **before** any is valid; the tickets are
+/// waited for from several threads, so one of them commits the group.
+fn queued_chain(store: &Store, cache: &Store, src: &Path, target: &Path, n: u64) {
+    let lease = store.objects().ingest_lease();
+    let mut staged = Vec::new();
+    let mut prev: Option<StorePath> = None;
+    for k in 0..3u64 {
+        let m = 800_000_000 + n * 10 + k;
+        let root = src.join(m.to_string());
+        build(&root, (n * 10 + k) % 100_000 + 11);
+        let (pack, node, d) = published_tree(cache, &root, m);
+        let recs: Vec<_> = PackRecords::published(&pack)
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        let raw: Vec<RawRecord<'_>> = recs.iter().map(RawRecord::from).collect();
+        store.objects().ingest_verified_records(&raw).unwrap();
+        let mut info = UnkeyedValidPathInfo::new(d.hash);
+        info.nar_size = d.size;
+        info.references.extend(prev.clone());
+        let p = sp(m);
+        let item = ekabuild_store::AdoptPath::new(
+            ValidPathInfo {
+                path: p.clone(),
+                info,
+            },
+            node,
+        );
+        staged.push(store.stage_tree(target, item).unwrap());
+        prev = Some(p);
+    }
+    let tickets: Vec<_> = staged.into_iter().map(|s| store.submit_staged(s)).collect();
+    std::thread::scope(|sc| {
+        let waits: Vec<_> = tickets
+            .into_iter()
+            .map(|t| sc.spawn(move || store.wait_staged(t).unwrap()))
+            .collect();
+        for w in waits {
+            assert_eq!(w.join().unwrap(), ekabuild_store::AdoptOutcome::Adopted);
+        }
+    });
+    drop(lease);
+}
+
 /// Polls until `f` holds, failing after a generous timeout (the child may
 /// be slow under load; nothing here depends on its speed).
 fn wait_for(what: &str, child: &mut std::process::Child, mut f: impl FnMut() -> bool) {
@@ -311,6 +384,7 @@ fn power_loss_loop() {
     let exe = std::env::current_exe().unwrap();
     let mut rng = Rng(0xfeed);
     let (mut cut_packs, mut cut_wal, mut max_paths, mut cas_adopted) = (0, 0, 0, 0);
+    let mut queued_adopted = 0;
     for iter in 0..12u64 {
         // Kill points are chosen by progress, not wall-clock time, so the
         // loop does the same under load: even iterations are killed at a
@@ -372,6 +446,12 @@ fn power_loss_loop() {
             .iter()
             .filter(|p| p.name().starts_with("p70"))
             .count();
+        queued_adopted += store
+            .materialised_paths()
+            .unwrap()
+            .iter()
+            .filter(|p| p.name().starts_with("p80"))
+            .count();
         eprintln!(
             "power-loss iteration {iter}: {} paths, {} objects, {} materialised; \
              packs cut {:?}, WAL {:?}",
@@ -386,6 +466,10 @@ fn power_loss_loop() {
     assert!(
         cas_adopted > 0,
         "the child never adopted a CAS-substituted path"
+    );
+    assert!(
+        queued_adopted > 0,
+        "the child never adopted a chain in a queued group commit"
     );
     assert!(cut_packs > 0, "no pack was ever cut");
     let _ = cut_wal;

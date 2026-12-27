@@ -15,7 +15,7 @@ use ekabuild_core::{
     BuildFailureStatus, BuildResult, BuildTimings, DerivedPath, OutputsSpec, StoreDir, StorePath,
     UnkeyedRealisation,
 };
-use ekabuild_sched::place::PathMeta;
+use ekabuild_sched::place::{BuildRecord, HistoryBook, HistoryKey, HistoryRows, PathMeta};
 use ekabuild_sched::{
     BuildEvent, BuildJob, BuildMode, BuildRequest, Clock, EventSink, Executor, ExecutorId, Grant,
     JobShape, Lost, LostAt, Rejection, RequestOptions, RunFailure, RunOutcome, SchedConfig,
@@ -71,6 +71,8 @@ pub struct FakeStore {
     pub realisations: Mutex<BTreeMap<(StorePath, String), StorePath>>,
     /// Sizes and references, for placement.
     pub meta: Mutex<HashMap<StorePath, PathMeta>>,
+    /// Build history (`placement-estimates = history`).
+    pub history: Mutex<HistoryBook>,
 }
 
 impl FakeStore {
@@ -204,6 +206,19 @@ impl StoreView for FakeStore {
 
     fn path_meta(&self, path: &StorePath) -> BoxFuture<'static, StoreResult<Option<PathMeta>>> {
         ready(Ok(self.meta.lock().get(path).cloned()))
+    }
+
+    fn build_history(&self, key: HistoryKey) -> BoxFuture<'static, StoreResult<HistoryRows>> {
+        ready(Ok(self.history.lock().rows(&key)))
+    }
+
+    fn record_build(&self, record: BuildRecord) -> BoxFuture<'static, StoreResult<()>> {
+        self.history.lock().record(record);
+        ready(Ok(()))
+    }
+
+    fn machine_speeds(&self) -> BoxFuture<'static, StoreResult<Vec<(String, f64, u32)>>> {
+        ready(Ok(self.history.lock().speeds()))
     }
 
     fn write_derivation(

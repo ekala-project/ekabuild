@@ -386,3 +386,58 @@ The deployed rule (`ekabuildd/src/peer_delta.rs`): targets of at least 2 KiB, th
 - CPU was measured with 12 concurrent workers on a 12-core/24-thread machine (SMT shares cores), so a quiet 2-core holder is likely somewhat faster per delta.
 - The holder must hold the base too. A fleet's home does; a peer that only holds the new generation answers "none", and the asker fetches chunks (tested).
 - Receiver CPU (apply, re-chunk, store) is not counted. zstd decoding runs at GB/s, and storing the output costs what storing fetched chunks costs.
+
+## M7c throughput (WP11, concerns 96, 106, 130)
+
+*Run 2026-12-26 on the same workstation (24 threads, ext4 at 89–92% full), offline from the bench fixtures. The machine was shared with other jobs (test suites, power-loss loops; load 5–30), so single rounds vary by up to 2×: every comparison below interleaves or repeats the runs and reports medians. Harness: `conformance/bench/update-delta/bench.sh`, now with `--profile DIR` (`perf record` of the client daemon during the cold closure and the first rollback round) and `--nar-baseline` (a fresh daemon first realises A as NARs from the mirror, served by the same loopback server: the stock path on the same fixture). Raw JSON, profiles and the interleaved cold runs are in `results/m7-throughput/`. "Before" is the tree before WP11; "after" is WP11's.*
+
+### Profile (before)
+
+The weekly cold closure (A = R-7d, 781 paths, 7.8 GiB NAR, 420k records) by CAS, `perf` at 499 Hz:
+
+| Cost | Share of daemon CPU | Where |
+|---|---|---|
+| `sqlite3BtreeSavepoint` (in-memory sub-journal truncation) | **44%**, all on the one DB writer thread | per-row `objects` inserts; quadratic because of the sampling triggers (concern 190) |
+| zstd decompression | 21% | every payload decoded 4×: on fetch (`verify_record`), on ingest (`ingest_records` re-parses), staging, and the narHash render (concern 106) |
+| BLAKE3 | 13% | the same four passes (chunked files hash chunks and the whole blob) |
+| SHA-256 | 4% | the narHash |
+
+The rollback (one adoption batch of 763 paths) had no DB hot spot: zstd 26%, BLAKE3 24%, SHA-256 10%, i.e. staging plus the second render.
+
+### Fixes
+
+1. **Set-based object inserts** (`index_db.rs`): one `insert … select … from json_each(?)` per 4096 rows. This also speeds up the NAR path, which inserts the same rows (concern 190).
+2. **No second verification at ingest**: `ObjectStore::ingest_verified_records` for ekabuild-subst's `VerifiedRecord`s (only its verification creates them); the header and length are still checked and directories still decoded.
+3. **Parallel verify and ingest**: each fetched run is verified and ingested on a blocking thread, at most one run per CPU (`fetch.rs`), instead of on the task that awaits all runs.
+4. **Single-render adoption** (concern 106): `Store::stage_in` with `render` stages each path while rendering its NAR into SHA-256 from the same reads. One thread per path, paths in parallel, largest first (started strictly in that order, so the 1.5 GiB and 1.1 GiB paths do not end up on one thread).
+5. **Batched adoption commits** (concern 96): `Store::submit_staged`/`wait_staged`, a leader/follower group commit (one `commit_staged`: one `syncfs` pair, one pack sync, one durable write per batch). A CAS path is submitted once each reference is valid **or already submitted** (`TreeAdopt::submits_early`, the substituter's early gate); batches commit in submission order, so closure order holds and a failed reference fails its referrers in the same or a later batch. `.drv`s still wait for their inputs. The weekly cold closure took **28** group commits for 781 paths. The power-loss loop now also adopts chains through the queue (`queued_chain` in `ekabuild-store/tests/powerloss.rs`), and `tests/adopt.rs` `queued_group_commit` covers the ordering and failure rules.
+6. Tried and dropped: `POSIX_FADV_DONTNEED` after each staged file, to start writeback early. It cost more daemon CPU and was slower in two interleaved rounds (concern 191).
+
+### Results
+
+Cold closure (weekly A, CAS from loopback), interleaved runs of `cold.sh`-style realisations (`cold-ab.txt`):
+
+| Build | Rounds (s) | Median | Daemon CPU (median) |
+|---|---|---|---|
+| before | 78.2, 139.6, 127.4, 119.1, 79.9 | **119.1 s** | 197 s |
+| + SQLite, ingest, verify, single render | 54.3, 74.1, 90.3, 69.9, 43.0 | 69.9 s | 103 s |
+| + group commits (WP11) | 45.7, 80.7, 62.3 | **62.3 s** | 100 s |
+
+Full bench, one run per build (rollback rounds: 5; the after weekly row is a rerun without other jobs of ours on the machine, the first after-run overlapped our own test suite and gave 40.2 s):
+
+| Scenario | Measure | Before | After |
+|---|---|---|---|
+| weekly | cold A by CAS | 69.3 s (CPU 151 s) | **43.4 s** (CPU 96 s) |
+| weekly | cold A by NAR (`--nar-baseline`) | 84.3 s (CPU 197 s) | 47.3 s (CPU 179 s) |
+| weekly | CAS / NAR | 0.82× | **0.92×** (M7 exit: ≤ 1.5×) |
+| weekly | rollback median (budget 35 s; target ≤ 28 s) | 29.28 s [15.4, 25.6, 31.0, 36.0, 29.3] | **26.48 s** [23.0, 26.4, 26.5, 34.3, 35.2] |
+| weekly | rollback daemon CPU | 114 s | **49 s** |
+| daily | rollback median (≤ 2 s) | 1.14 s (CPU 5.0 s) | 1.70 s (CPU 2.6 s) |
+| daily-b | rollback median (≤ 2 s) | 2.04 s (CPU 4.8 s) | 1.18 s (CPU 2.7 s) |
+| E1 | rollback median (≤ 2 s) | 1.22 s (CPU 7.5 s) | 1.84 s (CPU 3.4 s) |
+| all | rollback bytes | 0 | 0 |
+| all | transfer (stock / CAS) | 7.36×, 4.85×, 3.27×, 6.77× | unchanged |
+
+- **The NAR comparison changed meaning.** The M4a note "≈14 s by NAR" was the fixture daemon substituting from a `file://` mirror. On the same loopback server ekabuildd's NAR path took 84 s before WP11: it inserted the same object rows (concern 190). Both paths are now ~45 s, and CAS is not slower than NAR.
+- **Rollback is writeback-bound.** CPU fell 57% (114 → 49 s), but the wall time is the `syncfs` of 7.8 GiB of small files. The after-median of 26.5 s meets ≤ 0.8 × 35 s only just, and single rounds still reach 35 s when other jobs write (concern 191). Update-sized rollbacks halve their CPU; their wall time (1.1–2.0 s either way) is the `syncfs` pair and noise.
+- **After profile** (`profile-after-cold.txt`, weekly cold closure): the DB writer thread is 7% (was 48%); zstd 25%, BLAKE3 17%, SHA-256 11%. Each payload is now decoded twice (fetch, then staging), not four times.

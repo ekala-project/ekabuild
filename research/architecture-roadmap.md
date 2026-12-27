@@ -226,6 +226,16 @@ Each milestone ends in something usable and is gated by the conformance phase sh
 - Fixed on the way (concern 171): re-placement thrash of waiting jobs in bursts, and near-ties that gave data affinity away.
 - Open: owner-mode orchestration on a shared store is not VM-tested (concern 170); `verified` pairs and iptables faults are not VM-tested (concern 172); `post-build-hook` for remote builds (concern 163).
 
+**M6 status (2026-12-26): implemented (WP1–WP9); E1, E2, E3 and E5 met; E4 (Decision 35) met for the estimator, not for bytes per seed** ([docs/m6-design.md](../docs/m6-design.md), [docs/m6-results.md](../docs/m6-results.md), [docs/concerns.md](../docs/concerns.md) 166–169, 174, 176–179 and WP9's rows):
+- ekabuildd peers over iroh (`ekabuild://` machines, node keys, `peer-allow` roles, peers never trusted users), streamed resumable CAS ops, push inventories, direct peer-to-peer intermediates under grants with countersigned infos, the `lease` executor (`ekalease2`, and ekapkgs `ekalease1` tickets), chunk samples in placement, on-demand `delta.v1` between peers; NixOS options `services.ekabuild.peer.*`.
+- **E1:** `vm-peers` W1 pipeline: 0 intermediate bytes relayed, 0 fallbacks, home's links 0.06% of the intermediate bytes. **E2:** a 512 MiB peer fetch cut by a link drop and receiver and sender kills completes (+10.5% bytes, framing included); 3 source-side cuts in `mesh.rs` cost +0.8%. **E3:** a peer crashed mid-build; the build completed on the other. **E5:** a fully rebuilt 16 MiB blob moved between peers as a 49.9 KB delta.
+- **E4:** `ekabuild-placesim affinity`: 1.06× fewer bytes on the mean, more than path-level on 3 of 5 seeds (the exact oracle too); the estimator stayed within its bound (5,269 estimates, max 2.8σ). W5 in VMs (4 VMs, the channel fixture, n = 1): chunk-level shipped 1.36× more bytes and was 1.51× slower than path-level.
+- **Peer difftest:** every probe built on two ekabuildd peers matches the C++ daemon (13/13; sandboxed 18/18 plus `sandbox-build-dir`, which a remote builder does not receive). Conformance unchanged (ekabuild 222/26/5 xfail, control 227/26/0).
+- Open: relays untested (D4); `verified`/lying peers and peer GC races not VM-tested; leases lack `pasta`/`__noChroot` enforcement and CPU accounting (concern 179).
+
+**M7 status (2026-12-26): in progress** ([docs/m7-design.md](../docs/m7-design.md), [docs/concerns.md](../docs/concerns.md)):
+- **M7c WP11 (throughput): done** (concerns 96, 106, 130, 190, 191; [dedup-results](experiments/dedup-results.md) "M7c throughput"). Profiled first: a quadratic SQLite sub-journal walk on per-row object inserts was 44% of the daemon's CPU. Fixed that, plus the second verification at ingest, the serial verify, the second render at adoption, and per-path commits (now group commits, chains included). The weekly cold closure by CAS dropped from 69 to 43 s, now 0.92× the NAR time on loopback (exit ≤ 1.5×). The whole-closure rollback median dropped from 29.3 to 26.5 s, with daemon CPU 114 → 49 s; it is writeback-bound. Update-sized rollbacks stay ≤ 2 s.
+
 **Critical path:** M0 → M1 → M2 → M3 makes a trustworthy drop-in. M4 is the headline feature and can start, for its `ekacas` and publisher parts, in parallel with M3.
 
 ## 6. Risks

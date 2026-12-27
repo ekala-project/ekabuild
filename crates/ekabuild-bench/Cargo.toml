@@ -1,6 +1,6 @@
 [package]
 name = "ekabuild-bench"
-description = "Benchmark tools: a byte-counting static HTTP cache server (update-delta benchmark, M4 WP7) and the placement simulator (M5 WP9)"
+description = "Benchmark and test tools: a byte-counting static HTTP cache server (update-delta benchmark, M4 WP7), the placement simulator (M5 WP9) and an ekalease1 test lender (M6 WP9)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -16,13 +16,20 @@ path = "src/main.rs"
 name = "ekabuild-placesim"
 path = "src/placesim.rs"
 
+[[bin]]
+name = "ekabuild-ekalease1-lender"
+path = "src/ekalease1_lender.rs"
+
 [dependencies]
 bytes.workspace = true
 clap.workspace = true
+data-encoding.workspace = true
+ekabuild-peer.workspace = true
 ekabuild-sched.workspace = true
 ekacas.workspace = true
 futures.workspace = true
 http-body-util.workspace = true
+iroh.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 serde_json.workspace = true

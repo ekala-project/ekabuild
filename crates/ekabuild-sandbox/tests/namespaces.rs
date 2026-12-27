@@ -174,6 +174,8 @@ impl Sandbox {
             timeout_secs: Some(60),
             lifeline: false,
             control: false,
+            userns_fd: None,
+            id_map: None,
         }
     }
 }

@@ -205,6 +205,12 @@ pub const STORE_MIGRATIONS: &[Migration] = &[
         name: "chunk-samples",
         step: MigrationStep::Sql(crate::samples::SAMPLES_SCHEMA),
     },
+    Migration {
+        domain: STORE_DOMAIN,
+        version: 6,
+        name: "build-history",
+        step: MigrationStep::Sql(crate::history::HISTORY_SCHEMA),
+    },
 ];
 
 /// Inserts object rows on `conn` (insert-or-ignore), e.g. inside a write
@@ -213,25 +219,50 @@ pub(crate) fn insert_object_rows(
     conn: &Connection,
     entries: &[ObjectEntry],
 ) -> Result<(), DbError> {
+    use std::fmt::Write as _;
+    // Set-based, a few thousand rows per statement, not one statement per
+    // row. The sampling triggers on `objects` (`crate::samples`) give every
+    // insert a statement journal, and inside the writer's per-batch
+    // savepoint that sub-journal holds every page the batch changed so
+    // far: closing each statement truncates the in-memory sub-journal by
+    // walking it from the start, so row-by-row inserts were quadratic in
+    // the batch (M7 WP11: 45% of the daemon's CPU, all on the DB writer
+    // thread, when substituting a 420k-object closure).
+    const ROWS: usize = 4096;
     let mut stmt = conn.prepare_cached(
         "insert or ignore into objects (digest, kind, pack, offset, codec, raw_len, stored_len) \
-         values (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+         select unhex(value ->> 0), value ->> 1, value ->> 2, value ->> 3, value ->> 4, \
+                value ->> 5, value ->> 6 \
+         from json_each(?1)",
     )?;
-    for e in entries {
-        let offset = i64::try_from(e.location.offset).map_err(|_| DbError::Corrupt {
-            table: "objects",
-            key: e.digest.to_string(),
-            reason: "offset out of range".into(),
-        })?;
-        stmt.execute(params![
-            &e.digest.as_bytes()[..],
-            e.kind as u8,
-            e.location.pack,
-            offset,
-            e.location.codec as u8,
-            e.location.raw_len,
-            e.location.stored_len,
-        ])?;
+    let mut json = String::new();
+    for batch in entries.chunks(ROWS) {
+        json.clear();
+        json.push('[');
+        for (i, e) in batch.iter().enumerate() {
+            let offset = i64::try_from(e.location.offset).map_err(|_| DbError::Corrupt {
+                table: "objects",
+                key: e.digest.to_string(),
+                reason: "offset out of range".into(),
+            })?;
+            if i > 0 {
+                json.push(',');
+            }
+            // Writing to a String cannot fail.
+            let _ = write!(
+                json,
+                "[\"{}\",{},{},{},{},{},{}]",
+                e.digest.to_hex(),
+                e.kind as u8,
+                e.location.pack,
+                offset,
+                e.location.codec as u8,
+                e.location.raw_len,
+                e.location.stored_len,
+            );
+        }
+        json.push(']');
+        stmt.execute(params![json])?;
     }
     Ok(())
 }

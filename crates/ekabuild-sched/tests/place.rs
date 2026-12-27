@@ -19,8 +19,8 @@ use ekabuild_core::{
     HashAlgo, StorePath, UnkeyedValidPathInfo,
 };
 use ekabuild_sched::place::{
-    ChunkSample, ChunkSamples, ExecStats, KeepIntermediates, MachineSpec, PathInventory, PathMeta,
-    PlaceConfig, StageSource, StagingPlan,
+    BuildRecord, ChunkSample, ChunkSamples, Estimates, ExecStats, HistoryKey, KeepIntermediates,
+    MachineSpec, PathInventory, PathMeta, PlaceConfig, StageSource, StagingPlan,
 };
 use ekabuild_sched::{
     BuildEvent, BuildJob, EventSink, Executor, ExecutorId, ExecutorSet, FetchError, Grant,
@@ -1067,6 +1067,165 @@ async fn transient_failures_move() {
         vec![BuildStatus::Failure(BuildFailureStatus::TransientFailure)]
     );
     assert_eq!(f.remotes[0].transient.load(Ordering::SeqCst), 3);
+}
+
+// ---------------------------------------------------------------------
+// M7d estimates (`docs/m7-design.md` §5.1; concern 175)
+
+fn history_cfg() -> PlaceConfig {
+    PlaceConfig {
+        estimates: Estimates::History,
+        ..PlaceConfig::default()
+    }
+}
+
+/// A past run of derivation `name` (another `.drv`) taking `norm`
+/// seconds at speed 1.
+fn past_run(store: &FakeStore, name: &str, norm: f64) {
+    store.history.lock().record(BuildRecord {
+        key: HistoryKey::new("0000000000000000000000000000000z", name, SYSTEM),
+        machine: "elsewhere".into(),
+        secs: norm,
+        norm,
+        input_bytes: 0,
+        speed: 1.0,
+        speed_samples: 0,
+    });
+}
+
+/// A fleet where `fast` (speed 4) is busy for 10 s and `slow` (speed 1)
+/// is free; then `job` is placed. Returns the machine that built it.
+async fn place_after_busy(cfg: PlaceConfig, job: &str, run_on_fast: u64) -> &'static str {
+    let store = Arc::new(FakeStore::default());
+    past_run(&store, "busy-1.0", 40.0);
+    past_run(&store, "long-1.0", 600.0);
+    past_run(&store, "short-1.0", 4.0);
+    let slow = FakeRemote::new("slow", 1, 1.0);
+    let fast = FakeRemote::new("fast", 1, 4.0);
+    fast.durations
+        .lock()
+        .insert("busy-1.0".into(), Duration::from_secs(10));
+    for m in [&slow, &fast] {
+        m.durations
+            .lock()
+            .insert(job.into(), Duration::from_secs(run_on_fast));
+    }
+    let f = Fleet::with_config(0, vec![slow, fast], store, cfg);
+    let busy = f.store.drv("busy-1.0", &[], &[]);
+    let x = f.store.drv(job, &[], &[]);
+    let pin = RequestOptions {
+        max_jobs: 0,
+        ..RequestOptions::default()
+    };
+    // `busy` first: both free, it goes to `fast`.
+    let h = f.sched.submit(request(vec![built(&busy)], pin));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(f.remotes[1].running.load(Ordering::SeqCst), 1);
+    assert_eq!(f.build(&[&x], no_local()).await, vec![BUILT]);
+    h.finish().await.unwrap();
+    let log: Vec<String> = f
+        .sched
+        .executors()
+        .decisions()
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    match (f.remotes[0].built(job), f.remotes[1].built(job)) {
+        (1, 0) => "slow",
+        (0, 1) => "fast",
+        other => panic!("{job}: {other:?} {log:#?}"),
+    }
+}
+
+/// With history, a long job waits for the fast machine (`T = 10 + 150`
+/// against 600 on the slow one) and a short one starts on the free slow
+/// machine (`4` against `10 + 1`). Without estimates both are 60 s jobs
+/// behind a 60 s one, and the long job lands on the slow machine.
+#[tokio::test(start_paused = true)]
+async fn estimates_send_long_jobs_to_fast_machines() {
+    assert_eq!(
+        place_after_busy(history_cfg(), "long-1.0", 150).await,
+        "fast"
+    );
+    assert_eq!(
+        place_after_busy(history_cfg(), "short-1.0", 1).await,
+        "slow"
+    );
+    let off = PlaceConfig::default();
+    assert_eq!(place_after_busy(off.clone(), "long-1.0", 150).await, "slow");
+    assert_eq!(place_after_busy(off, "short-1.0", 1).await, "slow");
+}
+
+/// Every finished build is recorded under `history` (normalised by the
+/// executor's speed), nothing under `off`; a machine's speed is learnt
+/// from runs with a specific estimate and persisted, and a new executor
+/// set starts from it.
+#[tokio::test(start_paused = true)]
+async fn speeds_are_learnt_and_persisted() {
+    let store = Arc::new(FakeStore::default());
+    past_run(&store, "job-1.0", 10.0);
+    // Actually twice as fast as its speed factor says.
+    let b = FakeRemote::new("b", 1, 1.0);
+    for i in 1..5 {
+        b.durations
+            .lock()
+            .insert(format!("job-1.{i}"), Duration::from_secs(5));
+    }
+    let f = Fleet::with_config(0, vec![b], Arc::clone(&store), history_cfg());
+    for i in 1..5 {
+        let src = source(&f.store, &format!("src{i}"), 1000);
+        let x = f.store.drv(&format!("job-1.{i}"), &[], &[&src]);
+        assert_eq!(f.build(&[&x], no_local()).await, vec![BUILT]);
+    }
+    tokio::task::yield_now().await;
+    let h = f.sched.executors().health(1).unwrap();
+    assert_eq!(h.speed.samples(), 4);
+    assert!(h.speed.get() > 1.4, "{}", h.speed.get());
+    let book = store.history.lock().clone();
+    assert_eq!(book.len(), 5);
+    let speeds = book.speeds();
+    let (_, speed, n) = speeds.iter().find(|(m, _, _)| m == "b").unwrap();
+    assert_eq!(*n, 4);
+    assert!((speed - h.speed.get()).abs() < 1e-9);
+    // The estimate now sits at the normalised run times (5 s × speed).
+    let rows = book.rows(&HistoryKey::new("x", "job-1.7", SYSTEM));
+    assert!(
+        rows.family[0].norm > 5.0 && rows.family[0].norm < 10.0,
+        "{rows:?}"
+    );
+    drop(f);
+
+    // A restart: the learnt speed is seeded before the first placement.
+    let b2 = FakeRemote::new("b", 1, 1.0);
+    let f = Fleet::with_config(0, vec![b2], Arc::clone(&store), history_cfg());
+    let x = f.store.drv("job-1.8", &[], &[]);
+    assert_eq!(f.build(&[&x], no_local()).await, vec![BUILT]);
+    let h2 = f.sched.executors().health(1).unwrap();
+    assert!(h2.speed.samples() >= 4, "{h2:?}");
+
+    // `off` records nothing.
+    let store = Arc::new(FakeStore::default());
+    let b3 = FakeRemote::new("b", 1, 1.0);
+    let f = Fleet::new(0, vec![b3], Arc::clone(&store));
+    let x = f.store.drv("job-1.0", &[], &[]);
+    assert_eq!(f.build(&[&x], no_local()).await, vec![BUILT]);
+    tokio::task::yield_now().await;
+    assert!(store.history.lock().is_empty());
+}
+
+/// The lease drain rule sees the estimate: a gate on `JobShape.est`.
+#[tokio::test(start_paused = true)]
+async fn estimates_reach_the_job_shape() {
+    let store = Arc::new(FakeStore::default());
+    past_run(&store, "big-2.0", 7200.0);
+    let r = FakeRemote::new("r", 1, 1.0);
+    let f = Fleet::with_config(1, vec![r], store, history_cfg());
+    let x = f.store.drv("big-2.0", &[], &[]);
+    assert_eq!(f.build(&[&x], RequestOptions::default()).await, vec![BUILT]);
+    let d = f.sched.executors().decisions();
+    let last = d.last().unwrap();
+    // `R` on the chosen speed-1 executor is the 2 h estimate.
+    assert!((last.cost.r - 7200.0).abs() < 1.0, "{last}");
 }
 
 // ---------------------------------------------------------------------

@@ -32,8 +32,10 @@ use std::time::Duration;
 use clap::{Parser, Subcommand};
 
 mod affinity;
+mod estimates;
 use ekabuild_sched::executor::ExecutorId;
-use ekabuild_sched::place::{Cost, CostInput, ExecStats, PlaceConfig, Scored, choose, cost};
+use ekabuild_sched::place::{Cost, CostInput, ExecStats, PlaceConfig, Scored, choose_for, cost};
+use estimates::Learner;
 
 // ---------------------------------------------------------------------------
 // Decision logs
@@ -134,14 +136,18 @@ fn log_stats(ds: &[Logged], tie: f64) -> LogStats {
 struct Exec {
     name: String,
     slots: u32,
-    /// Actual speed (run time divides by it); also the scheduler's
-    /// `speed(e)`.
+    /// Actual speed (run time divides by it).
     speed: f64,
+    /// The scheduler's prior for `speed(e)` (the machine's speedFactor).
+    prior: f64,
 }
 
 /// One derivation.
 #[derive(Debug, Clone)]
 struct Job {
+    /// The derivation (its `.drv` hash part, for the history) and name.
+    drv: String,
+    name: String,
     /// Run time at speed 1, seconds.
     run: f64,
     /// The scheduler's `est(j)`, seconds.
@@ -166,10 +172,12 @@ impl Workload {
     /// last (small, requested); every stage reads the toolchain.
     fn pipeline(chains: usize, stages: usize, mib: f64, run: f64, est: f64, tool_mib: f64) -> Self {
         let mut jobs = Vec::new();
-        for _ in 0..chains {
+        for c in 0..chains {
             for s in 0..stages {
                 let last = s + 1 == stages;
                 jobs.push(Job {
+                    drv: format!("w1-c{c}-s{s}"),
+                    name: format!("stage{s}-1.0"),
                     run,
                     est,
                     deps: if s == 0 { vec![] } else { vec![jobs.len() - 1] },
@@ -187,7 +195,9 @@ impl Workload {
     fn fan_out(n: usize, run: f64, est: f64) -> Self {
         Self {
             jobs: (0..n)
-                .map(|_| Job {
+                .map(|i| Job {
+                    drv: format!("w3-{i}"),
+                    name: "fan-1.0".into(),
                     run,
                     est,
                     deps: vec![],
@@ -204,6 +214,8 @@ impl Workload {
     fn big_inputs(mib: f64, run: f64, est: f64) -> Self {
         Self {
             jobs: vec![Job {
+                drv: "w4".into(),
+                name: "big-1.0".into(),
                 run,
                 est,
                 deps: vec![],
@@ -262,6 +274,18 @@ struct Running {
 }
 
 fn simulate(fleet: &[Exec], wl: &Workload, policy: &Policy, home_bw: f64) -> Outcome {
+    simulate_with(fleet, wl, policy, home_bw, &mut Learner::new(fleet, false))
+}
+
+/// [`simulate`], with `learner` supplying `est(j)` and `speed(e)` and
+/// learning from the runs (`placement-estimates = history`) or not.
+fn simulate_with(
+    fleet: &[Exec],
+    wl: &Workload,
+    policy: &Policy,
+    home_bw: f64,
+    learner: &mut Learner,
+) -> Outcome {
     let n = wl.jobs.len();
     let mut link = Link {
         bw: home_bw,
@@ -280,6 +304,7 @@ fn simulate(fleet: &[Exec], wl: &Workload, policy: &Policy, home_bw: f64) -> Out
     let mut t = 0.0;
     let mut placed_seq: u64 = 0;
     loop {
+        learner.flush(t);
         // Finish what ended by `t`.
         let mut i = 0;
         while i < running.len() {
@@ -289,7 +314,10 @@ fn simulate(fleet: &[Exec], wl: &Workload, policy: &Policy, home_bw: f64) -> Out
                 i += 1;
             }
         }
-        // Place the ready jobs, FIFO.
+        // Place the ready jobs, FIFO. Work tentatively placed on a busy
+        // executor earlier in this pass is ahead of later jobs there (the
+        // ready queue's `queued_ahead`).
+        let mut waiting_on = vec![0.0f64; fleet.len()];
         for j in 0..n {
             if started[j] {
                 continue;
@@ -317,6 +345,9 @@ fn simulate(fleet: &[Exec], wl: &Workload, policy: &Policy, home_bw: f64) -> Out
                     remote.or_else(|| (busy(0, &running) < fleet[0].slots).then_some(0))
                 }
                 Policy::Cost(cfg) => {
+                    let input_bytes = job.home_inputs
+                        + job.deps.iter().map(|&d| wl.jobs[d].out_bytes).sum::<f64>();
+                    let (est, estimated) = learner.estimate(job, input_bytes, cfg);
                     let total_running = running.len().max(1) as f64;
                     let scored: Vec<Scored> = (0..fleet.len())
                         .map(|e| {
@@ -344,7 +375,7 @@ fn simulate(fleet: &[Exec], wl: &Workload, policy: &Policy, home_bw: f64) -> Out
                                 } else {
                                     0.0
                                 },
-                                queued_work: 0.0,
+                                queued_work: waiting_on[e],
                                 slots: fleet[e].slots,
                                 missing_paths: paths,
                                 missing_bytes: bytes,
@@ -355,8 +386,8 @@ fn simulate(fleet: &[Exec], wl: &Workload, policy: &Policy, home_bw: f64) -> Out
                                     bw_out: home_bw,
                                     ..ExecStats::default()
                                 },
-                                est: job.est,
-                                speed: fleet[e].speed,
+                                est,
+                                speed: learner.speed(e),
                                 crowding: 1.0,
                                 copy_back_bytes: 0.0,
                                 p_success: 1.0,
@@ -371,9 +402,13 @@ fn simulate(fleet: &[Exec], wl: &Workload, policy: &Policy, home_bw: f64) -> Out
                         })
                         .collect();
                     placed_seq += 1;
-                    choose(&scored, cfg, placed_seq)
-                        .map(|c| c.chosen)
-                        .filter(|&e| busy(e, &running) < fleet[e].slots)
+                    let c = choose_for(&scored, cfg, placed_seq, estimated).map(|c| c.chosen);
+                    if let Some(e) = c
+                        && busy(e, &running) >= fleet[e].slots
+                    {
+                        waiting_on[e] += est / learner.speed(e);
+                    }
+                    c.filter(|&e| busy(e, &running) < fleet[e].slots)
                 }
             };
             let Some(e) = choice else {
@@ -403,11 +438,18 @@ fn simulate(fleet: &[Exec], wl: &Workload, policy: &Policy, home_bw: f64) -> Out
                 ready = ready.max(arrive);
             }
             let end = ready + job.run / fleet[e].speed;
+            let input_bytes =
+                job.home_inputs + job.deps.iter().map(|&d| wl.jobs[d].out_bytes).sum::<f64>();
+            let est = match policy {
+                Policy::Cost(cfg) => learner.estimate(job, input_bytes, cfg).0,
+                Policy::Upstream => job.est,
+            };
             running.push(Running {
                 end,
                 exec: e,
-                est_end: ready + job.est / fleet[e].speed,
+                est_end: ready + est / learner.speed(e),
             });
+            learner.started(fleet, job, e, ready, end, input_bytes, est);
             started[j] = true;
             done[j] = true; // its outputs exist from `end` on
             *runs.entry(fleet[e].name.clone()).or_default() += 1;
@@ -449,6 +491,7 @@ fn simulate(fleet: &[Exec], wl: &Workload, policy: &Policy, home_bw: f64) -> Out
     for r in &running {
         makespan = makespan.max(r.end);
     }
+    learner.flush(f64::INFINITY);
     Outcome {
         makespan,
         home_bytes: link.bytes,
@@ -464,16 +507,19 @@ fn bench_fleet(home_slots: u32, builder_slots: u32) -> Vec<Exec> {
             name: "local".into(),
             slots: home_slots,
             speed: 1.0,
+            prior: 1.0,
         },
         Exec {
             name: "b1".into(),
             slots: builder_slots,
             speed: 1.0,
+            prior: 1.0,
         },
         Exec {
             name: "b2".into(),
             slots: builder_slots,
             speed: 1.0,
+            prior: 1.0,
         },
     ]
 }
@@ -496,6 +542,9 @@ enum Cmd {
     /// E4 (M6c): chunk-level vs path-level affinity after a mass rebuild,
     /// on two generations of the channel fixture.
     Affinity(affinity::AffinityArgs),
+    /// M7d: placement with build-history estimates vs without, after a
+    /// warm-up round (`docs/m7-design.md` §5.1).
+    Estimates(estimates::EstimatesArgs),
     /// Summarise decision logs (`place …` lines).
     Log {
         files: Vec<PathBuf>,
@@ -547,6 +596,10 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Cmd::Estimates(a) => {
+            estimates::run(&a);
+            ExitCode::SUCCESS
+        }
         Cmd::Log { files, tie } => {
             let mut ds = Vec::new();
             for f in files {

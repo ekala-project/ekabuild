@@ -15,6 +15,9 @@ pub enum Backend {
     Cpp,
     /// `ekabuildd --coexistence isolated`.
     Ekabuild,
+    /// An ekabuildd home with `max-jobs = 0` building everything on two
+    /// ekabuildd peers over iroh ([`crate::peers`]).
+    EkabuildPeers,
 }
 
 impl Backend {
@@ -22,8 +25,9 @@ impl Backend {
         match s {
             "cpp" => Ok(Self::Cpp),
             "ekabuild" => Ok(Self::Ekabuild),
+            "ekabuild-peers" => Ok(Self::EkabuildPeers),
             _ => Err(Error::new(format!(
-                "unknown backend '{s}' (want cpp or ekabuild)"
+                "unknown backend '{s}' (want cpp, ekabuild or ekabuild-peers)"
             ))),
         }
     }
@@ -32,7 +36,13 @@ impl Backend {
         match self {
             Self::Cpp => "cpp",
             Self::Ekabuild => "ekabuild",
+            Self::EkabuildPeers => "ekabuild-peers",
         }
+    }
+
+    /// Whether it runs ekabuildd.
+    pub fn is_ekabuild(self) -> bool {
+        matches!(self, Self::Ekabuild | Self::EkabuildPeers)
     }
 }
 
@@ -123,7 +133,8 @@ impl RunDir {
     pub fn env(&self, tools: &Tools) -> Vec<(String, String)> {
         let s = |p: PathBuf| p.to_string_lossy().into_owned();
         let home = self.root.join("home");
-        vec![
+        let mut env = log_env();
+        env.extend([
             ("PATH".into(), s(tools.nix_bin.clone())),
             ("HOME".into(), s(home.clone())),
             ("XDG_CONFIG_HOME".into(), s(home.join(".config"))),
@@ -138,7 +149,8 @@ impl RunDir {
             ("NIX_USER_CONF_FILES".into(), String::new()),
             ("NIX_DAEMON_SOCKET_PATH".into(), s(self.socket())),
             ("EKABUILD_STATE_DIR".into(), s(self.root.join("ekabuild"))),
-        ]
+        ]);
+        env
     }
 
     /// The environment of a client of the running daemon.
@@ -159,6 +171,14 @@ impl RunDir {
         make_writable(&self.root);
         fs::remove_dir_all(&self.root).map_err(|e| io(&self.root, e))
     }
+}
+
+/// `EKABUILD_LOG`, passed on to the daemons when set (their logs are
+/// `daemon.log` in each run directory).
+pub fn log_env() -> Vec<(String, String)> {
+    std::env::var("EKABUILD_LOG")
+        .map(|v| vec![("EKABUILD_LOG".to_owned(), v)])
+        .unwrap_or_default()
 }
 
 /// How to start a daemon ([`Daemon::spawn`]).
@@ -206,7 +226,7 @@ impl Daemon {
         let log2 = log.try_clone().map_err(|e| io(&log_path, e))?;
         let mut cmd = match backend {
             Backend::Cpp => Command::new(tools.nix_bin.join("nix-daemon")),
-            Backend::Ekabuild => {
+            Backend::Ekabuild | Backend::EkabuildPeers => {
                 let mut c = Command::new(&tools.ekabuildd);
                 c.args(["--coexistence", "isolated"]);
                 c

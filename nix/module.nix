@@ -26,6 +26,12 @@
 #   `~/.ssh`). Outputs are imported only when signed by a key in
 #   `builderKeys` (else `trusted-public-keys`), or by explicit
 #   `builderTrust = { host = "trusted-unsigned"; }`.
+# - Peers and leases (docs/m6-design.md §2.4–§3, §8): `peer.*` renders
+#   `peer-listen`, `peer-allow` (`id=roles`), `peer-relays` and
+#   `remote-upload-secret-key-file`; `peer.nodeKeyFile` installs a fixed
+#   node key (0600, the daemon user's) before each start; `ekabuild://`
+#   machines go in `machines`; `peer.lease.lend` checks a lender's
+#   prerequisites (sandbox, no fallback) and sets the pin grace.
 #
 # Usage from the flake: `imports = [ ekabuild.nixosModules.default ];`
 # (which sets `package`).
@@ -107,6 +113,26 @@ let
       lib.concatLists (lib.mapAttrsToList (m: ks: map (k: "${m}=${k}") ks) attrs)
     );
   hasMachines = machinesFiles != [ ];
+
+  # Peers (docs/m6-design.md §2.5).
+  peerRoles = [
+    "build"
+    "serve"
+    "orchestrate"
+  ];
+  nodeKeyPath = "${cfg.ekabuildStateDir}/peer/node.key";
+  isNodeId = id: builtins.match "[0-9a-f]{64}" id != null;
+  # `peer-listen` takes socket addresses, never host names.
+  isListenAddr = a: builtins.match "(\\[[0-9a-fA-F:.%a-z]+]|[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+):[0-9]+" a != null;
+  listenPorts = map (a: lib.toInt (lib.last (lib.splitString ":" a))) (
+    lib.filter isListenAddr cfg.peer.listen
+  );
+  relayValue =
+    if lib.isList cfg.peer.relays then lib.concatStringsSep " " cfg.peer.relays else cfg.peer.relays;
+  badRelays = lib.filter (u: !(lib.hasPrefix "https://" u || lib.hasPrefix "http://" u)) (
+    lib.toList (if lib.isList cfg.peer.relays then cfg.peer.relays else [ ])
+  );
+  peering = cfg.peer.listen != [ ];
 
   stateSubdirs = [
     "gcroots"
@@ -332,6 +358,115 @@ in
       description = "Extra `ekabuildd` arguments.";
     };
 
+    peer = {
+      listen = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = [ ];
+        example = [
+          "[::]:7461"
+          "0.0.0.0:7461"
+        ];
+        description = ''
+          `peer-listen`: UDP socket addresses (`IP:PORT`, not host names)
+          the iroh peer endpoint binds (docs/m6-design.md §2.5). Empty:
+          no inbound peering (`ekabuild://` machines are still dialled
+          from an ephemeral port).
+        '';
+      };
+
+      allow = lib.mkOption {
+        type = lib.types.attrsOf (lib.types.listOf (lib.types.enum peerRoles));
+        default = { };
+        example = {
+          "4cce85e8cb2f45a835a98468f2c8f77144defe12e8c5887fd1a9f157b1c77c1b" = [
+            "build"
+            "serve"
+            "orchestrate"
+          ];
+        };
+        description = ''
+          `peer-allow`: node ids (64 hex digits, `ekabuildd --peer-id` on
+          that machine) and their roles here: `build` (run builds),
+          `serve` (read paths and objects, inventory), `orchestrate`
+          (grants it signs are honoured). Peers are never trusted users
+          (§8.2): their imports need a content address or a signature by
+          `trusted-public-keys`, so put the orchestrator's upload key
+          ({option}`services.ekabuild.peer.uploadKeyFile` there) in this
+          machine's `trusted-public-keys`.
+        '';
+      };
+
+      relays = lib.mkOption {
+        type = lib.types.either (lib.types.enum [
+          "none"
+          "default"
+        ]) (lib.types.listOf lib.types.str);
+        default = "none";
+        example = [ "https://relay.example.org" ];
+        description = ''
+          `peer-relays`: `none` (direct addresses only; no third party is
+          contacted), `default` (n0's public relays) or relay URLs.
+        '';
+      };
+
+      nodeKeyFile = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        example = "/run/keys/ekabuild-node.key";
+        description = ''
+          A file holding this daemon's ed25519 node key (64 hex digits),
+          copied to `''${ekabuildStateDir}/peer/node.key` (mode 0600,
+          owned by the daemon user, which ekabuildd requires) before each
+          start, so the node id is known in advance. Must not be in the
+          Nix store (world-readable). Null: ekabuildd creates a key on
+          first use; `ekabuildd --peer-id` prints its id.
+        '';
+      };
+
+      uploadKeyFile = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = ''
+          `remote-upload-secret-key-file`: the orchestrator's signing key
+          (`nix key generate-secret`) for the path infos it countersigns
+          when peers fetch intermediates from each other (§4.2). The
+          peers trust its public half. Must be readable by the daemon
+          user and not in the Nix store.
+        '';
+      };
+
+      openFirewall = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = "Open the UDP ports of {option}`services.ekabuild.peer.listen`.";
+      };
+
+      lease = {
+        lend = lib.mkOption {
+          type = lib.types.bool;
+          default = false;
+          description = ''
+            This daemon lends build slots (`ekabuild lease issue`,
+            docs/m6-design.md §3). Requires
+            {option}`services.ekabuild.peer.listen` and the sandbox
+            (`sandbox = true`, `sandbox-fallback = false`): borrowers are
+            never trusted users, and their builds must not run outside
+            it (§3.4, §8.4).
+          '';
+        };
+
+        grace = lib.mkOption {
+          type = lib.types.str;
+          default = "15m";
+          description = ''
+            `remote-pin-lease`: how long an ended lease's (or a lost
+            orchestrator's) pins and admission are kept so that copy-back
+            can finish.
+          '';
+        };
+      };
+    };
+
     delegateSubgroup = lib.mkOption {
       type = lib.types.str;
       default = "supervisor";
@@ -370,6 +505,45 @@ in
           {
             assertion = cfg.coexistence != "guest" || cfg.socketPath != nixDaemonSocket || !config.nix.enable;
             message = "services.ekabuild: a guest cannot listen on nix-daemon's socket; set socketPath.";
+          }
+          {
+            assertion = lib.all isListenAddr cfg.peer.listen;
+            message = ''
+              services.ekabuild.peer.listen: ${lib.concatStringsSep ", " (lib.filter (a: !isListenAddr a) cfg.peer.listen)}:
+              want IP:PORT socket addresses (e.g. "[::]:7461", "0.0.0.0:7461"), not host names.
+            '';
+          }
+          {
+            assertion = lib.all isNodeId (lib.attrNames cfg.peer.allow);
+            message = ''
+              services.ekabuild.peer.allow: ${lib.concatStringsSep ", " (lib.filter (i: !isNodeId i) (lib.attrNames cfg.peer.allow))}:
+              keys must be node ids (64 lowercase hex digits; `ekabuildd --peer-id` on that machine).
+            '';
+          }
+          {
+            assertion = lib.all (roles: roles != [ ]) (lib.attrValues cfg.peer.allow);
+            message = "services.ekabuild.peer.allow: every node id needs at least one role (build, serve, orchestrate).";
+          }
+          {
+            assertion = (cfg.peer.allow == { } && !cfg.peer.lease.lend) || peering;
+            message = "services.ekabuild: peer.allow and peer.lease.lend need peer.listen (inbound peers cannot connect otherwise).";
+          }
+          {
+            assertion = badRelays == [ ];
+            message = "services.ekabuild.peer.relays: ${lib.concatStringsSep ", " badRelays}: want \"none\", \"default\" or http(s) URLs.";
+          }
+          {
+            assertion = lib.all (f: f == null || !lib.hasPrefix builtins.storeDir f) [
+              cfg.peer.nodeKeyFile
+              cfg.peer.uploadKeyFile
+            ];
+            message = "services.ekabuild.peer: nodeKeyFile and uploadKeyFile must not be in the Nix store (it is world-readable).";
+          }
+          {
+            assertion =
+              !cfg.peer.lease.lend
+              || ((cfg.settings.sandbox or true) == true && (cfg.settings.sandbox-fallback or false) == false);
+            message = "services.ekabuild.peer.lease.lend: lenders need settings.sandbox = true and sandbox-fallback = false (docs/m6-design.md §3.4).";
           }
         ];
 
@@ -419,7 +593,19 @@ in
           builders = lib.mkIf hasMachines (lib.mkDefault (lib.concatStringsSep " ; " machinesFiles));
           builder-trust = lib.mkIf (cfg.builderTrust != { }) (lib.mkDefault (keyed cfg.builderTrust));
           builder-keys = lib.mkIf (cfg.builderKeys != { }) (lib.mkDefault (keyedLists cfg.builderKeys));
+          peer-listen = lib.mkIf peering (lib.mkDefault cfg.peer.listen);
+          peer-allow = lib.mkIf (cfg.peer.allow != { }) (
+            lib.mkDefault (keyed (lib.mapAttrs (_: lib.concatStringsSep ",") cfg.peer.allow))
+          );
+          peer-relays = lib.mkIf (relayValue != "none") (lib.mkDefault relayValue);
+          remote-upload-secret-key-file = lib.mkIf (cfg.peer.uploadKeyFile != null) (
+            lib.mkDefault cfg.peer.uploadKeyFile
+          );
+          remote-pin-lease = lib.mkIf cfg.peer.lease.lend (lib.mkDefault cfg.peer.lease.grace);
+          sandbox-fallback = lib.mkIf cfg.peer.lease.lend (lib.mkDefault false);
         };
+
+        networking.firewall.allowedUDPPorts = lib.mkIf cfg.peer.openFirewall listenPorts;
 
         # The daemon user owns everything it writes (privilege-model.md
         # §5.5 steps 3-4). `d` adjusts mode and ownership of existing
@@ -433,6 +619,8 @@ in
           "d ${cfg.ekabuildStateDir}/.ssh 0700 ${cfg.user} ${cfg.group} -"
           "d ${cfg.logDir} 0755 ${cfg.user} ${cfg.group} -"
           "d ${cfg.logDir}/drvs 0755 ${cfg.user} ${cfg.group} -"
+          # The node key's directory (ekabuildd refuses a key others may read).
+          "d ${cfg.ekabuildStateDir}/peer 0700 ${cfg.user} ${cfg.group} -"
         ]
         ++ map (d: "d ${cfg.stateDir}/${d} 0755 ${cfg.user} ${cfg.group} -") stateSubdirs
         ++ lib.optionals (cfg.coexistence == "owner") [
@@ -473,6 +661,9 @@ in
             cfg.stateDir
           ];
           restartTriggers = [ nixConf ];
+          # A peer endpoint must listen before any client connects, so a
+          # peering daemon starts at boot instead of on socket activation.
+          wantedBy = lib.mkIf peering [ "multi-user.target" ];
           # ssh for `ssh://` and `ssh-ng://` machines.
           path = [ config.programs.ssh.package ];
           environment = {
@@ -487,6 +678,11 @@ in
             NIX_USER_CONF_FILES = "";
           };
           serviceConfig = {
+            # As root ("+"): the key file may be root-only; the copy is the
+            # daemon user's, 0600, as `load_node_key` requires.
+            ExecStartPre = lib.mkIf (cfg.peer.nodeKeyFile != null) [
+              "+${pkgs.coreutils}/bin/install -D -m 0600 -o ${cfg.user} -g ${cfg.group} ${lib.escapeShellArg cfg.peer.nodeKeyFile} ${lib.escapeShellArg nodeKeyPath}"
+            ];
             ExecStart = lib.escapeShellArgs (
               [
                 (lib.getExe' cfg.package "ekabuildd")

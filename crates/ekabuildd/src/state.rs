@@ -40,6 +40,9 @@ pub(crate) struct Daemon {
     pub(crate) compactor: Arc<crate::compactor::Compactor>,
     /// Peers over iroh (`docs/m6-design.md`, WP1).
     pub(crate) mesh: crate::mesh::Mesh,
+    /// Where build uids come from (`build-uid-broker`, M7a); set at
+    /// startup, [`ekabuild_build::local::SingleUid`] when unset.
+    pub(crate) uid_broker: std::sync::OnceLock<Arc<dyn ekabuild_build::local::UidBroker>>,
     path_locks: Arc<PathLocks>,
     spool_seq: AtomicU64,
 }
@@ -112,6 +115,7 @@ impl Daemon {
             builds: std::sync::OnceLock::new(),
             compactor: Arc::default(),
             mesh,
+            uid_broker: std::sync::OnceLock::new(),
             path_locks: Arc::default(),
             spool_seq: AtomicU64::new(0),
         }

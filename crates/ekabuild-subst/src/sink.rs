@@ -268,4 +268,39 @@ pub trait TreeAdopt: Send {
 
     /// Drop staging; register nothing.
     fn abort(self: Box<Self>, reason: &SubstError);
+
+    /// Whether [`submit`](Self::submit) may be called **before the
+    /// references are valid**, once each of them that is not valid has
+    /// itself been submitted (by this sink) earlier. The sink then commits
+    /// submitted paths in submission order, in group commits, registering a
+    /// path only together with or after its references, and failing it if
+    /// one of them fails (concern 96: a chain of substitutions becomes one
+    /// commit). The default is `false`: [`commit`](Self::commit) after the
+    /// references are valid.
+    fn submits_early(&self) -> bool {
+        false
+    }
+
+    /// [`commit`](Self::commit) in two halves: queue the commit and return
+    /// at once, then [`CommitWait::wait`] for it. The same checks apply.
+    /// The default commits now.
+    fn submit(self: Box<Self>, verified: &VerifiedTree) -> Result<Box<dyn CommitWait>, SinkError> {
+        self.commit(verified)?;
+        Ok(Box::new(Committed))
+    }
+}
+
+/// A commit queued by [`TreeAdopt::submit`].
+pub trait CommitWait: Send {
+    /// Waits for the commit; its result is [`TreeAdopt::commit`]'s.
+    fn wait(self: Box<Self>) -> Result<(), SinkError>;
+}
+
+/// The [`CommitWait`] of a commit already done.
+struct Committed;
+
+impl CommitWait for Committed {
+    fn wait(self: Box<Self>) -> Result<(), SinkError> {
+        Ok(())
+    }
 }

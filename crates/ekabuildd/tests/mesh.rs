@@ -45,6 +45,8 @@ const BIN: &str = env!("CARGO_BIN_EXE_ekabuildd");
 struct Peer {
     dir: PathBuf,
     child: Option<Child>,
+    /// More environment for the daemon (fault hooks).
+    env: Vec<(&'static str, String)>,
 }
 
 impl Peer {
@@ -55,6 +57,7 @@ impl Peer {
         Self {
             dir: dir.to_owned(),
             child: None,
+            env: Vec::new(),
         }
     }
 
@@ -83,6 +86,7 @@ impl Peer {
         if let Some(sh) = std::env::var_os("EKABUILD_SANDBOX_SHELL") {
             cmd.env("EKABUILD_SANDBOX_SHELL", sh);
         }
+        cmd.envs(self.env.iter().map(|(k, v)| (k, v)));
         cmd
     }
 
@@ -943,6 +947,8 @@ struct MeshOpts {
     /// The machines' supported features steer the stages (`on-a` on A,
     /// `on-b` on B); without, neither has any.
     features: bool,
+    /// B's `EKABUILD_TEST_CUT_FETCH_STREAM` (`<bytes>,<cuts>`).
+    b_cut: Option<&'static str>,
 }
 
 /// Home (`max-jobs = 0`, logging to a file) and two iroh peers A and B.
@@ -976,6 +982,10 @@ impl Mesh3 {
         let up = write_file(&keys, "upload.sec", &up_sk);
         let a_sec = write_file(&keys, "a.sec", &a_sk);
         let b_sec = write_file(&keys, "b.sec", &b_sk);
+        if let Some(cut) = opts.b_cut {
+            b.env
+                .push(("EKABUILD_TEST_CUT_FETCH_STREAM", cut.to_owned()));
+        }
         let fa = if opts.features { "on-a" } else { "-" };
         let fb = if opts.features { "on-b" } else { "-" };
         a.start(&format!(
@@ -1164,11 +1174,17 @@ const LINES: usize = 131_072;
 /// written by shell builtins only: the sandbox has nothing but `/bin/sh`)
 /// needs `on-b`; stage 2 (its line count, no reference to it) needs `on-a`.
 fn pipeline(features: bool, tag: &str) -> (Derivation, Derivation) {
+    pipeline_seeded(features, tag, 7)
+}
+
+/// [`pipeline`] with stage 1's generator seeded with `seed` (another
+/// content of the same size and compressibility).
+fn pipeline_seeded(features: bool, tag: &str, seed: u32) -> (Derivation, Derivation) {
     let (fa, fb) = if features { ("on-a", "on-b") } else { ("", "") };
     let s1 = pipeline_drv(
         &format!("stage1-{tag}"),
         &format!(
-            "x=7; i=0; while [ $i -lt {LINES} ]; do \
+            "x={seed}; i=0; while [ $i -lt {LINES} ]; do \
              a=$(( (x * 1103515245 + 12345) % 2147483648 )); \
              b=$(( (a * 1103515245 + 12345) % 2147483648 )); \
              c=$(( (b * 1103515245 + 12345) % 2147483648 )); \
@@ -1208,6 +1224,7 @@ async fn intermediates_go_peer_to_peer() {
         b_orchestrate: true,
         b_signs: true,
         features: true,
+        b_cut: None,
     });
     let (s1, s2) = pipeline(true, "e1");
     let mut c = m.home.connect().await;
@@ -1321,6 +1338,7 @@ async fn refused_grant_falls_back_to_a_relay() {
         b_orchestrate: false,
         b_signs: true,
         features: true,
+        b_cut: None,
     });
     let (s1, s2) = pipeline(true, "refused");
     let mut c = m.home.connect().await;
@@ -1365,6 +1383,7 @@ async fn unsigned_intermediate_from_a_strict_machine_is_refused() {
         b_orchestrate: true,
         b_signs: false,
         features: true,
+        b_cut: None,
     });
     let (s1, s2) = pipeline(true, "unsigned");
     let mut c = m.home.connect().await;
@@ -1406,6 +1425,7 @@ async fn lost_holder_is_rebuilt_elsewhere() {
         b_orchestrate: true,
         b_signs: true,
         features: false,
+        b_cut: None,
     });
     let (s1, s2) = pipeline(false, "lost");
     let (o1, o2) = (out_of(&s1), out_of(&s2));
@@ -1454,4 +1474,71 @@ async fn lost_holder_is_rebuilt_elsewhere() {
     assert!(real(&m.a, &o1).exists());
     let log = m.home.log();
     assert!(log.contains("dropping it as a holder"), "{log}");
+}
+
+/// E2 end to end (`docs/m6-design.md` §1.2, §6.2): the source cuts A's
+/// object stream three times (B's fault hook,
+/// `EKABUILD_TEST_CUT_FETCH_STREAM`, as a lost connection), each after
+/// 256 KiB. A re-dials B, re-presents home's grant, asks what is still
+/// missing and goes on: the fetch completes peer to peer (no relay, no
+/// fallback) with 3 resumes, and re-sends at most one commit window
+/// (here: almost nothing, since a cut commits the verified records). The
+/// bytes are compared with an uncut fetch of a second intermediate of the
+/// same size and compressibility (another generator seed).
+#[tokio::test(flavor = "multi_thread")]
+async fn peer_fetch_cut_mid_transfer_resumes() {
+    if !sandbox_shell() {
+        return;
+    }
+    let m = Mesh3::start(MeshOpts {
+        b_orchestrate: true,
+        b_signs: true,
+        features: true,
+        b_cut: Some("262144,3"),
+    });
+    let mut c = m.home.connect().await;
+    let mut peer_bytes = Vec::new();
+    // The hook's three cuts go to the first fetch; the second is uncut.
+    for (tag, seed) in [("cut", 11), ("whole", 13)] {
+        let (s1, s2) = pipeline_seeded(true, tag, seed);
+        let drv = upload_drv(&mut c, &s2, &[&s1]).await;
+        let r = build_drv(&mut c, &drv).await;
+        assert!(
+            matches!(r.outcome, BuildOutcome::Success(_)),
+            "{r:?}\n{}",
+            m.home.log()
+        );
+        assert_eq!(
+            std::fs::read_to_string(real(&m.home, &out_of(&s2))).unwrap(),
+            format!("{LINES}\n")
+        );
+        assert!(
+            !c.is_valid(&out_of(&s1)).await,
+            "the intermediate came home"
+        );
+        let n = peer_bytes.len() as u64 + 1;
+        let st = m.status(|v| {
+            v["machines"].as_array().is_some_and(|ms| {
+                ms.iter()
+                    .any(|x| x["transfer"]["peerPaths"] == n && x["transfer"]["fetchedPaths"] == n)
+            })
+        });
+        assert_eq!(st["homeLink"]["relayedBytes"], 0, "{st}");
+        assert_eq!(st["homeLink"]["relayFallbacks"], 0, "{st}");
+        let ma = machine(&st, &m.a_line);
+        assert_eq!(ma["transfer"]["peerFallbacks"], 0, "{st}");
+        peer_bytes.push(ma["transfer"]["peerBytes"].as_u64().unwrap());
+    }
+    let log = m.home.log();
+    assert!(log.contains("(3 resumes)"), "{log}");
+    let cut = peer_bytes[0];
+    let whole = peer_bytes[1] - peer_bytes[0];
+    eprintln!("E2: cut 3x: {cut} bytes; uncut: {whole} bytes");
+    // Never restarted from zero: a restart would re-send at least the
+    // 3 × 256 KiB before the cuts (about 30% more).
+    assert!(whole >= 1 << 20, "{whole}");
+    assert!(
+        cut <= whole + whole / 20,
+        "the cut fetch sent {cut} bytes, the uncut one {whole}"
+    );
 }

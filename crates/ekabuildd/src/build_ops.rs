@@ -349,6 +349,63 @@ fn setup_cgroups(
     }
 }
 
+/// The build uid broker of `build-uid-broker` (M7a, `docs/m7-design.md`
+/// §2.2). `inherited`: the anchor user namespace from systemd's fd store.
+/// An error is fatal: `subuid` never falls back to `single` silently.
+pub(crate) fn uid_broker(
+    s: &DaemonSettings,
+    inherited: Option<std::os::fd::OwnedFd>,
+) -> Result<Arc<dyn ekabuild_build::local::UidBroker>, String> {
+    use ekabuild_build::uids::{AnchorSource, NewUidMap, SubUidConfig};
+    use ekabuild_sandbox::userns::{FD_NAME, IdRange};
+    let b = &s.build_uids;
+    match b.broker {
+        ekabuild_config::UidBrokerKind::Single => {
+            if inherited.is_some() {
+                // Left over from `subuid`: systemd would keep it forever.
+                let _ = ekabuild_sys::notify::notify_with_fds(
+                    &ekabuild_sys::notify::fd_store_remove_message(FD_NAME),
+                    &[],
+                );
+            }
+            Ok(Arc::new(SingleUid))
+        }
+        ekabuild_config::UidBrokerKind::Subuid => {
+            let range = |r: Option<(u32, u32)>| r.map(|(base, count)| IdRange { base, count });
+            let mut cfg =
+                SubUidConfig::new(helper_binary("EKABUILD_SANDBOX_HELPER", "ekabuild-sandbox"));
+            cfg.uids = range(b.subuid_range);
+            cfg.gids = range(b.subgid_range);
+            cfg.slots = if b.slots == 0 {
+                s.max_jobs.saturating_add(8)
+            } else {
+                b.slots
+            };
+            cfg.uid_range = other_list(s, "system-features")
+                .unwrap_or_else(default_system_features)
+                .contains("uid-range");
+            cfg.socket = (!b.userns_socket.is_empty()).then(|| PathBuf::from(&b.userns_socket));
+            cfg.spawn = b.userns_spawn;
+            let broker = NewUidMap::open(&cfg, inherited)?;
+            if broker.source() != &AnchorSource::Inherited
+                && let Err(e) = broker.keep_in_fd_store()
+            {
+                eprintln!("warning: {e}");
+            }
+            let (uids, gids) = broker.ranges();
+            let layout = broker.layout();
+            tracing::info!(
+                "per-build subuids: uids {uids}, gids {gids}, {} build slots ({} for uid-range), \
+                 build user namespace from {:?}",
+                layout.narrow,
+                layout.wide,
+                broker.source()
+            );
+            Ok(Arc::new(broker))
+        }
+    }
+}
+
 /// Create the scheduler and the executor of `daemon`.
 pub(crate) fn init(daemon: &Arc<Daemon>) -> Builds {
     let s = &daemon.settings;
@@ -412,7 +469,12 @@ pub(crate) fn init(daemon: &Arc<Daemon>) -> Builds {
         daemon: Arc::clone(daemon),
         signer: KeySigner::load(s, daemon.store_dir().clone()),
     });
-    let executor = LocalExecutor::new(config, host, Arc::new(SingleUid), pool);
+    let uids = daemon
+        .uid_broker
+        .get()
+        .cloned()
+        .unwrap_or_else(|| Arc::new(SingleUid));
+    let executor = LocalExecutor::new(config, host, uids, pool);
     executor.set_recursive_daemon(Arc::new(crate::recursive::RecursiveServer::new(daemon)));
     let mut sc = SchedConfig::new(daemon.store_dir().clone());
     sc.xp = xp;
@@ -595,6 +657,62 @@ impl StoreView for View {
                         .collect();
                     (p, ks)
                 })
+                .collect())
+        })
+    }
+
+    fn build_history(
+        &self,
+        key: ekabuild_sched::place::HistoryKey,
+    ) -> BoxFuture<'static, StoreResult<ekabuild_sched::place::HistoryRows>> {
+        blocking(&self.daemon, move |d| {
+            let h = d
+                .store
+                .build_history(&key.drv, &key.family, &key.pname, &key.system)
+                .map_err(|e| e.to_string())?;
+            let runs = |v: Vec<(f64, String)>| {
+                v.into_iter()
+                    .map(|(n, m)| ekabuild_sched::place::PastRun::new(n, m))
+                    .collect()
+            };
+            Ok(ekabuild_sched::place::HistoryRows {
+                drv: runs(h.drv),
+                family: runs(h.family),
+                pname: runs(h.pname),
+                sized: h.sized,
+            })
+        })
+    }
+
+    fn record_build(
+        &self,
+        r: ekabuild_sched::place::BuildRecord,
+    ) -> BoxFuture<'static, StoreResult<()>> {
+        blocking(&self.daemon, move |d| {
+            d.store
+                .record_build(&ekabuild_store::history::BuildRun {
+                    drv: r.key.drv,
+                    pname: r.key.pname,
+                    family: r.key.family,
+                    system: r.key.system,
+                    machine: r.machine,
+                    secs: r.secs,
+                    norm: r.norm,
+                    input_bytes: r.input_bytes,
+                    speed: r.speed,
+                    speed_samples: r.speed_samples,
+                })
+                .map_err(|e| e.to_string())
+        })
+    }
+
+    fn machine_speeds(&self) -> BoxFuture<'static, StoreResult<Vec<(String, f64, u32)>>> {
+        blocking(&self.daemon, move |d| {
+            Ok(d.store
+                .machine_speeds()
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .map(|m| (m.machine, m.speed, m.samples))
                 .collect())
         })
     }

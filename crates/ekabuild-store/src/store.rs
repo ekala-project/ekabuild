@@ -150,6 +150,8 @@ pub struct Store {
     batch_seq: AtomicU64,
     /// `syncfs` group commit across concurrent commits.
     syncfs: crate::syncfs::SyncFs,
+    /// Group commit of staged trees ([`Store::submit_staged`]).
+    adopt_queue: crate::adopt::AdoptQueue,
     ingest_pool: Option<IngestPool>,
     recovery: RecoveryReport,
     coexist: CoexistState,
@@ -222,6 +224,7 @@ impl Store {
             swept: parking_lot::Mutex::new(std::collections::HashSet::new()),
             batch_seq: AtomicU64::new(0),
             syncfs: crate::syncfs::SyncFs::default(),
+            adopt_queue: crate::adopt::AdoptQueue::default(),
             ingest_pool,
             recovery,
             coexist,
@@ -311,6 +314,10 @@ impl Store {
     /// filesystem ([`crate::syncfs`]).
     pub(crate) fn syncfs(&self, fd: std::os::fd::BorrowedFd<'_>) -> std::io::Result<()> {
         self.syncfs.sync(fd)
+    }
+
+    pub(crate) fn adopt_queue(&self) -> &crate::adopt::AdoptQueue {
+        &self.adopt_queue
     }
 
     pub(crate) fn next_batch_id(&self) -> u64 {

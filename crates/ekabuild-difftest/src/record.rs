@@ -185,6 +185,60 @@ pub enum Verdict {
 /// when `meta.deterministic`; the build log when `meta.compareLog`. Never
 /// compared: start/stop/CPU time values, registration times.
 pub fn compare(meta: &ProbeMeta, reference: &ProbeRecord, candidate: &ProbeRecord) -> Verdict {
+    compare_with(meta, reference, candidate, false)
+}
+
+/// The client settings a remote build honours: upstream's build options
+/// for a remote builder are `maxSilentTime`, `buildTimeout`, `maxLogSize`
+/// and `keepFailed` (`nix:src/libstore/legacy-ssh-store.cc`
+/// `buildSettings`; `ssh-ng://` forwards overrides with `SetOptions`, but
+/// a builder that does not trust the orchestrator ignores restricted ones,
+/// as ekabuildd peers do, `docs/m6-design.md` §8.2). The rest, such as
+/// `sandbox-build-dir`, are the builder's own.
+pub const REMOTE_SETTINGS: &[&str] = &[
+    "timeout",
+    "max-silent-time",
+    "max-build-log-size",
+    "keep-failed",
+];
+
+/// The prefix upstream's build hook puts before a remote build's error
+/// (`nix:src/build-remote/build-remote.cc`, "build of '%s' on '%s'
+/// failed: %s"), removed from a `remote` candidate's message.
+pub fn strip_remote_prefix(msg: &str) -> &str {
+    let Some(rest) = msg.strip_prefix("build of '") else {
+        return msg;
+    };
+    rest.split_once("' failed: ")
+        .filter(|(head, _)| head.contains("' on '"))
+        .map_or(msg, |(_, tail)| tail)
+}
+
+/// [`compare`], where `remote` says the candidate built every probe on
+/// another machine and imported the outputs (the peer difftest,
+/// `docs/m6-design.md` §9.3). Then, as for upstream's build hook:
+/// - imported outputs are not `ultimate` and carry the builder's
+///   signatures (`sigs`, `signatures`), which are not compared
+///   ("signatures normalised");
+/// - a failure's message is compared without the hook's
+///   [`strip_remote_prefix`];
+/// - a probe whose client settings a remote build does not see (anything
+///   but [`REMOTE_SETTINGS`]: the builder uses its own, e.g.
+///   `sandbox-build-dir`) is [`Verdict::Unsupported`].
+pub fn compare_with(
+    meta: &ProbeMeta,
+    reference: &ProbeRecord,
+    candidate: &ProbeRecord,
+    remote: bool,
+) -> Verdict {
+    if remote
+        && meta
+            .settings
+            .keys()
+            .any(|k| !REMOTE_SETTINGS.contains(&k.as_str()))
+    {
+        return Verdict::Unsupported;
+    }
     if candidate.is_unsupported() {
         return Verdict::Unsupported;
     }
@@ -206,7 +260,12 @@ pub fn compare(meta: &ProbeMeta, reference: &ProbeRecord, candidate: &ProbeRecor
         let p = |f: &str| format!("results[{i}].{f}");
         field(&p("path"), &a.path, &b.path);
         field(&p("status"), &a.status, &b.status);
-        field(&p("errorMsg"), &a.error_msg, &b.error_msg);
+        let b_msg = if remote {
+            b.error_msg.as_deref().map(strip_remote_prefix)
+        } else {
+            b.error_msg.as_deref()
+        };
+        field(&p("errorMsg"), &a.error_msg.as_deref(), &b_msg);
         field(
             &p("isNonDeterministic"),
             &a.is_non_deterministic,
@@ -226,14 +285,18 @@ pub fn compare(meta: &ProbeMeta, reference: &ProbeRecord, candidate: &ProbeRecor
             };
             let p = |f: &str| format!("results[{i}].outputs.{name}.{f}");
             field(&p("path"), &oa.path, &ob.path);
-            field(&p("signatures"), &oa.signatures, &ob.signatures);
+            if !remote {
+                field(&p("signatures"), &oa.signatures, &ob.signatures);
+            }
             match (&oa.info, &ob.info) {
                 (Some(ia), Some(ib)) => {
                     field(&p("references"), &ia.references, &ib.references);
                     field(&p("ca"), &ia.ca, &ib.ca);
                     field(&p("deriver"), &ia.deriver, &ib.deriver);
-                    field(&p("ultimate"), &ia.ultimate, &ib.ultimate);
-                    field(&p("sigs"), &ia.sigs, &ib.sigs);
+                    if !remote {
+                        field(&p("ultimate"), &ia.ultimate, &ib.ultimate);
+                        field(&p("sigs"), &ia.sigs, &ib.sigs);
+                    }
                     if meta.deterministic {
                         field(&p("narHash"), &ia.nar_hash, &ib.nar_hash);
                         field(&p("narSize"), &ia.nar_size, &ib.nar_size);
@@ -333,6 +396,40 @@ mod tests {
             }],
             build_log: vec!["line".into()],
         }
+    }
+
+    #[test]
+    fn remote_normalisation() {
+        let m = meta(true);
+        let a = record("sha256-a", Some("Cannot build 'x'."));
+        let mut b = a.clone();
+        b.results[0].error_msg =
+            Some("build of '/s/x.drv' on 'ekabuild://ab12' failed: Cannot build 'x'.".into());
+        assert!(matches!(compare(&m, &a, &b), Verdict::Different { .. }));
+        assert_eq!(compare_with(&m, &a, &b, true), Verdict::Same);
+        let a = record("sha256-a", None);
+        let mut b = a.clone();
+        let info = b.results[0]
+            .outputs
+            .get_mut("out")
+            .unwrap()
+            .info
+            .as_mut()
+            .unwrap();
+        info.ultimate = false;
+        info.sigs = vec!["peer-1:AAAA".into()];
+        assert!(matches!(compare(&m, &a, &b), Verdict::Different { .. }));
+        assert_eq!(compare_with(&m, &a, &b, true), Verdict::Same);
+        // A builder-side setting the remote build cannot see.
+        let mut m2 = meta(true);
+        m2.settings.insert("sandbox-build-dir".into(), "/x".into());
+        assert_eq!(compare_with(&m2, &a, &b, true), Verdict::Unsupported);
+        // Only the hook's own prefix goes.
+        assert_eq!(
+            strip_remote_prefix("build of 'x' failed: y"),
+            "build of 'x' failed: y"
+        );
+        assert_eq!(strip_remote_prefix("hash mismatch"), "hash mismatch");
     }
 
     #[test]

@@ -1,0 +1,15 @@
+fix4 round 1: cold A: 45.74 s, daemon CPU 99.96 s; commits 781 median 373 p90 1169 max 2449 ms; load 6.32
+before round 1: cold A: 127.36 s, daemon CPU 225.09 s; commits 781 median 4425 p90 12490 max 28112 ms; load 20.53
+fix2 round 1: cold A: 90.32 s, daemon CPU 103.46 s; commits 781 median 700 p90 22910 max 28246 ms; load 17.89
+fix4 round 2: cold A: 80.65 s, daemon CPU 121.16 s; commits 781 median 17808 p90 24733 max 29146 ms; load 10.14
+before round 2: cold A: 119.10 s, daemon CPU 197.25 s; commits 781 median 635 p90 10892 max 17894 ms; load 18.03
+fix2 round 2: cold A: 69.85 s, daemon CPU 104.85 s; commits 781 median 438 p90 5918 max 19675 ms; load 10.36
+fix4 round 3: cold A: 62.32 s, daemon CPU 89.32 s; commits 781 median 534 p90 2346 max 23952 ms; load 9.09
+before round 3: cold A: 79.89 s, daemon CPU 158.57 s; commits 781 median 1072 p90 4011 max 18224 ms; load 6.53
+fix2 round 3: cold A: 43.04 s, daemon CPU 95.31 s; commits 781 median 268 p90 563 max 714 ms; load 5.75
+before round 1: cold A: 78.18 s, daemon CPU 182.78 s; commits 781 median 504 p90 5029 max 13334 ms; load 10.01
+fix2 round 1: cold A: 54.28 s, daemon CPU 102.39 s; commits 781 median 379 p90 6441 max 11594 ms; load 8.30
+fix3 round 1: cold A: 82.09 s, daemon CPU 151.62 s; commits 781 median 278 p90 1511 max 26388 ms; load 12.21
+before round 2: cold A: 139.64 s, daemon CPU 214.00 s; commits 781 median 679 p90 28449 max 35058 ms; load 22.58
+fix2 round 2: cold A: 74.05 s, daemon CPU 117.52 s; commits 781 median 108 p90 1195 max 2417 ms; load 32.62
+fix3 round 2: cold A: 111.03 s, daemon CPU 142.69 s; commits 781 median 353 p90 1663 max 29850 ms; load 24.73

@@ -272,6 +272,8 @@ pub static KNOWN_SETTINGS: &[SettingInfo] = &[
     o("remote-idle-timeout", &[], false),
     o("remote-query-missing-threshold", &[], false),
     o("remote-defer-substitution", &[], false),
+    o("remote-chunk-affinity", &[], false),
+    o("placement-estimates", &[], false),
     // ekabuild's own: ekabuildd peers over iroh (docs/m6-design.md §2.5,
     // [`PeerSettings`]). Daemon-wide.
     o("peer-listen", &[], false),
@@ -280,6 +282,14 @@ pub static KNOWN_SETTINGS: &[SettingInfo] = &[
     o("peer-max-streams", &[], false),
     o("peer-pending-quota", &[], false),
     o("peer-max-ops", &[], false),
+    // ekabuild's own: per-build subuids (docs/m7-design.md §2.2, M7a,
+    // [`BuildUidSettings`]). Daemon-wide.
+    o("build-uid-broker", &[], false),
+    o("build-subuid-range", &[], false),
+    o("build-subgid-range", &[], false),
+    o("build-subuid-slots", &[], false),
+    o("build-userns-socket", &[], false),
+    o("build-userns-spawn", &[], false),
 ];
 
 /// Look up a setting by canonical name or alias (exact match, no `extra-`).
@@ -421,6 +431,15 @@ pub struct RemoteBuildSettings {
     pub query_missing_threshold: u64,
     /// `remote-defer-substitution` (default `false`, WP10).
     pub defer_substitution: bool,
+    /// `remote-chunk-affinity` (default `true`): estimate an ekabuildd
+    /// peer's missing bytes from chunk samples (`docs/m6-design.md` §5,
+    /// M6c); `false` keeps M5's `narSize × (1 − ρ)` (the W5 baseline).
+    pub chunk_affinity: bool,
+    /// `placement-estimates = off | history` (default `off`,
+    /// `docs/m7-design.md` §5.1, M7d): `true` for `history`: placement
+    /// estimates run times from the build history (store migration v6)
+    /// and learns machine speeds; `off` is M5's 60 s for every job.
+    pub placement_estimates: bool,
 }
 
 impl Default for RemoteBuildSettings {
@@ -442,6 +461,8 @@ impl Default for RemoteBuildSettings {
             idle_timeout: 300,
             query_missing_threshold: 256 << 20,
             defer_substitution: false,
+            chunk_affinity: true,
+            placement_estimates: false,
         }
     }
 }
@@ -627,6 +648,69 @@ pub fn glob_match(glob: &str, s: &str) -> bool {
 
 /// Settings relevant to the daemon, with upstream defaults.
 ///
+/// `build-uid-broker` (ekabuild, M7a).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum UidBrokerKind {
+    /// Every build runs as the daemon's uid (upstream single-user mode).
+    #[default]
+    Single,
+    /// Each sandboxed build runs as its own subordinate uid
+    /// (`newuidmap`, `docs/m7-design.md` §2.2).
+    Subuid,
+}
+
+impl UidBrokerKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Single => "single",
+            Self::Subuid => "subuid",
+        }
+    }
+}
+
+/// The `build-uid-broker` family (ekabuild, M7a, `docs/m7-design.md` §2.2).
+/// Daemon-wide.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BuildUidSettings {
+    /// `build-uid-broker` (default `single`).
+    pub broker: UidBrokerKind,
+    /// `build-subuid-range` (`BASE:COUNT`; default empty: the daemon
+    /// user's first range in `/etc/subuid`).
+    pub subuid_range: Option<(u32, u32)>,
+    /// `build-subgid-range` (as `build-subuid-range`, from `/etc/subgid`).
+    pub subgid_range: Option<(u32, u32)>,
+    /// `build-subuid-slots` (default 0: `max-jobs + 8`): one-id build
+    /// slots, i.e. sandboxed builds that can run at once.
+    pub slots: u32,
+    /// `build-userns-socket` (default empty): where the sibling unit
+    /// (`ekabuild-sandbox --userns-serve`, Decision 36) hands out the
+    /// anchor user namespace.
+    pub userns_socket: String,
+    /// `build-userns-spawn` (default `false`): run `newuidmap` from the
+    /// daemon itself (rootless and test daemons; impossible with
+    /// `NoNewPrivileges`).
+    pub userns_spawn: bool,
+}
+
+fn parse_id_range(name: &str, value: &str) -> Result<Option<(u32, u32)>, ValueError> {
+    let v = value.trim();
+    if v.is_empty() {
+        return Ok(None);
+    }
+    let bad = || {
+        ValueError::Invalid(
+            name.to_owned(),
+            value.to_owned(),
+            "expected BASE:COUNT".to_owned(),
+        )
+    };
+    let (b, n) = v.split_once(':').ok_or_else(bad)?;
+    Ok(Some((
+        b.parse().map_err(|_| bad())?,
+        n.parse().map_err(|_| bad())?,
+    )))
+}
+
 /// Known settings without a typed field are kept verbatim in [`Self::other`]
 /// (their values are not validated, and `extra-…` appends to the stored
 /// string rather than to upstream's built-in default).
@@ -771,6 +855,8 @@ pub struct DaemonSettings {
     pub remote: RemoteBuildSettings,
     /// The `peer-*` settings (ekabuild, M6).
     pub peer: PeerSettings,
+    /// The `build-uid-broker` settings (ekabuild, M7a).
+    pub build_uids: BuildUidSettings,
     /// Other known settings, by canonical name, as written.
     pub other: BTreeMap<String, String>,
 }
@@ -842,6 +928,7 @@ impl DaemonSettings {
             builder_keys: Vec::new(),
             remote: RemoteBuildSettings::default(),
             peer: PeerSettings::default(),
+            build_uids: BuildUidSettings::default(),
             other: default_sandbox_shell()
                 .map(|sh| ("sandbox-paths".to_owned(), format!("/bin/sh={sh}")))
                 .into_iter()
@@ -1017,6 +1104,20 @@ impl DaemonSettings {
                 self.remote.query_missing_threshold = parse_int(n, value)?;
             }
             "remote-defer-substitution" => self.remote.defer_substitution = b(value)?,
+            "remote-chunk-affinity" => self.remote.chunk_affinity = b(value)?,
+            "placement-estimates" => {
+                self.remote.placement_estimates = match value.trim() {
+                    "off" => false,
+                    "history" => true,
+                    _ => {
+                        return Err(ValueError::Invalid(
+                            n.to_owned(),
+                            value.to_owned(),
+                            "expected 'off' or 'history'".to_owned(),
+                        ));
+                    }
+                };
+            }
             "peer-listen" => {
                 self.peer.listen = parse_peer_listen(value)
                     .map_err(|e| ValueError::Invalid(n.to_owned(), value.to_owned(), e))?;
@@ -1041,6 +1142,24 @@ impl DaemonSettings {
             }
             "peer-pending-quota" => self.peer.pending_quota = parse_int(n, value)?,
             "peer-max-ops" => self.peer.max_ops_per_minute = parse_int(n, value)?,
+            "build-uid-broker" => {
+                self.build_uids.broker = match value.trim() {
+                    "single" => UidBrokerKind::Single,
+                    "subuid" => UidBrokerKind::Subuid,
+                    _ => {
+                        return Err(ValueError::Invalid(
+                            n.to_owned(),
+                            value.to_owned(),
+                            "expected 'single' or 'subuid'".to_owned(),
+                        ));
+                    }
+                }
+            }
+            "build-subuid-range" => self.build_uids.subuid_range = parse_id_range(n, value)?,
+            "build-subgid-range" => self.build_uids.subgid_range = parse_id_range(n, value)?,
+            "build-subuid-slots" => self.build_uids.slots = parse_int(n, value)?,
+            "build-userns-socket" => self.build_uids.userns_socket = value.trim().to_owned(),
+            "build-userns-spawn" => self.build_uids.userns_spawn = b(value)?,
             _ => {
                 let joined = tokens(value).collect::<Vec<_>>().join(" ");
                 let entry = self.other.entry(n.to_owned()).or_default();
@@ -1474,6 +1593,33 @@ mod tests {
         }
         assert!(lookup("remote-trusted-only").unwrap().appendable);
         assert!(!lookup("keep-intermediates").unwrap().appendable);
+    }
+
+    #[test]
+    fn build_uid_settings() {
+        let mut s = DaemonSettings::default();
+        assert_eq!(s.build_uids, BuildUidSettings::default());
+        assert_eq!(s.build_uids.broker, UidBrokerKind::Single);
+        s.set("build-uid-broker", "subuid").unwrap();
+        s.set("build-subuid-range", "100000:65536").unwrap();
+        s.set("build-subgid-range", " 200000:10 ").unwrap();
+        s.set("build-subuid-slots", "12").unwrap();
+        s.set("build-userns-socket", "/run/ekabuild/userns.sock")
+            .unwrap();
+        s.set("build-userns-spawn", "true").unwrap();
+        let b = &s.build_uids;
+        assert_eq!(b.broker.as_str(), "subuid");
+        assert_eq!(b.subuid_range, Some((100_000, 65536)));
+        assert_eq!(b.subgid_range, Some((200_000, 10)));
+        assert_eq!(b.slots, 12);
+        assert_eq!(b.userns_socket, "/run/ekabuild/userns.sock");
+        assert!(b.userns_spawn);
+        s.set("build-subuid-range", "").unwrap();
+        assert_eq!(s.build_uids.subuid_range, None);
+        assert!(s.set("build-uid-broker", "root").is_err());
+        assert!(s.set("build-subuid-range", "100000").is_err());
+        assert!(s.set("build-subuid-range", "a:1").is_err());
+        assert_eq!(lookup("build-uid-broker").unwrap().scope, Scope::Other);
     }
 
     #[test]

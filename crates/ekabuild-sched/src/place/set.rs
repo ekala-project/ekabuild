@@ -12,7 +12,8 @@ use parking_lot::{Mutex, RwLock};
 use tokio::sync::watch;
 use tokio::time::Instant;
 
-use super::cost::{CostInput, ExecStats, PlaceConfig, Scored, choose, cost};
+use super::cost::{CostInput, ExecStats, PlaceConfig, Scored, choose_for, cost};
+use super::estimate::Estimates;
 use super::inventory::{
     ChunkSample, Holders, MIN_SAMPLES, PathMeta, Presence, SAMPLE_K, SampleEstimate, SampleKey,
     estimate_missing,
@@ -35,6 +36,8 @@ struct Member {
     /// holder that outputs can be fetched from, and its running jobs
     /// finish (the machine drains).
     retired: AtomicBool,
+    /// Its speed was seeded from persisted history (or there was none).
+    seeded: AtomicBool,
 }
 
 impl Member {
@@ -43,6 +46,7 @@ impl Member {
             exec,
             health: Mutex::new(Health::new(speed_factor)),
             retired: AtomicBool::new(false),
+            seeded: AtomicBool::new(false),
         })
     }
 }
@@ -325,15 +329,60 @@ impl ExecutorSet {
     }
 
     /// A run on `i` ended with a verdict that took `took` (est known:
-    /// learn the speed).
-    pub(crate) fn ran(&self, i: usize, est: Option<Duration>, took: Option<Duration>) {
+    /// learn the speed). Returns `i`'s speed and its sample count after.
+    pub(crate) fn ran(
+        &self,
+        i: usize,
+        est: Option<Duration>,
+        took: Option<Duration>,
+    ) -> (f64, u32) {
         let m = self.m(i);
         let mut h = m.health.lock();
         h.success();
+        // The local executor is the unit of normalised times (M5 §3.2:
+        // "local starts at 1.0") and does not learn: otherwise the speeds,
+        // each learnt from the others' runs, drift together.
         if let (Some(est), Some(took)) = (est, took)
             && took > Duration::ZERO
+            && i != 0
         {
-            h.speed.update(est.as_secs_f64() / took.as_secs_f64());
+            // One wild run (a cold cache, a stuck build) moves the EWMA
+            // by at most 20% of a 10× ratio.
+            h.speed
+                .update((est.as_secs_f64() / took.as_secs_f64()).clamp(0.1, 10.0));
+        }
+        (h.speed.get(), h.speed.samples())
+    }
+
+    /// `i`'s current speed (est/actual; the speed factor as prior).
+    pub(crate) fn speed(&self, i: usize) -> f64 {
+        self.member(i).map_or(1.0, |m| m.health.lock().speed.get())
+    }
+
+    /// Whether some executor's speed was not seeded from persisted
+    /// history yet ([`ExecutorSet::seed_speeds`]).
+    pub fn unseeded(&self) -> bool {
+        self.members
+            .read()
+            .iter()
+            .any(|m| !m.seeded.load(Ordering::Relaxed))
+    }
+
+    /// Seed the learnt speeds of executors that have not measured any yet
+    /// from persisted `(executor id, speed, samples)`, and mark every
+    /// member seeded (`placement-estimates = history`).
+    pub fn seed_speeds(&self, speeds: &[(String, f64, u32)]) {
+        for m in self.members.read().iter() {
+            if m.seeded.swap(true, Ordering::Relaxed) {
+                continue;
+            }
+            let id = m.exec.id();
+            if let Some((_, speed, n)) = speeds.iter().find(|(e, _, _)| *e == id.0) {
+                let mut h = m.health.lock();
+                if h.speed.samples() == 0 && *speed > 0.0 && speed.is_finite() {
+                    h.speed.seed(*speed, *n);
+                }
+            }
         }
     }
 
@@ -473,7 +522,7 @@ impl ExecutorSet {
             .exec
             .remote()
             .and_then(|r| r.chunk_samples())
-            .filter(|s| s.is_ready());
+            .filter(|s| self.config.chunk_affinity && s.is_ready());
         let mut ks: Vec<Option<Vec<ChunkSample>>> = Vec::new();
         if samples.is_some() {
             ks = missing
@@ -573,7 +622,13 @@ impl ExecutorSet {
             .waiting()
             .saturating_sub(usize::from(job.waiting_in == Some(i)));
         let free_slot = used < slots && waiting == 0;
-        let load = self.queue.load(i, job.seq, now);
+        let h = m.health.lock().clone();
+        let history = self.config.estimates == Estimates::History;
+        let load = if history {
+            self.queue.load_at(i, job.seq, now, h.speed.get())
+        } else {
+            self.queue.load(i, job.seq, now)
+        };
         let (missing_paths, missing_bytes, peer_secs, missing_cas_bytes, stats) =
             if m.exec.remote().is_none() {
                 let bytes: u64 = job.home_missing.iter().map(|p| self.size_of(job, p)).sum();
@@ -587,7 +642,6 @@ impl ExecutorSet {
             } else {
                 self.remote_ship(job, i, now)
             };
-        let h = m.health.lock().clone();
         let crowding = if m.exec.remote().is_none() && cpus > 0 {
             (f64::from(used_cpus) / f64::from(cpus)).max(1.0)
         } else {
@@ -640,7 +694,7 @@ impl ExecutorSet {
             return cands.first().copied().unwrap_or(0);
         }
         let scored = self.score(job, cands);
-        let Some(c) = choose(&scored, &self.config, job.seq) else {
+        let Some(c) = choose_for(&scored, &self.config, job.seq, job.shape.est.is_some()) else {
             return cands[0];
         };
         if !log {

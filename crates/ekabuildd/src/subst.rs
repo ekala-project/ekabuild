@@ -31,12 +31,12 @@ use ekabuild_core::{
     Realisation, StoreDir, StorePath, UnkeyedRealisation, ValidPathInfo,
 };
 use ekabuild_store::objects::{IngestLease, RawRecord};
-use ekabuild_store::{AdoptPath, IngestedNar, StagedTree};
+use ekabuild_store::{AdoptOutcome, AdoptPath, AdoptTicket, IngestedNar, StagedTree};
 use ekabuild_subst::cas::CasConfig;
 use ekabuild_subst::{
-    CasPathInfo, CasSession, CasSink, NarIngest, NarSink, ObjectKey, RenderedNar, SinkError,
-    SubstConfig, SubstError, SubstShared, SubstitutablePathInfo, SubstituteOutcome, Substituter,
-    TreeAdopt, VerifiedNar, VerifiedRecord, VerifiedTree,
+    CasPathInfo, CasSession, CasSink, CommitWait, NarIngest, NarSink, ObjectKey, RenderedNar,
+    SinkError, SubstConfig, SubstError, SubstShared, SubstitutablePathInfo, SubstituteOutcome,
+    Substituter, TreeAdopt, VerifiedNar, VerifiedRecord, VerifiedTree,
 };
 use ekabuild_wire::daemon::{MissingInfo, OpError};
 use tokio::runtime::Handle;
@@ -356,11 +356,13 @@ impl CasSession for DaemonCasSession {
         let raw: Vec<RawRecord<'_>> = records.iter().map(|r| RawRecord(r.bytes())).collect();
         // The objects stay pending: whichever path's adoption needs them
         // commits them with its tree (`Store::stage_tree` collects every
-        // pending object of the tree, whoever ingested it).
+        // pending object of the tree, whoever ingested it). A
+        // `VerifiedRecord`'s payload was decompressed and hashed by the
+        // substituter, so it is not done twice.
         self.daemon
             .store
             .objects()
-            .ingest_records(&raw)
+            .ingest_verified_records(&raw)
             .map(drop)
             .map_err(|e| SinkError::from(e.to_string()))
     }
@@ -450,8 +452,28 @@ impl TreeAdopt for DaemonTreeAdopt {
     }
 
     fn commit(self: Box<Self>, verified: &VerifiedTree) -> Result<(), SinkError> {
-        let d = &self.daemon;
-        let Some(staged) = self.staged else {
+        self.submit(verified)?.wait()
+    }
+
+    /// Every path but a `.drv` (whose invariants need its inputs valid):
+    /// the store's group commit (`Store::submit_staged`) registers a path
+    /// only with or after its references, in submission order.
+    fn submits_early(&self) -> bool {
+        self.staged
+            .as_ref()
+            .is_some_and(|s| !s.path().is_derivation())
+    }
+
+    fn submit(self: Box<Self>, verified: &VerifiedTree) -> Result<Box<dyn CommitWait>, SinkError> {
+        let DaemonTreeAdopt {
+            daemon,
+            optimise,
+            staged,
+            _guard,
+            ..
+        } = *self;
+        let d = &daemon;
+        let Some(staged) = staged else {
             return Err("internal error: committing a tree that was not staged".into());
         };
         let item = staged.item();
@@ -472,39 +494,68 @@ impl TreeAdopt for DaemonTreeAdopt {
             )
             .into());
         }
-        add::check_references(d, info).map_err(sink_err)?;
         if info.info.ca.is_some() && !verified.ca_verified {
             let ca = info.info.ca.as_ref().ok_or("no content address")?;
             add::check_ca_of(d, &item.root, &info.info.nar_hash, info, ca).map_err(sink_err)?;
         }
         if info.path.is_derivation() {
-            // `.drv` invariants (its inputs are valid now).
+            // Never submitted early: its references (inputs) are valid now.
+            add::check_references(d, info).map_err(sink_err)?;
             add::drv_outputs(d, &info.path, &item.root).map_err(sink_err)?;
         }
+        // References not yet valid are checked by the group commit: each
+        // is in the same batch or an earlier one.
         let path = info.path.clone();
-        let started = std::time::Instant::now();
-        let report = d
-            .store
-            .commit_staged(vec![staged])
-            .map_err(|e| SinkError::from(e.to_string()))?;
-        if let Some((_, f)) = report.failed.first() {
-            return Err(format!("cannot adopt '{p}': {f}").into());
-        }
-        if report.adopted.contains(&path) {
-            d.subst.note_substituted();
-            crate::optimise::auto_optimise_path(d, self.optimise, &path);
-        }
-        tracing::debug!(
-            "substituted '{p}' from the CAS: commit took {:.1} ms",
-            started.elapsed().as_secs_f64() * 1000.0
-        );
-        Ok(())
+        let ticket = d.store.submit_staged(staged);
+        Ok(Box::new(DaemonCommitWait {
+            daemon: Arc::clone(d),
+            optimise,
+            path,
+            ticket,
+            started: std::time::Instant::now(),
+            _guard,
+        }))
     }
 
     fn abort(self: Box<Self>, reason: &SubstError) {
         if let Some(s) = &self.staged {
             tracing::debug!("not adopting '{}': {reason}", self.daemon.print(s.path()));
         }
+    }
+}
+
+/// A CAS path's commit queued in the store's group commit.
+struct DaemonCommitWait {
+    daemon: Arc<Daemon>,
+    optimise: bool,
+    path: StorePath,
+    ticket: AdoptTicket,
+    started: std::time::Instant,
+    _guard: PathGuard,
+}
+
+impl CommitWait for DaemonCommitWait {
+    fn wait(self: Box<Self>) -> Result<(), SinkError> {
+        let d = &self.daemon;
+        let p = d.print(&self.path);
+        let outcome = d
+            .store
+            .wait_staged(self.ticket)
+            .map_err(|e| SinkError::from(e.to_string()))?;
+        match outcome {
+            AdoptOutcome::Adopted => {
+                d.subst.note_substituted();
+                crate::optimise::auto_optimise_path(d, self.optimise, &self.path);
+            }
+            AdoptOutcome::AlreadyValid => {}
+            AdoptOutcome::Failed(f) => return Err(format!("cannot adopt '{p}': {f}").into()),
+        }
+        tracing::debug!(
+            "substituted '{p}' from the CAS: commit took {:.1} ms (group commit {})",
+            self.started.elapsed().as_secs_f64() * 1000.0,
+            d.store.staged_group_commits()
+        );
+        Ok(())
     }
 }
 

@@ -28,6 +28,11 @@
 //! are is reported in [`Lost::holders_lost`], so the scheduler drops it
 //! and rebuilds what no holder is left for.
 //!
+//! **Home's own paths** carry home's upload signature
+//! (`remote-upload-secret-key-file`, [`Granter::sign_uploads`]), in the
+//! NARs' infos and the CAS manifests, so that a peer, which never treats
+//! home as a trusted user, can import them (`docs/m6-design.md` §8.2).
+//!
 //! **Deduplication.** Concurrent stagings to one machine share uploads: a
 //! path being uploaded by one staging is not uploaded by another, which
 //! waits for it and re-probes.
@@ -247,7 +252,8 @@ struct Group {
 }
 
 /// A CAS source whose manifests get home's countersignatures added
-/// (relaying an intermediate by CAS, `docs/m6-design.md` §4.2).
+/// (relaying an intermediate by CAS, `docs/m6-design.md` §4.2, or home's
+/// upload signature on its own paths).
 struct Countersigned {
     inner: Arc<dyn CasSource>,
     sigs: Arc<HashMap<StorePath, BTreeSet<Signature>>>,
@@ -383,6 +389,27 @@ async fn upload(
     if let Some(gr) = &granter {
         for g in by_source.values() {
             let Some(h) = &g.holder else {
+                // Home's own paths: its upload signature.
+                let before: Vec<ValidPathInfo> = g
+                    .paths
+                    .iter()
+                    .map(|p| ValidPathInfo {
+                        path: p.clone(),
+                        info: infos[p].clone(),
+                    })
+                    .collect();
+                for v in gr.sign_uploads(before) {
+                    let new: BTreeSet<Signature> = v
+                        .info
+                        .sigs
+                        .difference(&infos[&v.path].sigs)
+                        .cloned()
+                        .collect();
+                    if !new.is_empty() {
+                        added.insert(v.path.clone(), new);
+                    }
+                    infos.insert(v.path, v.info);
+                }
                 continue;
             };
             let class = core
@@ -482,7 +509,7 @@ async fn upload(
             && super::cas::client(conn, super::cas::STAGE).is_some()
         {
             let cas_src: Arc<dyn CasSource> = match &granter {
-                Some(gr) if relayed && !added.is_empty() => Arc::new(Countersigned {
+                Some(gr) if !added.is_empty() => Arc::new(Countersigned {
                     inner: cas_src,
                     sigs: Arc::clone(&added),
                     granter: Arc::clone(gr),

@@ -2,8 +2,10 @@
 //! inherited file descriptors (systemd `LISTEN_FDS`, the fence fd store),
 //! sending fds with `SCM_RIGHTS` ([`notify`], safe through rustix), and, in
 //! [`sandbox`], the sandbox-helper syscalls
-//! (`unshare`, `personality`, seccomp install; Decision 24 as extended for
-//! M3 D2). Every `unsafe` block carries a `SAFETY` comment.
+//! (`unshare`, `personality`, seccomp install, `close_range`, and keeping
+//! the anchor user namespace fd across the helper's `exec`; Decision 24 as
+//! extended for M3 D2 and M7a). Every `unsafe` block carries a `SAFETY`
+//! comment.
 //!
 //! # Preconditions
 //!

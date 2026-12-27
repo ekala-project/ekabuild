@@ -24,7 +24,10 @@ use crate::executor::{
 use crate::graph::{self, Dep, NodeCx, NodeKey, Outcome, Parent, Policy, Profile, Shared};
 use crate::locks::LockKey;
 use crate::monitor::{self, Monitored, Tail};
-use crate::place::{PathMeta, PlaceJob};
+use crate::place::{
+    BuildRecord, Estimate, Estimates, HistoryKey, HistoryRows, PathMeta, PlaceJob, estimate,
+    speed_reference,
+};
 use crate::store::{SubstOutcome, SubstRef};
 use crate::{BuildMode, Inner, RequestResult, RootGuard, Target, msg};
 
@@ -1412,6 +1415,40 @@ async fn trace_node(
 // ---------------------------------------------------------------------
 // Build node
 
+/// `est(j)` from the build history (`placement-estimates = history`),
+/// seeding the executors' learnt speeds from the store first. A failing
+/// lookup only costs the estimate.
+async fn job_estimate(
+    inner: &Inner,
+    set: &crate::ExecutorSet,
+    key: &HistoryKey,
+    input_bytes: u64,
+) -> (Option<Estimate>, Option<HistoryRows>) {
+    if set.unseeded() {
+        match inner.store.machine_speeds().await {
+            Ok(speeds) => set.seed_speeds(&speeds),
+            Err(e) => tracing::warn!(target: "ekabuild::place", "reading machine speeds: {e}"),
+        }
+    }
+    match inner.store.build_history(key.clone()).await {
+        Ok(rows) => {
+            let e = estimate(&rows, input_bytes);
+            tracing::debug!(
+                target: "ekabuild::place",
+                "estimate {}/{}: {:?}",
+                key.system,
+                key.pname,
+                e
+            );
+            (e, Some(rows))
+        }
+        Err(e) => {
+            tracing::warn!(target: "ekabuild::place", "reading build history: {e}");
+            (None, None)
+        }
+    }
+}
+
 /// `DerivationBuildingGoal::tryToBuild` after the inputs are realised
 /// (`derivation-building-goal.cc:512-820`), without the build hook
 /// (Decision 27): local capability, locks, the "someone beat us to it"
@@ -1472,8 +1509,18 @@ async fn build_node(
             }
         }
     }
+    // M7d (`docs/m7-design.md` §5.1): `est(j)` from the build history,
+    // needed only when there is a choice (and for a lease's drain rule).
+    let system = String::from_utf8_lossy(&drv.platform).into_owned();
+    let history_key = (set.config().estimates == Estimates::History)
+        .then(|| HistoryKey::new(drv_path.hash_part(), &drv.name, &system));
+    let input_bytes: u64 = meta.values().map(|m| m.nar_size).sum();
+    let (est, rows): (Option<Estimate>, Option<HistoryRows>) = match &history_key {
+        Some(k) if multi => job_estimate(&inner, &set, k, input_bytes).await,
+        _ => (None, None),
+    };
     let shape = JobShape {
-        system: String::from_utf8_lossy(&drv.platform).into_owned(),
+        system,
         required_features: options.get_required_system_features(drv_type),
         prefer_local_build: options.prefer_local_build,
         is_builtin: drv.is_builtin(),
@@ -1482,7 +1529,34 @@ async fn build_node(
             || (drv_type.is_fixed() && !options.impure_env_vars.is_empty())
             || set.config().is_trusted_only(&drv.name),
         input_closure: Arc::from(closure),
-        est: None,
+        est: est.map(|e| e.duration()),
+    };
+    // `speed(e)` learns from the same derivation's (or family's) runs on
+    // other executors.
+    let teach = |idx: usize| {
+        let id = set.get(idx)?.id();
+        speed_reference(rows.as_ref()?, &id.0).map(std::time::Duration::from_secs_f64)
+    };
+    let record = |idx: usize, took: std::time::Duration, speed_before: f64, after: (f64, u32)| {
+        let (Some(key), Some(exec)) = (&history_key, set.get(idx)) else {
+            return;
+        };
+        let secs = took.as_secs_f64();
+        let rec = BuildRecord {
+            key: key.clone(),
+            machine: exec.id().0,
+            secs,
+            norm: secs * speed_before,
+            input_bytes,
+            speed: after.0,
+            speed_samples: after.1,
+        };
+        let fut = inner.store.record_build(rec);
+        tokio::spawn(async move {
+            if let Err(e) = fut.await {
+                tracing::warn!(target: "ekabuild::place", "recording build history: {e}");
+            }
+        });
     };
     // Static eligibility: platform, features, trust class (Decision 7).
     let local_elig = set.local().eligible(&shape);
@@ -1850,7 +1924,9 @@ async fn build_node(
         let log_lines = policy.borrow().log_lines;
         return Ok(match res {
             Monitored::Done(crate::RunOutcome::Registered(outs, timings)) => {
-                set.ran(idx, shape.est, Some(started.elapsed()));
+                let took = started.elapsed();
+                let speed = set.speed(idx);
+                record(idx, took, speed, set.ran(idx, teach(idx), Some(took)));
                 // A local run confirms (or, being trusted, overrides) a
                 // verified run: its outputs are home already.
                 verify.lock().first = None;
@@ -1863,7 +1939,9 @@ async fn build_node(
                 }
             }
             Monitored::Done(crate::RunOutcome::BuiltRemote(outs, timings)) => {
-                set.ran(idx, shape.est, Some(started.elapsed()));
+                let took = started.elapsed();
+                let speed = set.speed(idx);
+                record(idx, took, speed, set.ran(idx, teach(idx), Some(took)));
                 let class = exec.class();
                 // `verified` agreement (§5.1): hold the first verified run
                 // back until a second executor of another machine agrees.
@@ -1942,7 +2020,7 @@ async fn build_node(
                 }
             }
             Monitored::Done(crate::RunOutcome::Failed(f, timings)) => {
-                set.ran(idx, None, None);
+                let _ = set.ran(idx, None, None);
                 // A remote `TransientFailure` is retried on another
                 // executor, `remote-transient-retries` times (§6).
                 if let RunFailure::Other(o) = &f

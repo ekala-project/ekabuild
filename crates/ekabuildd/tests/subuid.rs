@@ -1,0 +1,346 @@
+//! M7a per-build subuids through the daemon (`build-uid-broker = subuid`,
+//! `docs/m7-design.md` §2.2): two concurrent sandboxed builds run as two
+//! distinct subordinate uids (seen from outside in `/proc/<pid>/status`),
+//! and their outputs end up owned by the daemon's uid.
+//!
+//! Uses this host's `newuidmap` and the current user's `/etc/subuid` range
+//! (`build-userns-spawn = true`); skipped with a message where they are
+//! missing (the WP5 `uid-isolation` VM test covers that). Never edits
+//! `/etc/subuid`.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod common;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use common::*;
+use ekabuild_core::derivation::{
+    Derivation, DerivationInputs, DerivationOutput, ExperimentalFeatures, MaskedHashCache, Masker,
+};
+use ekabuild_core::{BuildOutcome, DerivedPath, OutputsSpec, StoreDir, StorePath};
+use ekabuild_wire::daemon::{AddTextToStoreRequest, BuildPathsRequest, Request, Response};
+use ekabuild_wire::worker::BuildMode;
+
+fn store_tool(name: &str) -> Option<String> {
+    std::env::var("PATH")
+        .unwrap_or_default()
+        .split(':')
+        .map(|d| Path::new(d).join(name))
+        .find(|p| p.exists())
+        .and_then(|p| p.canonicalize().ok())
+        .filter(|p| p.starts_with("/nix/store/"))
+        .map(|p| p.to_string_lossy().into_owned())
+}
+
+fn first_range(file: &str, name: &str, id: u32) -> Option<(u32, u32)> {
+    std::fs::read_to_string(file).ok()?.lines().find_map(|l| {
+        let f: Vec<&str> = l.split(':').collect();
+        (f.len() == 3 && (f[0] == name || f[0].parse::<u32>().ok() == Some(id)))
+            .then(|| Some((f[1].parse().ok()?, f[2].parse().ok()?)))
+            .flatten()
+    })
+}
+
+/// `(sh, sleep, subuid range)`, or `None` with a SKIPPED line.
+fn usable() -> Option<(String, String, (u32, u32))> {
+    let skip = |why: &str| {
+        eprintln!("SKIPPED: {why}; the WP5 `uid-isolation` VM test covers per-build subuids");
+        None
+    };
+    let (Some(sh), Some(sleep)) = (store_tool("sh"), store_tool("sleep")) else {
+        return skip("sh and sleep are not in /nix/store");
+    };
+    let helper = Path::new(env!("CARGO_BIN_EXE_ekabuildd")).with_file_name("ekabuild-sandbox");
+    let probe = ekabuild_sandbox::probe::KernelProbe::run(&helper);
+    if !probe.sandbox_available() {
+        return skip(&format!("no namespace sandbox: {:?}", probe.problems()));
+    }
+    if ekabuild_sandbox::userns::find_tool("newuidmap").is_none()
+        || ekabuild_sandbox::userns::find_tool("newgidmap").is_none()
+    {
+        return skip("newuidmap/newgidmap not found");
+    }
+    if ekabuild_sandbox::userns::no_new_privs() {
+        return skip("this process has NoNewPrivs, so newuidmap cannot work");
+    }
+    let uid = rustix::process::getuid().as_raw();
+    let name = std::env::var("USER").unwrap_or_default();
+    let passwd = std::fs::read_to_string("/etc/passwd").unwrap_or_default();
+    let name = passwd
+        .lines()
+        .find_map(|l| {
+            let f: Vec<&str> = l.split(':').collect();
+            (f.len() > 2 && f[2].parse::<u32>().ok() == Some(uid)).then(|| f[0].to_owned())
+        })
+        .unwrap_or(name);
+    let (Some(r), Some(_)) = (
+        first_range("/etc/subuid", &name, uid),
+        first_range("/etc/subgid", &name, uid),
+    ) else {
+        return skip(&format!("no /etc/subuid and /etc/subgid range for {name}"));
+    };
+    Some((sh, sleep, r))
+}
+
+struct Drvs {
+    store_dir: StoreDir,
+    cache: MaskedHashCache,
+    sh: String,
+}
+
+impl Drvs {
+    fn make(&self, name: &str, script: &str) -> Derivation {
+        let env: BTreeMap<_, _> = [
+            ("builder", self.sh.as_str()),
+            ("name", name),
+            ("system", "x86_64-linux"),
+            ("out", ""),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.as_bytes().into(), v.as_bytes().into()))
+        .collect();
+        let mut drv = Derivation {
+            name: name.to_owned(),
+            outputs: BTreeMap::from([("out".to_owned(), DerivationOutput::Deferred)]),
+            inputs: DerivationInputs {
+                srcs: BTreeSet::new(),
+                drvs: BTreeMap::new(),
+            },
+            platform: b"x86_64-linux".as_slice().into(),
+            builder: self.sh.as_bytes().into(),
+            args: vec![b"-c".as_slice().into(), script.as_bytes().into()],
+            env,
+            structured_attrs: None,
+        };
+        let read = |p: &StorePath| -> Result<Derivation, _> {
+            Err(ekabuild_core::derivation::DerivationError::Read(
+                p.to_string(),
+            ))
+        };
+        Masker {
+            store_dir: &self.store_dir,
+            read: &read,
+            cache: &self.cache,
+            xp: ExperimentalFeatures::default(),
+        }
+        .fill_in_output_paths(&mut drv)
+        .unwrap();
+        drv
+    }
+
+    async fn add(&self, c: &mut Client, drv: &Derivation) -> StorePath {
+        let text = String::from_utf8(drv.to_aterm(&self.store_dir).unwrap()).unwrap();
+        let Response::Path(p) = c
+            .call(&Request::AddTextToStore(AddTextToStoreRequest {
+                name: format!("{}.drv", drv.name),
+                text,
+                references: drv.inputs.references(),
+            }))
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        p
+    }
+}
+
+fn out_path(drv: &Derivation) -> StorePath {
+    let DerivationOutput::InputAddressed { path } = &drv.outputs["out"] else {
+        panic!()
+    };
+    path.clone()
+}
+
+/// Host pids whose command line contains `marker`.
+fn pids_with(marker: &str) -> Vec<u32> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir("/proc").unwrap().flatten() {
+        let Some(pid) = e.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else {
+            continue;
+        };
+        if let Ok(cmd) = std::fs::read(format!("/proc/{pid}/cmdline"))
+            && String::from_utf8_lossy(&cmd).contains(marker)
+        {
+            out.push(pid);
+        }
+    }
+    out
+}
+
+/// The real uid in `/proc/<pid>/status`, seen from this (the init) user
+/// namespace.
+fn host_uid(pid: u32) -> Option<u32> {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    status
+        .lines()
+        .find_map(|l| l.strip_prefix("Uid:"))?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_builds_get_distinct_subuids() {
+    let Some((sh, sleep, (base, count))) = usable() else {
+        return;
+    };
+    let me = rustix::process::getuid().as_raw();
+    let d = Daemon::start(
+        &["--force-trusted"],
+        "sandbox = true\nsandbox-fallback = false\nsandbox-paths = /nix/store\nmax-jobs = 2\n\
+         build-uid-broker = subuid\nbuild-userns-spawn = true\n",
+    );
+    let mut c = d.connect().await;
+    let drvs = Drvs {
+        store_dir: d.store_dir.clone(),
+        cache: MaskedHashCache::default(),
+        sh,
+    };
+    let tag = format!("ekabuild-subuid-{}", std::process::id());
+    let bin = Path::new(&sleep).parent().unwrap().display().to_string();
+    let script = |n: &str| {
+        format!(
+            "# {tag}-{n}\nPATH={bin}\n\
+             mkdir -p $out/sub; echo \"uid=$UID\" > $out/sub/id; echo $out > $out/name\n\
+             sleep 3; : {tag}-{n}"
+        )
+    };
+    let a = drvs.make("subuid-a", &script("a"));
+    let b = drvs.make("subuid-b", &script("b"));
+    let (a_drv, b_drv) = (drvs.add(&mut c, &a).await, drvs.add(&mut c, &b).await);
+
+    // Watch the builders from outside while both run.
+    let watch_tag = tag.clone();
+    let watcher = std::thread::spawn(move || {
+        let mut seen: BTreeMap<String, BTreeSet<u32>> = BTreeMap::new();
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_secs(60) {
+            for n in ["a", "b"] {
+                for pid in pids_with(&format!("{watch_tag}-{n}")) {
+                    if let Some(u) = host_uid(pid) {
+                        seen.entry(n.to_owned()).or_default().insert(u);
+                    }
+                }
+            }
+            if seen.len() == 2 && t0.elapsed() > Duration::from_millis(500) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        seen
+    });
+    let req = Request::BuildPathsWithResults(BuildPathsRequest {
+        paths: [&a_drv, &b_drv]
+            .into_iter()
+            .map(|p| DerivedPath::built(p.clone(), OutputsSpec::All))
+            .collect(),
+        mode: BuildMode::Normal,
+    });
+    c.send(&req).await;
+    let (msgs, err) = c.messages().await;
+    assert!(err.is_none(), "{err:?} {msgs:?}");
+    let Response::KeyedBuildResults(r) = Response::read(
+        req.op(),
+        &c.ctx,
+        &mut c.r,
+        ekabuild_wire::aio::ReadLimits::default(),
+    )
+    .await
+    .unwrap() else {
+        panic!()
+    };
+    for res in &r {
+        assert!(
+            matches!(res.result.outcome, BuildOutcome::Success { .. }),
+            "{r:?} {msgs:?}"
+        );
+    }
+    let seen = watcher.join().unwrap();
+
+    // Two distinct slot uids from the subordinate range, never ours.
+    let (ua, ub) = (&seen["a"], &seen["b"]);
+    assert_eq!(ua.len(), 1, "{seen:?}");
+    assert_eq!(ub.len(), 1, "{seen:?}");
+    let (ua, ub) = (*ua.first().unwrap(), *ub.first().unwrap());
+    assert_ne!(ua, ub, "{seen:?}");
+    for u in [ua, ub] {
+        assert!(u >= base && u < base + count && u != me, "{u} {seen:?}");
+    }
+
+    // The outputs are the daemon's (the builder was 1000 inside).
+    for drv in [&a, &b] {
+        let out = PathBuf::from(d.store_dir.display(&out_path(drv)));
+        for p in [out.clone(), out.join("sub"), out.join("sub/id")] {
+            let m = std::fs::symlink_metadata(&p).unwrap();
+            assert_eq!(m.uid(), me, "{}", p.display());
+        }
+        assert_eq!(
+            std::fs::read_to_string(out.join("sub/id")).unwrap(),
+            "uid=1000\n"
+        );
+    }
+    // The chroots and build dirs are gone: the daemon could delete them.
+    let leftovers: Vec<_> = std::fs::read_dir(PathBuf::from(d.store_dir.as_str()))
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".chroot"))
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+    let builds = d.root().join("var/nix/builds");
+    if let Ok(rd) = std::fs::read_dir(&builds) {
+        let left: Vec<_> = rd.flatten().map(|e| e.path()).collect();
+        assert!(left.is_empty(), "{left:?}");
+    }
+}
+
+#[test]
+fn subuid_without_a_namespace_source_fails_loudly() {
+    if usable().is_none() {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let r = root.path();
+    for dir in ["store", "var/nix", "var/log/nix/drvs", "etc"] {
+        std::fs::create_dir_all(r.join(dir)).unwrap();
+    }
+    std::fs::write(
+        r.join("etc/nix.conf"),
+        "substituters =\nbuild-uid-broker = subuid\n",
+    )
+    .unwrap();
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_ekabuildd"))
+        .args(["--coexistence", "isolated"])
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", r)
+        .env("NIX_STORE_DIR", r.join("store"))
+        .env("NIX_STATE_DIR", r.join("var/nix"))
+        .env("NIX_LOG_DIR", r.join("var/log/nix"))
+        .env("NIX_CONF_DIR", r.join("etc"))
+        .env("NIX_USER_CONF_FILES", "")
+        .env("NIX_DAEMON_SOCKET_PATH", r.join("socket"))
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    // It must exit by itself; a daemon that starts anyway is killed.
+    let t0 = Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        if t0.elapsed() > Duration::from_secs(60) {
+            let _ = child.kill();
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("no build user namespace"), "{err}");
+    assert!(!r.join("socket").exists());
+}

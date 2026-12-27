@@ -30,6 +30,8 @@
 //! - M6c (`docs/m6-design.md` §5): [`samples`], the chunk samples that
 //!   peers push with their inventories ([`Store::samples_since`],
 //!   [`Store::path_samples`]).
+//! - M7d (`docs/m7-design.md` §5.1): [`history`], the build history and
+//!   learnt machine speeds behind placement estimates (migration v6).
 //!
 //! See `docs/m1-design.md`.
 
@@ -40,6 +42,7 @@ pub mod cold;
 pub mod compact;
 mod error;
 mod fsutil;
+pub mod history;
 mod import;
 mod index_db;
 mod ingest;
@@ -61,7 +64,7 @@ pub mod testutil;
 pub mod tmpdir;
 mod verify;
 
-pub use adopt::{AdoptFailure, AdoptPath, AdoptReport, StagedTree};
+pub use adopt::{AdoptFailure, AdoptOutcome, AdoptPath, AdoptReport, AdoptTicket, StagedTree};
 pub use coexist::{Coexistence, NixCoexist, StoreMode};
 pub use cold::{ColdPath, delete_paths_to_cold};
 pub use compact::{

@@ -401,24 +401,54 @@ impl ObjectStore {
     /// batch: commit it with [`commit_set`](Self::commit_set), or pass it on
     /// with the paths that reference it.
     pub fn ingest_records(&self, records: &[RawRecord<'_>]) -> Result<CommitSet, ObjectError> {
+        self.ingest_records_inner(records, false)
+    }
+
+    /// [`ingest_records`](Self::ingest_records) for records whose payload
+    /// the caller **has already verified** as [`ekacas::pack`] defines
+    /// (decompressed within `raw_len`, BLAKE3 equal to the digest or the
+    /// blob-index check): ekabuild-subst's `VerifiedRecord`s, which only
+    /// its verification creates. Each record's header and length are still
+    /// parsed and checked, and a directory is still decoded strictly; only
+    /// the second decompression and hash of every payload are skipped
+    /// (M7 WP11: they were a quarter of a CAS substitution's CPU).
+    pub fn ingest_verified_records(
+        &self,
+        records: &[RawRecord<'_>],
+    ) -> Result<CommitSet, ObjectError> {
+        self.ingest_records_inner(records, true)
+    }
+
+    fn ingest_records_inner(
+        &self,
+        records: &[RawRecord<'_>],
+        payload_verified: bool,
+    ) -> Result<CommitSet, ObjectError> {
         let mut verified = Vec::with_capacity(records.len());
         for (index, r) in records.iter().enumerate() {
-            let (h, n, raw) =
-                parse_record_raw(r.0).map_err(|reason| ObjectError::BadRecord { index, reason })?;
+            let bad = |reason| ObjectError::BadRecord { index, reason };
+            let header = ekacas::pack::parse_header(r.0).map_err(bad)?;
+            let (h, n) = if payload_verified && header.kind != ObjectKind::Directory {
+                let n = header.len() + header.stored_len as usize;
+                (header, n)
+            } else {
+                let (h, n, raw) = parse_record_raw(r.0).map_err(bad)?;
+                if h.kind == ObjectKind::Directory
+                    && let Err(e) = Directory::decode(&raw)
+                {
+                    return Err(ObjectError::BadObject {
+                        index,
+                        kind: h.kind,
+                        digest: h.digest,
+                        reason: e.to_string(),
+                    });
+                }
+                (h, n)
+            };
             if n != r.0.len() {
                 return Err(ObjectError::BadRecord {
                     index,
                     reason: super::RecordError::HeaderMismatch,
-                });
-            }
-            if h.kind == ObjectKind::Directory
-                && let Err(e) = Directory::decode(&raw)
-            {
-                return Err(ObjectError::BadObject {
-                    index,
-                    kind: h.kind,
-                    digest: h.digest,
-                    reason: e.to_string(),
                 });
             }
             verified.push((

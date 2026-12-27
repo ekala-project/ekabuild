@@ -47,9 +47,10 @@
 //!   that are neither of the following are debug messages, `"\2\n"` means the
 //!   builder is about to be exec'd, and `"\1"` plus a message line means the
 //!   setup failed.
-//! - **no other fds**: every fd above 2 must be close-on-exec (Rust's
-//!   standard library opens everything `O_CLOEXEC`). The helper refuses to
-//!   run when one is not, because it cannot close it without `unsafe`.
+//! - **no other fds**, except [`SandboxSpec::userns_fd`] (M7a): the helper
+//!   marks every fd above 2 close-on-exec before anything else (concern
+//!   31; on kernels without `close_range` it refuses to run when one is
+//!   not).
 //!
 //! Exit status: the builder's own (same code, or the same signal re-raised,
 //! except signals Rust ignores such as `SIGPIPE`, which become `128 + n`), or
@@ -72,6 +73,7 @@ pub mod chroot;
 pub mod helper;
 pub mod probe;
 pub mod seccomp;
+pub mod userns;
 
 /// The only accepted [`SandboxSpec::version`].
 pub const SPEC_VERSION: u32 = 1;
@@ -129,6 +131,105 @@ pub struct SandboxSpec {
     /// stdout (in order); only EOF or a line that is not a request cancels.
     #[serde(default)]
     pub control: bool,
+    /// M7a per-build subuids (`docs/m7-design.md` §2.2): the number of an
+    /// fd the helper inherits (not close-on-exec) that refers to the
+    /// **anchor** user namespace, where the daemon's uid is 0 and the
+    /// subordinate range is mapped onto itself. Stage 1 `setns`es into it
+    /// and is root over the range there; the builder runs in a nested user
+    /// namespace mapped by [`Self::id_map`]. Requires [`Self::id_map`].
+    /// `None`: the single-uid sandbox (`1000 → daemon uid`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub userns_fd: Option<i32>,
+    /// The build's slot in the anchor namespace, with [`Self::userns_fd`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id_map: Option<IdMap>,
+}
+
+/// One build's ids in the anchor user namespace (whose ids equal the host's
+/// over the subordinate range) and the paths the helper hands to it and
+/// back. Stage 1 does every `chown` from inside the anchor namespace, where
+/// it is root; the daemon itself cannot chown to or from a slot uid.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IdMap {
+    /// The first host uid of the slot.
+    pub uid: u32,
+    /// The first host gid of the slot.
+    pub gid: u32,
+    /// 1: the builder is [`SANDBOX_UID`]/[`SANDBOX_GID`] mapped onto
+    /// `uid`/`gid`. [`UID_RANGE_COUNT`]: `uid-range`, ids `0..65536` of
+    /// the build namespace map onto `uid..uid + 65536`, and the builder is
+    /// root there.
+    pub count: u32,
+    /// Chowned to the slot's `uid:gid` before the build (the build dir, as
+    /// upstream's `chownToBuilder(tmpDir)`).
+    #[serde(default)]
+    pub give: Vec<PathBuf>,
+    /// Given the slot's `gid` as group before the build (the chroot root,
+    /// 0750, and its store dir, 01775, as upstream's build-group chown).
+    #[serde(default)]
+    pub give_group: Vec<PathBuf>,
+    /// Trees handed back after the builder and all its processes are gone:
+    /// every entry owned by the slot's uids or gids is `lchown`ed to the
+    /// daemon (0 in the anchor namespace). Walked without following
+    /// symlinks or crossing into the sandbox's mounts (the directories are
+    /// opened before the mount namespace is unshared).
+    #[serde(default)]
+    pub hand_back: Vec<PathBuf>,
+}
+
+/// [`IdMap::count`] of a `uid-range` build (upstream's
+/// `maxIdsPerBuild`, `nix:src/libstore/unix/user-lock.cc`).
+pub const UID_RANGE_COUNT: u32 = 65536;
+
+impl IdMap {
+    /// The ids of the build inside its namespace: `(uid, gid)`.
+    pub fn sandbox_ids(&self) -> (u32, u32) {
+        if self.count == 1 {
+            (SANDBOX_UID, SANDBOX_GID)
+        } else {
+            (0, 0)
+        }
+    }
+
+    /// Whether `uid` belongs to this slot.
+    pub fn owns_uid(&self, uid: u32) -> bool {
+        uid >= self.uid && uid - self.uid < self.count
+    }
+
+    /// Whether `gid` belongs to this slot.
+    pub fn owns_gid(&self, gid: u32) -> bool {
+        gid >= self.gid && gid - self.gid < self.count
+    }
+
+    fn validate(&self) -> Result<(), SpecError> {
+        if self.count != 1 && self.count != UID_RANGE_COUNT {
+            return Err(SpecError::BadIdMap(format!("count {}", self.count)));
+        }
+        for base in [self.uid, self.gid] {
+            // Neither 0 nor a range that wraps or reaches the invalid id.
+            if base == 0 || base.checked_add(self.count).is_none_or(|e| e == u32::MAX) {
+                return Err(SpecError::BadIdMap(format!("base {base}")));
+            }
+        }
+        for p in self
+            .give
+            .iter()
+            .chain(&self.give_group)
+            .chain(&self.hand_back)
+        {
+            if !p.is_absolute() {
+                return Err(SpecError::NotAbsolute {
+                    what: "id map path",
+                    path: p.clone(),
+                });
+            }
+            if p.as_os_str().as_encoded_bytes().contains(&0) {
+                return Err(SpecError::Nul("id map path".to_owned()));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// A request to the running helper over the control channel
@@ -407,6 +508,8 @@ pub enum SpecError {
     BadPath(PathBuf),
     #[error("invalid sandbox-dev-shm-size {0:?}")]
     BadShmSize(String),
+    #[error("invalid build id map: {0}")]
+    BadIdMap(String),
 }
 
 impl SandboxSpec {
@@ -441,6 +544,18 @@ impl SandboxSpec {
         }
         if let Isolation::Namespaces(ns) = &self.isolation {
             ns.validate()?;
+        }
+        match (self.userns_fd, &self.id_map) {
+            (None, None) => {}
+            (Some(fd), Some(map)) if fd > 2 => map.validate()?,
+            (Some(_), Some(_)) => {
+                return Err(SpecError::BadIdMap("the anchor fd must be above 2".into()));
+            }
+            _ => {
+                return Err(SpecError::BadIdMap(
+                    "userns_fd and id_map go together".into(),
+                ));
+            }
         }
         if self.hardening.filter_syscalls && seccomp::Arch::native().is_none() {
             return Err(SpecError::Unsupported(
@@ -477,6 +592,11 @@ pub struct Report {
     pub cancelled: bool,
     /// Processes still alive after the builder ended, killed by the helper.
     pub stragglers_killed: u32,
+    /// With [`SandboxSpec::id_map`]: handing [`IdMap::hand_back`] back to
+    /// the daemon failed, so outputs or the build dir may still belong to
+    /// the slot. The daemon must not register them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hand_back_error: Option<String>,
 }
 
 /// How the builder process ended.
@@ -507,6 +627,7 @@ impl Report {
             timed_out: false,
             cancelled: false,
             stragglers_killed: 0,
+            hand_back_error: None,
         }
     }
 }
@@ -527,7 +648,56 @@ mod tests {
             timeout_secs: None,
             lifeline: false,
             control: false,
+            userns_fd: None,
+            id_map: None,
         }
+    }
+
+    #[test]
+    fn id_map_validation() {
+        let map = IdMap {
+            uid: 100_000,
+            gid: 100_000,
+            count: 1,
+            give: vec!["/b".into()],
+            give_group: Vec::new(),
+            hand_back: vec!["/b".into()],
+        };
+        let with = |fd: Option<i32>, m: Option<IdMap>| {
+            SandboxSpec {
+                userns_fd: fd,
+                id_map: m,
+                ..spec()
+            }
+            .validate()
+        };
+        assert_eq!(with(Some(3), Some(map.clone())), Ok(()));
+        assert!(with(Some(3), None).is_err());
+        assert!(with(None, Some(map.clone())).is_err());
+        assert!(with(Some(2), Some(map.clone())).is_err());
+        let bad = |f: fn(&mut IdMap)| {
+            let mut m = map.clone();
+            f(&mut m);
+            with(Some(3), Some(m)).unwrap_err()
+        };
+        assert!(matches!(bad(|m| m.count = 2), SpecError::BadIdMap(_)));
+        assert!(matches!(bad(|m| m.uid = 0), SpecError::BadIdMap(_)));
+        assert!(matches!(
+            bad(|m| m.gid = u32::MAX - 1),
+            SpecError::BadIdMap(_)
+        ));
+        assert!(matches!(
+            bad(|m| m.give.push("rel".into())),
+            SpecError::NotAbsolute { .. }
+        ));
+        assert_eq!(map.sandbox_ids(), (SANDBOX_UID, SANDBOX_GID));
+        assert!(map.owns_uid(100_000) && !map.owns_uid(100_001) && !map.owns_uid(99_999));
+        let wide = IdMap {
+            count: UID_RANGE_COUNT,
+            ..map
+        };
+        assert_eq!(wide.sandbox_ids(), (0, 0));
+        assert!(wide.owns_gid(100_000 + 65_535) && !wide.owns_gid(100_000 + 65_536));
     }
 
     #[test]

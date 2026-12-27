@@ -43,6 +43,14 @@ pub trait Granter: Send + Sync {
         infos: Vec<ValidPathInfo>,
     ) -> Result<Vec<ValidPathInfo>, String>;
 
+    /// `infos` of home's own paths, staged from its store, with home's
+    /// upload signature added (`remote-upload-secret-key-file`,
+    /// `docs/m5-design.md` §4.1): a peer is never a trusted user
+    /// (`docs/m6-design.md` §8.2), so it imports them only signed by a key
+    /// in its `trusted-public-keys` (or content-addressed). Unchanged
+    /// without an upload key.
+    fn sign_uploads(&self, infos: Vec<ValidPathInfo>) -> Vec<ValidPathInfo>;
+
     /// A grant for `subject` to read `paths` from `source`, signed with
     /// home's node key; `Err` if home has none.
     fn grant(

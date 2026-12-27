@@ -1,0 +1,163 @@
+## by thread name
+    97.50%    97.50%  tokio-rt-worker
+     2.35%     2.35%  cas-compact    
+            |
+            ---__GI___clone3
+               start_thread
+               <std::sys::thread::unix::Thread>::new::thread_start
+               call_once<std::thread::lifecycle::spawn_unchecked::{closure_env#1}<ekabuildd::compactor::{impl#1}::request::{closure_env#0}, ()>, ()> (inlined)
+               {closure#1}<ekabuildd::compactor::{impl#1}::request::{closure_env#0}, ()> (inlined)
+               catch_unwind<core::panic::unwind_safe::AssertUnwindSafe<std::thread::lifecycle::spawn_unchecked::{closure#1}::{closure_env#0}<ekabuildd::compactor::{impl#1}::request::{closure_env#0}, ()>>, ()> (inlined)
+               catch_unwind<(), core::panic::unwind_safe::AssertUnwindSafe<std::thread::lifecycle::spawn_unchecked::{closure#1}::{closure_env#0}<ekabuildd::compactor::{impl#1}::request::{closure_env#0}, ()>>> (inlined)
+               do_call<core::panic::unwind_safe::AssertUnwindSafe<std::thread::lifecycle::spawn_unchecked::{closure#1}::{closure_env#0}<ekabuildd::compactor::{impl#1}::request::{closure_env#0}, ()>>, ()> (inlined)
+               call_once<(), std::thread::lifecycle::spawn_unchecked::{closure#1}::{closure_env#0}<ekabuildd::compactor::{impl#1}::request::{closure_env#0}, ()>> (inlined)
+               {closure#0}<ekabuildd::compactor::{impl#1}::request::{closure_env#0}, ()> (inlined)
+               __rust_begin_short_backtrace<ekabuildd::compactor::{impl#1}::request::{closure_env#0}, ()> (inlined)
+               {closure#0} (inlined)
+               work (inlined)
+               catch_unwind<core::panic::unwind_safe::AssertUnwindSafe<ekabuildd::compactor::{impl#1}::work::{closure_env#0}>, ()> (inlined)
+               catch_unwind<(), core::panic::unwind_safe::AssertUnwindSafe<ekabuildd::compactor::{impl#1}::work::{closure_env#0}>> (inlined)
+               do_call<core::panic::unwind_safe::AssertUnwindSafe<ekabuildd::compactor::{impl#1}::work::{closure_env#0}>, ()> (inlined)
+               call_once<(), ekabuildd::compactor::{impl#1}::work::{closure_env#0}> (inlined)
+## by symbol
+    25.94%    25.94%  [.] ZSTD_decompressSequences_bmi2.constprop.0
+    18.20%    18.20%  [.] blake3_hash_many_avx512
+     9.61%     9.61%  [.] sha2::sha256::x86_sha::compress
+     6.12%     6.12%  [.] _blake3_compress_in_place_avx512
+     3.69%     3.69%  [.] ZSTD_buildFSETable_body_bmi2.isra.0
+     2.35%     0.00%  [.] start_thread
+            |          
+             --2.35%--start_thread
+                       <std::sys::thread::unix::Thread>::new::thread_start
+                       call_once<std::thread::lifecycle::spawn_unchecked::{closure_env#1}<ekabuildd::compactor::{impl#1}::request::{closure_env#0}, ()>, ()> (inlined)
+                       {closure#1}<ekabuildd::compactor::{impl#1}::request::{closure_env#0}, ()> (inlined)
+                       catch_unwind<core::panic::unwind_safe::AssertUnwindSafe<std::thread::lifecycle::spawn_unchecked::{closure#1}::{closure_env#0}<ekabuildd::compactor::{impl#1}::request::{closure_env#0}, ()>>, ()> (inlined)
+                       catch_unwind<(), core::panic::unwind_safe::AssertUnwindSafe<std::thread::lifecycle::spawn_unchecked::{closure#1}::{closure_env#0}<ekabuildd::compactor::{impl#1}::request::{closure_env#0}, ()>>> (inlined)
+                       do_call<core::panic::unwind_safe::AssertUnwindSafe<std::thread::lifecycle::spawn_unchecked::{closure#1}::{closure_env#0}<ekabuildd::compactor::{impl#1}::request::{closure_env#0}, ()>>, ()> (inlined)
+                       call_once<(), std::thread::lifecycle::spawn_unchecked::{closure#1}::{closure_env#0}<ekabuildd::compactor::{impl#1}::request::{closure_env#0}, ()>> (inlined)
+                       {closure#0}<ekabuildd::compactor::{impl#1}::request::{closure_env#0}, ()> (inlined)
+                       __rust_begin_short_backtrace<ekabuildd::compactor::{impl#1}::request::{closure_env#0}, ()> (inlined)
+                       {closure#0} (inlined)
+                       work (inlined)
+                       catch_unwind<core::panic::unwind_safe::AssertUnwindSafe<ekabuildd::compactor::{impl#1}::work::{closure_env#0}>, ()> (inlined)
+                       catch_unwind<(), core::panic::unwind_safe::AssertUnwindSafe<ekabuildd::compactor::{impl#1}::work::{closure_env#0}>> (inlined)
+                       do_call<core::panic::unwind_safe::AssertUnwindSafe<ekabuildd::compactor::{impl#1}::work::{closure_env#0}>, ()> (inlined)
+                       call_once<(), ekabuildd::compactor::{impl#1}::work::{closure_env#0}> (inlined)
+                       {closure#0} (inlined)
+                       call_once<(&alloc::sync::Arc<core::sync::atomic::Atomic<bool>, alloc::alloc::Global>), (dyn core::ops::function::FnOnce<(&alloc::sync::Arc<core::sync::atomic::Atomic<bool>, alloc::alloc::Global>), Output=()> + core::marker::Send), alloc::alloc::Global> (inlined)
+                       call_once<ekabuildd::gc::schedule_compaction::{closure_env#0}, (&alloc::sync::Arc<core::sync::atomic::Atomic<bool>, alloc::alloc::Global>)> (inlined)
+                       {closure#0} (inlined)
+                       run_compaction (inlined)
+                       compact_objects (inlined)
+                       |          
+                       |--0.99%--mark (inlined)
+                       |          mark (inlined)
+                       |          |          
+                       |           --0.96%--mark (inlined)
+                       |                     |          
+                       |                      --0.62%--mark (inlined)
+                       |          
+                        --0.82%--read<alloc::vec::Vec<ekabuild_store::objects::ObjectEntry, alloc::alloc::Global>, ekabuild_store::store::{impl#2}::indexed_objects::{closure_env#0}> (inlined)
+                                  {closure#0} (inlined)
+                                  all_objects (inlined)
+                                  |          
+                                   --0.55%--next (inlined)
+                                             advance (inlined)
+                                             step (inlined)
+                                             step (inlined)
+                                             sqlite3_step
+                                             sqlite3Step (inlined)
+                                             sqlite3VdbeExec
+     2.35%     0.00%  [.] <std::sys::thread::unix::Thread>::new::thread_start
+            |          
+             --2.35%--<std::sys::thread::unix::Thread>::new::thread_start
+                       call_once<std::thread::lifecycle::spawn_unchecked::{closure_env#1}<ekabuildd::compactor::{impl#1}::request::{closure_env#0}, ()>, ()> (inlined)
+                       {closure#1}<ekabuildd::compactor::{impl#1}::request::{closure_env#0}, ()> (inlined)
+                       catch_unwind<core::panic::unwind_safe::AssertUnwindSafe<std::thread::lifecycle::spawn_unchecked::{closure#1}::{closure_env#0}<ekabuildd::compactor::{impl#1}::request::{closure_env#0}, ()>>, ()> (inlined)
+                       catch_unwind<(), core::panic::unwind_safe::AssertUnwindSafe<std::thread::lifecycle::spawn_unchecked::{closure#1}::{closure_env#0}<ekabuildd::compactor::{impl#1}::request::{closure_env#0}, ()>>> (inlined)
+                       do_call<core::panic::unwind_safe::AssertUnwindSafe<std::thread::lifecycle::spawn_unchecked::{closure#1}::{closure_env#0}<ekabuildd::compactor::{impl#1}::request::{closure_env#0}, ()>>, ()> (inlined)
+                       call_once<(), std::thread::lifecycle::spawn_unchecked::{closure#1}::{closure_env#0}<ekabuildd::compactor::{impl#1}::request::{closure_env#0}, ()>> (inlined)
+                       {closure#0}<ekabuildd::compactor::{impl#1}::request::{closure_env#0}, ()> (inlined)
+                       __rust_begin_short_backtrace<ekabuildd::compactor::{impl#1}::request::{closure_env#0}, ()> (inlined)
+                       {closure#0} (inlined)
+## by thread name, symbol
+    25.94%    25.94%  tokio-rt-worker  [.] ZSTD_decompressSequences_bmi2.constprop.0
+    18.20%    18.20%  tokio-rt-worker  [.] blake3_hash_many_avx512
+     9.61%     9.61%  tokio-rt-worker  [.] sha2::sha256::x86_sha::compress
+     6.09%     6.09%  tokio-rt-worker  [.] _blake3_compress_in_place_avx512
+     3.69%     3.69%  tokio-rt-worker  [.] ZSTD_buildFSETable_body_bmi2.isra.0
+     2.35%     0.00%  cas-compact      [.] __GI___clone3
+            |
+            ---__GI___clone3
+               start_thread
+               <std::sys::thread::unix::Thread>::new::thread_start
+               call_once<std::thread::lifecycle::spawn_unchecked::{closure_env#1}<ekabuildd::compactor::{impl#1}::request::{closure_env#0}, ()>, ()> (inlined)
+               {closure#1}<ekabuildd::compactor::{impl#1}::request::{closure_env#0}, ()> (inlined)
+               catch_unwind<core::panic::unwind_safe::AssertUnwindSafe<std::thread::lifecycle::spawn_unchecked::{closure#1}::{closure_env#0}<ekabuildd::compactor::{impl#1}::request::{closure_env#0}, ()>>, ()> (inlined)
+               catch_unwind<(), core::panic::unwind_safe::AssertUnwindSafe<std::thread::lifecycle::spawn_unchecked::{closure#1}::{closure_env#0}<ekabuildd::compactor::{impl#1}::request::{closure_env#0}, ()>>> (inlined)
+               do_call<core::panic::unwind_safe::AssertUnwindSafe<std::thread::lifecycle::spawn_unchecked::{closure#1}::{closure_env#0}<ekabuildd::compactor::{impl#1}::request::{closure_env#0}, ()>>, ()> (inlined)
+               call_once<(), std::thread::lifecycle::spawn_unchecked::{closure#1}::{closure_env#0}<ekabuildd::compactor::{impl#1}::request::{closure_env#0}, ()>> (inlined)
+               {closure#0}<ekabuildd::compactor::{impl#1}::request::{closure_env#0}, ()> (inlined)
+               __rust_begin_short_backtrace<ekabuildd::compactor::{impl#1}::request::{closure_env#0}, ()> (inlined)
+               {closure#0} (inlined)
+               work (inlined)
+               catch_unwind<core::panic::unwind_safe::AssertUnwindSafe<ekabuildd::compactor::{impl#1}::work::{closure_env#0}>, ()> (inlined)
+               catch_unwind<(), core::panic::unwind_safe::AssertUnwindSafe<ekabuildd::compactor::{impl#1}::work::{closure_env#0}>> (inlined)
+               do_call<core::panic::unwind_safe::AssertUnwindSafe<ekabuildd::compactor::{impl#1}::work::{closure_env#0}>, ()> (inlined)
+               call_once<(), ekabuildd::compactor::{impl#1}::work::{closure_env#0}> (inlined)
+               {closure#0} (inlined)
+               call_once<(&alloc::sync::Arc<core::sync::atomic::Atomic<bool>, alloc::alloc::Global>), (dyn core::ops::function::FnOnce<(&alloc::sync::Arc<core::sync::atomic::Atomic<bool>, alloc::alloc::Global>), Output=()> + core::marker::Send), alloc::alloc::Global> (inlined)
+               call_once<ekabuildd::gc::schedule_compaction::{closure_env#0}, (&alloc::sync::Arc<core::sync::atomic::Atomic<bool>, alloc::alloc::Global>)> (inlined)
+               {closure#0} (inlined)
+               run_compaction (inlined)
+               compact_objects (inlined)
+               |          
+               |--0.99%--mark (inlined)
+               |          mark (inlined)
+               |          |          
+               |           --0.96%--mark (inlined)
+               |                     |          
+               |                      --0.62%--mark (inlined)
+               |          
+                --0.82%--read<alloc::vec::Vec<ekabuild_store::objects::ObjectEntry, alloc::alloc::Global>, ekabuild_store::store::{impl#2}::indexed_objects::{closure_env#0}> (inlined)
+                          {closure#0} (inlined)
+                          all_objects (inlined)
+                          |          
+                           --0.55%--next (inlined)
+                                     advance (inlined)
+                                     step (inlined)
+                                     step (inlined)
+                                     sqlite3_step
+                                     sqlite3Step (inlined)
+                                     sqlite3VdbeExec
+     2.35%     0.00%  cas-compact      [.] start_thread
+            |
+            ---start_thread
+               <std::sys::thread::unix::Thread>::new::thread_start
+               call_once<std::thread::lifecycle::spawn_unchecked::{closure_env#1}<ekabuildd::compactor::{impl#1}::request::{closure_env#0}, ()>, ()> (inlined)
+               {closure#1}<ekabuildd::compactor::{impl#1}::request::{closure_env#0}, ()> (inlined)
+               catch_unwind<core::panic::unwind_safe::AssertUnwindSafe<std::thread::lifecycle::spawn_unchecked::{closure#1}::{closure_env#0}<ekabuildd::compactor::{impl#1}::request::{closure_env#0}, ()>>, ()> (inlined)
+               catch_unwind<(), core::panic::unwind_safe::AssertUnwindSafe<std::thread::lifecycle::spawn_unchecked::{closure#1}::{closure_env#0}<ekabuildd::compactor::{impl#1}::request::{closure_env#0}, ()>>> (inlined)
+               do_call<core::panic::unwind_safe::AssertUnwindSafe<std::thread::lifecycle::spawn_unchecked::{closure#1}::{closure_env#0}<ekabuildd::compactor::{impl#1}::request::{closure_env#0}, ()>>, ()> (inlined)
+               call_once<(), std::thread::lifecycle::spawn_unchecked::{closure#1}::{closure_env#0}<ekabuildd::compactor::{impl#1}::request::{closure_env#0}, ()>> (inlined)
+               {closure#0}<ekabuildd::compactor::{impl#1}::request::{closure_env#0}, ()> (inlined)
+## callers of the top symbols
+# To display the perf.data header info, please use --header/--header-only options.
+#
+#
+# Total Lost Samples: 554
+#
+# Samples: 26K of event 'cpu/cycles/Pu'
+# Event count (approx.): 149399351727
+#
+# Overhead  Command          Shared Object         Symbol                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         
+# ........  ...............  ....................  ...................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................
+#
+    25.94%  tokio-rt-worker  ekabuildd             [.] ZSTD_decompressSequences_bmi2.constprop.0
+    18.20%  tokio-rt-worker  ekabuildd             [.] blake3_hash_many_avx512
+     9.61%  tokio-rt-worker  ekabuildd             [.] sha2::sha256::x86_sha::compress
+     6.09%  tokio-rt-worker  ekabuildd             [.] _blake3_compress_in_place_avx512
+     3.69%  tokio-rt-worker  ekabuildd             [.] ZSTD_buildFSETable_body_bmi2.isra.0
+#
+# (Tip: Generate a script for your data: perf script -g <lang>)
+#

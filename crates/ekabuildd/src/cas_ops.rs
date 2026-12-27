@@ -671,9 +671,77 @@ pub(crate) async fn serve_stream(
     let mut r = Reader::new(&body);
     let keys = r.keys().map_err(op_err)?;
     r.end().map_err(op_err)?;
-    wcas::serve_fetch(keys, out, &mut StoreSource(Arc::clone(daemon)))
-        .await
-        .map_err(OpError::new)
+    let mut src = StoreSource(Arc::clone(daemon));
+    match fault_cut() {
+        Some(at) => {
+            let mut cut = CutSource {
+                inner: src,
+                sent: 0,
+                at,
+            };
+            wcas::serve_fetch(keys, out, &mut cut).await
+        }
+        None => wcas::serve_fetch(keys, out, &mut src).await,
+    }
+    .map_err(OpError::new)
+}
+
+/// The test fault hook of E2 (`docs/m6-design.md` §1.2, M6 WP9):
+/// `EKABUILD_TEST_CUT_FETCH_STREAM=<bytes>[,<cuts>]` cuts each of the
+/// first `<cuts>` (default 1) `CasFetchStream`s this daemon serves after
+/// about `<bytes>` record bytes, as a lost connection would (the session
+/// ends after `STDERR_LAST`). Read once; never set outside tests.
+const CUT_FETCH_ENV: &str = "EKABUILD_TEST_CUT_FETCH_STREAM";
+
+/// The byte offset at which to cut this stream, if the hook is armed and
+/// has cuts left (taking one).
+fn fault_cut() -> Option<u64> {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static HOOK: OnceLock<Option<(u64, AtomicU64)>> = OnceLock::new();
+    let (at, left) = HOOK
+        .get_or_init(|| {
+            let v = std::env::var(CUT_FETCH_ENV).ok()?;
+            let (at, cuts) = v.split_once(',').unwrap_or((v.as_str(), "1"));
+            let at = at.trim().parse().ok()?;
+            let cuts = cuts.trim().parse().ok()?;
+            tracing::warn!("{CUT_FETCH_ENV}: cutting {cuts} object streams after {at} bytes");
+            Some((at, AtomicU64::new(cuts)))
+        })
+        .as_ref()?;
+    left.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+        .ok()
+        .map(|_| *at)
+}
+
+/// A [`StoreSource`] that fails once `at` bytes were read ([`fault_cut`]).
+struct CutSource<H: HasObjects> {
+    inner: StoreSource<H>,
+    sent: u64,
+    at: u64,
+}
+
+impl<H: HasObjects> wcas::FetchSource for CutSource<H> {
+    fn read(
+        &mut self,
+        keys: Arc<[ObjectKey]>,
+        start: usize,
+        max_bytes: u64,
+    ) -> wcas::BoxFuture<'_, Result<Vec<Option<Vec<u8>>>, String>> {
+        Box::pin(async move {
+            if self.sent >= self.at {
+                tracing::warn!(
+                    "{CUT_FETCH_ENV}: cutting an object stream after {} bytes",
+                    self.sent
+                );
+                return Err("test fault: object stream cut".into());
+            }
+            let want = max_bytes.min(self.at - self.sent).max(1);
+            let recs = self.inner.read(keys, start, want).await?;
+            self.sent += recs.iter().flatten().map(|r| r.len() as u64).sum::<u64>();
+            Ok(recs)
+        })
+    }
 }
 
 /// `keys`: a peer's call; imports need a content address or a signature

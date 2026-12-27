@@ -11,7 +11,7 @@ use rustix::event::{PollFd, PollFlags, Timespec};
 use rustix::io::Errno;
 use rustix::process::{Pid, PidfdFlags, Resource, Rlimit, Signal};
 
-use super::{STAGE2_ARG, isolation, procs, setup_failure_message};
+use super::{STAGE2_ARG, isolation, procs, setup_failure_message, userns};
 use crate::{BuilderStatus, EXIT_SETUP_FAILED, MAX_SPEC_BYTES, Report, SandboxSpec};
 
 /// What stage 2 writes on its status pipe right before `exec`. On a
@@ -87,27 +87,73 @@ fn supervise() -> Result<Report, String> {
     let spec: SandboxSpec =
         serde_json::from_slice(&line).map_err(|e| format!("parsing the sandbox spec: {e}"))?;
     spec.validate().map_err(|e| e.to_string())?;
-    let mut control = (spec.lifeline && spec.control).then(|| Control {
+    let control = (spec.lifeline && spec.control).then(|| Control {
         isolation: spec.isolation.clone(),
         pending: Vec::new(),
     });
     let lifeline_input = !early_input.is_empty() && control.is_none();
 
-    let leaked = procs::inheritable_fds().map_err(|e| format!("listing open fds: {e}"))?;
-    if !leaked.is_empty() {
-        return Err(format!(
-            "refusing to run: inherited fds {leaked:?} are not close-on-exec and would leak \
-             into the builder"
-        ));
+    // M7a: adopt the anchor namespace fd (marking it close-on-exec) and
+    // open the hand-back trees while still in the host's mount namespace.
+    let slot = userns::Slot::open(&spec)?;
+
+    // No inherited fd may reach the builder. Mark every fd above 2
+    // close-on-exec (upstream's `closeExtraFDs`, concern 31); on a kernel
+    // without `close_range` (before 5.11), refuse leaked ones instead.
+    if ekabuild_sys::sandbox::cloexec_from(3).is_err() {
+        let leaked = procs::inheritable_fds().map_err(|e| format!("listing open fds: {e}"))?;
+        if !leaked.is_empty() {
+            return Err(format!(
+                "refusing to run: inherited fds {leaked:?} are not close-on-exec and would leak \
+                 into the builder"
+            ));
+        }
     }
 
+    let result = supervise_spec(
+        &spec,
+        slot.as_ref(),
+        control,
+        &early_input,
+        lifeline_input,
+        &lifeline,
+    );
+    let Some(slot) = slot else {
+        return result;
+    };
+    // Whatever happened, no process of the build is left (reaped by
+    // `supervise_spec`, or never started): hand its files back.
+    procs::kill_and_reap_all();
+    match (result, slot.hand_back()) {
+        (r, Ok(())) => r,
+        (Ok(mut report), Err(e)) => {
+            report.hand_back_error = Some(e);
+            Ok(report)
+        }
+        (Err(m), Err(e)) => Err(format!(
+            "{m}; handing the build's files back to the daemon also failed: {e}"
+        )),
+    }
+}
+
+fn supervise_spec(
+    spec: &SandboxSpec,
+    slot: Option<&userns::Slot>,
+    mut control: Option<Control>,
+    early_input: &[u8],
+    lifeline_input: bool,
+    lifeline: &File,
+) -> Result<Report, String> {
     // Orphaned descendants are reparented to us, so we can reap all of them.
     rustix::process::set_child_subreaper(Some(rustix::process::getpid()))
         .map_err(|e| format!("PR_SET_CHILD_SUBREAPER: {e}"))?;
     no_core_dumps();
-    isolation::enter(&spec.isolation)?;
+    if let Some(slot) = slot {
+        slot.enter()?;
+    }
+    isolation::enter(&spec.isolation, slot.is_some())?;
 
-    let mut child = spawn_stage2(&spec)?;
+    let (mut child, stage2_stdin) = spawn_stage2(spec, slot.is_some())?;
     let pid = Pid::from_child(&child);
     let builder_pid = Some(child.id());
 
@@ -119,6 +165,7 @@ fn supervise() -> Result<Report, String> {
         timed_out: false,
         cancelled: false,
         stragglers_killed: 0,
+        hand_back_error: None,
     };
 
     // The pidfd must be opened before the child can be reaped: it is our
@@ -131,12 +178,32 @@ fn supervise() -> Result<Report, String> {
     // Stage 2's setup result. Read before waiting on the builder: stage 2
     // writes at most one short line, and EOF comes at `exec` or exit.
     let mut status_line = Vec::new();
+    let mut map_error = None;
     if let Some(mut out) = child.stdout.take() {
+        if let (Some(slot), Some(mut stdin)) = (slot, stage2_stdin) {
+            // Stage 2 asks for its nested maps first (M7a).
+            let mut buf = [0u8; userns::USERNS_REQUEST.len()];
+            let n = read_up_to(&mut out, &mut buf);
+            if buf[..n] == *userns::USERNS_REQUEST {
+                match userns::map_child(child.id(), &slot.map) {
+                    Ok(()) => {
+                        let _ = stdin.write_all(userns::USERNS_MAPPED);
+                    }
+                    Err(e) => map_error = Some(e),
+                }
+            } else {
+                status_line.extend_from_slice(&buf[..n]);
+            }
+            drop(stdin);
+        }
         let _ = out.read_to_end(&mut status_line);
+    }
+    if let Some(e) = map_error {
+        status_line = e.into_bytes();
     }
 
     let early_ok = match control.as_mut() {
-        Some(c) => c.feed(&early_input),
+        Some(c) => c.feed(early_input),
         None => true,
     };
     let event = match &pidfd {
@@ -188,7 +255,26 @@ fn supervise() -> Result<Report, String> {
     Ok(report)
 }
 
-fn spawn_stage2(spec: &SandboxSpec) -> Result<Child, String> {
+/// Read until `buf` is full or EOF; the number of bytes read.
+fn read_up_to(r: &mut impl Read, buf: &mut [u8]) -> usize {
+    let mut n = 0;
+    while n < buf.len() {
+        match r.read(&mut buf[n..]) {
+            Ok(0) => break,
+            Ok(k) => n += k,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
+    n
+}
+
+/// Spawn stage 2 and send it the spec. With `keep_stdin` (M7a), stage 2's
+/// stdin is returned for the "maps written" answer; otherwise it is closed.
+fn spawn_stage2(
+    spec: &SandboxSpec,
+    keep_stdin: bool,
+) -> Result<(Child, Option<std::process::ChildStdin>), String> {
     let mut cmd = Command::new("/proc/self/exe");
     cmd.arg0("ekabuild-sandbox")
         .arg(STAGE2_ARG)
@@ -202,11 +288,12 @@ fn spawn_stage2(spec: &SandboxSpec) -> Result<Child, String> {
         .spawn()
         .map_err(|e| format!("spawning sandbox stage 2: {e}"))?;
     let line = spec.to_line();
-    if let Some(mut stdin) = child.stdin.take() {
+    let mut stdin = child.stdin.take();
+    if let Some(stdin) = stdin.as_mut() {
         // A write error means stage 2 died; its status says why.
         let _ = stdin.write_all(&line);
     }
-    Ok(child)
+    Ok((child, stdin.filter(|_| keep_stdin)))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

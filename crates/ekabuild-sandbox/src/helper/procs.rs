@@ -10,9 +10,10 @@ use rustix::process::{Pid, Signal, WaitOptions};
 /// builder. Read from `/proc/self/fdinfo/<n>` (`flags` includes `O_CLOEXEC`
 /// iff the fd is close-on-exec).
 ///
-/// Upstream closes them (`unix::closeExtraFDs`); that needs `close_range`,
-/// which rustix 1.1 does not offer (and closing fds by number is `unsafe`
-/// in Rust's I/O-safety model), so the helper refuses instead.
+/// Upstream closes them (`unix::closeExtraFDs`); stage 1 marks them
+/// close-on-exec with `close_range` ([`ekabuild_sys::sandbox::cloexec_from`])
+/// and uses this only as the fallback where that fails (Linux < 5.11), to
+/// refuse to run.
 pub(super) fn inheritable_fds() -> std::io::Result<Vec<i32>> {
     const O_CLOEXEC: u32 = 0o2_000_000;
     let mut leaked = Vec::new();

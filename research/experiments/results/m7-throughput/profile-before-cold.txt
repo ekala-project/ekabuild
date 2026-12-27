@@ -1,0 +1,144 @@
+## by thread name
+    52.11%    52.11%  tokio-rt-worker
+    47.89%    47.89%  ekabuild-db-wri
+## by symbol
+    44.11%    44.11%  [.] sqlite3BtreeSavepoint.part.0
+    18.92%    18.92%  [.] ZSTD_decompressSequences_bmi2.constprop.0
+     8.49%     8.49%  [.] blake3_hash_many_avx512
+     3.59%     3.59%  [.] sha2::sha256::x86_sha::compress
+     2.42%     2.42%  [.] _blake3_compress_in_place_avx512
+     2.24%     2.24%  [.] ZSTD_buildFSETable_body_bmi2.isra.0
+     0.87%     0.86%  [.] __memmove_avx512_unaligned_erms
+     0.74%     0.72%  [.] HUF_readDTableX1_wksp
+     0.65%     0.65%  [.] __memcmp_evex_movbe
+     0.60%     0.60%  [.] __GI___pthread_mutex_unlock_usercnt
+     0.54%     0.54%  [.] pthread_mutex_lock@@GLIBC_2.2.5
+     0.53%     0.53%  [.] sqlite3VdbeExec
+     0.51%     0.51%  [.] <futures_util::future::future::shared::Shared<core::pin::Pin<alloc::boxed::Box<dyn core::future::future::Future<Output = core::result::Result<ekabuild_subst::substituter::SubstituteOutcome, alloc::sync::Arc<ekabuild_subst::error::SubstError>>> + core::marker::Send>>> as core::future::future::Future>::poll
+     0.49%     0.49%  [.] sqlite3BtreeIndexMoveto
+     0.48%     0.48%  [.] FSE_readNCount_body_default
+     0.43%     0.43%  [.] FSE_decompress_wksp_body_bmi2
+     0.43%     0.00%  [.] <std::sys::thread::unix::Thread>::new::thread_start
+     0.43%     0.00%  [.] start_thread
+     0.43%     0.00%  [.] __GI___clone3
+     0.43%     0.00%  [.] call_once<std::thread::lifecycle::spawn_unchecked::{closure_env#1}<tokio::runtime::blocking::pool::{impl#7}::spawn_thread::{closure_env#0}, ()>, ()> (inlined)
+     0.43%     0.00%  [.] {closure#1}<tokio::runtime::blocking::pool::{impl#7}::spawn_thread::{closure_env#0}, ()> (inlined)
+     0.43%     0.00%  [.] catch_unwind<core::panic::unwind_safe::AssertUnwindSafe<std::thread::lifecycle::spawn_unchecked::{closure#1}::{closure_env#0}<tokio::runtime::blocking::pool::{impl#7}::spawn_thread::{closure_env#0}, ()>>, ()> (inlined)
+     0.43%     0.00%  [.] catch_unwind<(), core::panic::unwind_safe::AssertUnwindSafe<std::thread::lifecycle::spawn_unchecked::{closure#1}::{closure_env#0}<tokio::runtime::blocking::pool::{impl#7}::spawn_thread::{closure_env#0}, ()>>> (inlined)
+     0.43%     0.00%  [.] do_call<core::panic::unwind_safe::AssertUnwindSafe<std::thread::lifecycle::spawn_unchecked::{closure#1}::{closure_env#0}<tokio::runtime::blocking::pool::{impl#7}::spawn_thread::{closure_env#0}, ()>>, ()> (inlined)
+     0.43%     0.00%  [.] call_once<(), std::thread::lifecycle::spawn_unchecked::{closure#1}::{closure_env#0}<tokio::runtime::blocking::pool::{impl#7}::spawn_thread::{closure_env#0}, ()>> (inlined)
+     0.43%     0.00%  [.] {closure#0}<tokio::runtime::blocking::pool::{impl#7}::spawn_thread::{closure_env#0}, ()> (inlined)
+     0.43%     0.00%  [.] __rust_begin_short_backtrace<tokio::runtime::blocking::pool::{impl#7}::spawn_thread::{closure_env#0}, ()> (inlined)
+     0.43%     0.00%  [.] {closure#0} (inlined)
+     0.43%     0.00%  [.] run (inlined)
+     0.43%     0.00%  [.] run_worker (inlined)
+     0.43%     0.00%  [.] run<tokio::runtime::blocking::schedule::BlockingSchedule> (inlined)
+     0.43%     0.00%  [.] poll (inlined)
+     0.43%     0.00%  [.] poll<tokio::runtime::blocking::task::BlockingTask<tokio::runtime::scheduler::multi_thread::worker::{impl#0}::launch::{closure_env#0}>, tokio::runtime::blocking::schedule::BlockingSchedule> (inlined)
+     0.43%     0.00%  [.] poll_inner<tokio::runtime::blocking::task::BlockingTask<tokio::runtime::scheduler::multi_thread::worker::{impl#0}::launch::{closure_env#0}>, tokio::runtime::blocking::schedule::BlockingSchedule> (inlined)
+     0.43%     0.00%  [.] poll_future<tokio::runtime::blocking::task::BlockingTask<tokio::runtime::scheduler::multi_thread::worker::{impl#0}::launch::{closure_env#0}>, tokio::runtime::blocking::schedule::BlockingSchedule> (inlined)
+     0.43%     0.00%  [.] catch_unwind<core::panic::unwind_safe::AssertUnwindSafe<tokio::runtime::task::harness::poll_future::{closure_env#0}<tokio::runtime::blocking::task::BlockingTask<tokio::runtime::scheduler::multi_thread::worker::{impl#0}::launch::{closure_env#0}>, tokio::runtime::blocking::schedule::BlockingSchedule>>, core::task::poll::Poll<()>> (inlined)
+     0.43%     0.00%  [.] catch_unwind<core::task::poll::Poll<()>, core::panic::unwind_safe::AssertUnwindSafe<tokio::runtime::task::harness::poll_future::{closure_env#0}<tokio::runtime::blocking::task::BlockingTask<tokio::runtime::scheduler::multi_thread::worker::{impl#0}::launch::{closure_env#0}>, tokio::runtime::blocking::schedule::BlockingSchedule>>> (inlined)
+     0.43%     0.00%  [.] do_call<core::panic::unwind_safe::AssertUnwindSafe<tokio::runtime::task::harness::poll_future::{closure_env#0}<tokio::runtime::blocking::task::BlockingTask<tokio::runtime::scheduler::multi_thread::worker::{impl#0}::launch::{closure_env#0}>, tokio::runtime::blocking::schedule::BlockingSchedule>>, core::task::poll::Poll<()>> (inlined)
+     0.43%     0.00%  [.] call_once<core::task::poll::Poll<()>, tokio::runtime::task::harness::poll_future::{closure_env#0}<tokio::runtime::blocking::task::BlockingTask<tokio::runtime::scheduler::multi_thread::worker::{impl#0}::launch::{closure_env#0}>, tokio::runtime::blocking::schedule::BlockingSchedule>> (inlined)
+     0.43%     0.00%  [.] {closure#0}<tokio::runtime::blocking::task::BlockingTask<tokio::runtime::scheduler::multi_thread::worker::{impl#0}::launch::{closure_env#0}>, tokio::runtime::blocking::schedule::BlockingSchedule> (inlined)
+     0.43%     0.00%  [.] poll<tokio::runtime::blocking::task::BlockingTask<tokio::runtime::scheduler::multi_thread::worker::{impl#0}::launch::{closure_env#0}>, tokio::runtime::blocking::schedule::BlockingSchedule> (inlined)
+     0.43%     0.00%  [.] with_mut<tokio::runtime::task::core::Stage<tokio::runtime::blocking::task::BlockingTask<tokio::runtime::scheduler::multi_thread::worker::{impl#0}::launch::{closure_env#0}>>, core::task::poll::Poll<()>, tokio::runtime::task::core::{impl#6}::poll::{closure_env#0}<tokio::runtime::blocking::task::BlockingTask<tokio::runtime::scheduler::multi_thread::worker::{impl#0}::launch::{closure_env#0}>, tokio::runtime::blocking::schedule::BlockingSchedule>> (inlined)
+     0.43%     0.00%  [.] {closure#0}<tokio::runtime::blocking::task::BlockingTask<tokio::runtime::scheduler::multi_thread::worker::{impl#0}::launch::{closure_env#0}>, tokio::runtime::blocking::schedule::BlockingSchedule> (inlined)
+     0.43%     0.00%  [.] poll<tokio::runtime::scheduler::multi_thread::worker::maybe_move_runtime::{closure#0}::{closure_env#0}, ()> (inlined)
+     0.43%     0.00%  [.] {closure#0} (inlined)
+     0.43%     0.00%  [.] run (inlined)
+     0.43%     0.00%  [.] enter_runtime<tokio::runtime::scheduler::multi_thread::worker::run::{closure_env#0}, ()> (inlined)
+     0.43%     0.00%  [.] {closure#0} (inlined)
+     0.43%     0.00%  [.] set_scheduler<(), tokio::runtime::scheduler::multi_thread::worker::run::{closure#0}::{closure_env#0}> (inlined)
+     0.43%     0.00%  [.] with<tokio::runtime::context::Context, tokio::runtime::context::set_scheduler::{closure_env#0}<(), tokio::runtime::scheduler::multi_thread::worker::run::{closure#0}::{closure_env#0}>, ()> (inlined)
+     0.43%     0.00%  [.] try_with<tokio::runtime::context::Context, tokio::runtime::context::set_scheduler::{closure_env#0}<(), tokio::runtime::scheduler::multi_thread::worker::run::{closure#0}::{closure_env#0}>, ()> (inlined)
+     0.43%     0.00%  [.] {closure#0}<(), tokio::runtime::scheduler::multi_thread::worker::run::{closure#0}::{closure_env#0}> (inlined)
+     0.43%     0.00%  [.] set<tokio::runtime::scheduler::Context, tokio::runtime::scheduler::multi_thread::worker::run::{closure#0}::{closure_env#0}, ()> (inlined)
+     0.43%     0.00%  [.] {closure#0} (inlined)
+     0.43%     0.00%  [.] run (inlined)
+     0.43%     0.00%  [.] run_task (inlined)
+     0.43%     0.00%  [.] budget<core::ops::control_flow::ControlFlow<(), alloc::boxed::Box<tokio::runtime::scheduler::multi_thread::worker::Core, alloc::alloc::Global>>, tokio::runtime::scheduler::multi_thread::worker::{impl#1}::run_task::{closure_env#0}> (inlined)
+     0.43%     0.00%  [.] with_budget<core::ops::control_flow::ControlFlow<(), alloc::boxed::Box<tokio::runtime::scheduler::multi_thread::worker::Core, alloc::alloc::Global>>, tokio::runtime::scheduler::multi_thread::worker::{impl#1}::run_task::{closure_env#0}> (inlined)
+     0.43%     0.00%  [.] {closure#0} (inlined)
+     0.43%     0.00%  [.] run<alloc::sync::Arc<tokio::runtime::scheduler::multi_thread::handle::Handle, alloc::alloc::Global>> (inlined)
+## by thread name, symbol
+    44.11%    44.11%  ekabuild-db-wri  [.] sqlite3BtreeSavepoint.part.0
+    18.92%    18.92%  tokio-rt-worker  [.] ZSTD_decompressSequences_bmi2.constprop.0
+     8.49%     8.49%  tokio-rt-worker  [.] blake3_hash_many_avx512
+     3.59%     3.59%  tokio-rt-worker  [.] sha2::sha256::x86_sha::compress
+     2.42%     2.42%  tokio-rt-worker  [.] _blake3_compress_in_place_avx512
+     2.24%     2.24%  tokio-rt-worker  [.] ZSTD_buildFSETable_body_bmi2.isra.0
+     0.74%     0.72%  tokio-rt-worker  [.] HUF_readDTableX1_wksp
+     0.71%     0.69%  tokio-rt-worker  [.] __memmove_avx512_unaligned_erms
+     0.51%     0.51%  tokio-rt-worker  [.] <futures_util::future::future::shared::Shared<core::pin::Pin<alloc::boxed::Box<dyn core::future::future::Future<Output = core::result::Result<ekabuild_subst::substituter::SubstituteOutcome, alloc::sync::Arc<ekabuild_subst::error::SubstError>>> + core::marker::Send>>> as core::future::future::Future>::poll
+     0.48%     0.48%  tokio-rt-worker  [.] FSE_readNCount_body_default
+     0.47%     0.47%  tokio-rt-worker  [.] __memcmp_evex_movbe
+     0.45%     0.45%  ekabuild-db-wri  [.] __GI___pthread_mutex_unlock_usercnt
+     0.43%     0.43%  tokio-rt-worker  [.] FSE_decompress_wksp_body_bmi2
+     0.43%     0.00%  tokio-rt-worker  [.] <std::sys::thread::unix::Thread>::new::thread_start
+     0.43%     0.00%  tokio-rt-worker  [.] start_thread
+     0.43%     0.00%  tokio-rt-worker  [.] __GI___clone3
+     0.43%     0.00%  tokio-rt-worker  [.] call_once<std::thread::lifecycle::spawn_unchecked::{closure_env#1}<tokio::runtime::blocking::pool::{impl#7}::spawn_thread::{closure_env#0}, ()>, ()> (inlined)
+     0.43%     0.00%  tokio-rt-worker  [.] {closure#1}<tokio::runtime::blocking::pool::{impl#7}::spawn_thread::{closure_env#0}, ()> (inlined)
+     0.43%     0.00%  tokio-rt-worker  [.] catch_unwind<core::panic::unwind_safe::AssertUnwindSafe<std::thread::lifecycle::spawn_unchecked::{closure#1}::{closure_env#0}<tokio::runtime::blocking::pool::{impl#7}::spawn_thread::{closure_env#0}, ()>>, ()> (inlined)
+     0.43%     0.00%  tokio-rt-worker  [.] catch_unwind<(), core::panic::unwind_safe::AssertUnwindSafe<std::thread::lifecycle::spawn_unchecked::{closure#1}::{closure_env#0}<tokio::runtime::blocking::pool::{impl#7}::spawn_thread::{closure_env#0}, ()>>> (inlined)
+     0.43%     0.00%  tokio-rt-worker  [.] do_call<core::panic::unwind_safe::AssertUnwindSafe<std::thread::lifecycle::spawn_unchecked::{closure#1}::{closure_env#0}<tokio::runtime::blocking::pool::{impl#7}::spawn_thread::{closure_env#0}, ()>>, ()> (inlined)
+     0.43%     0.00%  tokio-rt-worker  [.] call_once<(), std::thread::lifecycle::spawn_unchecked::{closure#1}::{closure_env#0}<tokio::runtime::blocking::pool::{impl#7}::spawn_thread::{closure_env#0}, ()>> (inlined)
+     0.43%     0.00%  tokio-rt-worker  [.] {closure#0}<tokio::runtime::blocking::pool::{impl#7}::spawn_thread::{closure_env#0}, ()> (inlined)
+     0.43%     0.00%  tokio-rt-worker  [.] __rust_begin_short_backtrace<tokio::runtime::blocking::pool::{impl#7}::spawn_thread::{closure_env#0}, ()> (inlined)
+     0.43%     0.00%  tokio-rt-worker  [.] {closure#0} (inlined)
+     0.43%     0.00%  tokio-rt-worker  [.] run (inlined)
+     0.43%     0.00%  tokio-rt-worker  [.] run_worker (inlined)
+     0.43%     0.00%  tokio-rt-worker  [.] run<tokio::runtime::blocking::schedule::BlockingSchedule> (inlined)
+     0.43%     0.00%  tokio-rt-worker  [.] poll (inlined)
+     0.43%     0.00%  tokio-rt-worker  [.] poll<tokio::runtime::blocking::task::BlockingTask<tokio::runtime::scheduler::multi_thread::worker::{impl#0}::launch::{closure_env#0}>, tokio::runtime::blocking::schedule::BlockingSchedule> (inlined)
+     0.43%     0.00%  tokio-rt-worker  [.] poll_inner<tokio::runtime::blocking::task::BlockingTask<tokio::runtime::scheduler::multi_thread::worker::{impl#0}::launch::{closure_env#0}>, tokio::runtime::blocking::schedule::BlockingSchedule> (inlined)
+     0.43%     0.00%  tokio-rt-worker  [.] poll_future<tokio::runtime::blocking::task::BlockingTask<tokio::runtime::scheduler::multi_thread::worker::{impl#0}::launch::{closure_env#0}>, tokio::runtime::blocking::schedule::BlockingSchedule> (inlined)
+     0.43%     0.00%  tokio-rt-worker  [.] catch_unwind<core::panic::unwind_safe::AssertUnwindSafe<tokio::runtime::task::harness::poll_future::{closure_env#0}<tokio::runtime::blocking::task::BlockingTask<tokio::runtime::scheduler::multi_thread::worker::{impl#0}::launch::{closure_env#0}>, tokio::runtime::blocking::schedule::BlockingSchedule>>, core::task::poll::Poll<()>> (inlined)
+     0.43%     0.00%  tokio-rt-worker  [.] catch_unwind<core::task::poll::Poll<()>, core::panic::unwind_safe::AssertUnwindSafe<tokio::runtime::task::harness::poll_future::{closure_env#0}<tokio::runtime::blocking::task::BlockingTask<tokio::runtime::scheduler::multi_thread::worker::{impl#0}::launch::{closure_env#0}>, tokio::runtime::blocking::schedule::BlockingSchedule>>> (inlined)
+     0.43%     0.00%  tokio-rt-worker  [.] do_call<core::panic::unwind_safe::AssertUnwindSafe<tokio::runtime::task::harness::poll_future::{closure_env#0}<tokio::runtime::blocking::task::BlockingTask<tokio::runtime::scheduler::multi_thread::worker::{impl#0}::launch::{closure_env#0}>, tokio::runtime::blocking::schedule::BlockingSchedule>>, core::task::poll::Poll<()>> (inlined)
+     0.43%     0.00%  tokio-rt-worker  [.] call_once<core::task::poll::Poll<()>, tokio::runtime::task::harness::poll_future::{closure_env#0}<tokio::runtime::blocking::task::BlockingTask<tokio::runtime::scheduler::multi_thread::worker::{impl#0}::launch::{closure_env#0}>, tokio::runtime::blocking::schedule::BlockingSchedule>> (inlined)
+     0.43%     0.00%  tokio-rt-worker  [.] {closure#0}<tokio::runtime::blocking::task::BlockingTask<tokio::runtime::scheduler::multi_thread::worker::{impl#0}::launch::{closure_env#0}>, tokio::runtime::blocking::schedule::BlockingSchedule> (inlined)
+     0.43%     0.00%  tokio-rt-worker  [.] poll<tokio::runtime::blocking::task::BlockingTask<tokio::runtime::scheduler::multi_thread::worker::{impl#0}::launch::{closure_env#0}>, tokio::runtime::blocking::schedule::BlockingSchedule> (inlined)
+     0.43%     0.00%  tokio-rt-worker  [.] with_mut<tokio::runtime::task::core::Stage<tokio::runtime::blocking::task::BlockingTask<tokio::runtime::scheduler::multi_thread::worker::{impl#0}::launch::{closure_env#0}>>, core::task::poll::Poll<()>, tokio::runtime::task::core::{impl#6}::poll::{closure_env#0}<tokio::runtime::blocking::task::BlockingTask<tokio::runtime::scheduler::multi_thread::worker::{impl#0}::launch::{closure_env#0}>, tokio::runtime::blocking::schedule::BlockingSchedule>> (inlined)
+     0.43%     0.00%  tokio-rt-worker  [.] {closure#0}<tokio::runtime::blocking::task::BlockingTask<tokio::runtime::scheduler::multi_thread::worker::{impl#0}::launch::{closure_env#0}>, tokio::runtime::blocking::schedule::BlockingSchedule> (inlined)
+     0.43%     0.00%  tokio-rt-worker  [.] poll<tokio::runtime::scheduler::multi_thread::worker::maybe_move_runtime::{closure#0}::{closure_env#0}, ()> (inlined)
+     0.43%     0.00%  tokio-rt-worker  [.] {closure#0} (inlined)
+     0.43%     0.00%  tokio-rt-worker  [.] run (inlined)
+     0.43%     0.00%  tokio-rt-worker  [.] enter_runtime<tokio::runtime::scheduler::multi_thread::worker::run::{closure_env#0}, ()> (inlined)
+     0.43%     0.00%  tokio-rt-worker  [.] {closure#0} (inlined)
+     0.43%     0.00%  tokio-rt-worker  [.] set_scheduler<(), tokio::runtime::scheduler::multi_thread::worker::run::{closure#0}::{closure_env#0}> (inlined)
+     0.43%     0.00%  tokio-rt-worker  [.] with<tokio::runtime::context::Context, tokio::runtime::context::set_scheduler::{closure_env#0}<(), tokio::runtime::scheduler::multi_thread::worker::run::{closure#0}::{closure_env#0}>, ()> (inlined)
+     0.43%     0.00%  tokio-rt-worker  [.] try_with<tokio::runtime::context::Context, tokio::runtime::context::set_scheduler::{closure_env#0}<(), tokio::runtime::scheduler::multi_thread::worker::run::{closure#0}::{closure_env#0}>, ()> (inlined)
+     0.43%     0.00%  tokio-rt-worker  [.] {closure#0}<(), tokio::runtime::scheduler::multi_thread::worker::run::{closure#0}::{closure_env#0}> (inlined)
+     0.43%     0.00%  tokio-rt-worker  [.] set<tokio::runtime::scheduler::Context, tokio::runtime::scheduler::multi_thread::worker::run::{closure#0}::{closure_env#0}, ()> (inlined)
+     0.43%     0.00%  tokio-rt-worker  [.] {closure#0} (inlined)
+     0.43%     0.00%  tokio-rt-worker  [.] run (inlined)
+     0.43%     0.00%  tokio-rt-worker  [.] run_task (inlined)
+     0.43%     0.00%  tokio-rt-worker  [.] budget<core::ops::control_flow::ControlFlow<(), alloc::boxed::Box<tokio::runtime::scheduler::multi_thread::worker::Core, alloc::alloc::Global>>, tokio::runtime::scheduler::multi_thread::worker::{impl#1}::run_task::{closure_env#0}> (inlined)
+     0.43%     0.00%  tokio-rt-worker  [.] with_budget<core::ops::control_flow::ControlFlow<(), alloc::boxed::Box<tokio::runtime::scheduler::multi_thread::worker::Core, alloc::alloc::Global>>, tokio::runtime::scheduler::multi_thread::worker::{impl#1}::run_task::{closure_env#0}> (inlined)
+     0.43%     0.00%  tokio-rt-worker  [.] {closure#0} (inlined)
+     0.43%     0.00%  tokio-rt-worker  [.] run<alloc::sync::Arc<tokio::runtime::scheduler::multi_thread::handle::Handle, alloc::alloc::Global>> (inlined)
+     0.43%     0.00%  tokio-rt-worker  [.] poll (inlined)
+     0.42%     0.00%  tokio-rt-worker  [.] poll<ekabuild_subst::cas::fetch::{impl#1}::fetch::{async_fn#0}::{async_block_env#1}, alloc::sync::Arc<tokio::runtime::scheduler::multi_thread::handle::Handle, alloc::alloc::Global>> (inlined)
+     0.42%     0.00%  tokio-rt-worker  [.] poll_inner<ekabuild_subst::cas::fetch::{impl#1}::fetch::{async_fn#0}::{async_block_env#1}, alloc::sync::Arc<tokio::runtime::scheduler::multi_thread::handle::Handle, alloc::alloc::Global>> (inlined)
+## callers of the top symbols
+# To display the perf.data header info, please use --header/--header-only options.
+#
+#
+# Total Lost Samples: 7
+#
+# Samples: 18K of event 'cpu/cycles/Pu'
+# Event count (approx.): 348907458195
+#
+# Overhead  Command          Shared Object         Symbol                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         
+# ........  ...............  ....................  .................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................
+#
+    44.11%  ekabuild-db-wri  ekabuildd             [.] sqlite3BtreeSavepoint.part.0
+    18.92%  tokio-rt-worker  ekabuildd             [.] ZSTD_decompressSequences_bmi2.constprop.0
+     8.49%  tokio-rt-worker  ekabuildd             [.] blake3_hash_many_avx512
+     3.59%  tokio-rt-worker  ekabuildd             [.] sha2::sha256::x86_sha::compress
+#
+# (Tip: To analyze particular parallelism levels, try: perf report --latency --parallelism=32-64)
+#

@@ -1,0 +1,199 @@
+[
+  {
+    "name": "weekly",
+    "deltas": true,
+    "prediction_mib": 855.0,
+    "min_ratio": 5.0,
+    "rollback_budget_s": 35,
+    "stock_paths": 764,
+    "stock_bytes": 1884612358,
+    "a": {
+      "info": {
+        "bytes": 35,
+        "not_found": 0,
+        "ranges": 0,
+        "requests": 1
+      },
+      "listing": {
+        "bytes": 77220,
+        "not_found": 0,
+        "ranges": 0,
+        "requests": 19
+      },
+      "manifest": {
+        "bytes": 22303346,
+        "not_found": 0,
+        "ranges": 0,
+        "requests": 781
+      },
+      "nar": {
+        "bytes": 0,
+        "not_found": 0,
+        "ranges": 0,
+        "requests": 0
+      },
+      "narinfo": {
+        "bytes": 0,
+        "not_found": 0,
+        "ranges": 0,
+        "requests": 0
+      },
+      "other": {
+        "bytes": 0,
+        "not_found": 0,
+        "ranges": 0,
+        "requests": 0
+      },
+      "pack": {
+        "bytes": 2546089448,
+        "not_found": 0,
+        "ranges": 1255,
+        "requests": 1255
+      },
+      "total": {
+        "bytes": 2568470049,
+        "not_found": 0,
+        "ranges": 1255,
+        "requests": 2056
+      }
+    },
+    "a_time_s": 43.38,
+    "a_daemon_cpu_s": 95.73,
+    "nar_a_time_s": 47.25,
+    "nar_a_daemon_cpu_s": 178.78,
+    "b": {
+      "info": {
+        "bytes": 0,
+        "not_found": 0,
+        "ranges": 0,
+        "requests": 0
+      },
+      "listing": {
+        "bytes": 77347,
+        "not_found": 0,
+        "ranges": 0,
+        "requests": 19
+      },
+      "manifest": {
+        "bytes": 22875423,
+        "not_found": 0,
+        "ranges": 0,
+        "requests": 764
+      },
+      "nar": {
+        "bytes": 0,
+        "not_found": 0,
+        "ranges": 0,
+        "requests": 0
+      },
+      "narinfo": {
+        "bytes": 0,
+        "not_found": 0,
+        "ranges": 0,
+        "requests": 0
+      },
+      "other": {
+        "bytes": 0,
+        "not_found": 0,
+        "ranges": 0,
+        "requests": 0
+      },
+      "pack": {
+        "bytes": 233080820,
+        "not_found": 0,
+        "ranges": 6570,
+        "requests": 6570
+      },
+      "total": {
+        "bytes": 256033590,
+        "not_found": 0,
+        "ranges": 6570,
+        "requests": 7353
+      }
+    },
+    "b_time_s": 51.81,
+    "rollback": {
+      "info": {
+        "bytes": 0,
+        "not_found": 0,
+        "ranges": 0,
+        "requests": 0
+      },
+      "listing": {
+        "bytes": 0,
+        "not_found": 0,
+        "ranges": 0,
+        "requests": 0
+      },
+      "manifest": {
+        "bytes": 0,
+        "not_found": 0,
+        "ranges": 0,
+        "requests": 0
+      },
+      "nar": {
+        "bytes": 0,
+        "not_found": 0,
+        "ranges": 0,
+        "requests": 0
+      },
+      "narinfo": {
+        "bytes": 0,
+        "not_found": 0,
+        "ranges": 0,
+        "requests": 0
+      },
+      "other": {
+        "bytes": 0,
+        "not_found": 0,
+        "ranges": 0,
+        "requests": 0
+      },
+      "pack": {
+        "bytes": 0,
+        "not_found": 0,
+        "ranges": 0,
+        "requests": 0
+      },
+      "total": {
+        "bytes": 0,
+        "not_found": 0,
+        "ranges": 0,
+        "requests": 0
+      }
+    },
+    "rollback_time_s": 26.48,
+    "rollback_times_s": [
+      22.96,
+      26.44,
+      26.48,
+      34.27,
+      35.17
+    ],
+    "rollback_daemon_cpu_s": [
+      52.63,
+      48.15,
+      47.46,
+      49.70,
+      49.20
+    ],
+    "gc": "763 store paths deleted, 7.8 GiB freed",
+    "counters_after_b": "1798330554 substituted 1545 paths; fetched 420509 records, 2639287422 bytes in 2153 range requests (at most 16 in flight); restored 0 paths, 0 bytes from the cold tier",
+    "counters_end": "1798330714 substituted 1545 paths; fetched 420509 records, 2639287422 bytes in 2153 range requests (at most 16 in flight); restored 3815 paths, 41659377450 bytes from the cold tier",
+    "fallback_log_lines": 1,
+    "cas_bytes": 256033590,
+    "data_bytes": 233080820,
+    "meta_bytes": 22952770,
+    "ratio": 7.360801205810534,
+    "vs_prediction": 0.25998034114726104,
+    "meta_share": 0.08964749508062594,
+    "gate": {
+      "ratio": true,
+      "prediction": true,
+      "metadata": false,
+      "no_nar_fallback": true,
+      "rollback_bytes": true,
+      "rollback_time": true
+    }
+  }
+]

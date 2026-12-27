@@ -34,7 +34,10 @@ Builds the probe corpus with two daemons, each on an isolated store, and
 compares BuildResults and output path infos.
 
   --reference BACKEND   cpp (default) or ekabuild
-  --candidate BACKEND   ekabuild (default) or cpp; cpp vs cpp is the self-check
+  --candidate BACKEND   ekabuild (default), ekabuild-peers or cpp; cpp vs cpp is
+                        the self-check; ekabuild-peers builds every probe on
+                        two ekabuildd peers over iroh (home max-jobs = 0) and
+                        also fails on intermediate bytes over home's link
   --corpus FILE         probe corpus (default: $EKABUILD_DIFFTEST_CORPUS, else
                         conformance/difftest/default.nix)
   --probe NAME          run only this probe (repeatable)
@@ -248,9 +251,7 @@ fn run(args: Args) -> Result<ExitCode, Error> {
     };
     let ekabuildd = match args.ekabuildd {
         Some(p) => absolute(p)?,
-        None if reference == Backend::Ekabuild || candidate == Backend::Ekabuild => {
-            which("ekabuildd")?
-        }
+        None if reference.is_ekabuild() || candidate.is_ekabuild() => which("ekabuildd")?,
         None => PathBuf::new(),
     };
     let corpus_file = args
@@ -329,7 +330,17 @@ fn run(args: Args) -> Result<ExitCode, Error> {
         }
     }
     let (_, unsupported, different) = report.counts();
+    let links = report
+        .candidate
+        .links
+        .as_ref()
+        .map(ekabuild_difftest::peers::LinkReport::violations)
+        .unwrap_or_default();
+    for v in &links {
+        println!("LINKS        {v}");
+    }
     let failed = different > 0
+        || !links.is_empty()
         || !report.expectation_failures.is_empty()
         || (args.strict && unsupported > 0);
     Ok(if failed {

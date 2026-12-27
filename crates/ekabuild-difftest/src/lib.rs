@@ -20,6 +20,7 @@
 pub mod backend;
 pub mod client;
 pub mod nixpkgs;
+pub mod peers;
 pub mod record;
 
 use std::collections::BTreeMap;
@@ -95,6 +96,9 @@ impl Corpus {
 pub struct BackendReport {
     pub backend: String,
     pub probes: BTreeMap<String, ProbeRecord>,
+    /// `ekabuild-peers`: home's per-link counters after the probes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub links: Option<peers::LinkReport>,
 }
 
 /// Per-probe wall-clock bound on a build (a hung daemon must not hang the
@@ -111,10 +115,25 @@ pub fn run_backend(
     corpus: &Corpus,
     sandbox: bool,
 ) -> Result<(BTreeMap<String, ProbeMeta>, BackendReport), Error> {
-    run.create(sandbox.then_some(corpus.shell.as_path()))?;
+    let shell = sandbox.then_some(corpus.shell.as_path());
+    run.create(shell)?;
+    let mesh = match backend {
+        Backend::EkabuildPeers => Some(peers::Mesh::start(run, tools, &corpus.shell)?),
+        _ => None,
+    };
     let daemon = Daemon::start(backend, run, tools)?;
-    let res = run_probes(backend, run, tools, corpus);
+    let mut res = run_probes(backend, run, tools, corpus);
+    if let (Some(mesh), Ok((_, report))) = (&mesh, &mut res) {
+        let built = report
+            .probes
+            .values()
+            .flat_map(|p| &p.results)
+            .map(|r| r.outputs.len() as u64)
+            .sum();
+        report.links = Some(mesh.links(built)?);
+    }
     drop(daemon);
+    drop(mesh);
     res
 }
 
@@ -172,6 +191,7 @@ fn run_probes(
         BackendReport {
             backend: backend.name().to_owned(),
             probes,
+            links: None,
         },
     ))
 }
@@ -336,7 +356,8 @@ impl Report {
                     ),
                 );
             }
-            verdicts.insert(name.clone(), record::compare(meta, a, b));
+            let remote = candidate.backend == Backend::EkabuildPeers.name();
+            verdicts.insert(name.clone(), record::compare_with(meta, a, b, remote));
         }
         Self {
             reference,
@@ -389,6 +410,20 @@ impl Report {
         }
         for (name, f) in &self.expectation_failures {
             s.push_str(&format!("CORPUS       {name}: {f}\n"));
+        }
+        if let Some(l) = &self.candidate.links {
+            s.push_str(&format!(
+                "links: {} remote builds, {} paths ({} bytes) peer to peer, {} intermediate bytes \
+                 relayed through home, {} relay fallbacks, {} outputs copied home, {} unchecked \
+                 imports\n",
+                l.remote_builds,
+                l.peer_paths,
+                l.peer_bytes,
+                l.relayed_bytes,
+                l.relay_fallbacks,
+                l.fetched_paths,
+                l.unchecked_imports
+            ));
         }
         let (same, unsupported, different) = self.counts();
         s.push_str(&format!(

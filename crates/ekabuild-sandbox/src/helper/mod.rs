@@ -12,6 +12,7 @@ mod probe;
 mod procs;
 mod stage1;
 mod stage2;
+mod userns;
 
 /// The argument that selects stage 2; followed by stage 1's pid.
 const STAGE2_ARG: &str = "--stage2";
@@ -25,6 +26,9 @@ pub fn main() -> ! {
         [flag, parent] if flag == STAGE2_ARG => stage2::run(parent),
         [flag] if flag == crate::probe::PROBE_ARG => probe::run(),
         [flag] if flag == probe::PROBE_CHILD_ARG => probe::run_child(),
+        [flag] if flag == crate::userns::ANCHOR_ARG => userns::run_anchor(),
+        [flag, fd] if flag == crate::userns::CHECK_ARG => userns::run_check(fd),
+        [flag, rest @ ..] if flag == crate::userns::SERVE_ARG => userns::run_serve(rest),
         _ => {
             setup_failure_message(
                 "ekabuild-sandbox takes no arguments; it reads its spec from stdin",

@@ -36,17 +36,20 @@ type BoxError = Box<dyn std::error::Error + Send + Sync>;
 pub(crate) const FENCE_FD_NAME: &str = "ekabuild-fence";
 
 /// The inherited fds (`LISTEN_FDS`), sorted: listening sockets, and the
-/// fence fd if systemd's fd store handed one back. Any other fd (e.g. a
-/// stale fd store entry) is closed with a warning rather than failing
-/// startup.
+/// fence fd and the build user namespace (M7a) if systemd's fd store handed
+/// them back. Any other fd (e.g. a stale fd store entry) is closed with a
+/// warning rather than failing startup.
+#[allow(clippy::type_complexity)]
 fn split_activation(
     fds: Vec<ekabuild_sys::ListenFd>,
 ) -> (
     Vec<(String, std::os::unix::net::UnixListener)>,
     Option<OwnedFd>,
+    Option<OwnedFd>,
 ) {
     let mut listeners = Vec::new();
     let mut fence = None;
+    let mut userns = None;
     for l in fds {
         if l.name == FENCE_FD_NAME {
             if fence.is_none() {
@@ -56,21 +59,32 @@ fn split_activation(
             }
             continue;
         }
+        if l.name == ekabuild_sandbox::userns::FD_NAME {
+            if userns.is_none() {
+                userns = Some(l.fd);
+            } else {
+                eprintln!(
+                    "warning: ignoring a second inherited '{}' fd",
+                    ekabuild_sandbox::userns::FD_NAME
+                );
+            }
+            continue;
+        }
         let name = l.name.clone();
         match l.into_unix_listener() {
             Ok(u) => listeners.push((name, u)),
             Err(e) => eprintln!("warning: ignoring inherited fd '{name}': {e}"),
         }
     }
-    (listeners, fence)
+    (listeners, fence, userns)
 }
 
 /// Runs the daemon until a signal (socket mode) or the end of the session
 /// (`--stdio`).
 pub(crate) fn run(args: Args) -> Result<(), BoxError> {
     // Before any thread exists (`ekabuild-sys` precondition).
-    let (activated, fence_fd) = if args.stdio || args.stdio_server {
-        (Vec::new(), None)
+    let (activated, fence_fd, userns_fd) = if args.stdio || args.stdio_server {
+        (Vec::new(), None, None)
     } else {
         split_activation(ekabuild_sys::listen_fds()?)
     };
@@ -82,7 +96,7 @@ pub(crate) fn run(args: Args) -> Result<(), BoxError> {
         if args.stdio {
             run_stdio(&args, paths).await
         } else {
-            run_socket(&args, paths, activated, fence_fd).await
+            run_socket(&args, paths, activated, fence_fd, userns_fd).await
         }
     });
     rt.shutdown_timeout(Duration::from_secs(2));
@@ -94,6 +108,7 @@ fn open_daemon(
     args: &Args,
     paths: NixPaths,
     fence_fd: Option<OwnedFd>,
+    userns_fd: Option<OwnedFd>,
     store_settings: &[(String, String)],
 ) -> Result<Daemon, BoxError> {
     let adopted = fence_fd.is_some();
@@ -188,7 +203,12 @@ fn open_daemon(
     std::fs::create_dir_all(&tmp).map_err(|e| format!("creating '{}': {e}", tmp.display()))?;
     let subst = SubstPool::new(&loaded.settings, paths.store_dir.clone());
     cold_hint(&store, &loaded.settings);
-    Ok(Daemon::new(store, paths, loaded.settings, tmp, subst))
+    // Build uids (M7a): fatal if `subuid` cannot be set up, never a silent
+    // fall-back to `single`.
+    let uids = crate::build_ops::uid_broker(&loaded.settings, userns_fd)?;
+    let daemon = Daemon::new(store, paths, loaded.settings, tmp, subst);
+    let _ = daemon.uid_broker.set(uids);
+    Ok(daemon)
 }
 
 /// At startup: how many paths the cold tier holds, and that they are only
@@ -242,12 +262,15 @@ async fn open_daemon_async_with(
     args: &Args,
     paths: NixPaths,
     fence_fd: Option<OwnedFd>,
+    userns_fd: Option<OwnedFd>,
     store_settings: Vec<(String, String)>,
 ) -> Result<Arc<Daemon>, BoxError> {
     let args = args.clone();
     let daemon = Arc::new(
-        tokio::task::spawn_blocking(move || open_daemon(&args, paths, fence_fd, &store_settings))
-            .await??,
+        tokio::task::spawn_blocking(move || {
+            open_daemon(&args, paths, fence_fd, userns_fd, &store_settings)
+        })
+        .await??,
     );
     // The scheduler and executor, from the daemon's settings.
     let _ = daemon.builds();
@@ -300,6 +323,7 @@ async fn run_socket(
     mut paths: NixPaths,
     activated: Vec<(String, std::os::unix::net::UnixListener)>,
     fence_fd: Option<OwnedFd>,
+    userns_fd: Option<OwnedFd>,
 ) -> Result<(), BoxError> {
     let socket_path = args
         .socket_path
@@ -323,7 +347,7 @@ async fn run_socket(
             }
         }
     }
-    let daemon = open_daemon_async_with(args, paths, fence_fd, store_settings).await?;
+    let daemon = open_daemon_async_with(args, paths, fence_fd, userns_fd, store_settings).await?;
 
     let mut owned_socket: Option<(PathBuf, (u64, u64))> = None;
     let std_listeners = if activated.is_empty() {
@@ -780,7 +804,7 @@ async fn run_stdio(args: &Args, mut paths: NixPaths) -> Result<(), BoxError> {
             store_settings
         }
     };
-    let daemon = open_daemon_async_with(args, paths, None, store_settings).await?;
+    let daemon = open_daemon_async_with(args, paths, None, None, store_settings).await?;
     // Nobody to authenticate on a pipe: trusted unless forced
     // (`processStdioConnection(store, forceTrustClientOpt.value_or(Trusted))`).
     let trusted = args.force_trust.unwrap_or(true);
@@ -1058,9 +1082,10 @@ mod tests {
                 name: "stale".into(),
             },
         ];
-        let (listeners, fence) = split_activation(fds);
+        let (listeners, fence, userns) = split_activation(fds);
         assert_eq!(listeners.len(), 1);
         assert_eq!(listeners[0].0, "nix-daemon.socket");
         assert!(fence.is_some());
+        assert!(userns.is_none());
     }
 }

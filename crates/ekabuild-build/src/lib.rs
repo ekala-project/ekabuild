@@ -5,6 +5,7 @@
 //! - `register`: output registration (WP4)
 //! - `local`, `log`, `builddir`, `hooks`: local executor and logs (WP6)
 //! - `recursive`: recursive Nix and `builder-rpc-v0` (WP10)
+//! - `uids`: build uid brokers, per-build subuids (M7a WP1)
 
 pub mod builddir;
 pub mod cgroup;
@@ -16,3 +17,4 @@ pub mod log;
 pub mod recursive;
 pub mod register;
 pub mod sandbox;
+pub mod uids;

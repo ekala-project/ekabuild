@@ -88,6 +88,33 @@ pub trait StoreView: Send + Sync + 'static {
         Box::pin(futures::future::ready(Ok(Vec::new())))
     }
 
+    /// Past runs for a job (`placement-estimates = history`,
+    /// `docs/m7-design.md` §5.1). The default knows none.
+    fn build_history(
+        &self,
+        key: crate::place::HistoryKey,
+    ) -> BoxFuture<'static, StoreResult<crate::place::HistoryRows>> {
+        let _ = key;
+        Box::pin(futures::future::ready(Ok(
+            crate::place::HistoryRows::default(),
+        )))
+    }
+
+    /// Record a finished build into the history, with its executor's
+    /// learnt speed. The default forgets it.
+    fn record_build(
+        &self,
+        record: crate::place::BuildRecord,
+    ) -> BoxFuture<'static, StoreResult<()>> {
+        let _ = record;
+        Box::pin(futures::future::ready(Ok(())))
+    }
+
+    /// The persisted learnt speeds: `(executor id, speed, samples)`.
+    fn machine_speeds(&self) -> BoxFuture<'static, StoreResult<Vec<(String, f64, u32)>>> {
+        Box::pin(futures::future::ready(Ok(Vec::new())))
+    }
+
     /// `writeDerivation` of a resolved derivation, before it is built
     /// (`nix:src/libstore/build/derivation-goal.cc:322-338`).
     fn write_derivation(&self, drv: &BasicDerivation)

@@ -47,7 +47,7 @@ use ekacas::PathManifest;
 use futures::future::{BoxFuture, FutureExt as _, Shared, join_all};
 use futures::stream::{self, StreamExt as _};
 use parking_lot::Mutex;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tracing::{debug, error, info, warn};
 
 use crate::cache::BinaryCache;
@@ -171,6 +171,11 @@ struct Inner {
     /// `substituters = ""` behaviour is exactly upstream's.
     local_tier: bool,
     flights: Mutex<HashMap<StorePath, Flight>>,
+    /// Paths in flight whose commit is queued in the sink
+    /// ([`TreeAdopt::submit`](crate::TreeAdopt::submit)): their referrers may queue theirs too
+    /// (concern 96). Locked after `flights`; an entry lives no longer than
+    /// its flight.
+    queued: Mutex<HashMap<StorePath, watch::Sender<bool>>>,
 }
 
 /// The substituter: all configured caches plus the trust policy. Cheap to
@@ -284,6 +289,7 @@ impl Substituter {
                 cas,
                 local_tier: !config.substituters.is_empty(),
                 flights: Mutex::new(HashMap::new()),
+                queued: Mutex::new(HashMap::new()),
             }),
         }
     }
@@ -708,10 +714,49 @@ impl Substituter {
             let mut flights = this.inner.flights.lock();
             if flights.get(&path).is_some_and(|f| f.ptr_eq(&flight)) {
                 flights.remove(&path);
+                this.inner.queued.lock().remove(&path);
             }
             r.map_err(SubstError::Shared)
         }
         .boxed()
+    }
+
+    /// Marks `path` (in flight) as queued for commit in the sink.
+    fn mark_queued(&self, path: &StorePath) {
+        let flights = self.inner.flights.lock();
+        if flights.contains_key(path) {
+            self.inner
+                .queued
+                .lock()
+                .entry(path.clone())
+                .or_insert_with(|| watch::channel(false).0)
+                .send_replace(true);
+        }
+    }
+
+    /// Resolves once the reference `r` is queued for commit in the sink
+    /// (`true`) or its substitution is over (`done`: whether it succeeded).
+    async fn queued_or_done(&self, r: StorePath, mut done: oneshot::Receiver<bool>) -> bool {
+        let rx = {
+            let flights = self.inner.flights.lock();
+            flights.contains_key(&r).then(|| {
+                self.inner
+                    .queued
+                    .lock()
+                    .entry(r.clone())
+                    .or_insert_with(|| watch::channel(false).0)
+                    .subscribe()
+            })
+        };
+        let Some(mut rx) = rx else {
+            return done.await.unwrap_or(false);
+        };
+        let queued = tokio::select! {
+            d = &mut done => return d.unwrap_or(false),
+            q = rx.wait_for(|q| *q) => q.is_ok(),
+        };
+        // Not queued: the flight ended without queueing; its outcome decides.
+        queued || done.await.unwrap_or(false)
     }
 
     async fn substitute_one(
@@ -859,15 +904,34 @@ impl Substituter {
                 .cloned()
                 .collect();
             let (gate_tx, gate_rx) = oneshot::channel();
+            // `early`: every reference is valid or queued for commit in the
+            // sink, so this path may queue its own commit behind them
+            // (`TreeAdopt::submits_early`, concern 96).
+            let (early_tx, early_rx) = oneshot::channel();
             let refs_done = async {
-                let failures: Vec<SubstError> =
-                    join_all(refs.iter().map(|r| {
-                        self.substitute_shared(r.clone(), None, sink.clone(), chain.clone())
-                    }))
-                    .await
-                    .into_iter()
-                    .filter_map(Result::err)
+                let mut dones = Vec::with_capacity(refs.len());
+                let subs: Vec<_> = refs
+                    .iter()
+                    .map(|r| {
+                        let (done_tx, done_rx) = oneshot::channel();
+                        dones.push((r.clone(), done_rx));
+                        let f =
+                            self.substitute_shared(r.clone(), None, sink.clone(), chain.clone());
+                        async move {
+                            let res = f.await;
+                            let _ = done_tx.send(res.is_ok());
+                            res
+                        }
+                    })
                     .collect();
+                let early = async {
+                    let ready =
+                        join_all(dones.into_iter().map(|(r, d)| self.queued_or_done(r, d))).await;
+                    let _ = early_tx.send(ready.into_iter().all(|b| b));
+                };
+                let (results, ()) = tokio::join!(join_all(subs), early);
+                let failures: Vec<SubstError> =
+                    results.into_iter().filter_map(Result::err).collect();
                 let res = if failures.is_empty() {
                     let (s, refs) = (sink.clone(), refs.clone());
                     blocking(move || {
@@ -900,7 +964,7 @@ impl Substituter {
                             .await
                     }
                     Cand::Cas(m, a, cs) => {
-                        self.fetch_cas(&caches, cache, m, a, cs, &sink, job, gate_rx)
+                        self.fetch_cas(&caches, cache, m, a, cs, &sink, job, (early_rx, gate_rx))
                             .await
                     }
                 }
@@ -1214,8 +1278,9 @@ impl Substituter {
         cas_sink: &Arc<dyn CasSink>,
         sink: &Arc<dyn NarSink>,
         job: OwnedSemaphorePermit,
-        gate: oneshot::Receiver<bool>,
+        gates: (oneshot::Receiver<bool>, oneshot::Receiver<bool>),
     ) -> Result<SubstituteOutcome, SubstError> {
+        let (early, gate) = gates;
         let inner = &self.inner;
         let info = &assessed.path.info;
         let shown = inner.store_dir.display(&info.path);
@@ -1230,7 +1295,9 @@ impl Substituter {
         .await;
         let e = match res {
             Ok(Prepared::AlreadyValid) => return Ok(SubstituteOutcome::AlreadyValid),
-            Ok(Prepared::Ready(r)) => return self.commit_cas(cache, r, info.clone(), gate).await,
+            Ok(Prepared::Ready(r)) => {
+                return self.commit_cas(cache, r, info.clone(), early, gate).await;
+            }
             Err(e) => e,
         };
         warn!(
@@ -1268,31 +1335,45 @@ impl Substituter {
             .await
     }
 
-    /// Commit a prepared CAS path once the references are valid.
+    /// Commit a prepared CAS path once the references are valid, or, if
+    /// the sink allows it ([`TreeAdopt::submits_early`](crate::TreeAdopt::submits_early)), queue its commit
+    /// once every reference is valid or queued (`early`).
     async fn commit_cas(
         &self,
         cache: &BinaryCache,
         ready: Ready,
         info: ValidPathInfo,
+        early: oneshot::Receiver<bool>,
         gate: oneshot::Receiver<bool>,
     ) -> Result<SubstituteOutcome, SubstError> {
-        let go = gate.await.unwrap_or(false);
         let Ready {
             adopt,
             verified,
             fetched_bytes,
             session,
         } = ready;
+        let go = if adopt.submits_early() && early.await.unwrap_or(false) {
+            true
+        } else {
+            gate.await.unwrap_or(false)
+        };
         let v = verified.clone();
-        blocking(move || {
-            let _lease = session;
+        let (wait, session) = blocking(move || {
             if go {
-                adopt.commit(&v).map_err(SubstError::Sink)
+                let w = adopt.submit(&v).map_err(SubstError::Sink)?;
+                Ok((w, session))
             } else {
                 let reason = SubstError::Sink("a reference was not substituted".into());
                 adopt.abort(&reason);
                 Err(reason)
             }
+        })
+        .await?;
+        // Queued behind its references: its referrers may queue theirs.
+        self.mark_queued(&info.path);
+        blocking(move || {
+            let _lease = session;
+            wait.wait().map_err(SubstError::Sink)
         })
         .await?;
         Ok(SubstituteOutcome::Substituted(Box::new(Substituted {

@@ -23,7 +23,10 @@ scripts/check.sh   # cargo fmt --check, clippy -D warnings, tests (offline)
 It uses the ekapkgs-cli dev shell when that opens offline, otherwise a stable
 1.98 toolchain and gcc wrapper already in `/nix/store` (the dev shell's nightly
 can be garbage-collected). Run `cargo fmt --all` before it. Agents running in
-parallel should share `target/` rather than per-agent target dirs (disk).
+parallel in this tree should share `target/` rather than per-agent target dirs (disk),
+but a separate git worktree must use its own `CARGO_TARGET_DIR` and delete it after:
+test binaries bake in `CARGO_MANIFEST_DIR`, so sharing `target/` across checkouts leaves
+stale binaries pointing at the other checkout.
 
 `nix develop` on this repo's own `flake.nix` is not usable offline yet: its nixpkgs pin
 isn't substituted locally and would build the toolchain from source. Outside a dev

@@ -11,7 +11,10 @@
 //!   `per_host_connections` per host. (`max-substitution-jobs` bounds the
 //!   *paths* in download; see [`super::plan`].)
 //! - Every record is verified ([`super::ranges::verify_record`]) before it
-//!   is ingested. A source whose records fail verification
+//!   is ingested. Verification (decompression and BLAKE3) and ingestion of
+//!   each run happen on a blocking thread, at most one run per CPU at
+//!   once, so the runs of a closure are verified in parallel rather than
+//!   on the task that awaits them (M7 WP11). A source whose records fail verification
 //!   `demote_after` times is demoted for `demote_for`; a source that
 //!   answers a large pack with a full `200` is marked non-ranging. Both
 //!   then only serve NARs.
@@ -115,6 +118,8 @@ struct Inner {
     demote_for: std::time::Duration,
     per_host: usize,
     global: Arc<Semaphore>,
+    /// Runs being verified and ingested at once (one per CPU).
+    cpu: Arc<Semaphore>,
     hosts: Mutex<HashMap<String, Arc<Semaphore>>>,
     inflight: Mutex<HashMap<ObjectKey, Vec<Waiter>>>,
     sources: Mutex<HashMap<Arc<str>, SourceState>>,
@@ -150,6 +155,9 @@ impl CasFetcher {
                 demote_for: config.demote_for,
                 per_host: config.per_host_connections.max(1),
                 global: Arc::new(Semaphore::new(config.fetch_connections.max(1))),
+                cpu: Arc::new(Semaphore::new(
+                    std::thread::available_parallelism().map_or(4, |n| n.get()),
+                )),
                 hosts: Mutex::new(HashMap::new()),
                 inflight: Mutex::new(HashMap::new()),
                 sources: Mutex::new(HashMap::new()),
@@ -451,40 +459,67 @@ impl Inner {
             }
             Err(e) => return all(FetchError::Transfer(e.to_string())),
         };
-        let mut out = Vec::with_capacity(run.items.len());
-        let mut verified = Vec::new();
-        for it in &run.items {
-            let (w, ci) = &wants[it.idx];
-            let from = (it.offset - run.start) as usize;
-            let rec = body.slice(from..from + it.len as usize);
-            match ranges::verify_record(w.key, w.raw_len, rec) {
-                Ok(v) => verified.push((it.idx, v)),
-                Err(reason) => {
-                    self.source_failed(&source);
-                    out.push((
-                        (w.clone(), *ci),
-                        Err(FetchError::Corrupt {
-                            cache: source.uri().to_owned(),
-                            key: format!("{} {}", w.key.0, w.key.1),
-                            reason,
-                        }),
-                    ));
+        // Verify and ingest off the async workers, bounded by the CPUs.
+        let Ok(_cpu) = self.cpu.clone().acquire_owned().await else {
+            return all(FetchError::Cancelled);
+        };
+        let checks: Vec<(usize, ObjectKey, Option<u32>, bytes::Bytes)> = run
+            .items
+            .iter()
+            .map(|it| {
+                let (w, _) = &wants[it.idx];
+                let from = (it.offset - run.start) as usize;
+                (
+                    it.idx,
+                    w.key,
+                    w.raw_len,
+                    body.slice(from..from + it.len as usize),
+                )
+            })
+            .collect();
+        let work = tokio::task::spawn_blocking(move || {
+            let mut bad = Vec::new();
+            let mut verified = Vec::new();
+            for (idx, key, raw_len, rec) in checks {
+                match ranges::verify_record(key, raw_len, rec) {
+                    Ok(v) => verified.push((idx, v)),
+                    Err(reason) => bad.push((idx, reason)),
                 }
             }
+            let res = if verified.is_empty() {
+                Ok(())
+            } else {
+                let recs: Vec<VerifiedRecord> = verified.iter().map(|(_, v)| v.clone()).collect();
+                session
+                    .ingest_records(&recs)
+                    .map_err(|e| FetchError::Sink(e.to_string()))
+            };
+            let ok: Vec<usize> = verified.into_iter().map(|(i, _)| i).collect();
+            (bad, ok, res)
+        })
+        .await;
+        let (bad, ok, res) = match work {
+            Ok(r) => r,
+            Err(e) => return all(FetchError::Sink(e.to_string())),
+        };
+        let mut out = Vec::with_capacity(run.items.len());
+        for (idx, reason) in bad {
+            let (w, ci) = &wants[idx];
+            self.source_failed(&source);
+            out.push((
+                (w.clone(), *ci),
+                Err(FetchError::Corrupt {
+                    cache: source.uri().to_owned(),
+                    key: format!("{} {}", w.key.0, w.key.1),
+                    reason,
+                }),
+            ));
         }
-        if !verified.is_empty() {
-            let recs: Vec<VerifiedRecord> = verified.iter().map(|(_, v)| v.clone()).collect();
-            let n = recs.len() as u64;
-            let res = tokio::task::spawn_blocking(move || session.ingest_records(&recs))
-                .await
-                .map_err(|e| FetchError::Sink(e.to_string()))
-                .and_then(|r| r.map_err(|e| FetchError::Sink(e.to_string())));
-            if res.is_ok() {
-                self.records.fetch_add(n, Ordering::Relaxed);
-            }
-            for (idx, _) in verified {
-                out.push((wants[idx].clone(), res.clone()));
-            }
+        if res.is_ok() {
+            self.records.fetch_add(ok.len() as u64, Ordering::Relaxed);
+        }
+        for idx in ok {
+            out.push((wants[idx].clone(), res.clone()));
         }
         out
     }

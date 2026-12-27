@@ -4,6 +4,7 @@
 //! transfer is an executor's.
 
 mod cost;
+mod estimate;
 mod inventory;
 mod log;
 mod machine;
@@ -12,7 +13,13 @@ mod queue;
 mod set;
 
 pub use cost::{
-    Choice, Cost, CostInput, Ewma, ExecStats, KeepIntermediates, PlaceConfig, Scored, choose, cost,
+    Choice, Cost, CostInput, DELAY_FLOOR, Ewma, ExecStats, KeepIntermediates, PlaceConfig, Scored,
+    choose, choose_for, cost,
+};
+pub use estimate::{
+    BuildRecord, DRV_RUNS, Estimate, EstimateSource, Estimates, FAMILY_RUNS, HistoryBook,
+    HistoryKey, HistoryRows, MAX_EST, MIN_EST, MIN_SIZED, PNAME_RUNS, PastRun, SIZED_RUNS,
+    estimate, family, speed_reference, split_name,
 };
 pub use inventory::{
     ChunkSample, ChunkSamples, Held, Holders, MIN_SAMPLES, Observed, ObservedSource, PathInventory,

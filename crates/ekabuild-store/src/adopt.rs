@@ -12,8 +12,9 @@
 //!    verified); pending ones join the batch's commit set. A path with a
 //!    missing object fails ([`AdoptFailure::MissingObjects`]); so does one
 //!    with a reference that is neither valid nor in the batch;
-//! 2. the trees are staged ([`crate::materialise`]) while, in parallel,
-//!    the NAR of each is rendered from the CAS into SHA-256;
+//! 2. the trees are staged ([`crate::materialise`]) while the NAR of each
+//!    is rendered into SHA-256 from the same reads (one render per path:
+//!    every object is read, decompressed and verified once; concern 106);
 //! 3. **before anything is published**, each NAR's hash and size are
 //!    compared with `info.nar_hash`/`nar_size`: a mismatch fails the path
 //!    (and every path of the batch that refers to it), its staging is
@@ -29,16 +30,14 @@
 //! and the next adoption replaces, plus unreferenced pack bytes.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::io::{self, BufWriter};
+use std::io;
 use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
 
 use ekabuild_core::{HashAlgo, StorePath, ValidPathInfo};
 use ekabuild_db::{Durability, NewPath, PathState};
-use ekabuild_nar::NarHasher;
 use ekacas::chunking::is_chunked;
 use ekacas::{DirectoryDigest, Node};
-use rayon::prelude::*;
 use rustix::fs::{AtFlags, RenameFlags, renameat_with, statat};
 
 use crate::error::{NarDigest, StoreError};
@@ -151,6 +150,43 @@ impl StagedTree {
         self.rendered.hash == self.item.info.info.nar_hash
             && self.rendered.size == self.item.info.info.nar_size
     }
+}
+
+/// What became of one path given to [`Store::submit_staged`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AdoptOutcome {
+    /// Registered valid by its group commit.
+    Adopted,
+    /// It was already valid (nothing done).
+    AlreadyValid,
+    /// Not registered.
+    Failed(AdoptFailure),
+}
+
+/// A staged tree queued for a group commit by [`Store::submit_staged`];
+/// redeem it with [`Store::wait_staged`].
+#[derive(Debug)]
+#[must_use = "a submitted tree is committed by waiting for its ticket"]
+pub struct AdoptTicket {
+    id: u64,
+}
+
+/// The queue of [`Store::submit_staged`] (concern 96).
+#[derive(Debug, Default)]
+pub(crate) struct AdoptQueue {
+    state: parking_lot::Mutex<QueueState>,
+    cv: parking_lot::Condvar,
+    /// Group commits run so far.
+    batches: std::sync::atomic::AtomicU64,
+}
+
+#[derive(Debug, Default)]
+struct QueueState {
+    next_id: u64,
+    pending: Vec<(u64, StagedTree)>,
+    /// Whether a waiter is committing a batch now.
+    leading: bool,
+    done: HashMap<u64, Result<AdoptOutcome, String>>,
 }
 
 /// The result of [`Store::adopt_trees`].
@@ -313,90 +349,73 @@ impl Store {
             return Ok(report);
         }
 
-        // 2-4. Stage while hashing; compare before publishing.
+        // 2-4. Stage while hashing (one render: the NAR is hashed from the
+        // very bytes staged); compare before publishing.
         let staged: Vec<(StorePath, Node)> = todo
             .iter()
             .map(|it| (it.info.path.clone(), it.root.clone()))
             .collect();
+        let sizes: Vec<u64> = todo.iter().map(|it| it.info.info.nar_size).collect();
         let mut mreport = MaterialiseReport::default();
         let mut mismatches: HashMap<usize, AdoptFailure> = HashMap::new();
-        let published = std::thread::scope(|s| {
-            let hashing = s.spawn(|| {
-                staged
-                    .par_iter()
-                    .map(|(_, root)| self.render_digest(root))
-                    .collect::<Vec<_>>()
-            });
-            let mut hashing = Some(hashing);
-            let mut check = |staging_failed: &HashSet<usize>| -> HashMap<usize, String> {
-                let mut out: HashMap<usize, String> = HashMap::new();
-                let results = match hashing.take().map(|h| h.join()) {
-                    Some(Ok(r)) => r,
-                    _ => {
-                        return (0..staged.len())
-                            .map(|i| (i, "hashing the rendered NAR failed".to_owned()))
-                            .collect();
-                    }
+        let mut check = |staging_failed: &HashSet<usize>,
+                         rendered: &[Option<NarDigest>]|
+         -> HashMap<usize, String> {
+            let mut out: HashMap<usize, String> = HashMap::new();
+            for (i, r) in rendered.iter().enumerate() {
+                let Some(got) = r else { continue };
+                let want = NarDigest {
+                    hash: todo[i].info.info.nar_hash.clone(),
+                    size: todo[i].info.info.nar_size,
                 };
-                for (i, r) in results.into_iter().enumerate() {
-                    let want = NarDigest {
-                        hash: todo[i].info.info.nar_hash.clone(),
-                        size: todo[i].info.info.nar_size,
+                if *got != want {
+                    let f = AdoptFailure::NarMismatch {
+                        expected: want,
+                        actual: got.clone(),
                     };
-                    match r {
-                        Ok(got) if got == want => {}
-                        Ok(got) => {
-                            let f = AdoptFailure::NarMismatch {
-                                expected: want,
-                                actual: got,
-                            };
-                            out.insert(i, f.to_string());
-                            mismatches.insert(i, f);
-                        }
-                        Err(e) => {
-                            out.insert(i, format!("rendering from the CAS: {e}"));
-                        }
+                    out.insert(i, f.to_string());
+                    mismatches.insert(i, f);
+                }
+            }
+            // Referrers (in the batch) of failed paths are not published.
+            let index: HashMap<&StorePath, usize> = staged
+                .iter()
+                .enumerate()
+                .map(|(i, (p, _))| (p, i))
+                .collect();
+            loop {
+                let mut more = Vec::new();
+                for (i, it) in todo.iter().enumerate() {
+                    if out.contains_key(&i) || staging_failed.contains(&i) {
+                        continue;
+                    }
+                    let bad = it.info.info.references.iter().find(|r| {
+                        index.get(r).is_some_and(|&j| {
+                            j != i && (out.contains_key(&j) || staging_failed.contains(&j))
+                        })
+                    });
+                    if let Some(r) = bad {
+                        more.push((i, r.clone()));
                     }
                 }
-                // Referrers (in the batch) of failed paths are not published.
-                let index: HashMap<&StorePath, usize> = staged
-                    .iter()
-                    .enumerate()
-                    .map(|(i, (p, _))| (p, i))
-                    .collect();
-                loop {
-                    let mut more = Vec::new();
-                    for (i, it) in todo.iter().enumerate() {
-                        if out.contains_key(&i) || staging_failed.contains(&i) {
-                            continue;
-                        }
-                        let bad = it.info.info.references.iter().find(|r| {
-                            index.get(r).is_some_and(|&j| {
-                                j != i && (out.contains_key(&j) || staging_failed.contains(&j))
-                            })
-                        });
-                        if let Some(r) = bad {
-                            more.push((i, r.clone()));
-                        }
-                    }
-                    if more.is_empty() {
-                        break;
-                    }
-                    for (i, r) in more {
-                        out.insert(i, format!("its reference '{r}' did not become valid"));
-                        mismatches.insert(i, AdoptFailure::Reference(r));
-                    }
+                if more.is_empty() {
+                    break;
                 }
-                out
-            };
-            self.stage_and_publish_checked(
-                &staged,
-                store_dir,
-                store_fd.as_fd(),
-                &mut mreport,
-                &mut check,
-            )
-        })?;
+                for (i, r) in more {
+                    out.insert(i, format!("its reference '{r}' did not become valid"));
+                    mismatches.insert(i, AdoptFailure::Reference(r));
+                }
+            }
+            out
+        };
+        let published = self.stage_and_publish_checked(
+            &staged,
+            store_dir,
+            store_fd.as_fd(),
+            &mut mreport,
+            Some(&sizes),
+            &mut check,
+        )?;
         report.files = mreport.files;
         report.bytes = mreport.bytes;
         let index: HashMap<StorePath, usize> = staged
@@ -513,22 +532,25 @@ impl Store {
             .map_err(StoreError::io("create a staging directory in", store_dir))?;
         let todo = [(item.info.path.clone(), item.root.clone())];
         let mut mreport = MaterialiseReport::default();
-        let (staged, rendered) = std::thread::scope(|s| {
-            let hashing = s.spawn(|| self.render_digest(&item.root));
-            let staged = self.stage_in(&todo, tmp.fd(), &mut mreport);
-            let rendered = hashing
-                .join()
-                .unwrap_or_else(|_| Err(StoreError::Other("hashing thread panicked".into())));
-            (staged, rendered)
-        });
-        let staged = staged?;
-        let rendered = rendered?;
+        // One render: staged while its NAR is hashed.
+        let staged = self.stage_in(
+            &todo,
+            tmp.fd(),
+            &mut mreport,
+            Some(&[item.info.info.nar_size]),
+        )?;
         if let Some(reason) = staged.failures.get(&0) {
             return Err(StoreError::Other(format!(
                 "staging '{}': {reason}",
                 item.info.path
             )));
         }
+        let Some(Some(rendered)) = staged.rendered.first().cloned() else {
+            return Err(StoreError::Other(format!(
+                "staging '{}': no NAR rendered",
+                item.info.path
+            )));
+        };
         Ok(StagedTree {
             store_dir: store_dir.to_path_buf(),
             root_is_dir: staged.root_is_dir.first().copied().unwrap_or(false),
@@ -713,16 +735,110 @@ impl Store {
         Ok(report)
     }
 
-    /// The NAR hash and size of the tree under `root`, rendered from the
-    /// CAS (every object verified).
-    pub(crate) fn render_digest(&self, root: &Node) -> Result<NarDigest, StoreError> {
-        let sink = BufWriter::with_capacity(256 * 1024, NarHasher::new(io::sink()));
-        let sink = self.write_nar_node(root, sink)?;
-        let hasher = sink
-            .into_inner()
-            .map_err(|e| StoreError::io("hash", "rendered NAR")(e.into_error()))?;
-        let (_, hash, size) = hasher.finish();
-        Ok(NarDigest { hash, size })
+    /// Queues a staged tree for a **group commit** (concern 96): every tree
+    /// submitted while a batch is being committed goes into the next one,
+    /// which [`commit_staged`](Self::commit_staged) publishes and registers
+    /// with one `syncfs`, one pack sync and one durable write.
+    ///
+    /// A path may be submitted **before its references are valid**, as
+    /// long as each reference not yet valid was itself submitted earlier:
+    /// batches are committed one at a time, in submission order, so such
+    /// a reference is in the same batch (the batch's single registration
+    /// makes both valid together) or in an earlier one (valid by now, or
+    /// failed, which fails this path too). This is what makes a chain of
+    /// substitutions one commit instead of one per level. Crash safety is
+    /// [`commit_staged`](Self::commit_staged)'s: nothing of a batch is
+    /// valid before its one durable write, and a path is registered only
+    /// with its references.
+    pub fn submit_staged(&self, staged: StagedTree) -> AdoptTicket {
+        let q = self.adopt_queue();
+        let mut st = q.state.lock();
+        let id = st.next_id;
+        st.next_id += 1;
+        st.pending.push((id, staged));
+        AdoptTicket { id }
+    }
+
+    /// How many group commits [`wait_staged`](Self::wait_staged) has run.
+    pub fn staged_group_commits(&self) -> u64 {
+        self.adopt_queue()
+            .batches
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Waits until the batch holding `ticket` is committed. If no other
+    /// thread is committing, this one commits the pending batch itself
+    /// (leader and followers, as the DB writer's group commit; no thread
+    /// of its own). Errors of the batch as a whole are errors here.
+    pub fn wait_staged(&self, ticket: AdoptTicket) -> Result<AdoptOutcome, StoreError> {
+        let q = self.adopt_queue();
+        let mut st = q.state.lock();
+        loop {
+            if let Some(r) = st.done.remove(&ticket.id) {
+                return r.map_err(StoreError::Other);
+            }
+            if !st.leading && !st.pending.is_empty() {
+                st.leading = true;
+                let batch = std::mem::take(&mut st.pending);
+                drop(st);
+                let results = self.commit_batch(batch);
+                q.batches.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                st = q.state.lock();
+                st.leading = false;
+                st.done.extend(results);
+                q.cv.notify_all();
+                continue;
+            }
+            q.cv.wait(&mut st);
+        }
+    }
+
+    /// One group commit of [`wait_staged`](Self::wait_staged): the batch,
+    /// per store dir, in submission order.
+    fn commit_batch(
+        &self,
+        batch: Vec<(u64, StagedTree)>,
+    ) -> Vec<(u64, Result<AdoptOutcome, String>)> {
+        let mut out = Vec::with_capacity(batch.len());
+        let mut groups: Vec<(PathBuf, Vec<(u64, StagedTree)>)> = Vec::new();
+        for (id, st) in batch {
+            match groups.iter_mut().find(|(d, _)| *d == st.store_dir) {
+                Some((_, g)) => g.push((id, st)),
+                None => groups.push((st.store_dir.clone(), vec![(id, st)])),
+            }
+        }
+        for (_, group) in groups {
+            let ids: Vec<(u64, StorePath)> = group
+                .iter()
+                .map(|(id, st)| (*id, st.path().clone()))
+                .collect();
+            let trees: Vec<StagedTree> = group.into_iter().map(|(_, st)| st).collect();
+            match self.commit_staged(trees) {
+                Ok(report) => {
+                    let adopted: HashSet<&StorePath> = report.adopted.iter().collect();
+                    let already: HashSet<&StorePath> = report.already.iter().collect();
+                    let mut failed: HashMap<&StorePath, &AdoptFailure> =
+                        report.failed.iter().map(|(p, f)| (p, f)).collect();
+                    for (id, p) in &ids {
+                        let o = if adopted.contains(p) {
+                            AdoptOutcome::Adopted
+                        } else if already.contains(p) {
+                            AdoptOutcome::AlreadyValid
+                        } else if let Some(f) = failed.remove(p) {
+                            AdoptOutcome::Failed(f.clone())
+                        } else {
+                            AdoptOutcome::Failed(AdoptFailure::Other("not committed".into()))
+                        };
+                        out.push((*id, Ok(o)));
+                    }
+                }
+                Err(e) => {
+                    let e = e.to_string();
+                    out.extend(ids.iter().map(|(id, _)| (*id, Err(e.clone()))));
+                }
+            }
+        }
+        out
     }
 
     /// Looks up every object of the tree under `root`: pending ones are

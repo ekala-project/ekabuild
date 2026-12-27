@@ -42,6 +42,13 @@ pub struct PlaceConfig {
     /// `remote-transient-retries`: re-runs on another executor after a
     /// remote `TransientFailure` (§6).
     pub transient_retries: u32,
+    /// `remote-chunk-affinity`: use chunk samples for peers' missing bytes
+    /// when there are enough (M6c); otherwise always `narSize × (1 − ρ)`.
+    pub chunk_affinity: bool,
+    /// `placement-estimates` (`docs/m7-design.md` §5.1): `est(j)` from the
+    /// build history, the relative delay cap, and recording finished
+    /// builds. `Off` (the default until M7d's exit) is M5's behaviour.
+    pub estimates: super::estimate::Estimates,
 }
 
 /// `keep-intermediates` (`docs/m5-design.md` §4.2).
@@ -115,6 +122,8 @@ impl Default for PlaceConfig {
             keep_intermediates: KeepIntermediates::None,
             trusted_only: Vec::new(),
             transient_retries: 2,
+            chunk_affinity: true,
+            estimates: super::estimate::Estimates::Off,
         }
     }
 }
@@ -145,6 +154,14 @@ impl Ewma {
 
     pub fn get(&self) -> f64 {
         self.value
+    }
+
+    /// Replace the value with a persisted one learnt from `samples`.
+    pub fn seed(&mut self, value: f64, samples: u32) {
+        if value.is_finite() {
+            self.value = value;
+            self.samples = samples;
+        }
     }
 
     pub fn samples(&self) -> u32 {
@@ -291,8 +308,29 @@ pub struct Choice {
 /// weighted by free slots (`salt` makes it reproducible); delay cap: if
 /// the chosen `W` exceeds `max_delay` and the runner-up waits less, the
 /// runner-up. (The design's `max(2 × T(runner-up), max_delay)` could never
-/// fire, since `T ≥ W` for the argmin: concern.)
+/// fire, since `T ≥ W` for the argmin: concern 141.) The job's estimate is
+/// not known here: see [`choose_for`].
 pub fn choose(cands: &[Scored], cfg: &PlaceConfig, salt: u64) -> Option<Choice> {
+    choose_for(cands, cfg, salt, false)
+}
+
+/// Below this, the relative delay cap never fires, seconds.
+pub const DELAY_FLOOR: f64 = 30.0;
+
+/// [`choose`] for a job whose `est(j)` came from the build history
+/// (`estimated`). Under [`Estimates::History`](super::estimate::Estimates)
+/// the delay cap is then relative to the job (concern 141): a job does not
+/// wait more than `max(DELAY_FLOOR, 2 × R)` on the chosen executor (and
+/// never more than `max_delay`) when the runner-up waits less and costs at
+/// most twice as much. A short job is not held back for a fast machine by
+/// a queue of long ones whose estimates may be off; a long job may still
+/// wait up to `max_delay` for one.
+pub fn choose_for(
+    cands: &[Scored],
+    cfg: &PlaceConfig,
+    salt: u64,
+    estimated: bool,
+) -> Option<Choice> {
     if cands.is_empty() {
         return None;
     }
@@ -344,7 +382,16 @@ pub fn choose(cands: &[Scored], cfg: &PlaceConfig, salt: u64) -> Option<Choice> 
     let runner_up = order.iter().copied().find(|&i| i != chosen);
     if let Some(r) = runner_up {
         let w = cands[chosen].cost.w;
-        if w > cfg.max_delay.as_secs_f64() && cands[r].cost.w < w {
+        let relative = estimated && cfg.estimates == super::estimate::Estimates::History;
+        let cap = if relative {
+            (2.0 * cands[chosen].cost.r).max(DELAY_FLOOR)
+        } else {
+            f64::INFINITY
+        };
+        let relative_fires = w > cap
+            && cands[r].cost.total() <= 2.0 * cands[chosen].cost.total()
+            && cands[r].cost.w < w;
+        if relative_fires || (w > cfg.max_delay.as_secs_f64() && cands[r].cost.w < w) {
             return Some(Choice {
                 chosen: r,
                 runner_up: Some(chosen),
@@ -448,6 +495,52 @@ mod tests {
         assert!((c.w - 60.0).abs() < 1e-9);
         assert!((c.total() - (c.s + 60.0)).abs() < 1e-9);
         assert!(c.s > c.w);
+    }
+
+    /// Concern 141 under `placement-estimates = history`: a short job with
+    /// an estimate does not wait more than `max(30 s, 2 × R)` for a fast
+    /// machine when another can start it at most 2× slower; a long one
+    /// waits; without an estimate only `max_delay` caps.
+    #[test]
+    fn relative_delay_cap_with_estimates() {
+        let cfg = PlaceConfig {
+            estimates: super::super::estimate::Estimates::History,
+            ..PlaceConfig::default()
+        };
+        // Fast machine busy for 50 s, R = 20 / 4 = 5 s: T = 55; the slow
+        // one (speed 0.25) is free: T = 80.
+        let fast_busy = |est: f64| CostInput {
+            free_slot: false,
+            earliest_end: 50.0,
+            est,
+            speed: 4.0,
+            ..input()
+        };
+        let slow_free = |est: f64| CostInput {
+            est,
+            speed: 0.25,
+            ..input()
+        };
+        let pick = |est: f64, estimated: bool, cfg: &PlaceConfig| {
+            let c = [
+                scored("fast", &fast_busy(est), 0),
+                scored("slow", &slow_free(est), 1),
+            ];
+            choose_for(&c, cfg, 0, estimated).unwrap().chosen
+        };
+        assert_eq!(pick(20.0, true, &cfg), 1, "short: not held back");
+        assert_eq!(pick(20.0, false, &cfg), 0, "no estimate: argmin");
+        assert_eq!(pick(20.0, true, &PlaceConfig::default()), 0, "off");
+        // A long job (R = 150 s on fast): waiting 50 s is within 2 × R.
+        assert_eq!(pick(600.0, true, &cfg), 0, "long: waits for fast");
+        // The runner-up more than 2× worse: wait (T 55 vs 160).
+        assert_eq!(pick(40.0, true, &cfg), 0);
+        // `max_delay` still caps a long job.
+        let tight = PlaceConfig {
+            max_delay: Duration::from_secs(40),
+            ..cfg.clone()
+        };
+        assert_eq!(pick(600.0, true, &tight), 1);
     }
 
     #[test]

@@ -233,6 +233,12 @@ pub(crate) fn place_config(r: &RemoteBuildSettings) -> PlaceConfig {
         },
         trusted_only: r.trusted_only.clone(),
         transient_retries: r.transient_retries,
+        chunk_affinity: r.chunk_affinity,
+        estimates: if r.placement_estimates {
+            ekabuild_sched::place::Estimates::History
+        } else {
+            ekabuild_sched::place::Estimates::Off
+        },
         ..PlaceConfig::default()
     }
 }
@@ -1052,6 +1058,25 @@ impl Granter for DaemonGranter {
             .collect()
     }
 
+    fn sign_uploads(
+        &self,
+        infos: Vec<ekabuild_core::ValidPathInfo>,
+    ) -> Vec<ekabuild_core::ValidPathInfo> {
+        let Some(k) = &self.upload_key else {
+            return infos;
+        };
+        infos
+            .into_iter()
+            .map(|mut info| {
+                let fp = crate::keys::fingerprint(&self.store_dir, &info);
+                info.info
+                    .sigs
+                    .insert(ekabuild_subst::signing::sign_detached(k, fp.as_bytes()));
+                info
+            })
+            .collect()
+    }
+
     fn grant(
         &self,
         subject: ekabuild_peer::iroh::EndpointId,
@@ -1194,6 +1219,14 @@ mod tests {
         assert_eq!(p.keep_intermediates, KeepIntermediates::None);
         assert_eq!(p.inventory_ttl, Duration::from_secs(600));
         assert_eq!(p.transient_retries, 2);
+        assert_eq!(p.estimates, ekabuild_sched::place::Estimates::Off);
+        let mut h = d.clone();
+        h.set("placement-estimates", "history").unwrap();
+        assert_eq!(
+            place_config(&h.remote).estimates,
+            ekabuild_sched::place::Estimates::History
+        );
+        assert!(h.set("placement-estimates", "exact").is_err());
         for (k, v) in [
             ("keep-intermediates", "small"),
             ("keep-intermediates-max-size", "1M"),

@@ -1,0 +1,361 @@
+//! M7a per-build subuids, helper side (`docs/m7-design.md` §2.2): the
+//! `--userns-anchor`, `--userns-check` and `--userns-serve` modes, and the
+//! steps stage 1 and stage 2 take with [`SandboxSpec::userns_fd`].
+//!
+//! Per build:
+//!
+//! 1. stage 1 adopts the inherited anchor fd and, before anything else,
+//!    opens the [`IdMap::hand_back`] trees (so their walk later sees the
+//!    host's mount tree, not the sandbox's binds);
+//! 2. it `setns`es into the anchor, where it is root over the subordinate
+//!    range, drops the daemon's supplementary groups and gives the build
+//!    its directories ([`IdMap::give`], [`IdMap::give_group`]) and the PTY;
+//! 3. it creates the mount, PID, IPC, UTS (and network, cgroup)
+//!    namespaces **without** a new user namespace (they belong to the
+//!    anchor), sets up the mounts as root there and spawns stage 2;
+//! 4. stage 2 pivots into the chroot, then `unshare(CLONE_NEWUSER)`s and
+//!    waits; stage 1 writes the nested maps (`1000 → slot`, or `0..65536 →
+//!    slot` for `uid-range`) from the anchor, which only a process with
+//!    `CAP_SETUID` there can do ([`map_child`]); stage 2 then becomes the
+//!    build user and continues as before. No setuid binary runs per build;
+//! 5. after the builder and every process it left are gone, stage 1
+//!    `lchown`s every slot-owned entry of the hand-back trees to 0 (the
+//!    daemon) ([`hand_back`]).
+
+use std::ffi::OsString;
+use std::fs::File;
+use std::io::Write;
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::path::{Path, PathBuf};
+
+use ekabuild_sys::sandbox::UnshareFlags;
+use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags};
+use rustix::process::{Gid, Uid};
+use rustix::thread::LinkNameSpaceType;
+
+use crate::userns::{
+    ANCHOR_READY, AnchorMaps, AnchorView, IdRange, find_tool, parse_map, read_line, write_flush,
+};
+use crate::{IdMap, SandboxSpec};
+
+/// What stage 2 writes on its status pipe after `unshare(CLONE_NEWUSER)`.
+pub(super) const USERNS_REQUEST: &[u8] = b"userns\n";
+/// What stage 1 answers on stage 2's stdin once the maps are written.
+pub(super) const USERNS_MAPPED: &[u8] = b"mapped\n";
+
+fn fail(msg: &str) -> ! {
+    super::setup_failure_message(msg);
+    std::process::exit(crate::EXIT_SETUP_FAILED)
+}
+
+/// `--userns-anchor`: a new user namespace that waits for its maps. Exits
+/// when stdin closes.
+pub(super) fn run_anchor() -> ! {
+    if let Err(e) = ekabuild_sys::sandbox::unshare(UnshareFlags::NEWUSER) {
+        fail(&format!(
+            "cannot create a user namespace: {e}{}",
+            crate::probe::userns_hint()
+        ));
+    }
+    if write_flush(std::io::stdout(), ANCHOR_READY).is_err() {
+        std::process::exit(1)
+    }
+    let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
+    std::process::exit(0)
+}
+
+/// Adopt the inherited namespace fd `arg` (a number).
+fn adopt(arg: &std::ffi::OsStr) -> Result<OwnedFd, String> {
+    let fd: i32 = arg
+        .to_str()
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| format!("invalid fd {arg:?}"))?;
+    ekabuild_sys::adopt_fd(fd).map_err(|e| format!("the build user namespace fd: {e}"))
+}
+
+/// `setns` into the user namespace `fd`.
+fn enter(fd: &OwnedFd) -> Result<(), String> {
+    rustix::thread::move_into_link_name_space(fd.as_fd(), Some(LinkNameSpaceType::User))
+        .map_err(|e| format!("cannot enter the build user namespace (setns): {e}"))
+}
+
+/// `--userns-check <fd>`: print what the namespace looks like from inside.
+pub(super) fn run_check(arg: &std::ffi::OsStr) -> ! {
+    let r = (|| {
+        let fd = adopt(arg)?;
+        enter(&fd)?;
+        let read = |f: &str| {
+            std::fs::read_to_string(format!("/proc/self/{f}"))
+                .map_err(|e| format!("reading /proc/self/{f}: {e}"))
+        };
+        Ok::<_, String>(AnchorView {
+            uid_map: parse_map(&read("uid_map")?)?,
+            gid_map: parse_map(&read("gid_map")?)?,
+            setgroups: read("setgroups")?.trim().to_owned(),
+            uid: rustix::process::getuid().as_raw(),
+        })
+    })();
+    match r {
+        Ok(view) => {
+            let mut json = serde_json::to_vec(&view).unwrap_or_default();
+            json.push(b'\n');
+            let _ = write_flush(std::io::stdout(), &json);
+            std::process::exit(0)
+        }
+        Err(e) => fail(&e),
+    }
+}
+
+/// `--userns-serve <socket> <uid-base>:<count> <gid-base>:<count>`: the
+/// sibling unit of Decision 36.
+pub(super) fn run_serve(args: &[OsString]) -> ! {
+    let r = (|| {
+        let [socket, uids, gids] = args else {
+            return Err(format!(
+                "usage: ekabuild-sandbox {} SOCKET UIDBASE:COUNT GIDBASE:COUNT",
+                crate::userns::SERVE_ARG
+            ));
+        };
+        let socket = PathBuf::from(socket);
+        let range = |s: &OsString| IdRange::parse(&s.to_string_lossy());
+        let maps = AnchorMaps::new(
+            rustix::process::getuid().as_raw(),
+            rustix::process::getgid().as_raw(),
+            range(uids)?,
+            range(gids)?,
+        );
+        let tool = |n: &str| find_tool(n).ok_or_else(|| format!("'{n}' not found"));
+        let me = std::env::current_exe().map_err(|e| format!("finding this binary: {e}"))?;
+        let fd =
+            crate::userns::create_anchor(&me, &maps, &tool("newuidmap")?, &tool("newgidmap")?)?;
+        let _ = std::fs::remove_file(&socket);
+        let listener = std::os::unix::net::UnixListener::bind(&socket)
+            .map_err(|e| format!("binding '{}': {e}", socket.display()))?;
+        std::fs::set_permissions(&socket, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+            .map_err(|e| format!("chmod '{}': {e}", socket.display()))?;
+        let _ = ekabuild_sys::notify::notify_with_fds("READY=1\n", &[]);
+        eprintln!(
+            "serving the build user namespace ({}) on {}",
+            maps.uid
+                .iter()
+                .map(|e| format!("{} {} {}", e.inner, e.outer, e.count))
+                .collect::<Vec<_>>()
+                .join(", "),
+            socket.display()
+        );
+        crate::userns::serve_anchor(&listener, &fd)
+            .map_err(|e| format!("serving '{}': {e}", socket.display()))
+    })();
+    match r {
+        Ok(()) => std::process::exit(0),
+        Err(e) => fail(&e),
+    }
+}
+
+/// Stage 1's userns state for one build.
+pub(super) struct Slot {
+    anchor: OwnedFd,
+    pub(super) map: IdMap,
+    /// The hand-back trees, opened in the host's mount namespace.
+    trees: Vec<(PathBuf, OwnedFd)>,
+}
+
+impl Slot {
+    /// Step 1: adopt the anchor fd and open the hand-back trees. Must run
+    /// before the mount namespace is unshared.
+    pub(super) fn open(spec: &SandboxSpec) -> Result<Option<Self>, String> {
+        let (Some(fd), Some(map)) = (spec.userns_fd, &spec.id_map) else {
+            return Ok(None);
+        };
+        let anchor =
+            ekabuild_sys::adopt_fd(fd).map_err(|e| format!("the build user namespace fd: {e}"))?;
+        let mut trees = Vec::new();
+        for p in &map.hand_back {
+            match open_dir(rustix::fs::CWD, p) {
+                Ok(fd) => trees.push((p.clone(), fd)),
+                // Created later (by the builder) or never: nothing to hand back.
+                Err(rustix::io::Errno::NOENT) => {}
+                Err(e) => return Err(format!("opening {}: {e}", p.display())),
+            }
+        }
+        Ok(Some(Self {
+            anchor,
+            map: map.clone(),
+            trees,
+        }))
+    }
+
+    /// Step 2: enter the anchor as root, drop supplementary groups, give
+    /// the build its directories and the PTY on stderr.
+    pub(super) fn enter(&self) -> Result<(), String> {
+        enter(&self.anchor)?;
+        if !rustix::process::getuid().is_root() {
+            return Err("this daemon is not root in the build user namespace".into());
+        }
+        // The builder must not keep the daemon's groups (`setgroups` is
+        // allowed in the anchor, which `newgidmap` mapped).
+        rustix::thread::set_thread_groups(&[])
+            .map_err(|e| format!("dropping supplementary groups: {e}"))?;
+        let m = &self.map;
+        let (uid, gid) = (Uid::from_raw(m.uid), Gid::from_raw(m.gid));
+        for p in &m.give {
+            rustix::fs::chown(p, Some(uid), Some(gid))
+                .map_err(|e| format!("changing ownership of {}: {e}", p.display()))?;
+        }
+        for p in &m.give_group {
+            rustix::fs::chown(p, None, Some(gid))
+                .map_err(|e| format!("changing the group of {}: {e}", p.display()))?;
+        }
+        // The log PTY's slave (or pipe), so the builder can reopen
+        // `/dev/stderr` (upstream chowns the slave to the build user). Never
+        // a regular file or directory of the daemon's.
+        let stderr = std::io::stderr();
+        let is_stream = rustix::fs::fstat(stderr.as_fd()).is_ok_and(|st| {
+            matches!(
+                FileType::from_raw_mode(st.st_mode),
+                FileType::CharacterDevice | FileType::Fifo
+            )
+        });
+        if is_stream {
+            let _ = rustix::fs::fchown(stderr.as_fd(), Some(uid), None);
+        }
+        Ok(())
+    }
+
+    /// Step 5: hand every slot-owned entry of the trees back to the daemon.
+    pub(super) fn hand_back(&self) -> Result<(), String> {
+        let mut errors = Vec::new();
+        for (path, fd) in &self.trees {
+            if let Err(e) = hand_back(fd.as_fd(), path, &self.map, 0) {
+                errors.push(e);
+            }
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("; "))
+        }
+    }
+}
+
+fn open_dir<P: rustix::path::Arg>(at: impl AsFd, p: P) -> rustix::io::Result<OwnedFd> {
+    rustix::fs::openat(
+        at,
+        p,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+}
+
+/// Deeper than any sane output; a guard against fd exhaustion.
+const MAX_DEPTH: usize = 512;
+
+/// `lchown` the directory `dir` and everything below it that belongs to
+/// the slot to 0:0 (the daemon in the anchor namespace). Never follows
+/// symlinks: directories are opened `O_NOFOLLOW` relative to their parent.
+fn hand_back(dir: BorrowedFd<'_>, shown: &Path, map: &IdMap, depth: usize) -> Result<(), String> {
+    if depth > MAX_DEPTH {
+        return Err(format!("{} is nested too deeply", shown.display()));
+    }
+    let err = |what: &str, p: &Path, e: rustix::io::Errno| format!("{what} {}: {e}", p.display());
+    if depth == 0 {
+        let st = rustix::fs::fstat(dir).map_err(|e| err("stat", shown, e))?;
+        chown_back(dir, None, &st, map).map_err(|e| err("chown", shown, e))?;
+    }
+    let entries = Dir::read_from(dir).map_err(|e| err("reading", shown, e))?;
+    let mut names = Vec::new();
+    for e in entries {
+        let e = e.map_err(|e| err("reading", shown, e))?;
+        let name = e.file_name().to_bytes();
+        if name != b"." && name != b".." {
+            names.push(e.file_name().to_owned());
+        }
+    }
+    for name in names {
+        let p = shown
+            .join(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(name.to_bytes()));
+        let st = match rustix::fs::statat(dir, &name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(st) => st,
+            Err(rustix::io::Errno::NOENT) => continue,
+            Err(e) => return Err(err("stat", &p, e)),
+        };
+        chown_back(dir, Some(&name), &st, map).map_err(|e| err("chown", &p, e))?;
+        if FileType::from_raw_mode(st.st_mode) == FileType::Directory {
+            let sub = open_dir(dir, &name).map_err(|e| err("opening", &p, e))?;
+            hand_back(sub.as_fd(), &p, map, depth + 1)?;
+        }
+    }
+    Ok(())
+}
+
+fn chown_back(
+    dir: BorrowedFd<'_>,
+    name: Option<&std::ffi::CStr>,
+    st: &rustix::fs::Stat,
+    map: &IdMap,
+) -> rustix::io::Result<()> {
+    let uid = map.owns_uid(st.st_uid).then(|| Uid::from_raw(0));
+    let gid = map.owns_gid(st.st_gid).then(|| Gid::from_raw(0));
+    if uid.is_none() && gid.is_none() {
+        return Ok(());
+    }
+    match name {
+        Some(n) => rustix::fs::chownat(dir, n, uid, gid, AtFlags::SYMLINK_NOFOLLOW),
+        None => rustix::fs::fchown(dir, uid, gid),
+    }
+}
+
+/// Stage 1, step 4: write the nested maps of stage 2 (`pid`), which has
+/// just unshared its user namespace.
+pub(super) fn map_child(pid: u32, map: &IdMap) -> Result<(), String> {
+    let (inner_uid, inner_gid) = map.sandbox_ids();
+    let write = |file: &str, data: String| {
+        let path = format!("/proc/{pid}/{file}");
+        File::options()
+            .write(true)
+            .open(&path)
+            .and_then(|mut f| f.write_all(data.as_bytes()))
+            .map_err(|e| format!("writing {data:?} to {path}: {e}"))
+    };
+    // As upstream: a single-uid build may not call setgroups.
+    if map.count == 1 {
+        write("setgroups", "deny".into())?;
+    }
+    write(
+        "uid_map",
+        format!("{inner_uid} {} {}\n", map.uid, map.count),
+    )?;
+    write(
+        "gid_map",
+        format!("{inner_gid} {} {}\n", map.gid, map.count),
+    )
+}
+
+/// Stage 2, step 4: a nested user namespace for the builder, mapped by
+/// stage 1, then become the build user in it. `status` is the pipe to
+/// stage 1, `stdin` the rest of the spec pipe.
+pub(super) fn become_build_user(
+    map: &IdMap,
+    status: &mut File,
+    stdin: &mut impl std::io::Read,
+) -> Result<(), String> {
+    ekabuild_sys::sandbox::unshare(UnshareFlags::NEWUSER)
+        .map_err(|e| format!("cannot create the build user namespace: {e}"))?;
+    write_flush(&mut *status, USERNS_REQUEST)
+        .map_err(|e| format!("asking stage 1 for the id maps: {e}"))?;
+    let answer = read_line(stdin).map_err(|e| format!("waiting for the id maps: {e}"))?;
+    if answer != USERNS_MAPPED {
+        return Err("stage 1 did not map the build user namespace".into());
+    }
+    let (uid, gid) = map.sandbox_ids();
+    let (uid, gid) = (Uid::from_raw(uid), Gid::from_raw(gid));
+    if map.count != 1 {
+        rustix::thread::set_thread_groups(&[])
+            .map_err(|e| format!("dropping supplementary groups: {e}"))?;
+    }
+    rustix::thread::set_thread_res_gid(gid, gid, gid)
+        .map_err(|e| format!("setgid({}): {e}", gid.as_raw()))?;
+    rustix::thread::set_thread_res_uid(uid, uid, uid)
+        .map_err(|e| format!("setuid({}): {e}", uid.as_raw()))?;
+    Ok(())
+}
