@@ -11,11 +11,12 @@
 //! `actPostBuildHook`/`resPostBuildLogLine`).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use ekabuild_build::local::{
-    BuildHost, BuiltinSettings, JobSettings, LocalConfig, LocalExecutor, SandboxMode, SingleUid,
+    BuildHost, BuiltinSettings, FodNetwork, JobSettings, LocalConfig, LocalExecutor, SandboxMode,
+    SingleUid,
 };
 use ekabuild_build::log::{BuildLogParser, LogFileSettings, LogLine};
 use ekabuild_build::register::Signer;
@@ -270,10 +271,13 @@ fn probe_sandbox(
     if support.available {
         tracing::info!(
             "namespace sandbox available (landlock: {}, cgroup delegation: {})",
-            match probe.landlock {
-                Some(true) => "active",
-                Some(false) => "inactive",
-                None => "unknown",
+            match (probe.landlock_abi, probe.landlock) {
+                (Some(abi), _) if abi >= 6 => format!("ABI {abi}, filesystem rules and scope"),
+                (Some(abi), _) if abi >= 2 => format!("ABI {abi}, filesystem rules only"),
+                (Some(abi), _) => format!("ABI {abi}, unused"),
+                (None, Some(true)) => "active, no ABI".to_owned(),
+                (None, Some(false)) => "inactive".to_owned(),
+                (None, None) => "unknown".to_owned(),
             },
             probe.cgroup.delegated
         );
@@ -297,6 +301,43 @@ fn probe_sandbox(
         );
     }
     (support, probe.cgroup)
+}
+
+/// `fod-network` and `pasta-path` (Decision 27, M7b WP6): the `pasta` for
+/// fixed-output builds, if found. Loud when `fod-network = pasta` cannot
+/// work here: each such build then warns and shares the host's network
+/// (or fails with `sandbox-fallback = false`); peers' fixed-output builds
+/// are refused.
+fn probe_pasta(s: &DaemonSettings, sandbox: bool) -> Option<PathBuf> {
+    let pasta = ekabuild_sandbox::pasta::find(other(s, "pasta-path"));
+    let wanted = other(s, "fod-network").map(str::trim);
+    if let Some(v) = wanted
+        && FodNetwork::parse(v).is_none()
+    {
+        eprintln!(
+            "warning: invalid 'fod-network' value '{v}' (expected 'host' or 'pasta'); using 'host'"
+        );
+    }
+    match (&pasta, wanted == Some("pasta")) {
+        (Some(p), _) => tracing::info!("fod-network: pasta at {}", p.display()),
+        (None, true) => eprintln!(
+            "warning: 'fod-network = pasta', but pasta (from passt) was not found{}: fixed-output \
+             builds will share the host's network ('sandbox-fallback = false': fail), and peers' \
+             fixed-output builds are refused",
+            other(s, "pasta-path")
+                .map(|p| format!(" at '{}'", p.trim()))
+                .unwrap_or_default()
+        ),
+        (None, false) => {
+            tracing::info!("fod-network: pasta not found; peers' fixed-output builds are refused")
+        }
+    }
+    if wanted == Some("pasta") && !sandbox {
+        eprintln!(
+            "warning: 'fod-network = pasta' needs the namespace sandbox, which is unavailable"
+        );
+    }
+    pasta
 }
 
 /// Per-build cgroups (`use-cgroups`, design §4.4): the builds root, or
@@ -394,6 +435,14 @@ pub(crate) fn uid_broker(
             }
             let (uids, gids) = broker.ranges();
             let layout = broker.layout();
+            if cfg.uid_range && layout.wide == 0 {
+                eprintln!(
+                    "warning: system-features lists 'uid-range', but the subordinate range \
+                     {uids} has no room for a 65536-id slot after {} one-id slots; \
+                     'uid-range' builds will fail",
+                    layout.narrow
+                );
+            }
             tracing::info!(
                 "per-build subuids: uids {uids}, gids {gids}, {} build slots ({} for uid-range), \
                  build user namespace from {:?}",
@@ -411,8 +460,34 @@ pub(crate) fn init(daemon: &Arc<Daemon>) -> Builds {
     let s = &daemon.settings;
     let xp_names = xp_names(s);
     let xp = xp_of(s);
-    let mut system_features =
-        other_list(s, "system-features").unwrap_or_else(default_system_features);
+    let explicit_features = other_list(s, "system-features");
+    let defaulted = explicit_features.is_none();
+    let mut system_features = explicit_features.unwrap_or_else(default_system_features);
+    if s.build_uids.broker == ekabuild_config::UidBrokerKind::Subuid {
+        // M7a: a build slot's uid is not the daemon's and cannot have the
+        // `kvm` group, so `/dev/kvm` must be usable by any uid.
+        let usable = ekabuild_sandbox::probe::device_usable_by_any_uid(Path::new("/dev/kvm"));
+        if system_features.contains("kvm") && usable != Some(true) {
+            if defaulted {
+                system_features.remove("kvm");
+            }
+            eprintln!(
+                "warning: /dev/kvm is not readable and writable by every uid, so builds in \
+                 per-build subuids (build-uid-broker = subuid) cannot use it{}; make it 0666 \
+                 (the systemd default) to offer 'kvm'",
+                if defaulted {
+                    ": 'kvm' is not in the default system-features"
+                } else {
+                    ", although system-features lists 'kvm'"
+                }
+            );
+        }
+    } else if system_features.contains("uid-range") {
+        eprintln!(
+            "warning: system-features lists 'uid-range', but {}",
+            ekabuild_build::uids::UID_RANGE_NEEDS_SUBUID
+        );
+    }
     // `Store::Config::getDefaultSystemFeatures` (`nix:src/libstore/store-api.cc:398-413`).
     if xp.ca_derivations {
         system_features.insert("ca-derivations".to_owned());
@@ -437,7 +512,9 @@ pub(crate) fn init(daemon: &Arc<Daemon>) -> Builds {
     });
     let helper = helper_binary("EKABUILD_SANDBOX_HELPER", "ekabuild-sandbox");
     let (sandbox_support, cgroup_probe) = probe_sandbox(&helper, s);
+    let pasta = probe_pasta(s, sandbox_support.available);
     let config = LocalConfig {
+        pasta,
         sandbox_support,
         builtins_host_paths: Vec::new(),
         cgroups: setup_cgroups(&cgroup_probe, s),
@@ -859,6 +936,8 @@ pub(crate) struct RequestCx<'a> {
     pub(crate) subst: SubstCx,
     /// The request comes from a running build (recursive Nix).
     pub(crate) nested: bool,
+    /// The session serves a peer or lease (`crate::peer_auth`).
+    pub(crate) peer: bool,
 }
 
 /// The remote executors of a request (`docs/m5-design.md` §1.1, D3): the
@@ -971,6 +1050,15 @@ fn job_settings(cx: &RequestCx<'_>) -> JobSettings {
         roots: Some(Arc::new(move |paths: &[StorePath]| roots.add_all(paths))),
         signer: Some(Arc::new(KeySigner::load(s, cx.daemon.store_dir().clone()))),
         auto_optimise_store: crate::optimise::auto_optimise(s),
+        // Peers' and leases' fixed-output builds never get the host's
+        // network (`docs/m6-design.md` §8.4).
+        fod_network: if cx.peer {
+            FodNetwork::PastaRequired
+        } else {
+            other(s, "fod-network")
+                .and_then(FodNetwork::parse)
+                .unwrap_or_default()
+        },
     }
 }
 

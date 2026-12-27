@@ -15,8 +15,9 @@ use ekacas::fingerprint::{cas_root, parse_cas_root};
 use ekacas::manifest::MAX_STRING_LEN;
 use ekacas::pack::{ObjectKind, PackRecords, encode_record, parse_record_raw, prepare_record};
 use ekacas::{
-    BlobDigest, BlobIndex, ChunkDigest, Digest, Directory, Layout, Listing, Location,
-    ManifestError, Name, Node, PathManifest, SecretKey, Signature, Statement, SymlinkTarget, Tree,
+    BaseContent, BlobDigest, BlobIndex, ChunkDigest, Digest, Directory, Layout, Listing, Location,
+    ManifestError, ManifestV2, Name, Node, PathManifest, SecretKey, Signature, Statement,
+    SymlinkTarget, Tree,
 };
 use proptest::prelude::*;
 
@@ -285,6 +286,36 @@ proptest! {
         prop_assert_eq!(back.encode_content().unwrap(), content);
         let file = m.encode().unwrap();
         prop_assert_eq!(PathManifest::decode(&file).unwrap(), m);
+    }
+
+    /// `ekm.v2` (M7c): complete and based forms round-trip; the complete
+    /// one converts back to the same tree; mutations are canonical or
+    /// rejected.
+    #[test]
+    fn manifest_v2_round_trip_and_mutations(
+        m in manifest(),
+        base in manifest(),
+        ms in mutations(),
+    ) {
+        let full = ManifestV2::full(&m).unwrap();
+        let c = full.encode_content().unwrap();
+        prop_assert_eq!(&ManifestV2::decode_content(&c).unwrap(), &full);
+        let back = full.clone().into_manifest().unwrap();
+        prop_assert_eq!(&back.tree, &m.tree);
+        prop_assert_eq!(&back.statement, &m.statement);
+        let bp = format!("/nix/store/{}-base", HASHES[1]);
+        let bc = BaseContent::of(&base.tree, &base.statement.root);
+        let based = ManifestV2::based(&m, &bp, &bc).unwrap();
+        let c2 = based.encode_content().unwrap();
+        prop_assert_eq!(&ManifestV2::decode_content(&c2).unwrap(), &based);
+        prop_assert!(based.directories.len() <= m.tree.directories().len());
+        prop_assert!(based.clone().into_manifest().unwrap().tree.is_partial());
+        for content in [c, c2] {
+            let bad = mutate(content, &ms);
+            if let Ok(d) = ManifestV2::decode_content(&bad) {
+                prop_assert_eq!(d.encode_content().unwrap(), bad);
+            }
+        }
     }
 
     /// Mutated manifests never panic, and anything that still decodes is

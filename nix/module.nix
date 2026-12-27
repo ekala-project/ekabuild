@@ -32,6 +32,22 @@
 #   node key (0600, the daemon user's) before each start; `ekabuild://`
 #   machines go in `machines`; `peer.lease.lend` checks a lender's
 #   prerequisites (sandbox, no fallback) and sets the pin grace.
+# - Build users (docs/m7-design.md §2, M7a, Decision 36): `buildUsers =
+#   "subuid"` gives the daemon user a subordinate range (`/etc/subuid`,
+#   `/etc/subgid`) and each sandboxed build its own uid from it. The setuid
+#   (file-capability) `newuidmap` cannot gain privilege under
+#   `NoNewPrivileges`, so a small sibling unit `ekabuild-userns.service`
+#   without it maps the range once and hands the user-namespace fd to
+#   ekabuildd over a socket; the daemon keeps `NoNewPrivileges` and keeps the
+#   fd in systemd's fd store across restarts. Unsandboxed builds
+#   (`sandbox = false`, fallback) still run as the daemon user.
+# - AppArmor (§2.3): `apparmor.enable` loads `nix/apparmor/ekabuildd`
+#   (user namespaces for ekabuildd and its helper; needed where
+#   `apparmor_restrict_unprivileged_userns` is set, e.g. Ubuntu 24.04).
+# - Runtime roots (concern 36, D2): `rootsDaemon.enable` runs upstream's
+#   `nix store roots-daemon` as root (socket-activated) and sets
+#   `use-roots-daemon`, since an unprivileged daemon cannot read other
+#   users' `/proc/<pid>` links. No root code of ekabuild's own.
 #
 # Usage from the flake: `imports = [ ekabuild.nixosModules.default ];`
 # (which sets `package`).
@@ -134,6 +150,12 @@ let
   );
   peering = cfg.peer.listen != [ ];
 
+  subuid = cfg.buildUsers == "subuid";
+  idRange = "${toString cfg.subUidRange.start}:${toString cfg.subUidRange.count}";
+  usernsSocket = "/run/ekabuild-userns/socket";
+  usesFdStore = cfg.coexistence == "owner" || subuid;
+  rootsSocketDir = "${cfg.stateDir}/gc-roots-socket";
+
   stateSubdirs = [
     "gcroots"
     "gcroots/auto"
@@ -171,10 +193,78 @@ in
       default = [ ];
       example = [ "kvm" ];
       description = ''
-        Supplementary groups of the daemon. Builds run as the daemon's uid
-        and keep these groups (docs/m3-design.md §4.5), so only add groups
-        builds may have, e.g. `kvm` for the `kvm` system feature.
+        Supplementary groups of the daemon. With `buildUsers = "single"`,
+        builds run as the daemon's uid and keep these groups
+        (docs/m3-design.md §4.5), so only add groups builds may have, e.g.
+        `kvm` for the `kvm` system feature. With `"subuid"`, builds have no
+        supplementary groups (`kvm` then needs a world-accessible
+        `/dev/kvm`, the systemd default).
       '';
+    };
+
+    buildUsers = lib.mkOption {
+      type = lib.types.enum [
+        "single"
+        "subuid"
+      ];
+      default = "single";
+      description = ''
+        `build-uid-broker`: `single` runs every build as the daemon user
+        (upstream single-user mode); `subuid` gives each sandboxed build its
+        own uid from {option}`services.ekabuild.subUidRange` (M7a), so a
+        build that escapes its namespaces is not the store owner and cannot
+        touch other builds. `subuid` also allows the `uid-range` system
+        feature (add it to `settings.system-features`).
+      '';
+    };
+
+    subUidRange = {
+      start = lib.mkOption {
+        type = lib.types.ints.positive;
+        # Below upstream's auto-allocate-uids range (872415232 + 2^23) and
+        # far above NixOS's per-user 65536-id allocations from 100000.
+        default = 805306368;
+        description = "First uid and gid of the daemon user's subordinate range (`/etc/subuid`, `/etc/subgid`).";
+      };
+      count = lib.mkOption {
+        type = lib.types.ints.positive;
+        default = 8388608;
+        description = ''
+          Size of the subordinate range (2^23 by default,
+          research/privilege-model.md §3): one id per build slot plus 65536
+          per `uid-range` slot.
+        '';
+      };
+    };
+
+    apparmor.enable = lib.mkOption {
+      type = lib.types.bool;
+      default = config.security.apparmor.enable;
+      defaultText = lib.literalExpression "config.security.apparmor.enable";
+      description = ''
+        Load the `ekabuildd` AppArmor profile (`nix/apparmor/ekabuildd`):
+        user namespaces for ekabuildd and `ekabuild-sandbox`, for kernels
+        with `apparmor_restrict_unprivileged_userns`.
+      '';
+    };
+
+    rootsDaemon.enable = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = ''
+        Run upstream's `nix store roots-daemon` as root on
+        `''${stateDir}/gc-roots-socket/socket` and set `use-roots-daemon`,
+        so the GC sees runtime roots (open files, environments, mappings) of
+        every user's processes, which the unprivileged daemon cannot read
+        in `/proc` (concern 36, docs/m7-design.md D2).
+      '';
+    };
+
+    rootsDaemon.package = lib.mkOption {
+      type = lib.types.package;
+      default = config.nix.package;
+      defaultText = lib.literalExpression "config.nix.package";
+      description = "The Nix providing `nix store roots-daemon` (upstream 2.37 has it).";
     };
 
     coexistence = lib.mkOption {
@@ -529,6 +619,10 @@ in
             message = "services.ekabuild: peer.allow and peer.lease.lend need peer.listen (inbound peers cannot connect otherwise).";
           }
           {
+            assertion = !subuid || cfg.subUidRange.start + cfg.subUidRange.count < 4294967295;
+            message = "services.ekabuild.subUidRange: the range wraps around the 32-bit id space.";
+          }
+          {
             assertion = badRelays == [ ];
             message = "services.ekabuild.peer.relays: ${lib.concatStringsSep ", " badRelays}: want \"none\", \"default\" or http(s) URLs.";
           }
@@ -603,6 +697,11 @@ in
           );
           remote-pin-lease = lib.mkIf cfg.peer.lease.lend (lib.mkDefault cfg.peer.lease.grace);
           sandbox-fallback = lib.mkIf cfg.peer.lease.lend (lib.mkDefault false);
+          build-uid-broker = lib.mkIf subuid (lib.mkDefault "subuid");
+          build-subuid-range = lib.mkIf subuid (lib.mkDefault idRange);
+          build-subgid-range = lib.mkIf subuid (lib.mkDefault idRange);
+          build-userns-socket = lib.mkIf subuid (lib.mkDefault usernsSocket);
+          use-roots-daemon = lib.mkIf cfg.rootsDaemon.enable (lib.mkDefault true);
         };
 
         networking.firewall.allowedUDPPorts = lib.mkIf cfg.peer.openFirewall listenPorts;
@@ -652,10 +751,14 @@ in
         systemd.services.ekabuild = {
           description = "ekabuild store daemon";
           requires = [ "ekabuild.socket" ];
+          # The sibling's socket is tried for 30 s; after a restart the
+          # namespace comes from the fd store instead.
+          wants = lib.optional subuid "ekabuild-userns.service";
           after = [
             "ekabuild.socket"
             "systemd-tmpfiles-setup.service"
-          ];
+          ]
+          ++ lib.optional subuid "ekabuild-userns.service";
           unitConfig.RequiresMountsFor = [
             cfg.storeDir
             cfg.stateDir
@@ -712,9 +815,11 @@ in
             # coexistence.md §7.1 step 4): ekabuildd sends it after taking
             # the fence (`FDSTORE=1`, `FDNAME=ekabuild-fence`) and adopts it
             # from LISTEN_FDNAMES on the next start.
-            FileDescriptorStoreMax = lib.mkIf (cfg.coexistence == "owner") 8;
-            FileDescriptorStorePreserve = lib.mkIf (cfg.coexistence == "owner") "yes";
-            NotifyAccess = lib.mkIf (cfg.coexistence == "owner") "main";
+            # The build user namespace (`buildUsers = "subuid"`) is kept
+            # the same way (`FDNAME=ekabuild-userns`).
+            FileDescriptorStoreMax = lib.mkIf usesFdStore 8;
+            FileDescriptorStorePreserve = lib.mkIf usesFdStore "yes";
+            NotifyAccess = lib.mkIf usesFdStore "main";
 
             # --- Hardening, compatible with the unprivileged sandbox ---
             # Filesystem view: everything read-only except what the daemon
@@ -729,8 +834,8 @@ in
             PrivateTmp = true;
             # The builder runs unprivileged; setuid/fcaps gains are never
             # needed. Ambient capabilities inside the build's user namespace
-            # survive NNP. Revisit for the newuidmap UidBroker (Decision 26
-            # follow-up): setuid newuidmap needs this off.
+            # survive NNP. `newuidmap` (subuid build users) runs in the
+            # sibling unit ekabuild-userns.service instead (Decision 36).
             NoNewPrivileges = true;
             RestrictRealtime = true;
             ProtectKernelModules = true;
@@ -790,6 +895,124 @@ in
           };
         };
       }
+
+      (lib.mkIf subuid {
+        users.users.${cfg.user} = {
+          subUidRanges = [
+            {
+              startUid = cfg.subUidRange.start;
+              inherit (cfg.subUidRange) count;
+            }
+          ];
+          subGidRanges = [
+            {
+              startGid = cfg.subUidRange.start;
+              inherit (cfg.subUidRange) count;
+            }
+          ];
+        };
+
+        # Decision 36 (docs/m7-design.md D1 (b)): `newuidmap`/`newgidmap`
+        # (file capabilities on NixOS, setuid elsewhere) gain nothing under
+        # NoNewPrivileges, so this unit, without it, creates the build user
+        # namespace (`0 → daemon uid`, the range onto itself) once and serves
+        # its fd to the daemon user only (SO_PEERCRED) by SCM_RIGHTS.
+        # ekabuildd checks the maps, then keeps the fd in its fd store.
+        systemd.services.ekabuild-userns = {
+          description = "ekabuild build user namespace (newuidmap)";
+          before = [ "ekabuild.service" ];
+          unitConfig.RequiresMountsFor = [ cfg.storeDir ];
+          serviceConfig = {
+            Type = "notify";
+            ExecStart = lib.escapeShellArgs [
+              (lib.getExe' cfg.package "ekabuild-sandbox")
+              "--userns-serve"
+              usernsSocket
+              idRange
+              idRange
+            ];
+            User = cfg.user;
+            Group = cfg.group;
+            RuntimeDirectory = "ekabuild-userns";
+            RuntimeDirectoryMode = "0700";
+            Restart = "on-failure";
+            # The whole point: newuidmap must gain CAP_SETUID/CAP_SETGID.
+            NoNewPrivileges = false;
+            ProtectSystem = "strict";
+            ProtectHome = true;
+            PrivateTmp = true;
+            PrivateNetwork = true;
+            RestrictAddressFamilies = [ "AF_UNIX" ];
+            RestrictNamespaces = "user";
+            ProtectKernelModules = true;
+            ProtectKernelLogs = true;
+            ProtectControlGroups = true;
+            RestrictRealtime = true;
+            LockPersonality = true;
+            MemoryDenyWriteExecute = true;
+            SystemCallArchitectures = "native";
+          };
+        };
+      })
+
+      (lib.mkIf cfg.apparmor.enable {
+        security.apparmor.policies.ekabuildd.profile =
+          builtins.replaceStrings
+            [ "@{ekabuild_bin} = /usr/bin /usr/local/bin /usr/libexec/ekabuild /opt/ekabuild/bin /nix/store/*/bin" ]
+            [ "@{ekabuild_bin} = ${cfg.package}/bin" ]
+            (builtins.readFile ./apparmor/ekabuildd);
+      })
+
+      (lib.mkIf cfg.rootsDaemon.enable {
+        # Upstream's roots daemon (`nix store roots-daemon`), as root, only
+        # for the daemon user. Socket-activated like nix-daemon.socket.
+        systemd.sockets.ekabuild-roots = {
+          description = "Nix GC roots daemon socket for ekabuild";
+          wantedBy = [ "sockets.target" ];
+          before = [ "ekabuild.service" ];
+          socketConfig = {
+            ListenStream = "${rootsSocketDir}/socket";
+            SocketUser = cfg.user;
+            SocketGroup = cfg.group;
+            SocketMode = "0600";
+            DirectoryMode = "0755";
+            FileDescriptorName = "nix-roots-daemon.socket";
+          };
+        };
+        systemd.services.ekabuild-roots = {
+          description = "Nix GC roots daemon for ekabuild";
+          requires = [ "ekabuild-roots.socket" ];
+          after = [ "ekabuild-roots.socket" ];
+          environment = {
+            NIX_STORE_DIR = cfg.storeDir;
+            NIX_STATE_DIR = cfg.stateDir;
+            NIX_REMOTE = "";
+          };
+          serviceConfig = {
+            ExecStart = lib.escapeShellArgs [
+              (lib.getExe' cfg.rootsDaemon.package "nix")
+              "--extra-experimental-features"
+              "nix-command local-overlay-store"
+              "store"
+              "roots-daemon"
+              "--store"
+              "local"
+            ];
+            # Reads every process's /proc/<pid>/{exe,cwd,fd,maps,environ}.
+            CapabilityBoundingSet = [
+              "CAP_SYS_PTRACE"
+              "CAP_DAC_READ_SEARCH"
+            ];
+            NoNewPrivileges = true;
+            ProtectSystem = "strict";
+            ProtectHome = "read-only";
+            PrivateTmp = true;
+            PrivateNetwork = true;
+            RestrictAddressFamilies = [ "AF_UNIX" ];
+            RestrictNamespaces = true;
+          };
+        };
+      })
 
       (lib.mkIf ownerTakesNixDaemon {
         # Socket handover (coexistence.md §7.3): unit -> /dev/null.

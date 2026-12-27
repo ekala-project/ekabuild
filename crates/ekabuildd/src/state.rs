@@ -100,7 +100,15 @@ impl Daemon {
             .real_store_dir
             .clone()
             .unwrap_or_else(|| PathBuf::from(paths.store_dir.as_str()));
-        let gc_layout = GcLayout::new(paths.store_dir.clone(), &paths.state_dir);
+        let mut gc_layout = GcLayout::new(paths.store_dir.clone(), &paths.state_dir);
+        if settings
+            .other
+            .get("use-roots-daemon")
+            .is_some_and(|v| v.trim() == "true")
+        {
+            gc_layout.runtime_roots =
+                ekabuild_gc::roots::RuntimeRoots::RootsDaemon(gc_layout.roots_daemon_socket_path());
+        }
         let mesh = crate::mesh::Mesh::new(&paths, &settings.peer);
         Self {
             store,

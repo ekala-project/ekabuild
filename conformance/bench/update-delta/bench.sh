@@ -42,12 +42,17 @@
 #                   new path (cache.nixos.org FileSize, or the NAR at zstd -19
 #                   for paths built locally)
 #   e1-delta/       the same, system-33 pushed with `--delta-base` system-32
+#   channel-v2/, e1-v2/   M7c: as channel-delta/ and e1-delta/, pushed with
+#                   `--manifest-version 2` (ekm.v1 and ekm.v2 manifests,
+#                   ekm.v2 also relative to each base generation's package)
+#                   and delta packs grouped per base generation (one
+#                   `--delta-base R1,R2,...` per earlier revision)
 #   key.sec/.pub    the publisher key (Sig + CASSig)
 #
 # Usage:
 #   bench.sh [--scenarios daily,daily-b,weekly,e1] [--work DIR] [--keep]
 #            [--no-rollback] [--rollback-runs N] [--json FILE] [--no-deltas]
-#            [--profile DIR] [--nar-baseline] [--no-update]
+#            [--profile DIR] [--nar-baseline] [--no-update] [--manifest-v1]
 #
 # --profile DIR   `perf record` the client daemon (needs `perf`, or $PERF)
 #                 while it realises A (the cold closure) and during the first
@@ -59,6 +64,8 @@
 #                 by the same server), the stock path on the same fixture;
 #                 reported as `nar_a_time_s` beside the CAS `a_time_s`.
 # --no-update     skip realising B (cold closure and rollback only).
+# --manifest-v1   the M4b caches (ekm.v1 only, delta packs not grouped per
+#                 generation) instead of the M7c ones.
 #
 # By default the caches carry byte deltas and the M4b targets apply
 # (docs/m4-design.md §1, D1: weekly and E1 >= 5x, daily >= 2x); with
@@ -88,6 +95,7 @@ deltas=1
 profile_dir=
 nar_baseline=
 update=1
+manifest_v2=1
 while [ $# -gt 0 ]; do
   case $1 in
     --scenarios) scenarios=$2; shift 2 ;;
@@ -100,7 +108,8 @@ while [ $# -gt 0 ]; do
     --profile) profile_dir=$2; shift 2 ;;
     --nar-baseline) nar_baseline=1; shift ;;
     --no-update) update=; shift ;;
-    *) echo "usage: bench.sh [--scenarios LIST] [--work DIR] [--keep] [--no-rollback] [--rollback-runs N] [--json FILE] [--no-deltas] [--profile DIR] [--nar-baseline] [--no-update]" >&2; exit 2 ;;
+    --manifest-v1) manifest_v2=; shift ;;
+    *) echo "usage: bench.sh [--scenarios LIST] [--work DIR] [--keep] [--no-rollback] [--rollback-runs N] [--json FILE] [--no-deltas] [--profile DIR] [--nar-baseline] [--no-update] [--manifest-v1]" >&2; exit 2 ;;
   esac
 done
 
@@ -214,9 +223,12 @@ publisher_key() {
     < "$fixture/key.sec"
 }
 
-# The fixture caches of this run (M4b: with deltas).
-channel_name=channel e1_name=e1
+# The fixture caches of this run (M4b: with deltas; M7c: and ekm.v2).
+channel_name=channel e1_name=e1 manifest_args=(--manifest-version 1)
 [ -z "$deltas" ] || { channel_name=channel-delta e1_name=e1-delta; }
+if [ -n "$deltas" ] && [ -n "$manifest_v2" ]; then
+  channel_name=channel-v2 e1_name=e1-v2 manifest_args=(--manifest-version 2)
+fi
 
 channel_fixture() {
   local cache=$fixture/$channel_name
@@ -239,9 +251,12 @@ cas-min-free = 0"
     env XDG_CACHE_HOME="$fixture/push-home" NIX_STORE_DIR=/nix/store \
       NIX_DAEMON_SOCKET_PATH="$d/socket" TMPDIR="$work" \
       "$EKABUILD" push --to "file://$cache" --key "$fixture/key.sec" --no-nar \
-      --store-root "$d/chroot" "${delta_args[@]}" \
+      --store-root "$d/chroot" "${manifest_args[@]}" "${delta_args[@]}" \
       $(cat "$data/bump-channel/roots-$rev.txt") 2>&1 | tail -2 >&2
-    if [ -n "$deltas" ]; then
+    if [ -n "$deltas" ] && [ -n "$manifest_v2" ]; then
+      # One generation per revision (M7c: delta packs per generation).
+      delta_args+=(--delta-base "$(paste -sd, "$data/bump-channel/roots-$rev.txt")")
+    elif [ -n "$deltas" ]; then
       while read -r r; do delta_args+=(--delta-base "$r"); done < "$data/bump-channel/roots-$rev.txt"
     fi
   done
@@ -299,7 +314,8 @@ e1_fixture() {
   log "e1 fixture: pushing system-32 ($a) from /nix/store"
   env XDG_CACHE_HOME="$fixture/push-home" NIX_STORE_DIR=/nix/store \
     NIX_DAEMON_SOCKET_PATH=/nix/var/nix/daemon-socket/socket TMPDIR="$work" \
-    "$EKABUILD" push --to "file://$cache" --key "$fixture/key.sec" --no-nar "$a" 2>&1 | tail -1 >&2
+    "$EKABUILD" push --to "file://$cache" --key "$fixture/key.sec" --no-nar \
+    "${manifest_args[@]}" "$a" 2>&1 | tail -1 >&2
   log "e1 fixture: pushing system-33 ($b, $(wc -l < "$cache/excluded.txt") paths excluded)"
   local delta_args=()
   [ -z "$deltas" ] || delta_args=(--delta-base "$a")
@@ -307,17 +323,21 @@ e1_fixture() {
   env XDG_CACHE_HOME="$fixture/push-home" NIX_STORE_DIR=/nix/store \
     NIX_DAEMON_SOCKET_PATH=/nix/var/nix/daemon-socket/socket TMPDIR="$work" \
     "$EKABUILD" push --to "file://$cache" --key "$fixture/key.sec" --no-nar \
-    "${delta_args[@]}" $(cat "$cache/roots-b.txt") 2>&1 | tail -2 >&2
+    "${manifest_args[@]}" "${delta_args[@]}" $(cat "$cache/roots-b.txt") 2>&1 | tail -2 >&2
   # Stock: what nix-daemon would download for B \ A.
   log "e1 fixture: stock sizes of the new paths"
   "$NIX_BIN/nix-store" -qR $(cat "$cache/roots-b.txt") | sort \
     | comm -13 "$cache/closure-a.txt" - > "$cache/new.txt"
   : > "$cache/stock.tsv.tmp"
   # The same new paths as the M4a fixture's: reuse its stock sizes.
-  if [ "$cache" != "$fixture/e1" ] && [ -s "$fixture/e1/stock.tsv" ] \
-    && cmp -s <(cut -f1 "$fixture/e1/stock.tsv") "$cache/new.txt"; then
-    cp "$fixture/e1/stock.tsv" "$cache/stock.tsv.tmp"
-  fi
+  local prev
+  for prev in e1 e1-delta; do
+    if [ "$cache" != "$fixture/$prev" ] && [ -s "$fixture/$prev/stock.tsv" ] \
+      && [ ! -s "$cache/stock.tsv.tmp" ] \
+      && cmp -s <(cut -f1 "$fixture/$prev/stock.tsv") "$cache/new.txt"; then
+      cp "$fixture/$prev/stock.tsv" "$cache/stock.tsv.tmp"
+    fi
+  done
   [ -s "$cache/stock.tsv.tmp" ] || while read -r p; do
     local hp=${p#/nix/store/}; hp=${hp%%-*}
     local size src

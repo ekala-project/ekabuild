@@ -408,6 +408,24 @@ pub fn parse_record(bytes: &[u8]) -> Result<(Delta, Digest, usize), DeltaError> 
     Ok((Delta::decode(data)?, digest, RECORD_HEADER_LEN + len))
 }
 
+/// The deltas of a published delta pack (M7c, the `push/delta-pack`
+/// endpoint): a pack header with pack id 0, then delta records
+/// ([`parse_record`]) back to back, with nothing after the last. Returns
+/// each delta with its record's offset and length.
+pub fn parse_delta_pack(bytes: &[u8]) -> Result<Vec<(Delta, u64, u32)>, DeltaError> {
+    if crate::pack::parse_pack_header(bytes) != Some(0) {
+        return Err(DeltaError::BadRecord("not a published pack"));
+    }
+    let mut out = Vec::new();
+    let mut off = crate::pack::PACK_HEADER_LEN as usize;
+    while off < bytes.len() {
+        let (d, _, n) = parse_record(&bytes[off..])?;
+        out.push((d, off as u64, n as u32));
+        off += n;
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

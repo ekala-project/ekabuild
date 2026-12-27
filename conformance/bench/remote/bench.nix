@@ -21,6 +21,7 @@
 #
 #   nix build .#vmTests.x86_64-linux.bench-remote -L         # in the sandbox
 #   nix run .#bench-remote -- [--rounds N] [--out DIR]       # outside it
+#   nix build .#vmTests.x86_64-linux.bench-remote-history -L # `placement-estimates = history`
 {
   lib,
   pkgs,
@@ -43,6 +44,8 @@
   ],
   bigMiB ? 1024,
   toolchainMiB ? 100,
+  # ekabuildd's `placement-estimates` (`off` | `history`, M7d).
+  estimates ? "off",
 }:
 
 let
@@ -122,6 +125,7 @@ testers.runNixOSTest {
             extraSettings = {
               max-jobs = 2;
               sandbox = true;
+              placement-estimates = estimates;
             };
           })
           shaped

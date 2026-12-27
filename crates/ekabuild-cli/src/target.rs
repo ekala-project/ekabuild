@@ -168,6 +168,13 @@ impl HttpTarget {
         self.put("cas/v1/push/pack".to_owned(), pack).await
     }
 
+    /// `PUT cas/v1/push/delta-pack` with one published delta pack (M7c
+    /// WP10): the server keeps it and lists its deltas in the manifests of
+    /// the paths whose files they produce.
+    pub(crate) async fn put_delta_pack(&self, pack: Vec<u8>) -> Result<()> {
+        self.put("cas/v1/push/delta-pack".to_owned(), pack).await
+    }
+
     /// `PUT cas/v1/push/path/<hashpart>` with a manifest (empty layout).
     pub(crate) async fn put_path(&self, hash_part: &str, manifest: Vec<u8>) -> Result<()> {
         if !is_hash_part(hash_part) {

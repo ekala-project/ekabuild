@@ -54,7 +54,55 @@ pub struct UidLease {
     /// ([`ekabuild_sandbox::SandboxSpec::userns_fd`]); `None` with
     /// [`SingleUid`].
     pub userns: Option<Arc<OwnedFd>>,
+    /// Hands trees left by this slot back to the daemon (when the helper
+    /// could not); `None` with [`SingleUid`].
+    pub reclaim: Option<Reclaim>,
     release: Option<Box<dyn FnOnce() + Send + Sync>>,
+}
+
+/// Hands files owned by a range of build ids back to the daemon, through
+/// the helper's `--userns-chown` in the anchor namespace (concern 182):
+/// the daemon cannot delete slot-owned files in slot-owned directories.
+#[derive(Debug, Clone)]
+pub struct Reclaim {
+    helper: PathBuf,
+    anchor: Arc<OwnedFd>,
+    uid: u32,
+    gid: u32,
+    count: u32,
+}
+
+impl Reclaim {
+    /// `chown` every entry of the trees `paths` owned by the range back to
+    /// the daemon. Missing paths are skipped.
+    pub fn run(&self, paths: &[&Path]) -> Result<(), String> {
+        ekabuild_sandbox::userns::reclaim(
+            &self.helper,
+            &self.anchor,
+            self.uid,
+            self.gid,
+            self.count,
+            paths,
+        )
+    }
+
+    /// `remove(path)`; if that fails, reclaim the tree and try once more.
+    pub fn remove_with<E: std::fmt::Display>(
+        this: Option<&Self>,
+        path: &Path,
+        remove: impl Fn(&Path) -> Result<(), E>,
+    ) -> Result<(), String> {
+        match remove(path) {
+            Ok(()) => Ok(()),
+            Err(first) => {
+                let Some(r) = this else {
+                    return Err(first.to_string());
+                };
+                r.run(&[path]).map_err(|e| format!("{first}; then {e}"))?;
+                remove(path).map_err(|e| e.to_string())
+            }
+        }
+    }
 }
 
 impl std::fmt::Debug for UidLease {
@@ -77,6 +125,7 @@ impl UidLease {
             },
             count: 1,
             userns: None,
+            reclaim: None,
             release: None,
         }
     }
@@ -106,6 +155,11 @@ pub trait UidBroker: Send + Sync + std::fmt::Debug + 'static {
         let _ = lease;
         None
     }
+    /// Hands back files owned by **any** build slot (e.g. a chroot left by
+    /// an earlier build of the same derivation whose helper was killed).
+    fn reclaim_any(&self) -> Option<Reclaim> {
+        None
+    }
 }
 
 /// Every build runs as the daemon's own uid (upstream single-user mode).
@@ -113,10 +167,19 @@ pub trait UidBroker: Send + Sync + std::fmt::Debug + 'static {
 pub struct SingleUid;
 
 impl UidBroker for SingleUid {
-    fn acquire(&self, _uid_range: bool) -> Result<UidLease, String> {
+    fn acquire(&self, uid_range: bool) -> Result<UidLease, String> {
+        if uid_range {
+            // Upstream: "feature 'uid-range' requires the setting
+            // 'auto-allocate-uids' to be enabled" (`chroot.cc`).
+            return Err(UID_RANGE_NEEDS_SUBUID.to_owned());
+        }
         Ok(UidLease::daemon())
     }
 }
+
+/// Why `uid-range` is refused with [`SingleUid`].
+pub const UID_RANGE_NEEDS_SUBUID: &str = "feature 'uid-range' requires the setting \
+     'build-uid-broker' to be 'subuid' (one daemon uid cannot provide 65536 build ids)";
 
 // ---------------------------------------------------------------------------
 // /etc/subuid
@@ -311,6 +374,9 @@ impl SubUidConfig {
     }
 }
 
+/// How long a build waits for a free uid slot before failing.
+const SLOT_WAIT: Duration = Duration::from_secs(60);
+
 /// Where the anchor came from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AnchorSource {
@@ -324,11 +390,18 @@ pub enum AnchorSource {
 
 /// Per-build subuids through one anchor namespace (M7a).
 pub struct NewUidMap {
+    helper: PathBuf,
     anchor: Arc<OwnedFd>,
     uids: IdRange,
     gids: IdRange,
     daemon: BuildUid,
     slots: Arc<parking_lot::Mutex<Slots>>,
+    /// Signalled when a slot is released.
+    freed: Arc<parking_lot::Condvar>,
+    /// How long [`UidBroker::acquire`] waits for a free slot: a finished
+    /// build's slot is released only once its helper has exited, which can
+    /// lag behind the job token that admits the next build.
+    wait: Duration,
     source: AnchorSource,
 }
 
@@ -388,11 +461,14 @@ impl NewUidMap {
         let maps = AnchorMaps::new(daemon.uid, daemon.gid, uids, gids);
         let (anchor, source) = acquire_anchor(cfg, &maps, inherited)?;
         Ok(Self {
+            helper: cfg.helper.clone(),
             anchor,
             uids,
             gids,
             daemon,
             slots: Arc::new(parking_lot::Mutex::new(Slots::new(layout))),
+            freed: Arc::new(parking_lot::Condvar::new()),
+            wait: SLOT_WAIT,
             source,
         })
     }
@@ -482,8 +558,22 @@ fn acquire_anchor(
 impl UidBroker for NewUidMap {
     fn acquire(&self, uid_range: bool) -> Result<UidLease, String> {
         let (slot, layout) = {
+            let deadline = std::time::Instant::now() + self.wait;
             let mut s = self.slots.lock();
-            (s.allocate(uid_range), s.layout())
+            loop {
+                let layout = s.layout();
+                let kind_exists = if uid_range {
+                    layout.wide
+                } else {
+                    layout.narrow
+                } > 0;
+                match s.allocate(uid_range) {
+                    Some(slot) => break (Some(slot), layout),
+                    None if kind_exists && !self.freed.wait_until(&mut s, deadline).timed_out() => {
+                    }
+                    None => break (None, layout),
+                }
+            }
         };
         let Some(slot) = slot else {
             return Err(if uid_range && layout.wide == 0 {
@@ -496,6 +586,7 @@ impl UidBroker for NewUidMap {
         };
         let off = layout.offset(slot);
         let slots = Arc::clone(&self.slots);
+        let freed = Arc::clone(&self.freed);
         Ok(UidLease {
             id: BuildUid {
                 uid: self.uids.base + off,
@@ -503,7 +594,17 @@ impl UidBroker for NewUidMap {
             },
             count: if uid_range { UID_RANGE_COUNT } else { 1 },
             userns: Some(Arc::clone(&self.anchor)),
-            release: Some(Box::new(move || slots.lock().release(slot))),
+            reclaim: Some(Reclaim {
+                helper: self.helper.clone(),
+                anchor: Arc::clone(&self.anchor),
+                uid: self.uids.base + off,
+                gid: self.gids.base + off,
+                count: if uid_range { UID_RANGE_COUNT } else { 1 },
+            }),
+            release: Some(Box::new(move || {
+                slots.lock().release(slot);
+                freed.notify_one();
+            })),
         })
     }
 
@@ -512,6 +613,16 @@ impl UidBroker for NewUidMap {
     /// rejected as upstream rejects owners outside the build user's range.
     fn uid_range(&self, _lease: &UidLease) -> Option<(u32, u32)> {
         Some((self.daemon.uid, self.daemon.uid))
+    }
+
+    fn reclaim_any(&self) -> Option<Reclaim> {
+        Some(Reclaim {
+            helper: self.helper.clone(),
+            anchor: Arc::clone(&self.anchor),
+            uid: self.uids.base,
+            gid: self.gids.base,
+            count: self.uids.count.min(self.gids.count),
+        })
     }
 }
 
@@ -612,6 +723,7 @@ mod tests {
             wide: 0,
         })));
         let broker = NewUidMap {
+            helper: "/nonexistent".into(),
             anchor: Arc::new(OwnedFd::from(tempfile::tempfile().unwrap())),
             uids: r(100_000, 65536),
             gids: r(200_000, 65536),
@@ -620,6 +732,8 @@ mod tests {
                 gid: 100,
             },
             slots,
+            freed: Arc::new(parking_lot::Condvar::new()),
+            wait: Duration::ZERO,
             source: AnchorSource::Spawned,
         };
         let a = broker.acquire(false).unwrap();

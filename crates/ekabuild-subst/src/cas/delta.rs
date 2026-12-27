@@ -19,6 +19,12 @@
 //! fetch error, a corrupt or lying delta) only means the target's chunks
 //! are fetched as without deltas.
 //!
+//! With an `ekm.v2` manifest relative to a base (M7c), a target's blob
+//! index may be elided: the delta is then the only way to the file. Its
+//! output (verified against the target digest) is chunked here, and its
+//! blob index and chunks are ingested; if no delta applies, the path
+//! falls back to its complete manifest.
+//!
 //! Memory: applying a delta holds its base and target (each at most
 //! [`MAX_DELTA_BLOB`]) and the record; a daemon-wide budget
 //! ([`super::CasConfig::delta_memory`]) bounds what all paths apply at
@@ -49,14 +55,19 @@ const DELTA_GAP: u64 = 4 << 10;
 /// Delta ranges in flight per path.
 const PARALLEL_RUNS: usize = 4;
 
+/// Deltas of one fetched run applied at once (each on a blocking thread,
+/// under the daemon-wide memory budget).
+const PARALLEL_APPLY: usize = 4;
+
 /// One chosen delta.
 #[derive(Debug, Clone)]
 struct Chosen {
     target: BlobDigest,
     base: BlobDigest,
     loc: Location,
-    /// The target's chunks, in content order.
-    chunks: Vec<Digest>,
+    /// The target's chunks, in content order; `None` when the manifest
+    /// elides its blob index (the output's chunking makes it).
+    chunks: Option<Vec<Digest>>,
 }
 
 /// What [`apply`] did for one path.
@@ -117,19 +128,23 @@ pub async fn apply(
     shown: &str,
 ) -> DeltaOutcome {
     let deltas = m.layout.deltas();
-    if deltas.is_empty() || missing.is_empty() {
+    if deltas.is_empty() {
         return DeltaOutcome::default();
     }
     // Targets with missing chunks and listed deltas, and what their
     // missing chunks would cost.
     let lo = BlobDigest::from_bytes([0; 32]);
     let hi = BlobDigest::from_bytes([0xff; 32]);
-    let mut wanted: Vec<(BlobDigest, Vec<Digest>, u64)> = Vec::new();
+    let mut wanted: Vec<(BlobDigest, Option<Vec<Digest>>, u64)> = Vec::new();
+    let mut produced = Vec::new();
     for (target, size) in files(m) {
         if size > MAX_DELTA_BLOB || deltas.range((target, lo)..=(target, hi)).next().is_none() {
             continue;
         }
         let Some(chunks) = target_chunks(m, target, size) else {
+            if m.tree.is_partial() {
+                produced.push(target);
+            }
             continue;
         };
         let mut cost = 0u64;
@@ -145,7 +160,25 @@ pub async fn apply(
             }
         }
         if cost > 0 {
-            wanted.push((target, chunks, cost));
+            wanted.push((target, Some(chunks), cost));
+        }
+    }
+    // Targets only a delta produces, unless already present.
+    if !produced.is_empty() {
+        let keys: Vec<ObjectKey> = produced
+            .iter()
+            .map(|t| (ObjectKind::BlobIndex, t.digest()))
+            .collect();
+        let s = session.clone();
+        match blocking(move || s.contains(&keys).map_err(|e| e.to_string())).await {
+            Ok(have) => {
+                for (t, h) in produced.into_iter().zip(have) {
+                    if !h {
+                        wanted.push((t, None, u64::MAX));
+                    }
+                }
+            }
+            Err(e) => debug!("delta targets of '{shown}': {e}"),
         }
     }
     if wanted.is_empty() {
@@ -276,11 +309,24 @@ async fn fetch_run(
         debug!("delta pack '{pack}' of '{}': short range", cache.uri());
         return out;
     }
-    for it in &run.items {
-        let c = &chosen[it.idx];
-        let from = (it.offset - run.start) as usize;
-        let rec = body.slice(from..from + it.len as usize);
-        match apply_one(state, session, c, rec).await {
+    // A run holds many deltas when they are contiguous (packed per base
+    // generation, M7c): apply them in parallel.
+    let applies: Vec<_> = run
+        .items
+        .iter()
+        .map(|it| {
+            let c = &chosen[it.idx];
+            let from = (it.offset - run.start) as usize;
+            let rec = body.slice(from..from + it.len as usize);
+            async move { (c, apply_one(state, session, c, rec).await) }
+        })
+        .collect();
+    let results: Vec<_> = stream::iter(applies)
+        .buffer_unordered(PARALLEL_APPLY)
+        .collect()
+        .await;
+    for (c, r) in results {
+        match r {
             Ok(true) => out.applied += 1,
             Ok(false) => {}
             Err(e) => debug!(
@@ -316,7 +362,10 @@ async fn apply_one(
     // applying (or have applied) the same one.
     let lock = state.delta_lock(c.target);
     let _guard = lock.lock().await;
-    let keys: Vec<ObjectKey> = c.chunks.iter().map(|d| (ObjectKind::Chunk, *d)).collect();
+    let keys: Vec<ObjectKey> = match &c.chunks {
+        Some(chunks) => chunks.iter().map(|d| (ObjectKind::Chunk, *d)).collect(),
+        None => vec![(ObjectKind::BlobIndex, c.target.digest())],
+    };
     let s = session.clone();
     let k = keys.clone();
     let present = blocking(move || s.contains(&k).map_err(|e| e.to_string())).await?;
@@ -336,7 +385,7 @@ async fn apply_one(
 fn apply_blocking(
     session: &dyn CasSession,
     d: &Delta,
-    chunks: &[Digest],
+    chunks: &Option<Vec<Digest>>,
     keys: &[ObjectKey],
     present: &[bool],
 ) -> Result<(), String> {
@@ -346,6 +395,35 @@ fn apply_blocking(
         .ok_or("the base is not readable from the local CAS")?;
     let out = d.apply(&base).map_err(|e| e.to_string())?;
     drop(base);
+    let Some(chunks) = chunks else {
+        // The output is the target (`apply` verified its digest): its
+        // chunks and blob index are what this store would make of it.
+        let Some((digest, idx)) = ekacas::BlobIndex::from_contents(&out) else {
+            return Err("the target is not a chunked file".into());
+        };
+        if digest != d.target() {
+            return Err("output does not match the target".into());
+        }
+        let mut records = Vec::new();
+        let mut seen = HashSet::new();
+        let mut off = 0usize;
+        for c in idx.chunks() {
+            let bytes = &out[off..off + c.len as usize];
+            off += c.len as usize;
+            if !seen.insert(c.digest) {
+                continue;
+            }
+            let rec = pack::prepare_record(ObjectKind::Chunk, c.digest.digest(), bytes)
+                .map_err(|e| e.to_string())?;
+            let h = pack::parse_header(&rec.bytes).map_err(|e| e.to_string())?;
+            records.push(VerifiedRecord::new(h, Bytes::from(rec.bytes)));
+        }
+        let rec = pack::prepare_record(ObjectKind::BlobIndex, digest.digest(), &idx.encode())
+            .map_err(|e| e.to_string())?;
+        let h = pack::parse_header(&rec.bytes).map_err(|e| e.to_string())?;
+        records.push(VerifiedRecord::new(h, Bytes::from(rec.bytes)));
+        return session.ingest_records(&records).map_err(|e| e.to_string());
+    };
     // Chunking is deterministic, so a verified output re-chunks to the
     // manifest's blob index unless the index lies.
     let cuts = ekacas::chunking::chunk_boundaries(&out);

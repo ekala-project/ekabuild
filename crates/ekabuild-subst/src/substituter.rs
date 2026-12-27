@@ -711,6 +711,9 @@ impl Substituter {
         let this = self.clone();
         async move {
             let r = flight.clone().await;
+            if r.is_ok() {
+                this.inner.cas.note_valid(&path);
+            }
             let mut flights = this.inner.flights.lock();
             if flights.get(&path).is_some_and(|f| f.ptr_eq(&flight)) {
                 flights.remove(&path);
@@ -800,11 +803,11 @@ impl Substituter {
             })
             .collect();
         let cas_sink = self.cas_sink(&sink);
-        let (with_cas, own) = (cas_sink.is_some(), &path);
+        let (with_cas, own, cs) = (cas_sink.is_some(), &path, cas_sink.as_ref());
         let lookups = join_all(caches.iter().zip(&sub_paths).map(|(c, p)| async move {
             match p {
                 // Chunked substitution only for our store dir.
-                Some(p) => self.lookup_found(c, p, with_cas && p == own).await,
+                Some(p) => self.lookup_found(c, p, cs.filter(|_| p == own)).await,
                 None => Ok(None),
             }
         }))
@@ -1139,20 +1142,22 @@ impl Substituter {
         }
     }
 
-    /// The narinfo of `path` in `cache` or, with `cas` and a cache that
-    /// is a usable CAS source, its manifest (a missing or invalid manifest
-    /// falls back to the narinfo).
+    /// The narinfo of `path` in `cache` or, with a CAS store (`cas`) and a
+    /// cache that is a usable CAS source, its manifest (a missing or invalid
+    /// manifest falls back to the narinfo).
     async fn lookup_found(
         &self,
         cache: &Arc<BinaryCache>,
         path: &StorePath,
-        cas: bool,
+        cas: Option<&Arc<dyn CasSink>>,
     ) -> Result<Option<Found>, SubstError> {
         let inner = &self.inner;
-        if cas && inner.cas.usable(cache, &inner.store_dir) {
+        if let Some(cs) = cas
+            && inner.cas.usable(cache, &inner.store_dir)
+        {
             match inner
                 .cas
-                .manifest(cache, &inner.store_dir, path, false)
+                .manifest(cache, &inner.store_dir, path, false, Some(cs))
                 .await
             {
                 Ok(Some(m)) => return Ok(Some(Found::Manifest(m))),
@@ -1188,9 +1193,11 @@ impl Substituter {
             .filter(|c| c.store_dir(ours) == ours)
             .collect();
         let caches = &caches;
+        let cs = &cs;
         let results: Vec<_> = stream::iter(paths)
             .map(|p| async move {
-                let lookups = join_all(caches.iter().map(|c| self.lookup_found(c, &p, true))).await;
+                let lookups =
+                    join_all(caches.iter().map(|c| self.lookup_found(c, &p, Some(cs)))).await;
                 let mut entries: Vec<_> = caches.iter().cloned().zip(lookups).collect();
                 self.preferred_order(&mut entries);
                 let mut last_err = None;
@@ -1252,7 +1259,7 @@ impl Substituter {
             return Ok(out);
         }
         cas_paths.sort_by(|a, b| a.0.cmp(&b.0));
-        match plan::download_sizes(cs, &cas_paths).await {
+        match plan::download_sizes(cs.clone(), &cas_paths).await {
             Ok(sizes) => {
                 for (p, size) in sizes {
                     if let Some(i) = out.get_mut(&p) {
@@ -1293,13 +1300,50 @@ impl Substituter {
             job,
         )
         .await;
-        let e = match res {
+        let mut e = match res {
             Ok(Prepared::AlreadyValid) => return Ok(SubstituteOutcome::AlreadyValid),
             Ok(Prepared::Ready(r)) => {
                 return self.commit_cas(cache, r, info.clone(), early, gate).await;
             }
             Err(e) => e,
         };
+        // An ekm.v2 manifest relative to a base (M7c): retry once with the
+        // complete manifest before the NAR.
+        if manifest.tree.is_partial() {
+            debug!(
+                "chunked substitution of '{shown}' from '{}' with its base failed: {e}; \
+                 trying its complete manifest",
+                cache.uri()
+            );
+            if let Ok(Some(m)) = inner
+                .cas
+                .manifest(cache, &inner.store_dir, &info.path, true, None)
+                .await
+                && m.statement == manifest.statement
+                && !m.tree.is_partial()
+            {
+                let job = Arc::clone(&inner.jobs)
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| SubstError::Cancelled)?;
+                match plan::prepare(
+                    self.plan_ctx(caches),
+                    cache,
+                    m,
+                    assessed,
+                    cas_sink.clone(),
+                    job,
+                )
+                .await
+                {
+                    Ok(Prepared::AlreadyValid) => return Ok(SubstituteOutcome::AlreadyValid),
+                    Ok(Prepared::Ready(r)) => {
+                        return self.commit_cas(cache, r, info.clone(), early, gate).await;
+                    }
+                    Err(e2) => e = e2,
+                }
+            }
+        }
         warn!(
             "chunked substitution of '{shown}' from '{}' failed: {e}; falling back to its NAR",
             cache.uri()

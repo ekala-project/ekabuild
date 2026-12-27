@@ -90,6 +90,51 @@ pub fn tree_objects(m: &PathManifest) -> TreeObjects {
     out
 }
 
+/// For a partial tree (`ekm.v2` with a base): the objects of the base it
+/// stops at, which the local CAS must hold (directories not inline, blob
+/// indexes of chunked files neither inline nor produced by a delta), and
+/// the chunked files whose blob index only a listed delta produces. Both
+/// empty for a complete tree.
+pub fn partial_boundary(m: &PathManifest) -> (Vec<ObjectKey>, Vec<ekacas::BlobDigest>) {
+    let (mut need, mut produced) = (Vec::new(), Vec::new());
+    if !m.tree.is_partial() {
+        return (need, produced);
+    }
+    let inline: HashSet<ekacas::DirectoryDigest> =
+        m.tree.directories().iter().map(|d| d.digest()).collect();
+    let deltas = m.layout.deltas();
+    let lo = ekacas::BlobDigest::from_bytes([0; 32]);
+    let hi = ekacas::BlobDigest::from_bytes([0xff; 32]);
+    let mut seen = HashSet::new();
+    let mut node = |n: &Node, need: &mut Vec<ObjectKey>, produced: &mut Vec<_>| match n {
+        Node::Directory { digest, .. } if !inline.contains(digest) => {
+            if seen.insert((ObjectKind::Directory, digest.digest())) {
+                need.push((ObjectKind::Directory, digest.digest()));
+            }
+        }
+        Node::File { digest, size, .. }
+            if *size > CHUNK_THRESHOLD && !m.tree.blob_indexes().contains_key(digest) =>
+        {
+            if !seen.insert((ObjectKind::BlobIndex, digest.digest())) {
+                return;
+            }
+            if deltas.range((*digest, lo)..=(*digest, hi)).next().is_some() {
+                produced.push(*digest);
+            } else {
+                need.push((ObjectKind::BlobIndex, digest.digest()));
+            }
+        }
+        _ => {}
+    };
+    node(&m.statement.root, &mut need, &mut produced);
+    for d in m.tree.directories() {
+        for (_, n) in d {
+            node(n, &mut need, &mut produced);
+        }
+    }
+    (need, produced)
+}
+
 /// A record for an object whose content the manifest authenticated.
 fn inline_record(key: ObjectKey, raw: &[u8]) -> Result<VerifiedRecord, String> {
     let rec = pack::prepare_record(key.0, key.1, raw).map_err(|e| e.to_string())?;
@@ -174,7 +219,7 @@ pub async fn prepare(
                 debug!("{e}; re-fetching the manifest");
                 match ctx
                     .state
-                    .manifest(cache, ctx.store_dir, &info.path, true)
+                    .manifest(cache, ctx.store_dir, &info.path, true, None)
                     .await?
                 {
                     Some(m) if m.statement == manifest.statement => manifest = m,
@@ -216,7 +261,9 @@ pub async fn prepare(
             got: rendered.nar_hash,
             got_size: rendered.nar_size,
         };
-        ctx.state.mark_bad(cache, &info.path);
+        if !manifest.tree.is_partial() {
+            ctx.state.mark_bad(cache, &info.path);
+        }
         abort(adopt, &SubstError::Sink(err.to_string().into())).await;
         return Err(err);
     }
@@ -293,6 +340,22 @@ async fn fetch_objects(
         blocking(move || s.ingest_records(&inline)).await?;
     }
 
+    // A partial tree (an ekm.v2 manifest relative to a base): the rest is
+    // the base's, which must be in the local CAS.
+    let (boundary, produced) = partial_boundary(m);
+    if !boundary.is_empty() {
+        let k = boundary.clone();
+        let s = session.clone();
+        let have = blocking(move || s.contains(&k)).await?;
+        if let Some((key, _)) = boundary.iter().zip(&have).find(|(_, h)| !**h) {
+            return Err(CasError::BaseMissing {
+                path: shown.to_owned(),
+                kind: key.0,
+                digest: key.1,
+            });
+        }
+    }
+
     let path = ctx
         .store_dir
         .parse_path(&m.statement.store_path)
@@ -323,6 +386,24 @@ async fn fetch_objects(
             let keys: Vec<ObjectKey> = objs.chunks.iter().map(|(k, _)| *k).collect();
             let s = session.clone();
             chunk_present = blocking(move || s.contains(&keys)).await?;
+        }
+    }
+    // Files only a delta produces (their blob index is elided): the delta
+    // must have applied.
+    if !produced.is_empty() {
+        let keys: Vec<ObjectKey> = produced
+            .iter()
+            .map(|d| (ObjectKind::BlobIndex, d.digest()))
+            .collect();
+        let k = keys.clone();
+        let s = session.clone();
+        let have = blocking(move || s.contains(&k)).await?;
+        if let Some((key, _)) = keys.iter().zip(&have).find(|(_, h)| !**h) {
+            return Err(CasError::BaseMissing {
+                path: shown.to_owned(),
+                kind: key.0,
+                digest: key.1,
+            });
         }
     }
 
@@ -402,45 +483,127 @@ async fn fetch_objects(
 }
 
 /// `QueryMissing.downloadSize` with deduplication (D11): for each path,
-/// the record bytes of the chunks it needs that neither the local CAS nor
-/// an earlier path of `paths` provides. A chunk without a location counts
-/// as the whole `narSize` (the path would fall back to its NAR).
+/// the record bytes it would fetch that neither the local CAS nor an
+/// earlier path of `paths` provides. Per file, that is the records of its
+/// missing chunks, or (M4b, concern 160 (d)) the smallest listed delta
+/// from a base blob the local CAS holds, when that is smaller, as the
+/// substitution chooses. A file without a location for a missing chunk
+/// and no usable delta counts as the whole `narSize` (the path would fall
+/// back to its NAR).
 pub async fn download_sizes(
     sink: Arc<dyn CasSink>,
     paths: &[(StorePath, Arc<PathManifest>)],
 ) -> Result<HashMap<StorePath, u64>, CasError> {
-    let per_path: Vec<TreeObjects> = paths.iter().map(|(_, m)| tree_objects(m)).collect();
-    let mut keys: Vec<ObjectKey> = per_path
-        .iter()
-        .flat_map(|o| o.chunks.iter().map(|(k, _)| *k))
-        .collect();
+    let lo = ekacas::BlobDigest::from_bytes([0; 32]);
+    let hi = ekacas::BlobDigest::from_bytes([0xff; 32]);
+    let mut keys: Vec<ObjectKey> = Vec::new();
+    for (_, m) in paths {
+        keys.extend(tree_objects(m).chunks.iter().map(|(k, _)| *k));
+        for (t, b) in m.layout.deltas().keys() {
+            keys.push((ObjectKind::BlobIndex, b.digest()));
+            keys.push((ObjectKind::Chunk, b.digest()));
+            keys.push((ObjectKind::BlobIndex, t.digest()));
+        }
+    }
     keys.sort_unstable();
     keys.dedup();
     let s = sink.clone();
     let session = blocking(move || s.cas_session()).await?;
     let k = keys.clone();
     let present = blocking(move || session.contains(&k)).await?;
-    let mut counted: HashSet<ObjectKey> = keys
+    let present: HashSet<ObjectKey> = keys
         .into_iter()
         .zip(present)
         .filter_map(|(k, p)| p.then_some(k))
         .collect();
+    let held = |b: &ekacas::BlobDigest| {
+        present.contains(&(ObjectKind::BlobIndex, b.digest()))
+            || present.contains(&(ObjectKind::Chunk, b.digest()))
+    };
+    let mut counted: HashSet<ObjectKey> = present
+        .iter()
+        .filter(|k| k.0 == ObjectKind::Chunk)
+        .copied()
+        .collect();
     let mut out = HashMap::new();
-    for ((path, m), objs) in paths.iter().zip(per_path) {
+    for (path, m) in paths {
+        let deltas = m.layout.deltas();
+        let best_delta = |t: &ekacas::BlobDigest| {
+            deltas
+                .range((*t, lo)..=(*t, hi))
+                .filter(|((_, b), _)| held(b))
+                .map(|(_, l)| u64::from(l.record_len))
+                .min()
+        };
         let mut size = 0u64;
-        for (key, _) in objs.chunks {
-            if !counted.insert(key) {
+        let mut fallback = false;
+        let mut seen = HashSet::new();
+        let mut files = vec![&m.statement.root];
+        for d in m.tree.directories() {
+            files.extend(d.iter().map(|(_, n)| n));
+        }
+        for n in files {
+            let Node::File {
+                digest, size: len, ..
+            } = n
+            else {
+                continue;
+            };
+            if !seen.insert(*digest) {
                 continue;
             }
-            match m.layout.get(key.0, key.1) {
-                Some(loc) => size += u64::from(loc.record_len),
-                None => {
-                    size = m.statement.nar_size;
-                    break;
+            let chunks: Option<Vec<(ObjectKey, u32)>> = if *len <= CHUNK_THRESHOLD {
+                Some(vec![((ObjectKind::Chunk, digest.digest()), *len as u32)])
+            } else {
+                m.tree.blob_indexes().get(digest).map(|idx| {
+                    idx.chunks()
+                        .iter()
+                        .map(|c| ((ObjectKind::Chunk, c.digest.digest()), c.len))
+                        .collect()
+                })
+            };
+            let Some(chunks) = chunks else {
+                // Not inline: the base's (present), or produced by a delta.
+                if present.contains(&(ObjectKind::BlobIndex, digest.digest())) {
+                    continue;
+                }
+                match best_delta(digest) {
+                    Some(d) => size += d,
+                    None if m.tree.is_partial() => fallback = true,
+                    None => {}
+                }
+                continue;
+            };
+            let mut cost = 0u64;
+            let mut missing = Vec::new();
+            for (key, _) in &chunks {
+                if counted.contains(key) || missing.contains(key) {
+                    continue;
+                }
+                missing.push(*key);
+                match m.layout.get(key.0, key.1) {
+                    Some(loc) => cost += u64::from(loc.record_len),
+                    None => cost = u64::MAX,
                 }
             }
+            if missing.is_empty() {
+                continue;
+            }
+            let file_cost = match best_delta(digest) {
+                Some(d) if d < cost => d,
+                _ if cost == u64::MAX => {
+                    fallback = true;
+                    0
+                }
+                _ => cost,
+            };
+            size = size.saturating_add(file_cost);
+            counted.extend(missing);
         }
-        out.insert(path.clone(), size);
+        out.insert(
+            path.clone(),
+            if fallback { m.statement.nar_size } else { size },
+        );
     }
     Ok(out)
 }
@@ -467,6 +630,7 @@ pub async fn prefetch_closure(ctx: PlanCtx<'_>, path: &StorePath, sink: Arc<dyn 
                 }
             };
             let check = listed.clone();
+            let local = sink.clone();
             let missing = match blocking(move || {
                 check
                     .into_iter()
@@ -498,9 +662,14 @@ pub async fn prefetch_closure(ctx: PlanCtx<'_>, path: &StorePath, sink: Arc<dyn 
                 missing.len()
             );
             stream::iter(missing)
-                .map(|p| async move {
-                    if let Err(e) = ctx.state.manifest(c, ctx.store_dir, &p, false).await {
-                        debug!("{e}");
+                .map(|p| {
+                    let local = local.clone();
+                    async move {
+                        let local = Some(&local);
+                        if let Err(e) = ctx.state.manifest(c, ctx.store_dir, &p, false, local).await
+                        {
+                            debug!("{e}");
+                        }
                     }
                 })
                 .buffer_unordered(32)

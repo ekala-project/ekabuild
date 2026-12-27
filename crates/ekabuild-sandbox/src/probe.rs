@@ -113,9 +113,13 @@ pub struct CgroupProbe {
 pub struct KernelProbe {
     pub namespaces: NamespaceProbe,
     /// Landlock is an active LSM (`/sys/kernel/security/lsm`); `None` if
-    /// that cannot be read. The ABI version needs a syscall the helper does
-    /// not make yet.
+    /// that cannot be read.
     pub landlock: Option<bool>,
+    /// The kernel's Landlock ABI version, `None` without Landlock
+    /// (concern 52). The helper applies the abstract unix socket scope
+    /// from 6 and its filesystem rules from 2 (`Hardening::landlock`).
+    #[serde(default)]
+    pub landlock_abi: Option<u32>,
     pub cgroup: CgroupProbe,
 }
 
@@ -125,6 +129,7 @@ impl KernelProbe {
         Self {
             namespaces: probe_namespaces(helper),
             landlock: probe_landlock(),
+            landlock_abi: ekabuild_sys::sandbox::landlock_abi(),
             cgroup: probe_cgroup(),
         }
     }
@@ -214,6 +219,18 @@ fn probe_cgroup() -> CgroupProbe {
     }
 }
 
+/// Whether a build running as a subordinate uid (M7a, `build-uid-broker =
+/// subuid`) can use `path` (`/dev/kvm`): only the "other" permission bits
+/// apply to it, since `newgidmap` cannot map the host's `kvm` group into
+/// the build's namespace and ACLs name host users (`docs/m7-design.md`
+/// §2.2 item 4). `None`: no such device.
+pub fn device_usable_by_any_uid(path: &Path) -> Option<bool> {
+    let st = rustix::fs::stat(path).ok()?;
+    let is_char =
+        rustix::fs::FileType::from_raw_mode(st.st_mode) == rustix::fs::FileType::CharacterDevice;
+    Some(is_char && st.st_mode & 0o006 == 0o006)
+}
+
 /// Why unprivileged user namespaces may be unavailable, for error messages.
 pub fn userns_hint() -> String {
     let read = |p: &str| std::fs::read_to_string(p).ok().map(|s| s.trim().to_owned());
@@ -231,5 +248,25 @@ pub fn userns_hint() -> String {
         String::new()
     } else {
         format!(" ({})", hints.join("; "))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    #[test]
+    fn devices_for_any_uid() {
+        // /dev/null is a 0666 character device everywhere.
+        assert_eq!(device_usable_by_any_uid(Path::new("/dev/null")), Some(true));
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("kvm");
+        std::fs::write(&f, "").unwrap();
+        std::fs::set_permissions(&f, std::os::unix::fs::PermissionsExt::from_mode(0o666)).unwrap();
+        // Not a device.
+        assert_eq!(device_usable_by_any_uid(&f), Some(false));
+        assert_eq!(device_usable_by_any_uid(&dir.path().join("none")), None);
     }
 }

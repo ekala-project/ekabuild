@@ -76,6 +76,16 @@ fn process_table() -> Vec<(i32, i32, bool)> {
     out
 }
 
+/// Our live (non-zombie) children.
+pub(super) fn live_children() -> Vec<i32> {
+    let me = rustix::process::getpid().as_raw_nonzero().get();
+    process_table()
+        .into_iter()
+        .filter(|&(_, ppid, zombie)| ppid == me && !zombie)
+        .map(|(pid, _, _)| pid)
+        .collect()
+}
+
 /// Live (non-zombie) descendants of `root`.
 fn live_descendants(root: i32) -> Vec<i32> {
     let table = process_table();
@@ -106,6 +116,16 @@ fn live_descendants(root: i32) -> Vec<i32> {
 /// process can only fork while alive. Returns the number of distinct
 /// processes killed.
 pub(super) fn kill_and_reap_all() -> u32 {
+    // No child at all means no descendant either (with the subreaper bit
+    // an orphan becomes our child), so the common case skips the /proc
+    // scan, which costs milliseconds per build on a busy host (M7a
+    // `bench-uid`, concern 192).
+    if matches!(
+        rustix::process::wait(WaitOptions::NOHANG),
+        Err(Errno::CHILD)
+    ) {
+        return 0;
+    }
     let me = rustix::process::getpid().as_raw_nonzero().get();
     let mut killed = HashSet::new();
     loop {

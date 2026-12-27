@@ -160,9 +160,9 @@ impl Sandbox {
         SandboxSpec {
             version: SPEC_VERSION,
             builder: self.tools.bash.clone(),
-            args: vec!["-c".into(), format!("{PRELUDE}{script}")],
+            args: vec!["-c".into(), format!("{PRELUDE}{script}").into()],
             env: BTreeMap::from([
-                ("PATH".into(), path),
+                ("PATH".into(), path.into()),
                 ("HOME".into(), "/homeless-shelter".into()),
                 ("NIX_BUILD_TOP".into(), "/build".into()),
                 ("TMPDIR".into(), "/build".into()),
@@ -542,11 +542,14 @@ fn control_add_path_reaches_the_running_builder() {
     };
     let mut reply = |stdin: &mut std::process::ChildStdin| {
         stdin.write_all(&req.to_line()).unwrap();
-        let mut line = Vec::new();
-        stdout.read_until(b'\n', &mut line).unwrap();
-        match HelperLine::parse(line.trim_ascii_end()).unwrap() {
-            HelperLine::Reply(r) => r,
-            HelperLine::Report(r) => panic!("early report {r:?}"),
+        loop {
+            let mut line = Vec::new();
+            stdout.read_until(b'\n', &mut line).unwrap();
+            match HelperLine::parse(line.trim_ascii_end()).unwrap() {
+                HelperLine::Reply(r) => return r,
+                HelperLine::Started(_) => {}
+                HelperLine::Report(r) => panic!("early report {r:?}"),
+            }
         }
     };
     assert_eq!(reply(&mut stdin), ControlReply { control: Ok(()) });
@@ -579,4 +582,223 @@ fn control_add_path_reaches_the_running_builder() {
     // Nothing was written to the host source.
     assert!(!source.join("g").exists());
     remove_chroot(&sb.chroot_parent()).unwrap();
+}
+
+/// Run `spec` with the build log going to a regular file outside the
+/// chroot (as a pty would be): `/dev/stderr` must still reopen under
+/// Landlock.
+fn run_with_log_file(sb: &Sandbox, spec: &SandboxSpec) -> (ekabuild_sandbox::Report, String) {
+    use std::io::Write;
+    use std::process::Stdio;
+    let log = sb.dir.path().join("build.log");
+    let mut child = Command::new(HELPER)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(std::fs::File::create(&log).unwrap())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(&spec.to_line())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    let report = ekabuild_sandbox::Report::parse(&out.stdout).unwrap();
+    (report, std::fs::read_to_string(&log).unwrap())
+}
+
+/// Concern 52: Landlock's filesystem rules allow everything the chroot
+/// offers (inputs, build dir, outputs, `/etc`, `/dev`, `/proc`, the log)
+/// and deny anything else, here a file in the chroot's root that no rule
+/// covers.
+#[test]
+fn landlock_denies_reads_outside_the_allowed_set() {
+    let Some(sb) = Sandbox::new() else { return };
+    let abi = ekabuild_sys::sandbox::landlock_abi().unwrap_or(0);
+    if abi < 2 {
+        eprintln!("SKIPPED: Landlock ABI {abi} (filesystem rules need 2)");
+        return;
+    }
+    let script = r#"
+        cat /secret >/dev/null 2>&1 && echo "secret=read" || echo "secret=denied"
+        cat /etc/passwd >/dev/null && echo "etc=read"
+        echo x > /build/f && mv /build/f /build/g && cat /build/g >/dev/null && echo "build=rw"
+        mkdir "$out" && echo y > "$out/y" && echo "out=rw"
+        echo z > /tmp/z && echo "tmp=rw"
+        : >> /dev/stderr && echo "stderr=reopened"
+        ls / >/dev/null && echo "ls=ok"
+        head -c1 /dev/urandom >/dev/null && echo "dev=ok"
+        echo "shell=$(/bin/sh -c 'echo ok')"
+    "#;
+    let mut results = Vec::new();
+    for landlock in [true, false] {
+        let mut spec = sb.spec(script, true);
+        spec.hardening.landlock = landlock;
+        std::fs::write(sb.root().join("secret"), "s\n").unwrap();
+        let (report, log) = run_with_log_file(&sb, &spec);
+        assert_eq!(
+            report.status,
+            Some(BuilderStatus::Exited { code: 0 }),
+            "{report:?} {log}"
+        );
+        let output = log
+            .split_once("\x02\n")
+            .map(|(_, o)| o.to_owned())
+            .unwrap_or_else(|| panic!("{log:?} {report:?}"));
+        results.push(fields(&output));
+    }
+    let (with, without) = (&results[0], &results[1]);
+    assert_eq!(with["secret"], "denied", "{with:?}");
+    assert_eq!(without["secret"], "read", "{without:?}");
+    for f in [with, without] {
+        for (k, v) in [
+            ("etc", "read"),
+            ("build", "rw"),
+            ("out", "rw"),
+            ("tmp", "rw"),
+            ("stderr", "reopened"),
+            ("ls", "ok"),
+            ("dev", "ok"),
+            ("shell", "ok"),
+        ] {
+            assert_eq!(f.get(k).map(String::as_str), Some(v), "{k}: {f:?}");
+        }
+    }
+}
+
+/// Decision 27's `fod-network = pasta`: a fixed-output build in its own
+/// network namespace reaches a server through the network, but none of the
+/// host's loopback services, and its resolver is reachable.
+///
+/// To be independent of the machine's network, the test runs itself again
+/// inside an outer `pasta` namespace (the "host" of the sandbox) with a
+/// fixed address, `10.77.0.2/24` via `10.77.0.1`; the outer `pasta` maps
+/// that gateway to the real host's loopback, where the "internet" server
+/// listens. The host's loopback service is a listener on the outer
+/// namespace's `0.0.0.0`.
+#[test]
+fn fixed_output_derivations_under_pasta() {
+    const INNER: &str = "EKABUILD_TEST_PASTA_INNER";
+    let Some(pasta) = ekabuild_sandbox::pasta::find(None) else {
+        eprintln!("SKIPPED: no pasta (set EKABUILD_PASTA or put it on PATH)");
+        return;
+    };
+    if let Ok(port) = std::env::var(INNER) {
+        return pasta_inner(&pasta, port.parse().unwrap());
+    }
+    if Sandbox::new().is_none() {
+        return;
+    }
+    use std::io::{Read, Write};
+    let internet = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = internet.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for mut c in internet.incoming().flatten() {
+            // The whole request, then the answer, then a clean close (an
+            // unread request would make it a reset).
+            let mut req = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                match c.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => req.extend_from_slice(&buf[..n]),
+                }
+            }
+            let _ = c.write_all(b"HTTP/1.0 200 OK\r\n\r\nhello-from-the-network\n");
+            let _ = c.shutdown(std::net::Shutdown::Write);
+            while c.read(&mut buf).is_ok_and(|n| n > 0) {}
+        }
+    });
+    let out = Command::new(&pasta)
+        .args(["--config-net", "--quiet", "-a", "10.77.0.2", "-n", "24"])
+        .args(["-g", "10.77.0.1", "-t", "none", "-u", "none", "-T", "none"])
+        .args(["-U", "none", "--"])
+        .arg(std::env::current_exe().unwrap())
+        .args([
+            "fixed_output_derivations_under_pasta",
+            "--exact",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(INNER, port.to_string())
+        .env("EKABUILD_PASTA", &pasta)
+        .output()
+        .unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.status.success(), "{text}");
+    assert!(text.contains("pasta checks passed"), "{text}");
+}
+
+fn pasta_inner(pasta: &Path, port: u16) {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let sb = Sandbox::new().expect("the sandbox works in the outer namespace");
+    // The host's loopback service, which no FOD may reach.
+    let local = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+    let q = local.local_addr().unwrap().port();
+    let reached = Arc::new(AtomicBool::new(false));
+    let r = Arc::clone(&reached);
+    std::thread::spawn(move || {
+        for c in local.incoming() {
+            if c.is_ok() {
+                r.store(true, Ordering::SeqCst);
+            }
+        }
+    });
+    let script = format!(
+        r#"
+        if exec 3<>/dev/tcp/10.77.0.1/{port}; then
+          printf 'GET / HTTP/1.0\r\n\r\n' >&3
+          while IFS= read -r l; do body=$l; done <&3
+          echo "http=$body"
+        else
+          echo "http=failed"
+        fi
+        for to in 127.0.0.1/{q} 10.77.0.1/{q} 10.77.0.2/{q}; do
+          (exec 3<>/dev/tcp/$to) 2>/dev/null && echo "$to=open" || echo "$to=closed"
+        done
+        echo "ifaces=$(tail -n +3 /proc/net/dev | wc -l)"
+        loopback=no
+        while read -r k v; do
+          [[ $k == nameserver && ( $v == 127.* || $v == ::1 ) ]] && loopback=yes
+        done < /etc/resolv.conf
+        echo "loopback-resolver=$loopback"
+    "#
+    );
+    let mut spec = sb.spec(&script, false);
+    if let Isolation::Namespaces(ns) = &mut spec.isolation {
+        ns.pasta = Some(ekabuild_sandbox::pasta::PastaSpec {
+            path: pasta.to_owned(),
+        });
+    }
+    let out = run(&spec);
+    let output = ok(&out);
+    let f = fields(&output);
+    assert_eq!(f["http"], "hello-from-the-network", "{output}");
+    for to in ["127.0.0.1", "10.77.0.1", "10.77.0.2"] {
+        assert_eq!(f[&format!("{to}/{q}")], "closed", "{output}");
+    }
+    assert!(!reached.load(Ordering::SeqCst), "{output}");
+    // `lo` and pasta's tap; no other host interface.
+    assert_eq!(f["ifaces"], "2", "{output}");
+    assert_eq!(f["loopback-resolver"], "no", "{output}");
+    // `pasta` is gone with the build, and not counted as a straggler.
+    assert_eq!(out.report.stragglers_killed, 0, "{:?}", out.report);
+
+    // Without pasta, the same FOD shares this ("host") namespace, so the
+    // loopback service is reachable: the check above is meaningful.
+    let spec = sb.spec(
+        &format!("(exec 3<>/dev/tcp/127.0.0.1/{q}) && echo open"),
+        false,
+    );
+    assert_eq!(ok(&run(&spec)), "open\n");
+    // A sandboxed derivation still has only `lo`.
+    let spec = sb.spec("echo $(tail -n +3 /proc/net/dev | cut -d: -f1)", true);
+    assert_eq!(ok(&run(&spec)).trim(), "lo");
+    println!("pasta checks passed");
 }

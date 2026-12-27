@@ -118,7 +118,7 @@ pub const LVL_TALKATIVE: u64 = 4;
 pub const ACT_POST_BUILD_HOOK: u64 = 110;
 pub const RES_POST_BUILD_LOG_LINE: u64 = 107;
 
-pub use crate::uids::{BuildUid, SingleUid, UidBroker, UidLease};
+pub use crate::uids::{BuildUid, Reclaim, SingleUid, UidBroker, UidLease};
 
 /// `sandbox`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -187,6 +187,38 @@ pub struct JobSettings {
     pub signer: Option<Arc<dyn Signer + Send + Sync>>,
     /// `auto-optimise-store`: hard-link new outputs to `<store>/.links`.
     pub auto_optimise_store: bool,
+    /// `fod-network` (Decision 27): the network of fixed-output and impure
+    /// builds in the namespace sandbox.
+    pub fod_network: FodNetwork,
+}
+
+/// The `fod-network` setting (Decision 27; `docs/m7-design.md` M7b WP6).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum FodNetwork {
+    /// `host`: the host's network namespace, as upstream. The default
+    /// until the nixpkgs difftest sample is green with `pasta`.
+    #[default]
+    Host,
+    /// `pasta`: an own network namespace connected by rootless `pasta`
+    /// ([`ekabuild_sandbox::pasta`]). Without `pasta`, the host's
+    /// network with a warning per build, or a failure with
+    /// `sandbox-fallback = false`.
+    Pasta,
+    /// `pasta` or a refusal, whatever `sandbox-fallback` says, and never
+    /// without the namespace sandbox: builds requested by peers and
+    /// leases (`docs/m6-design.md` §8.4).
+    PastaRequired,
+}
+
+impl FodNetwork {
+    /// The setting's value: `host` or `pasta`.
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim() {
+            "host" => Some(Self::Host),
+            "pasta" => Some(Self::Pasta),
+            _ => None,
+        }
+    }
 }
 
 impl std::fmt::Debug for JobSettings {
@@ -259,6 +291,10 @@ pub struct LocalConfig {
     /// Where per-build cgroups go (`use-cgroups` with a delegated cgroup,
     /// [`crate::cgroup`]); `None`: builds get no cgroup.
     pub cgroups: Option<Arc<crate::cgroup::CgroupRoot>>,
+    /// The `pasta` for `fod-network = pasta` (`pasta-path`, else the
+    /// default search of [`ekabuild_sandbox::pasta::find`]); `None`: not
+    /// found.
+    pub pasta: Option<PathBuf>,
 }
 
 /// The local machine as an [`Executor`].
@@ -555,6 +591,45 @@ struct Prepared {
     control: Option<Arc<HelperControl>>,
 }
 
+/// `pasta` for a fixed-output or impure build in the namespace sandbox,
+/// per `fod-network`; `None` shares the host's network namespace. Without
+/// a usable `pasta`: a loud warning and the host's network (Decision 27's
+/// fallback), or an error for peers' builds and `sandbox-fallback = false`.
+fn fod_pasta(
+    c: &LocalConfig,
+    settings: &JobSettings,
+    pdrv: &str,
+    events: &EventSink,
+) -> Result<Option<ekabuild_sandbox::pasta::PastaSpec>, RunFailure> {
+    if settings.fod_network == FodNetwork::Host {
+        return Ok(None);
+    }
+    if let Some(path) = &c.pasta {
+        return Ok(Some(ekabuild_sandbox::pasta::PastaSpec {
+            path: path.clone(),
+        }));
+    }
+    if settings.fod_network == FodNetwork::PastaRequired || !settings.sandbox_fallback {
+        return Err(misc(format!(
+            "cannot build {}: 'fod-network = pasta' needs pasta (from passt), which was not \
+             found; set 'pasta-path'",
+            magenta(format!("'{pdrv}'"))
+        )));
+    }
+    tracing::warn!("building '{pdrv}' with the host's network: pasta was not found");
+    send_msg(
+        events,
+        LVL_WARN,
+        &format!(
+            "{}'fod-network = pasta', but pasta (from passt) was not found; building '{pdrv}' \
+             with the host's network instead. Set 'pasta-path', or 'fod-network = host' to \
+             silence this warning",
+            "\x1b[35;1mwarning:\x1b[0m "
+        ),
+    );
+    Ok(None)
+}
+
 /// Steps 1–2 (blocking).
 fn prepare(
     inner: &Inner,
@@ -623,6 +698,20 @@ fn prepare(
         );
         use_chroot = false;
         sandbox_status = SandboxStatus::Fallback;
+    }
+    // `fod-network` (Decision 27): a fixed-output or impure build's network.
+    let pasta = if use_chroot && !drv_type.is_sandboxed() {
+        fod_pasta(c, settings, &pdrv, events)?
+    } else {
+        None
+    };
+    if !use_chroot && !drv_type.is_sandboxed() && settings.fod_network == FodNetwork::PastaRequired
+    {
+        return Err(misc(format!(
+            "refusing to build {} without the namespace sandbox: fixed-output and impure \
+             derivations from peers need their own network namespace ('fod-network = pasta')",
+            magenta(format!("'{pdrv}'"))
+        )));
     }
     if !use_chroot && options.use_uid_range(drv_type) {
         return Err(misc(
@@ -865,33 +954,35 @@ fn prepare(
         (
             c.builtins.clone(),
             vec![
-                name,
-                "--context".to_owned(),
+                name.into(),
+                "--context".into(),
                 layout
                     .in_sandbox(Path::new(BUILTIN_CONTEXT_FILE))
-                    .to_string_lossy()
-                    .into_owned(),
+                    .into_os_string(),
             ],
         )
     } else {
+        // Derivation strings are bytes: passed on unchanged (concern 34).
+        use std::os::unix::ffi::OsStrExt;
         (
             // `execve` resolves a relative builder against the working
             // directory, the build dir.
             layout
                 .tmp_dir_in_sandbox
-                .join(bytes_to_string(&benv.program)),
+                .join(std::ffi::OsStr::from_bytes(&benv.program)),
             benv.argv
                 .iter()
                 .skip(1)
-                .map(|a| bytes_to_string(a))
+                .map(|a| std::ffi::OsStr::from_bytes(a).to_owned())
                 .collect(),
         )
     };
     let mut env = BTreeMap::new();
     for kv in &benv.envp {
-        let kv = bytes_to_string(kv);
-        if let Some((k, v)) = kv.split_once('=') {
-            env.entry(k.to_owned()).or_insert_with(|| v.to_owned());
+        use std::os::unix::ffi::OsStrExt;
+        if let Some(i) = memchr::memchr(b'=', kv) {
+            env.entry(std::ffi::OsStr::from_bytes(&kv[..i]).to_owned())
+                .or_insert_with(|| std::ffi::OsStr::from_bytes(&kv[i + 1..]).to_owned());
         }
     }
     let system = bytes_to_string(&drv.platform);
@@ -904,6 +995,17 @@ fn prepare(
         let parent = c
             .real_store_dir
             .join(format!("{}.chroot", job.drv_path.base_name()));
+        // A chroot left by an earlier build of this derivation whose helper
+        // was killed may still hold files of its (any) build slot.
+        if std::fs::symlink_metadata(&parent).is_ok()
+            && let Err(e) = Reclaim::remove_with(
+                inner.uids.reclaim_any().as_ref(),
+                &parent,
+                ekabuild_sandbox::chroot::remove_chroot,
+            )
+        {
+            tracing::warn!("removing the old chroot {}: {e}", parent.display());
+        }
         let root =
             ekabuild_sandbox::chroot::prepare_chroot(&ekabuild_sandbox::chroot::ChrootParams {
                 chroot_parent: &parent,
@@ -917,6 +1019,15 @@ fn prepare(
                     parent.display()
                 ))
             })?;
+        if uid.count != 1 {
+            ekabuild_sandbox::chroot::adapt_for_uid_range(&root, &layout.tmp_dir_in_sandbox)
+                .map_err(|e| {
+                    misc(format!(
+                        "setting up chroot environment in '{}': {e}",
+                        parent.display()
+                    ))
+                })?;
+        }
         chroot = Some(parent);
         chroot_root = Some(root.clone());
         let hook_paths = if settings.pre_build_hook.is_empty() {
@@ -989,6 +1100,7 @@ fn prepare(
                 .clone()
                 .unwrap_or_else(|| PathBuf::from("/etc/ssl/certs/ca-certificates.crt")),
         );
+        ns.pasta = pasta;
         Isolation::Namespaces(ns)
     } else {
         Isolation::None
@@ -1008,6 +1120,14 @@ fn prepare(
                 give.push(layout.tmp_dir.join(crate::recursive::SOCKET_NAME));
             }
             let store_rel = sd.as_str().trim_start_matches('/');
+            let mut give_group = vec![root.join(store_rel)];
+            if uid.count == 1 {
+                give_group.push(root.clone());
+            } else {
+                // `uid-range` (`chroot.cc`): the root is the build's root's,
+                // and `/etc` is given to the builder.
+                give.extend([root.clone(), root.join("etc")]);
+            }
             (
                 Some(fd.as_raw_fd()),
                 Some(IdMap {
@@ -1015,7 +1135,7 @@ fn prepare(
                     gid: uid.id.gid,
                     count: uid.count,
                     give,
-                    give_group: vec![root.clone(), root.join(store_rel)],
+                    give_group,
                     hand_back: vec![parent.clone(), build_dir.top().to_owned()],
                 }),
             )
@@ -1034,7 +1154,9 @@ fn prepare(
             no_new_privs: !settings.allow_new_privileges,
             filter_syscalls: settings.filter_syscalls
                 && ekabuild_sandbox::seccomp::Arch::native().is_some(),
-            landlock: false,
+            // Concern 52: the abstract-socket scope as upstream, and the
+            // filesystem rules in the namespace sandbox.
+            landlock: true,
             personality: Personality::for_system_on_this_host(&system),
         },
         timeout_secs: None,
@@ -1282,11 +1404,16 @@ impl Drop for Running {
                     if let Some(cg) = cgroup {
                         destroy_cgroup(cg);
                     }
+                    let reclaim = lease.as_ref().and_then(|l| l.reclaim.as_ref());
                     if let Some(d) = dir {
-                        let _ = d.cleanup();
+                        let _ = d.cleanup_with(reclaim);
                     }
                     if let Some(c) = chroot {
-                        let _ = ekabuild_sandbox::chroot::remove_chroot(&c);
+                        let _ = Reclaim::remove_with(
+                            reclaim,
+                            &c,
+                            ekabuild_sandbox::chroot::remove_chroot,
+                        );
                     }
                     drop(lease);
                 })
@@ -1485,6 +1612,10 @@ async fn run(inner: Arc<Inner>, job: BuildJob, grant: Grant, events: EventSink) 
         lease: None,
     };
     let canon_uid_range = inner.uids.uid_range(&uid);
+    // Kept past `running` (whose drop no longer cleans up once the
+    // directories are taken): reclaims the build's files for deletion or
+    // `keep-failed` when the helper did not hand them back.
+    let reclaim = uid.reclaim.clone();
     running.lease = Some(uid);
     let (tx, mut rx) = mpsc::unbounded_channel();
     let reader = std::thread::Builder::new()
@@ -1496,6 +1627,7 @@ async fn run(inner: Arc<Inner>, job: BuildJob, grant: Grant, events: EventSink) 
 
     let mut setup_error: Option<String> = None;
     let mut report_bytes = Vec::new();
+    let mut builder_pid: Option<u32> = None;
     // The helper's stdout: control replies, then the report.
     let read_report = async {
         if let Some(s) = stdout.as_mut() {
@@ -1513,9 +1645,27 @@ async fn run(inner: Arc<Inner>, job: BuildJob, grant: Grant, events: EventSink) 
                             c.reply(reply);
                         }
                     }
+                    Ok(ekabuild_sandbox::HelperLine::Started(s)) => {
+                        builder_pid = Some(s.started.builder_pid);
+                    }
                     _ => report_bytes.clone_from(&line),
                 }
             }
+        }
+        // The helper is gone. Without its report it died before killing
+        // the tree (concern 34): kill the builder's process group and
+        // session, which an unsandboxed builder's children would outlive
+        // the helper in, holding the log open.
+        if let Some(pid) = builder_pid
+            && Report::parse(&report_bytes).is_err()
+        {
+            let n = tokio::task::spawn_blocking(move || ekabuild_sandbox::kill_build_session(pid))
+                .await
+                .unwrap_or(0);
+            tracing::warn!(
+                "the sandbox helper of '{}' died without cleaning up; killed {n} of its processes",
+                job.drv_path
+            );
         }
     };
     let pump = async {
@@ -1579,15 +1729,18 @@ async fn run(inner: Arc<Inner>, job: BuildJob, grant: Grant, events: EventSink) 
         let real = c.real_store_dir.clone();
         let host = Arc::clone(&inner.host);
         let chroot = chroot.clone();
+        let reclaim = reclaim.clone();
         async move {
             let _ = tokio::task::spawn_blocking(move || {
+                let reclaim = reclaim.as_ref();
                 // Partial outputs inside the chroot go with it.
                 if let Some(c) = chroot {
-                    let _ = ekabuild_sandbox::chroot::remove_chroot(&c);
+                    let _ =
+                        Reclaim::remove_with(reclaim, &c, ekabuild_sandbox::chroot::remove_chroot);
                 }
                 if let Some(d) = dir {
                     if keep {
-                        let kept = d.keep(&tmp);
+                        let kept = d.keep_with(&tmp, reclaim);
                         send_msg(
                             &events,
                             LVL_ERROR,
@@ -1597,7 +1750,7 @@ async fn run(inner: Arc<Inner>, job: BuildJob, grant: Grant, events: EventSink) 
                             ),
                         );
                     } else {
-                        let _ = d.cleanup();
+                        let _ = d.cleanup_with(reclaim);
                     }
                 }
                 // Partial outputs of a failed build are not kept.
@@ -1791,12 +1944,14 @@ async fn run(inner: Arc<Inner>, job: BuildJob, grant: Grant, events: EventSink) 
         let real = c.real_store_dir.clone();
         let redirected: Vec<StorePath> = scratch.redirected.values().cloned().collect();
         let chroot = chroot.clone();
+        let reclaim = reclaim.clone();
         let _ = tokio::task::spawn_blocking(move || {
+            let reclaim = reclaim.as_ref();
             if let Some(d) = build_dir {
-                let _ = d.cleanup();
+                let _ = d.cleanup_with(reclaim);
             }
             if let Some(c) = chroot {
-                let _ = ekabuild_sandbox::chroot::remove_chroot(&c);
+                let _ = Reclaim::remove_with(reclaim, &c, ekabuild_sandbox::chroot::remove_chroot);
             }
             for p in redirected {
                 if matches!(is_valid(host.store(), &p), Ok(false)) {

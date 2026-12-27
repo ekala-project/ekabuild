@@ -101,6 +101,23 @@ impl<T: Clone + Eq + Hash> NameIndex<T> {
         b
     }
 
+    /// Adds `p`, named `name` (no-op if present).
+    pub fn insert(&mut self, name: &str, p: T) {
+        let v = self.by_name.entry(name.to_owned()).or_default();
+        if v.contains(&p) {
+            return;
+        }
+        v.push(p.clone());
+        self.by_key
+            .entry(versionless(name))
+            .or_default()
+            .push(p.clone());
+        self.by_pname
+            .entry(pname(name).to_owned())
+            .or_default()
+            .push(p);
+    }
+
     /// Whether the index is empty.
     pub fn is_empty(&self) -> bool {
         self.by_name.is_empty()

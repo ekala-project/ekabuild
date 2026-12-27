@@ -37,6 +37,30 @@ pub fn etc_passwd(sandbox_build_dir: &Path) -> String {
     )
 }
 
+/// Make a prepared chroot fit a `uid-range` build (M7a), whose builder is
+/// root in its namespace (`sandboxUid() == 0`): the root becomes 0755
+/// (`chroot.cc`: 0755 when the build user has more than one id) and
+/// `/etc/passwd` and `/etc/group` name uid and gid 0 for `nixbld`, as
+/// upstream writes them. The daemon then gives the root and `/etc` to the
+/// build's ids (upstream's `chown` and `chownToBuilder(etc)`).
+pub fn adapt_for_uid_range(root: &Path, sandbox_build_dir: &Path) -> io::Result<()> {
+    fs::set_permissions(root, fs::Permissions::from_mode(0o755))?;
+    let etc = root.join("etc");
+    fs::write(
+        etc.join("passwd"),
+        format!(
+            "root:x:0:0:Nix build user:{home}:/noshell\n\
+             nixbld:x:0:0:Nix build user:{home}:/noshell\n\
+             nobody:x:65534:65534:Nobody:/:/noshell\n",
+            home = sandbox_build_dir.display()
+        ),
+    )?;
+    fs::write(
+        etc.join("group"),
+        "root:x:0:\nnixbld:!:0:\nnogroup:x:65534:\n",
+    )
+}
+
 /// The `/etc/group` upstream writes for a single-uid sandbox.
 pub fn etc_group() -> String {
     format!("root:x:0:\nnixbld:!:{SANDBOX_GID}:\nnogroup:x:65534:\n")

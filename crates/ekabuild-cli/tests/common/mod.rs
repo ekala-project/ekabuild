@@ -263,6 +263,7 @@ fn spawn(
             .env("NIX_CONF_DIR", root.join("etc"))
             .env("NIX_USER_CONF_FILES", "")
             .env("NIX_DAEMON_SOCKET_PATH", &socket)
+            .envs(std::env::var_os("EKABUILD_LOG").map(|v| ("EKABUILD_LOG", v)))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(if serving {

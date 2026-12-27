@@ -10,6 +10,11 @@
 //! - `cas-serve-push-token-file`: enables the push routes, which require
 //!   `Authorization: Bearer <token>`.
 //!
+//! Push routes: `POST cas/v1/push/missing`, `PUT cas/v1/push/pack`, `PUT
+//! cas/v1/push/path/<hashpart>`, and (M7c WP10) `PUT
+//! cas/v1/push/delta-pack` ([`crate::cache_deltas`]): its deltas are listed
+//! in the served manifests and served from `cas/v1/d/<hex>.ekbp`.
+//!
 //! Trust model (§8):
 //! - **Readers are not authenticated.** Like `nix-serve`, anyone who can
 //!   connect may `GET`/`HEAD` the static layout synthesised by
@@ -69,6 +74,7 @@ use hyper_util::rt::TokioIo;
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 
+use crate::cache_deltas::{DELTA_PACK_PREFIX, DeltaPacks};
 use crate::state::Daemon;
 
 type Body = BoxBody<Bytes, io::Error>;
@@ -101,6 +107,7 @@ struct Server {
     daemon: Arc<Daemon>,
     source: LayoutSource,
     push_token: Option<String>,
+    deltas: Arc<DeltaPacks>,
 }
 
 fn read_secret(what: &str, file: &str) -> Result<String, String> {
@@ -145,17 +152,23 @@ pub(crate) async fn start(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos() as u64)
         .unwrap_or_default();
+    let deltas = Arc::new(
+        DeltaPacks::open(&daemon.store.state_dir().join("delta-packs"))
+            .map_err(|e| format!("opening the delta packs: {e}"))?,
+    );
     let source = LayoutSource::new(
         Arc::new(DaemonStore(Arc::clone(daemon))),
         daemon.store_dir().clone(),
         Some(daemon.store_dir_path.clone()),
         keys,
     )
-    .with_pack_scope(PackScope::PerPath { epoch });
+    .with_pack_scope(PackScope::PerPath { epoch })
+    .with_deltas(deltas.clone());
     let server = Arc::new(Server {
         daemon: Arc::clone(daemon),
         source,
         push_token,
+        deltas,
     });
     eprintln!(
         "ekabuildd: serving the store as a binary cache on http://{addr}{}",
@@ -313,6 +326,12 @@ fn parse_range(value: &str, size: u64) -> Option<Result<(u64, u64), ()>> {
 
 async fn serve(server: &Arc<Server>, req: Request<Incoming>, path: String) -> Response<Body> {
     let head = req.method() == Method::HEAD;
+    if path.starts_with(DELTA_PACK_PREFIX) {
+        return match server.deltas.pack(&path) {
+            Some(pack) => serve_pack(req, pack, head).await,
+            None => status(StatusCode::NOT_FOUND, "not found"),
+        };
+    }
     if path.starts_with(LOCAL_PACK_PREFIX) {
         let s = Arc::clone(server);
         return match tokio::task::spawn_blocking(move || s.source.path_pack(&path)).await {
@@ -547,6 +566,18 @@ async fn push(server: &Arc<Server>, req: Request<Incoming>, route: &str) -> Resp
             let s = Arc::clone(server);
             blocking(move || ingest_pack(&s, &body)).await
         }
+        (Method::PUT, "delta-pack") => {
+            let body = match read_body(req, MAX_PACK_BODY).await {
+                Ok(b) => b,
+                Err(r) => return r,
+            };
+            let s = Arc::clone(server);
+            blocking(move || match s.deltas.ingest(&body) {
+                Ok(url) => Ok(status(StatusCode::OK, &url)),
+                Err(e) => Err(bad_request(format!("bad delta pack: {e}"))),
+            })
+            .await
+        }
         (Method::PUT, r) if r.starts_with("path/") => {
             let hp = r.trim_start_matches("path/").to_owned();
             let body = match read_body(req, MAX_MANIFEST_BODY).await {
@@ -556,7 +587,9 @@ async fn push(server: &Arc<Server>, req: Request<Incoming>, route: &str) -> Resp
             let s = Arc::clone(server);
             blocking(move || commit_path(&s, &hp, &body)).await
         }
-        (_, "missing" | "pack") => status(StatusCode::METHOD_NOT_ALLOWED, "method not allowed"),
+        (_, "missing" | "pack" | "delta-pack") => {
+            status(StatusCode::METHOD_NOT_ALLOWED, "method not allowed")
+        }
         (_, r) if r.starts_with("path/") => {
             status(StatusCode::METHOD_NOT_ALLOWED, "method not allowed")
         }

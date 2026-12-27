@@ -69,6 +69,9 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-
 http-body-util = "0.1.5"
 hyper = { version = "1.13", features = ["http1", "server"] }
 hyper-util = { version = "0.1.21", features = ["tokio"] }
+# Landlock for the sandbox helper (docs/m7-design.md M7b WP6, concern 52):
+# the abstract-socket scope as upstream, plus filesystem rules.
+landlock = "0.4.7"
 # The M6 peer transport (docs/m6-design.md §2.1, Decision 34): QUIC with
 # node-key dialling, as ekapkgs-cli's `lease`. No n0 discovery, portmapper
 # or metrics. Confined to ekabuild-peer and ekabuildd (and the test lender in

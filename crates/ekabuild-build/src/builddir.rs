@@ -110,6 +110,27 @@ impl BuildDir {
         self.done = true;
         remove(&self.top)
     }
+
+    /// [`Self::cleanup`] for a build that ran as a subordinate uid (M7a):
+    /// if the helper did not hand everything back (it was killed), the
+    /// daemon cannot delete the slot's files, so `reclaim` hands them back
+    /// first and the delete is retried.
+    pub fn cleanup_with(mut self, reclaim: Option<&crate::uids::Reclaim>) -> Result<(), String> {
+        self.done = true;
+        crate::uids::Reclaim::remove_with(reclaim, &self.top, remove)
+    }
+
+    /// [`Self::keep`] for a build that ran as a subordinate uid: the kept
+    /// tree is first handed back to the daemon (a no-op after a normal
+    /// hand-back), so it is the daemon's to read and delete later.
+    pub fn keep_with(self, tmp_dir: &Path, reclaim: Option<&crate::uids::Reclaim>) -> PathBuf {
+        if let Some(r) = reclaim
+            && let Err(e) = r.run(&[&self.top])
+        {
+            tracing::warn!("keeping {}: {e}", self.top.display());
+        }
+        self.keep(tmp_dir)
+    }
 }
 
 impl Drop for BuildDir {

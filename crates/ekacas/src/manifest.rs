@@ -57,8 +57,8 @@ pub const NODE_FILE: u8 = 1;
 /// Node kind byte of the root node: a symlink.
 pub const NODE_SYMLINK: u8 = 2;
 
-const LOCATION_LEN: usize = 1 + DIGEST_LEN + 4 + 8 + 4;
-const DELTA_LEN: usize = 2 * DIGEST_LEN + 4 + 8 + 4;
+pub(crate) const LOCATION_LEN: usize = 1 + DIGEST_LEN + 4 + 8 + 4;
+pub(crate) const DELTA_LEN: usize = 2 * DIGEST_LEN + 4 + 8 + 4;
 
 /// Why a manifest (or a part of one) is invalid.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -154,6 +154,17 @@ pub enum ManifestError {
     /// The delta flag is set with an empty section.
     #[error("delta flag set with no deltas")]
     EmptyDeltas,
+    /// A partial tree (from an `ekm.v2` manifest with a base) where a
+    /// complete one is required.
+    #[error("the tree is partial")]
+    PartialTree,
+    /// The base path of an `ekm.v2` manifest is invalid.
+    #[error("invalid base path '{0}'")]
+    BadBase(String),
+    /// The location bitmap of an `ekm.v2` manifest has bits past its chunk
+    /// list set.
+    #[error("location bitmap has bits past the chunk list")]
+    BadBitmap,
 }
 
 /// The signed statement of a manifest: what `Sig` and `CASSig` cover.
@@ -207,7 +218,7 @@ impl Statement {
     }
 }
 
-fn check_same_dir(dir: &str, path: &str) -> Result<(), ManifestError> {
+pub(crate) fn check_same_dir(dir: &str, path: &str) -> Result<(), ManifestError> {
     let (d, _) = split_store_path(path)?;
     if d != dir {
         return Err(ManifestError::OtherStoreDir(path.to_owned()));
@@ -224,6 +235,7 @@ fn check_same_dir(dir: &str, path: &str) -> Result<(), ManifestError> {
 pub struct Tree {
     directories: Vec<Directory>,
     blob_indexes: BTreeMap<BlobDigest, BlobIndex>,
+    partial: bool,
 }
 
 impl Tree {
@@ -253,7 +265,29 @@ impl Tree {
         Ok(Self {
             directories,
             blob_indexes,
+            partial: false,
         })
+    }
+
+    /// A **partial** tree: the directories and blob indexes an `ekm.v2`
+    /// manifest with a base carries ([`crate::manifest_v2`]), the rest
+    /// being those of the base path, which the client holds. Directories
+    /// are in the given order. A partial tree is never encoded as `ekm.v1`
+    /// ([`PathManifest::validate`] rejects it).
+    pub fn partial(
+        directories: Vec<Directory>,
+        blob_indexes: BTreeMap<BlobDigest, BlobIndex>,
+    ) -> Self {
+        Self {
+            directories,
+            blob_indexes,
+            partial: true,
+        }
+    }
+
+    /// Whether this tree is [partial](Self::partial).
+    pub fn is_partial(&self) -> bool {
+        self.partial
     }
 
     /// The directories, root first, in walk order.
@@ -277,10 +311,10 @@ impl Tree {
 }
 
 /// A walk of a tree from its root.
-struct Walk {
-    order: Vec<DirectoryDigest>,
-    blobs: BTreeMap<BlobDigest, u64>,
-    file_bytes: u64,
+pub(crate) struct Walk {
+    pub(crate) order: Vec<DirectoryDigest>,
+    pub(crate) blobs: BTreeMap<BlobDigest, u64>,
+    pub(crate) file_bytes: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -289,7 +323,7 @@ struct DirInfo {
     file_bytes: u64,
 }
 
-fn walk<'a>(
+pub(crate) fn walk<'a>(
     root: &Node,
     get: impl Fn(&DirectoryDigest) -> Option<&'a Directory>,
 ) -> Result<Walk, ManifestError> {
@@ -380,7 +414,7 @@ fn walk<'a>(
     })
 }
 
-fn check_blobs(
+pub(crate) fn check_blobs(
     needed: &BTreeMap<BlobDigest, u64>,
     have: &BTreeMap<BlobDigest, BlobIndex>,
 ) -> Result<(), ManifestError> {
@@ -424,7 +458,7 @@ pub fn is_valid_pack_url(url: &str) -> bool {
         })
 }
 
-fn check_location(loc: &Location, min_len: usize) -> Result<(), ManifestError> {
+pub(crate) fn check_location(loc: &Location, min_len: usize) -> Result<(), ManifestError> {
     if !is_valid_pack_url(&loc.pack) {
         return Err(ManifestError::BadPackUrl(loc.pack.to_string()));
     }
@@ -537,6 +571,9 @@ impl PathManifest {
     /// would: statement syntax, signatures, the tree against the root, and
     /// file sizes against `nar_size`.
     pub fn validate(&self) -> Result<(), ManifestError> {
+        if self.tree.partial {
+            return Err(ManifestError::PartialTree);
+        }
         self.statement.validate()?;
         for s in self.sigs.iter().chain(&self.cas_sigs) {
             check_signature(s)?;
@@ -802,13 +839,14 @@ impl PathManifest {
             tree: Tree {
                 directories,
                 blob_indexes,
+                partial: false,
             },
             layout,
         })
     }
 }
 
-fn check_signature(s: &Signature) -> Result<(), ManifestError> {
+pub(crate) fn check_signature(s: &Signature) -> Result<(), ManifestError> {
     let text = s.to_string();
     if text.len() > MAX_STRING_LEN || Signature::parse(&text).as_ref() != Ok(s) {
         return Err(ManifestError::BadSignature(text));
@@ -816,15 +854,15 @@ fn check_signature(s: &Signature) -> Result<(), ManifestError> {
     Ok(())
 }
 
-fn put_u32(out: &mut Vec<u8>, v: u32) {
+pub(crate) fn put_u32(out: &mut Vec<u8>, v: u32) {
     out.extend_from_slice(&v.to_le_bytes());
 }
 
-fn put_u64(out: &mut Vec<u8>, v: u64) {
+pub(crate) fn put_u64(out: &mut Vec<u8>, v: u64) {
     out.extend_from_slice(&v.to_le_bytes());
 }
 
-fn put_count(out: &mut Vec<u8>, n: usize) -> Result<(), ManifestError> {
+pub(crate) fn put_count(out: &mut Vec<u8>, n: usize) -> Result<(), ManifestError> {
     let n = u32::try_from(n).map_err(|_| ManifestError::CountTooLarge("encoded"))?;
     put_u32(out, n);
     Ok(())
@@ -832,12 +870,12 @@ fn put_count(out: &mut Vec<u8>, n: usize) -> Result<(), ManifestError> {
 
 /// Strings are validated to be at most [`MAX_STRING_LEN`] bytes before
 /// encoding, so the length always fits.
-fn put_str(out: &mut Vec<u8>, s: &[u8]) {
+pub(crate) fn put_str(out: &mut Vec<u8>, s: &[u8]) {
     put_u32(out, s.len() as u32);
     out.extend_from_slice(s);
 }
 
-fn put_node(out: &mut Vec<u8>, node: &Node) {
+pub(crate) fn put_node(out: &mut Vec<u8>, node: &Node) {
     match node {
         Node::Directory { digest, size } => {
             out.push(NODE_DIRECTORY);
@@ -861,16 +899,16 @@ fn put_node(out: &mut Vec<u8>, node: &Node) {
     }
 }
 
-fn put_loc(out: &mut Vec<u8>, pack: u32, loc: &Location) {
+pub(crate) fn put_loc(out: &mut Vec<u8>, pack: u32, loc: &Location) {
     put_u32(out, pack);
     put_u64(out, loc.offset);
     put_u32(out, loc.record_len);
 }
 
-struct Reader<'a>(&'a [u8]);
+pub(crate) struct Reader<'a>(pub(crate) &'a [u8]);
 
 impl<'a> Reader<'a> {
-    fn take(&mut self, n: usize) -> Result<&'a [u8], ManifestError> {
+    pub(crate) fn take(&mut self, n: usize) -> Result<&'a [u8], ManifestError> {
         if self.0.len() < n {
             return Err(ManifestError::Truncated);
         }
@@ -879,26 +917,26 @@ impl<'a> Reader<'a> {
         Ok(head)
     }
 
-    fn array<const N: usize>(&mut self) -> Result<[u8; N], ManifestError> {
+    pub(crate) fn array<const N: usize>(&mut self) -> Result<[u8; N], ManifestError> {
         let mut a = [0u8; N];
         a.copy_from_slice(self.take(N)?);
         Ok(a)
     }
 
-    fn u8(&mut self) -> Result<u8, ManifestError> {
+    pub(crate) fn u8(&mut self) -> Result<u8, ManifestError> {
         Ok(self.array::<1>()?[0])
     }
 
-    fn u32(&mut self) -> Result<u32, ManifestError> {
+    pub(crate) fn u32(&mut self) -> Result<u32, ManifestError> {
         Ok(u32::from_le_bytes(self.array()?))
     }
 
-    fn u64(&mut self) -> Result<u64, ManifestError> {
+    pub(crate) fn u64(&mut self) -> Result<u64, ManifestError> {
         Ok(u64::from_le_bytes(self.array()?))
     }
 
     /// A count of entries of at least `min` bytes each.
-    fn count(&mut self, min: usize, what: &'static str) -> Result<usize, ManifestError> {
+    pub(crate) fn count(&mut self, min: usize, what: &'static str) -> Result<usize, ManifestError> {
         let n = self.u32()? as usize;
         if n > self.0.len() / min {
             return Err(ManifestError::CountTooLarge(what));
@@ -906,7 +944,7 @@ impl<'a> Reader<'a> {
         Ok(n)
     }
 
-    fn bytes(&mut self, what: &'static str) -> Result<&'a [u8], ManifestError> {
+    pub(crate) fn bytes(&mut self, what: &'static str) -> Result<&'a [u8], ManifestError> {
         let len = self.u32()? as usize;
         if len > MAX_STRING_LEN {
             return Err(ManifestError::BadString(what));
@@ -914,14 +952,14 @@ impl<'a> Reader<'a> {
         self.take(len)
     }
 
-    fn string(&mut self, what: &'static str) -> Result<String, ManifestError> {
+    pub(crate) fn string(&mut self, what: &'static str) -> Result<String, ManifestError> {
         let b = self.bytes(what)?;
         std::str::from_utf8(b)
             .map(str::to_owned)
             .map_err(|_| ManifestError::BadString(what))
     }
 
-    fn node(&mut self) -> Result<Node, ManifestError> {
+    pub(crate) fn node(&mut self) -> Result<Node, ManifestError> {
         Ok(match self.u8()? {
             NODE_DIRECTORY => Node::Directory {
                 digest: DirectoryDigest::from_bytes(self.array()?),
@@ -944,7 +982,7 @@ impl<'a> Reader<'a> {
         })
     }
 
-    fn signatures(&mut self) -> Result<BTreeSet<Signature>, ManifestError> {
+    pub(crate) fn signatures(&mut self) -> Result<BTreeSet<Signature>, ManifestError> {
         let n = self.count(4, "signature")?;
         let mut out = BTreeSet::new();
         let mut prev: Option<Signature> = None;
@@ -964,7 +1002,7 @@ impl<'a> Reader<'a> {
         Ok(out)
     }
 
-    fn location(
+    pub(crate) fn location(
         &mut self,
         urls: &[Arc<str>],
         used: &mut [bool],

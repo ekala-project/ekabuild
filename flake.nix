@@ -53,6 +53,8 @@
         {
           module = pkgs.callPackage ./nix/tests/module.nix args;
           m3-builds = pkgs.callPackage ./nix/tests/m3-builds.nix args;
+          # M7a WP5 (docs/m7-design.md §2.4): per-build subuids.
+          uid-isolation = pkgs.callPackage ./nix/tests/uid-isolation.nix args;
           # Needs the network: run its driver outside the build sandbox.
           dogfood = pkgs.callPackage ./nix/tests/dogfood.nix args;
 
@@ -122,6 +124,12 @@
             inherit (args) module;
             nixPin = nix-upstream.packages.${system}.nix;
           };
+          # The same with `placement-estimates = history` (M7d).
+          bench-remote-history = pkgs.callPackage ./conformance/bench/remote/bench.nix {
+            inherit (args) module;
+            nixPin = nix-upstream.packages.${system}.nix;
+            estimates = "history";
+          };
           bench-remote-smoke = pkgs.callPackage ./conformance/bench/remote/bench.nix {
             inherit (args) module;
             nixPin = nix-upstream.packages.${system}.nix;
@@ -174,6 +182,96 @@
           grep -q '^DelegateSubgroup=supervisor' $out/ekabuild.service
           grep -q 'ekabuildd --coexistence owner' $out/ekabuild.service
           grep -q '^ListenStream=/nix/var/nix/daemon-socket/socket' $out/ekabuild.socket
+        '';
+
+      # M7a WP4: `buildUsers = "subuid"` with AppArmor and the roots daemon
+      # renders the subordinate ranges, the NNP-free sibling unit, a daemon
+      # that keeps NoNewPrivileges and its fd store, the AppArmor policy
+      # (parsed by apparmor_parser) and upstream's roots daemon.
+      moduleSubuidUnits =
+        pkgs:
+        let
+          system = pkgs.stdenv.hostPlatform.system;
+          stub = pkgs.runCommand "ekabuild-stub" { meta.mainProgram = "ekabuildd"; } ''
+            mkdir -p $out/bin
+            touch $out/bin/ekabuildd $out/bin/ekabuild-sandbox
+          '';
+          eval = nixpkgs.lib.nixosSystem {
+            inherit system;
+            modules = [
+              self.nixosModules.ekabuild
+              {
+                services.ekabuild = {
+                  enable = true;
+                  storeDir = "/ekabuild/nix/store";
+                  stateDir = "/ekabuild/nix/var/nix";
+                  logDir = "/ekabuild/nix/var/log/nix";
+                  socketPath = "/run/ekabuild/socket";
+                  buildUsers = "subuid";
+                  rootsDaemon.enable = true;
+                  # Only the unit texts matter here, not the Rust build.
+                  package = nixpkgs.lib.mkForce stub;
+                };
+                security.apparmor.enable = true;
+                fileSystems."/" = {
+                  device = "none";
+                  fsType = "tmpfs";
+                };
+                boot.loader.grub.enable = false;
+                system.stateVersion = "26.11";
+              }
+            ];
+          };
+          inherit (eval.config.systemd) units;
+          user = eval.config.users.users.ekabuild;
+          failed = map (a: a.message) (builtins.filter (a: !a.assertion) eval.config.assertions);
+          profile = pkgs.writeText "ekabuildd" eval.config.security.apparmor.policies.ekabuildd.profile;
+          userUnits = self.packages.${system}.ekabuild-user-units.override { ekabuild = stub; };
+        in
+        assert nixpkgs.lib.assertMsg (failed == [ ]) (nixpkgs.lib.concatLines failed);
+        assert
+          user.subUidRanges == [
+            {
+              startUid = 805306368;
+              count = 8388608;
+            }
+          ];
+        assert user.subGidRanges != [ ];
+        pkgs.runCommand "ekabuild-module-subuid-units" { nativeBuildInputs = [ pkgs.apparmor-parser ]; } ''
+          mkdir $out
+          cp ${units."ekabuild.service".unit}/ekabuild.service \
+             ${units."ekabuild-userns.service".unit}/ekabuild-userns.service \
+             ${units."ekabuild-roots.service".unit}/ekabuild-roots.service \
+             ${units."ekabuild-roots.socket".unit}/ekabuild-roots.socket $out/
+          cp ${eval.config.environment.etc."ekabuild/nix.conf".source} $out/nix.conf
+          cp ${profile} $out/apparmor-ekabuildd
+          # The daemon keeps NNP and an fd store; the sibling has no NNP.
+          grep -q '^NoNewPrivileges=true' $out/ekabuild.service
+          grep -q '^FileDescriptorStoreMax=8' $out/ekabuild.service
+          grep -q '^Wants=.*ekabuild-userns.service' $out/ekabuild.service
+          grep -q '^NoNewPrivileges=false' $out/ekabuild-userns.service
+          grep -q 'ekabuild-sandbox --userns-serve /run/ekabuild-userns/socket 805306368:8388608 805306368:8388608' \
+            $out/ekabuild-userns.service
+          grep -q '^RuntimeDirectory=ekabuild-userns' $out/ekabuild-userns.service
+          grep -q '^build-uid-broker = subuid' $out/nix.conf
+          grep -q '^build-userns-socket = /run/ekabuild-userns/socket' $out/nix.conf
+          grep -q '^use-roots-daemon = true' $out/nix.conf
+          grep -q 'store roots-daemon --store local' $out/ekabuild-roots.service
+          grep -q '^ListenStream=/ekabuild/nix/var/nix/gc-roots-socket/socket' $out/ekabuild-roots.socket
+          grep -q '^FileDescriptorName=nix-roots-daemon.socket' $out/ekabuild-roots.socket
+          # The policy names the package's binaries and parses.
+          grep -qF '@{ekabuild_bin} = ${stub}/bin' $out/apparmor-ekabuildd
+          apparmor_parser --skip-kernel-load --skip-cache --base ${pkgs.apparmor-profiles}/etc/apparmor.d \
+            -I ${pkgs.apparmor-profiles}/etc/apparmor.d $out/apparmor-ekabuildd
+          # The generic profile too (default attachment paths).
+          apparmor_parser --skip-kernel-load --skip-cache \
+            -I ${pkgs.apparmor-profiles}/etc/apparmor.d ${./nix/apparmor/ekabuildd}
+          # The rootless units render.
+          u=${userUnits}/share/systemd/user
+          grep -q '^ExecStart=.*ekabuildd --coexistence isolated' $u/ekabuild.service
+          grep -q '^Delegate=yes' $u/ekabuild.service
+          ! grep -q '^NoNewPrivileges' $u/ekabuild.service
+          grep -q '^build-userns-spawn = true' ${userUnits}/share/ekabuild/nix.conf
         '';
 
       # The peer options (M6 WP9): a peer with a node key, roles, relays,
@@ -285,6 +383,9 @@
         # `ekabuild-difftest` with the pinned C++ daemon, the corpus and
         # builder tools filled in (see nix/difftest.nix).
         difftest = (difftestFor pkgs).wrapper;
+        # Rootless mode C: `systemd --user` units (nix/user-unit.nix);
+        # override storeDir, buildUsers, … with `.override`.
+        ekabuild-user-units = pkgs.callPackage ./nix/user-unit.nix { inherit ekabuild; };
       });
 
       apps = forAllSystems (pkgs: {
@@ -350,6 +451,36 @@
               }
             );
           meta.description = "Local benchmark: substitution and small builds, C++ daemon vs ekabuildd";
+        };
+        # nix run .#bench-uid -- [--rounds N] [--work DIR] [--ekabuildd PATH] [--keep]
+        # M7a (docs/m7-design.md §2.4): the bench workload with 200 tiny
+        # sandboxed builds through ekabuildd, `build-uid-broker = single`
+        # vs `subuid`. Needs this user's /etc/subuid range and newuidmap.
+        bench-uid = {
+          type = "app";
+          program =
+            let
+              system = pkgs.stdenv.hostPlatform.system;
+            in
+            pkgs.lib.getExe (
+              pkgs.writeShellApplication {
+                name = "ekabuild-bench-uid";
+                runtimeInputs = [
+                  pkgs.coreutils
+                  pkgs.gawk
+                  pkgs.gnugrep
+                ];
+                runtimeEnv = {
+                  NIX_BIN = "${nix-upstream.packages.${system}.nix-cli}/bin";
+                  EKABUILDD = pkgs.lib.getExe' self.packages.${system}.ekabuild "ekabuildd";
+                  BUSYBOX = "${pkgs.pkgsStatic.busybox}";
+                  SANDBOX_SHELL = "${sandboxShellFor system}/bin/busybox";
+                  BENCH_NIX = "${./conformance/bench/bench.nix}";
+                };
+                text = ''exec ${pkgs.bash}/bin/bash ${./conformance/bench/uid/bench.sh} "$@"'';
+              }
+            );
+          meta.description = "M7a benchmark: ekabuildd with build-uid-broker = single vs subuid";
         };
         # nix run .#bench-update-delta -- [--scenarios daily,daily-b,weekly,e1]
         #   [--work DIR] [--keep] [--no-rollback] [--json FILE]
@@ -550,10 +681,20 @@
           # The peer and lease options render and assert (M6 WP9).
           module-peer-units = modulePeerUnits pkgs;
 
+          # M7a WP4: the subuid, AppArmor and roots-daemon options render;
+          # the AppArmor profiles parse.
+          module-subuid-units = moduleSubuidUnits pkgs;
+
           # Builds through the socket with the namespace sandbox on (no
           # fallback): sandboxed, fixed-output and failing derivations, then
           # `nix-store --verify --check-contents`. Needs KVM.
           vm-m3-builds = vm.m3-builds;
+
+          # M7a WP5: `buildUsers = "subuid"` with the sibling unit, AppArmor
+          # and the roots daemon: distinct slot uids, no cross access from a
+          # slot uid on the host, uid-range, keep-failed, fd store restart.
+          # Needs KVM.
+          vm-uid-isolation = vm.uid-isolation;
 
           # M5 WP9 (docs/m5-design.md §8.1–8.2), ekabuildd as the
           # orchestrator; all need KVM:

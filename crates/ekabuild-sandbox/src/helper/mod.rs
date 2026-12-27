@@ -6,8 +6,10 @@
 use std::io::Write;
 
 mod isolation;
+mod landlock;
 mod mounts;
 mod netlink;
+mod pasta;
 mod probe;
 mod procs;
 mod stage1;
@@ -29,6 +31,8 @@ pub fn main() -> ! {
         [flag] if flag == crate::userns::ANCHOR_ARG => userns::run_anchor(),
         [flag, fd] if flag == crate::userns::CHECK_ARG => userns::run_check(fd),
         [flag, rest @ ..] if flag == crate::userns::SERVE_ARG => userns::run_serve(rest),
+        [flag, rest @ ..] if flag == pasta::LAUNCH_ARG => pasta::run_launcher(rest),
+        [flag, rest @ ..] if flag == crate::userns::CHOWN_ARG => userns::run_chown(rest),
         _ => {
             setup_failure_message(
                 "ekabuild-sandbox takes no arguments; it reads its spec from stdin",

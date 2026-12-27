@@ -441,3 +441,50 @@ Full bench, one run per build (rollback rounds: 5; the after weekly row is a rer
 - **The NAR comparison changed meaning.** The M4a note "≈14 s by NAR" was the fixture daemon substituting from a `file://` mirror. On the same loopback server ekabuildd's NAR path took 84 s before WP11: it inserted the same object rows (concern 190). Both paths are now ~45 s, and CAS is not slower than NAR.
 - **Rollback is writeback-bound.** CPU fell 57% (114 → 49 s), but the wall time is the `syncfs` of 7.8 GiB of small files. The after-median of 26.5 s meets ≤ 0.8 × 35 s only just, and single rounds still reach 35 s when other jobs write (concern 191). Update-sized rollbacks halve their CPU; their wall time (1.1–2.0 s either way) is the `syncfs` pair and noise.
 - **After profile** (`profile-after-cold.txt`, weekly cold closure): the DB writer thread is 7% (was 48%); zstd 25%, BLAKE3 17%, SHA-256 11%. Each payload is now decoded twice (fetch, then staging), not four times.
+
+## M7c manifests and delta packing (WP9, WP10; concerns 129, 158, 160)
+
+*Run 2026-12-26 on the same workstation, same harness (`conformance/bench/update-delta/bench.sh`, now `--manifest-v1` for the M4b caches) and mirror. Raw JSON and the fixture push summaries are in `results/m7c-transfer/` (`bench.json` the final run; `bench-run1.json` the first run, before the two fixes below; `bench-m4b-caches.json` this client on the M4b caches, as a same-day baseline). Offline manifest sizes: `crates/ekacas/examples/manifest_v2_measure.rs`.*
+
+### What changed
+
+- **`ekm.v2`** (`crates/ekacas/FORMATS.md` §8, Decision 36). Locations carry no digest: a bitmap over the manifest's sorted chunk list, then `(pack, offset, len)` per set bit. A manifest may be **relative to a base path** (the same package in a listed generation): it carries only the directories not in the base's tree, the blob indexes of files neither in the base nor produced by a delta from it, locations for chunks the base lacks, and the deltas (from the base's blobs, plus all deltas of targets that have none from the base). The client asks `cas/v1/m2/<hash>-<base hash>.ekm` for at most two local paths of the same name (the delta base rule), then the complete `cas/v1/m2/<hash>.ekm`, then `ekm.v1`; anything missing from its CAS or a delta that does not apply retries the path once with the complete manifest. A cache advertises `CASManifests: v1 v2`; `ekabuild push --manifest-version 2` (default) writes both versions.
+- **Delta packs per base generation.** Each `--delta-base` is one generation (`R1,R2,…` roots); deltas are packed by the set of generations holding their base path, newest generation first, each group its own pack sequence. The bench pushes one `--delta-base` per earlier revision.
+- **Client:** the deltas of one fetched run are applied in parallel (4); with contiguous deltas a run holds a path's whole set. `downloadSize` counts the chosen delta per file.
+- **Push:** deltas are journaled; HTTP targets upload them to `push/delta-pack`.
+
+### Manifest sizes (offline, the weekly M4b cache, zstd 19)
+
+| Update | `ekm.v1` | complete `ekm.v2` | `ekm.v2` relative to the base | What the based ones carry |
+|---|---|---|---|---|
+| weekly (764 paths, 762 with a base) | 21.8 MiB | 19.8 MiB | **4.5 MiB** | 6,435 of 26,876 directories, 98 of 7,693 blob indexes, 17,504 of 454,687 locations, 10,134 deltas |
+| daily-b (23) | 1.26 | 1.14 | 0.10 | |
+| daily (6) | 1.25 | 1.13 | 0.12 | |
+| E1 (93, 44 with a base) | 1.59 | 1.46 | 0.33 | |
+
+Eliding digests alone saves only 9%: at level 19 zstd already finds each location's digest in the blob index before it. The base is what counts: the locations of everything the client holds go, and so do the blob indexes of rebuilt files (their deltas produce them). What remains is mostly the changed directories (a rebuilt file changes every directory above it; 5.4 MiB raw).
+
+### Results (MiB; final run)
+
+| Scenario | Stock | M4b CAS (7.36× …) | **M7c CAS** (data + metadata) | **Stock / CAS** | Manifests (share) | Requests (M4a → M4b → M7c) | Pack ranges | Update wall time (same-day M4b caches) | Rollback bytes | Rollback median |
+|---|---|---|---|---|---|---|---|---|---|---|
+| daily | 129.7 | 26.7 (4.85×) | **25.5** (25.4 + 0.1) | **5.08×** | 0.1 (0.5%) | 77 → 48 → **24** | 16 | 3.0 s | 0 | 1.25 s |
+| daily-b | 134.1 | 41.0 (3.27×) | **40.2** (40.1 + 0.1) | **3.34×** | 0.1 (0.3%) | 114 → 155 → **94** | 67 (128) | 3.9 s (3.9 s) | 0 | 1.23 s |
+| weekly | 1797.3 | 244.2 (7.36×) | **223.9** (219.4 + 4.6) | **8.03×** | 4.5 (**2.0%**) | 1695 → 7354 → **2433** | 1649 (6570) | 46.8 s (54.9 s) | 0 | 23.2 s |
+| E1 | 185.9 | 27.5 (6.77×) | **26.2** (25.6 + 0.6) | **7.09×** | 0.3 (1.1%; 2.3% with the listing) | 213 → 215 → **215** | 88 | 5.9 s | 0 | 1.79 s |
+
+- **Every M7c transfer target is met** (`docs/m7-design.md` §4): weekly 8.03× (≥ 7.8), E1 7.09× (≥ 7.0), manifests 2.0% and 1.1% of the transfer (≤ 3%), weekly requests 2433 (≤ 1.5 × 1695 = 2542), daily and daily-b better than M4b, **rollback 0 bytes and 0 requests** in every round. The weekly manifest bytes match the offline estimate (4.5 MiB).
+- **Data fell slightly too** (weekly 222.3 → 219.4 MiB, daily-b 39.7 → 40.1 MiB up by the remaining forced deltas below); not analysed further.
+- **Range requests**: weekly pack ranges 6570 → 1649 (one run per path's deltas instead of one per delta); 765 manifest requests (one 404: a base candidate the publisher had not listed).
+- **Fixture push**: unchanged delta work (R-2d 10,441 deltas, as M4b); R-1d and R0 reused 10 and 19 deltas from the journal (identical `(target, base)` pairs published by the previous revision's push). `ekm.v2` adds 53 MiB of manifests to the 3.7 GiB cache during the transition window (v1 49 MiB).
+
+### Fixes made while measuring
+
+1. **Serial delta application.** The first run's weekly update took 87 s (M4b 51 s): with one path's deltas contiguous, a run held hundreds of them and `fetch_run` applied them one after another. Applying four at a time: 46.8 s, faster than this client on the M4b caches (54.9 s the same day).
+2. **Deltas from other bases.** The first run's daily-b was 41.5 MiB (3.24×, a 1% regression): a based manifest kept only the deltas from its base's blobs, so a file whose only good delta came from another base held locally (another same-name path) was fetched as chunks. A simulation of both clients' choices reproduced the 1.6 MiB; based manifests now keep every delta of targets that have none from the base (+53 entries on the weekly update), and daily-b is 40.2 MiB (3.34×). Tried and dropped: keeping a delta target's blob index unless its delta is ≤ 1/4 of the chunks it replaces (so a client could pick chunks): daily-b data unchanged, weekly manifests 4.5 → 6.6 MiB. The fixture's based manifests were regenerated with the fixed publisher code (`manifest_v2_measure --rewrite`, the same `ManifestV2::based` that push calls) rather than re-pushed.
+
+### Caveats
+
+- Base discovery is a client-side guess by name (two candidates at most); a client on a generation the publisher did not list pays a 404 per path and gets the complete `ekm.v2` (still 9% below `ekm.v1`).
+- The changed directories are now most of the based manifests; a directory delta against the base's would shrink them further, but needs a format change.
+- Wall times and rollback medians come from a shared machine (other agents' builds and tests); bytes and requests are exact.

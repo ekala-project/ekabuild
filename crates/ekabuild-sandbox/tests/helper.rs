@@ -61,7 +61,7 @@ fn env_is_exactly_the_spec() {
     let spec = SandboxSpec {
         builder: tool("env"),
         args: vec![],
-        env: env.clone(),
+        env: env.iter().map(|(k, v)| (k.into(), v.into())).collect(),
         ..sh_spec("", dir.path())
     };
     // The test process has plenty of its own env (PATH, HOME…); none of it
@@ -171,14 +171,49 @@ fn hardening_and_limits() {
         assert!(out.builder_output().starts_with("nnp 0\n"));
     }
 
-    // Landlock is best-effort: a setup debug line, then the build runs.
+    // Landlock (concern 52) is best effort and silent: the log starts with
+    // the builder's output whatever the kernel supports.
     let mut spec = sh_spec("echo ran", dir.path());
     spec.hardening.landlock = true;
     let out = run(&spec);
     exited(&out, 0);
-    let log = String::from_utf8_lossy(&out.log);
-    assert!(log.starts_with("landlock: "), "{log:?}");
+    assert!(out.log.starts_with(b"\x02\n"), "{:?}", out.log);
     assert_eq!(out.builder_output(), "ran\n");
+}
+
+/// Landlock's abstract unix socket scope (ABI 6), as upstream: the builder
+/// cannot connect to an abstract socket made outside its domain (the
+/// CVE-2024-27297 channel of a build sharing the host's network).
+#[test]
+fn landlock_scopes_abstract_sockets() {
+    use std::os::linux::net::SocketAddrExt;
+    use std::os::unix::net::{SocketAddr, UnixListener};
+    let abi = ekabuild_sys::sandbox::landlock_abi().unwrap_or(0);
+    let Some(socat) = common::try_tool("socat") else {
+        eprintln!("SKIPPED: no socat on PATH");
+        return;
+    };
+    if abi < 6 {
+        eprintln!("SKIPPED: Landlock ABI {abi} has no abstract socket scope");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let name = format!("ekabuild-landlock-test-{}", std::process::id());
+    let addr = SocketAddr::from_abstract_name(name.as_bytes()).unwrap();
+    let _listener = UnixListener::bind_addr(&addr).unwrap();
+    let script = format!(
+        "{} -u OPEN:/dev/null ABSTRACT-CONNECT:{name} 2>/dev/null; echo \"connect $?\"",
+        socat.display()
+    );
+    let mut spec = sh_spec(&script, dir.path());
+    spec.hardening.landlock = false;
+    let out = run(&spec);
+    exited(&out, 0);
+    assert_eq!(out.builder_output(), "connect 0\n");
+    spec.hardening.landlock = true;
+    let out = run(&spec);
+    exited(&out, 0);
+    assert_ne!(out.builder_output(), "connect 0\n");
 }
 
 #[test]
@@ -289,7 +324,7 @@ fn large_output_and_spec() {
         r#"printf %s "$BIG" | wc -c; i=0; while [ $i -lt 2000 ]; do echo line $i; i=$((i+1)); done"#,
         dir.path(),
     );
-    spec.env.insert("BIG".into(), big);
+    spec.env.insert("BIG".into(), big.into());
     let out = run(&spec);
     exited(&out, 0);
     let output = out.builder_output();
@@ -564,4 +599,149 @@ fn killing_the_helper_kills_the_builder() {
         assert!(Instant::now() < deadline, "builder survived: {stat}");
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+/// Concern 34: a daemon `SIGKILL` closes the lifeline (the kernel closes
+/// its end of the pipe), and the helper kills the whole tree, including a
+/// double-forked orphan and a `setsid` escape.
+#[test]
+fn daemon_sigkill_cancels_the_whole_tree() {
+    let dir = tempfile::tempdir().unwrap();
+    let setsid = common::try_tool("setsid");
+    let script = format!(
+        r#"
+        sleep 1000 & echo $! >> pids
+        ( /bin/sh -c 'echo $$ >> pids; exec sleep 1000' & )
+        {}
+        echo started; sleep 1000
+    "#,
+        setsid.as_ref().map_or(String::new(), |s| format!(
+            "( {} /bin/sh -c 'echo $$ >> pids; exec sleep 1000' </dev/null >/dev/null 2>&1 & )",
+            s.display()
+        ))
+    );
+    let mut spec = sh_spec(&script, dir.path());
+    spec.lifeline = true;
+    let (read, mut write) = std::io::pipe().unwrap();
+    write.write_all(&spec.to_line()).unwrap();
+    let mut helper = Command::new(common::HELPER)
+        .stdin(Stdio::from(read))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // The stand-in daemon holds the only other copy of the lifeline.
+    let mut daemon = Command::new(tool("sleep"))
+        .arg("1000")
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(write))
+        .spawn()
+        .unwrap();
+    let mut stderr = helper.stderr.take().unwrap();
+    let mut log = Vec::new();
+    let mut byte = [0u8];
+    while !log.ends_with(b"started\n") {
+        assert_eq!(stderr.read(&mut byte).unwrap(), 1, "{log:?}");
+        log.push(byte[0]);
+    }
+    // Every process has written its pid.
+    let want = 2 + usize::from(setsid.is_some());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while std::fs::read_to_string(dir.path().join("pids"))
+        .unwrap_or_default()
+        .lines()
+        .count()
+        < want
+    {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    daemon.kill().unwrap();
+    daemon.wait().unwrap();
+    let out = common::read_all(helper.stdout.take().unwrap());
+    helper.wait().unwrap();
+    let report = Report::parse(&out).unwrap();
+    assert!(report.cancelled, "{report:?}");
+    assert_eq!(assert_all_dead(dir.path()), want);
+}
+
+/// Concern 34: when the helper itself is killed, its [`Started`] line gave
+/// the builder's pid, and [`kill_build_session`] kills what the builder's
+/// `PR_SET_PDEATHSIG` does not reach (its children in the session).
+///
+/// [`Started`]: ekabuild_sandbox::Started
+/// [`kill_build_session`]: ekabuild_sandbox::kill_build_session
+#[test]
+fn helper_sigkill_then_session_kill() {
+    use ekabuild_sandbox::HelperLine;
+    let dir = tempfile::tempdir().unwrap();
+    let script = r#"
+        sleep 1000 & echo $! >> pids
+        ( /bin/sh -c 'echo $$ >> pids; exec sleep 1000' & )
+        echo started; sleep 1000
+    "#;
+    let mut spec = sh_spec(script, dir.path());
+    spec.lifeline = true;
+    let mut helper = Command::new(common::HELPER)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = helper.stdin.take().unwrap();
+    stdin.write_all(&spec.to_line()).unwrap();
+    let mut stdout = std::io::BufReader::new(helper.stdout.take().unwrap());
+    let mut line = Vec::new();
+    std::io::BufRead::read_until(&mut stdout, b'\n', &mut line).unwrap();
+    let Ok(HelperLine::Started(started)) = HelperLine::parse(line.trim_ascii_end()) else {
+        panic!("expected the started line first: {line:?}");
+    };
+    let mut stderr = helper.stderr.take().unwrap();
+    let mut log = Vec::new();
+    let mut byte = [0u8];
+    while !log.ends_with(b"started\n") {
+        assert_eq!(stderr.read(&mut byte).unwrap(), 1, "{log:?}");
+        log.push(byte[0]);
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while std::fs::read_to_string(dir.path().join("pids"))
+        .unwrap_or_default()
+        .lines()
+        .count()
+        < 2
+    {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    helper.kill().unwrap();
+    helper.wait().unwrap();
+    // The process group (one signal) and the session's members.
+    assert!(ekabuild_sandbox::kill_build_session(started.started.builder_pid) >= 1);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while std::panic::catch_unwind(|| assert_all_dead(dir.path())).is_err() {
+        assert!(Instant::now() < deadline, "the build's processes survived");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drop(stdin);
+}
+
+/// Concern 34: builder, arguments and environment are bytes, not UTF-8.
+#[test]
+fn non_utf8_arguments_and_environment() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+    let dir = tempfile::tempdir().unwrap();
+    let bytes = |b: &[u8]| OsString::from_vec(b.to_vec());
+    let mut spec = sh_spec(
+        r#"printf '%s|%s' "$1" "$V" | od -An -tx1 | tr -d ' \n'"#,
+        dir.path(),
+    );
+    spec.args.extend([bytes(b"name"), bytes(b"a\xffb")]);
+    spec.env.insert("V".into(), bytes(b"\x80\xfe"));
+    spec.env.insert(bytes(b"N\xff"), "x".into());
+    let line = spec.to_line();
+    assert_eq!(serde_json::from_slice::<SandboxSpec>(&line).unwrap(), spec);
+    let out = run_line(&line);
+    exited(&out, 0);
+    assert_eq!(out.builder_output(), "61ff627c80fe");
 }

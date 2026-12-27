@@ -18,6 +18,8 @@ ekabuild-sys.workspace = true
 # `event` for poll(2) on the pidfd and lifeline, `thread` for NO_NEW_PRIVS
 # and capabilities, `mount` for the chroot.
 rustix = { workspace = true, features = ["event", "thread", "mount"] }
+# Landlock (concern 52): safe wrappers, best effort by ABI.
+landlock.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

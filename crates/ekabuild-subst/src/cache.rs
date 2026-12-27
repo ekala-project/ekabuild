@@ -503,6 +503,17 @@ impl BinaryCache {
         })
     }
 
+    /// Whether the cache publishes `ekm.v2` manifests for its paths
+    /// (`CASManifests: v1 v2`, M7c; `crates/ekacas/FORMATS.md` §6).
+    pub fn has_manifest_v2(&self) -> bool {
+        self.is_cas()
+            && self.info().is_some_and(|i| {
+                i.fields
+                    .get(ekacas::layout::CAS_MANIFESTS_KEY)
+                    .is_some_and(|v| ekacas::layout::lists_manifest_v2(v))
+            })
+    }
+
     /// The key that per-host connection limits are counted under.
     pub(crate) fn host_key(&self) -> String {
         match &self.backend {

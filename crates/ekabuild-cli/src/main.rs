@@ -2,7 +2,8 @@
 //!
 //! ```text
 //! ekabuild push --to <CACHE> [--key FILE]... [--no-nar] [--no-listing]
-//!               [--store-root DIR] [--delta-base PATH]... PATH...
+//!               [--store-root DIR] [--delta-base PATH[,PATH...]]...
+//!               [--manifest-version 1|2] PATH...
 //! ekabuild machines [--json] [--state-dir DIR]
 //! ekabuild lease issue|accept|list|revoke|drain …
 //! ```
@@ -92,13 +93,21 @@ struct PushArgs {
     #[arg(long, value_name = "N", default_value_t = push::PUBLISH_ZSTD_LEVEL,
           value_parser = clap::value_parser!(i32).range(1..=22))]
     zstd_level: i32,
-    /// Publish byte deltas from the generation rooted at PATH (repeatable;
-    /// e.g. the previous releases clients update from): each pushed file
-    /// gets a `zstd --patch-from` delta from the same file of the same
-    /// package there, when it is below --delta-margin of the chunk bytes
-    /// it replaces. Directory targets only; PATH must be on disk.
+    /// Publish byte deltas from the generation rooted at PATH (repeatable,
+    /// one generation each; `PATH,PATH,...` roots one generation at
+    /// several paths; e.g. the previous releases clients update from):
+    /// each pushed file gets a `zstd --patch-from` delta from the same file
+    /// of the same package there, when it is below --delta-margin of the
+    /// chunk bytes it replaces. Deltas are packed per generation, so a
+    /// client's are contiguous. PATH must be on disk.
     #[arg(long = "delta-base", value_name = "PATH")]
     delta_bases: Vec<String>,
+    /// Manifest versions to publish: 1 (`ekm.v1` only) or 2 (`ekm.v1` and
+    /// `ekm.v2`, the latter also relative to each --delta-base generation's
+    /// same package; directory targets).
+    #[arg(long, value_name = "N", default_value_t = 2,
+          value_parser = clap::value_parser!(u8).range(1..=2))]
+    manifest_version: u8,
     /// Publish a delta only if it is smaller than this share of the chunk
     /// bytes a client holding its base would otherwise fetch.
     #[arg(long, value_name = "SHARE", default_value_t = deltas::DEFAULT_MARGIN)]
@@ -181,8 +190,18 @@ fn main() -> ExitCode {
         token_file: a.token_file,
         pack_size: a.pack_size,
         zstd_level: a.zstd_level,
-        delta_bases: a.delta_bases,
+        delta_bases: a
+            .delta_bases
+            .iter()
+            .map(|g| {
+                g.split(',')
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .collect(),
         delta_margin: a.delta_margin,
+        manifest_version: a.manifest_version,
         paths: a.paths,
     };
     let rt = match tokio::runtime::Builder::new_multi_thread()
@@ -199,8 +218,9 @@ fn main() -> ExitCode {
         Ok(r) => {
             if let Some(d) = r.deltas {
                 eprintln!(
-                    "deltas: tried {}, published {} ({} bytes, replacing {} bytes of chunks)",
-                    d.tried, d.published, d.bytes, d.replaced
+                    "deltas: tried {}, published {} ({} bytes, replacing {} bytes of chunks; \
+                     {} from the journal)",
+                    d.tried, d.published, d.bytes, d.replaced, d.journaled
                 );
             }
             eprintln!(

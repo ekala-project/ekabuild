@@ -316,6 +316,13 @@ impl CasSink for DaemonSink {
             _lease: self.daemon.store.objects().ingest_lease(),
         }))
     }
+
+    fn local_paths(&self) -> Result<Vec<StorePath>, SinkError> {
+        self.daemon
+            .store
+            .materialised_paths()
+            .map_err(|e| SinkError::from(e.to_string()))
+    }
 }
 
 /// A CAS session for a push received by the HTTP endpoint

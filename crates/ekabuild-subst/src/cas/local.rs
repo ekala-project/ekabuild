@@ -73,6 +73,17 @@ pub const LOCAL_PACK_PREFIX: &str = "cas/v1/local/";
 /// The priority a served store advertises (as `nix-serve`).
 pub const DEFAULT_PRIORITY: i32 = 30;
 
+/// Published byte deltas a served store can list in its manifests (M7c
+/// WP10: delta packs pushed to ekabuildd's HTTP endpoint).
+pub trait DeltaSource: Send + Sync + std::fmt::Debug {
+    /// The deltas whose target is one of `targets`: `(target, base,
+    /// location)`.
+    fn deltas_for(
+        &self,
+        targets: &[ekacas::BlobDigest],
+    ) -> Vec<(ekacas::BlobDigest, ekacas::BlobDigest, Location)>;
+}
+
 /// One file of the synthesised layout.
 #[derive(Debug)]
 pub enum Item {
@@ -238,6 +249,7 @@ pub struct LayoutSource {
     priority: i32,
     scope: PackScope,
     cache: Mutex<RecordCache>,
+    deltas: Option<Arc<dyn DeltaSource>>,
 }
 
 impl LayoutSource {
@@ -257,7 +269,15 @@ impl LayoutSource {
             priority: DEFAULT_PRIORITY,
             scope: PackScope::Raw,
             cache: Mutex::default(),
+            deltas: None,
         }
+    }
+
+    /// Lists the deltas of `deltas` in served manifests.
+    #[must_use]
+    pub fn with_deltas(mut self, deltas: Arc<dyn DeltaSource>) -> Self {
+        self.deltas = Some(deltas);
+        self
     }
 
     /// Serves packs as `scope` says (default [`PackScope::Raw`]).
@@ -555,6 +575,22 @@ impl LayoutSource {
                     },
                 )
                 .map_err(|e| StoreError::Other(format!("manifest of '{path}': {e}")))?;
+        }
+        if let Some(ds) = &self.deltas {
+            let mut targets: Vec<ekacas::BlobDigest> =
+                ekacas::delta_base::tree_files(&m.tree, &m.statement.root)
+                    .into_iter()
+                    .map(|(_, d, _)| d)
+                    .collect();
+            targets.sort_unstable();
+            targets.dedup();
+            for (t, b, loc) in ds.deltas_for(&targets) {
+                if t != b {
+                    layout
+                        .insert_delta(t, b, loc)
+                        .map_err(|e| StoreError::Other(format!("manifest of '{path}': {e}")))?;
+                }
+            }
         }
         m.layout = layout;
         let bytes = m

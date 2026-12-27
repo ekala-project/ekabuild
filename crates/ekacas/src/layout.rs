@@ -7,6 +7,8 @@
 //! <hashpart>.narinfo              stock + CASRoot / CASManifest / CASSig
 //! cas/v1/config.json              CONFIG_JSON
 //! cas/v1/m/<hashpart>.ekm         manifest; Cache-Control: max-age=300
+//! cas/v1/m2/<hashpart>.ekm        ekm.v2 manifest, complete (M7c)
+//! cas/v1/m2/<hashpart>-<base hashpart>.ekm   ekm.v2 relative to a base
 //! cas/v1/p/<blake3 hex>.ekbp      pack; immutable
 //! cas/v1/r/<hashpart>.ekc         closure listing
 //! ```
@@ -30,6 +32,13 @@ pub const NARINFO_CAS_ROOT: &str = "CASRoot";
 pub const NARINFO_CAS_MANIFEST: &str = "CASManifest";
 /// narinfo key: one `CASSig` (repeatable).
 pub const NARINFO_CAS_SIG: &str = "CASSig";
+/// narinfo key: the complete `ekm.v2` manifest's path (M7c).
+pub const NARINFO_CAS_MANIFEST_V2: &str = "CASManifestV2";
+/// `nix-cache-info` key listing the manifest versions every path of the
+/// cache has (`v1 v2`, M7c). Absent: `v1` only.
+pub const CAS_MANIFESTS_KEY: &str = "CASManifests";
+/// The [`CAS_MANIFESTS_KEY`] value of a cache that publishes both.
+pub const CAS_MANIFESTS_V1_V2: &str = "v1 v2";
 
 /// Prefix of every ekacas v1 file.
 pub const CAS_V1_PREFIX: &str = "cas/v1/";
@@ -83,6 +92,37 @@ pub fn narinfo_path(hash_part: &str) -> Result<String, StorePathError> {
 pub fn manifest_path(hash_part: &str) -> Result<String, StorePathError> {
     check(hash_part)?;
     Ok(format!("{CAS_V1_PREFIX}m/{hash_part}{MANIFEST_EXT}"))
+}
+
+/// `cas/v1/m2/<hashpart>.ekm`: the complete `ekm.v2` manifest.
+pub fn manifest_v2_path(hash_part: &str) -> Result<String, StorePathError> {
+    check(hash_part)?;
+    Ok(format!("{CAS_V1_PREFIX}m2/{hash_part}{MANIFEST_EXT}"))
+}
+
+/// `cas/v1/m2/<hashpart>-<base hashpart>.ekm`: the `ekm.v2` manifest of
+/// `hash_part` relative to base path `base`.
+pub fn manifest_v2_based_path(hash_part: &str, base: &str) -> Result<String, StorePathError> {
+    check(hash_part)?;
+    check(base)?;
+    Ok(format!(
+        "{CAS_V1_PREFIX}m2/{hash_part}-{base}{MANIFEST_EXT}"
+    ))
+}
+
+/// The hash part and (for a based one) the base hash part of an `ekm.v2`
+/// manifest path, if `path` is exactly one.
+pub fn parse_manifest_v2_path(path: &str) -> Option<(&str, Option<&str>)> {
+    let s = strip(path, "m2/", MANIFEST_EXT)?;
+    match s.split_once('-') {
+        None => is_hash_part(s).then_some((s, None)),
+        Some((h, b)) => (is_hash_part(h) && is_hash_part(b)).then_some((h, Some(b))),
+    }
+}
+
+/// Whether a `nix-cache-info` [`CAS_MANIFESTS_KEY`] value lists `v2`.
+pub fn lists_manifest_v2(value: &str) -> bool {
+    value.split_ascii_whitespace().any(|v| v == "v2")
 }
 
 /// `cas/v1/r/<hashpart>.ekc`.
@@ -151,6 +191,25 @@ mod tests {
         assert!(manifest_path("short").is_err());
         assert_eq!(parse_manifest_path(&format!("cas/v1/m/{H}.ekc")), None);
         assert_eq!(parse_manifest_path(&format!("/cas/v1/m/{H}.ekm")), None);
+        const B: &str = "g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q";
+        assert_eq!(manifest_v2_path(H).unwrap(), format!("cas/v1/m2/{H}.ekm"));
+        assert_eq!(
+            manifest_v2_based_path(H, B).unwrap(),
+            format!("cas/v1/m2/{H}-{B}.ekm")
+        );
+        assert_eq!(
+            parse_manifest_v2_path(&manifest_v2_path(H).unwrap()),
+            Some((H, None))
+        );
+        assert_eq!(
+            parse_manifest_v2_path(&manifest_v2_based_path(H, B).unwrap()),
+            Some((H, Some(B)))
+        );
+        assert_eq!(
+            parse_manifest_v2_path(&format!("cas/v1/m2/{H}-x.ekm")),
+            None
+        );
+        assert!(lists_manifest_v2("v1 v2") && !lists_manifest_v2("v1"));
         let upper = pack_path(&d).replace('a', "A");
         assert_eq!(parse_pack_path(&upper), None);
     }

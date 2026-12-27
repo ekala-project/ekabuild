@@ -139,9 +139,10 @@ fn setup(parent: &OsStr, status: &mut File) -> Result<Command, String> {
             .map_err(|e| format!("unable to load seccomp BPF program: {e}"))?;
     }
     if spec.hardening.landlock {
-        // A setup debug line, as upstream's warning on a kernel without it.
-        let _ = std::io::stderr()
-            .write_all(b"landlock: not supported by this ekabuild-sandbox build, skipped\n");
+        // A warning, as upstream's on `EPERM`.
+        if let Some(line) = super::landlock::apply(&spec)? {
+            let _ = std::io::stderr().write_all(format!("{line}\n").as_bytes());
+        }
     }
     set_personality(&spec.hardening.personality)?;
     // Disable core dumps. Upstream sets {0, RLIM_INFINITY}, which an

@@ -13,7 +13,14 @@
 //! (§2.7 item 5).
 //!
 //! Upload order (§2.4): packs, manifests, NARs, narinfos (references
-//! first), listings. A manifest or narinfo is the commit point, so a
+//! first), listings.
+//!
+//! Manifests (M7c WP9): with `--manifest-version 2` (the default) a
+//! directory target gets each path's `ekm.v1` manifest and its `ekm.v2`
+//! forms ([`ekacas::manifest_v2`]): complete, and relative to the same
+//! package in each `--delta-base` generation (whose `ekm.v1` manifest the
+//! cache already has). `nix-cache-info` says `CASManifests: v1 v2` once
+//! the push is done. A manifest or narinfo is the commit point, so a
 //! killed push leaves only unreferenced packs, which the journal (static
 //! targets) or `push/missing` (HTTP targets) lets a rerun reuse.
 
@@ -30,14 +37,16 @@ use ekabuild_store::objects::{MemoryIndex, ObjectKey, ObjectStore};
 use ekabuild_subst::{Compression, NarInfo};
 use ekacas::fingerprint::cas_root;
 use ekacas::layout::{
-    CONFIG_PATH, NARINFO_CAS_MANIFEST, NARINFO_CAS_ROOT, NARINFO_CAS_SIG, NIX_CACHE_INFO,
-    config_json, listing_path, manifest_path, narinfo_path, pack_name, pack_path,
+    CAS_MANIFESTS_KEY, CAS_MANIFESTS_V1_V2, CONFIG_PATH, NARINFO_CAS_MANIFEST,
+    NARINFO_CAS_MANIFEST_V2, NARINFO_CAS_ROOT, NARINFO_CAS_SIG, NIX_CACHE_INFO, config_json,
+    listing_path, manifest_path, manifest_v2_based_path, manifest_v2_path, narinfo_path, pack_name,
+    pack_path,
 };
 use ekacas::pack::{ObjectKind, PackBuilder};
 use ekacas::store_path::nix32_encode;
 use ekacas::{
-    BlobDigest, Directory, DirectoryDigest, Layout, Listing, Location, Node, PathManifest,
-    SecretKey, Signature, Statement, Tree,
+    BaseContent, BlobDigest, Directory, DirectoryDigest, Layout, Listing, Location, ManifestV2,
+    Node, PathManifest, SecretKey, Signature, Statement, Tree,
 };
 use sha2::{Digest as _, Sha256};
 
@@ -73,11 +82,13 @@ pub(crate) struct Options {
     /// by default; [`ekacas::pack::ZSTD_LEVEL`] copies the records as the
     /// scratch store wrote them).
     pub(crate) zstd_level: i32,
-    /// Roots of the generations to publish deltas from (`--delta-base`;
-    /// [`crate::deltas`]). Empty: no deltas.
-    pub(crate) delta_bases: Vec<String>,
+    /// The generations to publish deltas from, each by its roots
+    /// (`--delta-base`; [`crate::deltas`]). Empty: no deltas.
+    pub(crate) delta_bases: Vec<Vec<String>>,
     /// Publish a delta only below this share of the bytes it replaces.
     pub(crate) delta_margin: f64,
+    /// `--manifest-version`: 1 writes `ekm.v1` only, 2 also `ekm.v2`.
+    pub(crate) manifest_version: u8,
     pub(crate) paths: Vec<String>,
 }
 
@@ -96,6 +107,8 @@ pub(crate) struct Report {
     pub(crate) pack_bytes: u64,
     /// Delta computation, when `--delta-base` was given.
     pub(crate) deltas: Option<crate::deltas::Stats>,
+    /// `ekm.v2` manifests written (complete and based).
+    pub(crate) manifests_v2: usize,
 }
 
 enum Target {
@@ -501,18 +514,19 @@ pub(crate) async fn push(opts: Options) -> Result<Report> {
     let infos = closure(&mut client, store_dir, &roots).await?;
     let bases = if opts.delta_bases.is_empty() {
         None
-    } else if matches!(target, Target::Http(_)) {
-        eprintln!("warning: --delta-base is only supported for directory targets; no deltas");
-        None
     } else {
-        let base_roots: Vec<StorePath> = opts
-            .delta_bases
-            .iter()
-            .map(|a| resolve(store_dir, a))
-            .collect::<Result<_>>()?;
-        let base_infos = closure(&mut client, store_dir, &base_roots).await?;
-        Some(crate::deltas::Bases::new(base_infos.into_keys()))
+        let mut gens = Vec::new();
+        for g in &opts.delta_bases {
+            let base_roots: Vec<StorePath> = g
+                .iter()
+                .map(|a| resolve(store_dir, a))
+                .collect::<Result<_>>()?;
+            let base_infos = closure(&mut client, store_dir, &base_roots).await?;
+            gens.push(base_infos.into_keys().collect());
+        }
+        Some(crate::deltas::Bases::new(gens))
     };
+    let v2 = opts.manifest_version >= 2;
     drop(client);
     let order = topo_order(&infos);
     let mut report = Report {
@@ -524,6 +538,8 @@ pub(crate) async fn push(opts: Options) -> Result<Report> {
     // locations of the objects their manifests name.
     let mut known: HashMap<ObjectKey, Location> = HashMap::new();
     let mut todo: Vec<&StorePath> = Vec::new();
+    // Paths the cache has as ekm.v1 only (pushed before ekm.v2).
+    let mut v1_only: Vec<PathManifest> = Vec::new();
     match &target {
         Target::Dir(t) => {
             init_dir(t, store_dir)?;
@@ -535,6 +551,9 @@ pub(crate) async fn push(opts: Options) -> Result<Report> {
                 let have_manifest = m.is_some();
                 if let Some(m) = m {
                     harvest(&m, &mut known);
+                    if v2 && !t.exists(&manifest_v2_path(hp)?) {
+                        v1_only.push(m);
+                    }
                 }
                 if !(have_manifest && (!opts.nar || t.exists(&narinfo_path(hp)?))) {
                     todo.push(p);
@@ -578,10 +597,10 @@ pub(crate) async fn push(opts: Options) -> Result<Report> {
         tree_order(&np.tree, &np.statement.root, &mut seen, &mut upload_order);
     }
 
+    let jpath = journal::default_path(&opts.to)?;
+    let mut journal = Journal::open(&jpath)?;
     match &target {
         Target::Dir(t) => {
-            let jpath = journal::default_path(&opts.to)?;
-            let mut journal = Journal::open(&jpath)?;
             let mut pack_present: HashMap<Arc<str>, bool> = HashMap::new();
             let mut missing = Vec::new();
             for key in upload_order {
@@ -638,10 +657,11 @@ pub(crate) async fn push(opts: Options) -> Result<Report> {
                 upload(s, &mut report)?;
             }
 
-            // Deltas (M4b): their own packs, before the manifests naming
-            // them.
+            // Deltas (M4b): their own packs, per generation (M7c), before
+            // the manifests naming them.
             let mut by_target: BTreeMap<BlobDigest, Vec<(BlobDigest, Location)>> = BTreeMap::new();
             if let Some(bases) = bases.as_ref().filter(|b| !b.is_empty()) {
+                let exists = |u: &str| t.exists(u);
                 let input = crate::deltas::Input {
                     store_dir,
                     store_root: opts.store_root.as_deref(),
@@ -652,19 +672,23 @@ pub(crate) async fn push(opts: Options) -> Result<Report> {
                     known: &known,
                     margin: opts.delta_margin,
                     level: crate::deltas::LEVEL,
+                    pack_exists: &exists,
                 };
-                let (records, mut stats) = crate::deltas::compute(&input, bases)?;
-                let (published, packs, bytes) =
-                    crate::deltas::pack(records, opts.pack_size, |b| {
-                        let rel = pack_path(&pack_name(&b));
-                        if !t.exists(&rel) {
-                            t.write(&rel, &b)?;
-                        }
-                        Ok(rel)
-                    })?;
+                let j = std::sync::Mutex::new(journal);
+                let (records, mut published, stats) =
+                    crate::deltas::compute(&input, bases, Some(&j))?;
+                journal = j.into_inner().unwrap_or_else(|e| e.into_inner());
+                let (new, packs, bytes) = crate::deltas::pack(records, opts.pack_size, |b| {
+                    let rel = pack_path(&pack_name(&b));
+                    if !t.exists(&rel) {
+                        t.write(&rel, &b)?;
+                    }
+                    Ok(rel)
+                })?;
+                journal.deltas_published(&new)?;
                 report.packs += packs;
                 report.pack_bytes += bytes;
-                stats.published = published.len();
+                published.extend(new);
                 for (target, base, loc) in published {
                     by_target.entry(target).or_default().push((base, loc));
                 }
@@ -672,6 +696,7 @@ pub(crate) async fn push(opts: Options) -> Result<Report> {
             }
 
             // Manifests, then NARs, then narinfos, then listings.
+            let mut base_content: HashMap<StorePath, Option<BaseContent>> = HashMap::new();
             for np in &new_paths {
                 let mut layout = Layout::new();
                 for key in object_keys(&np.tree, &np.statement.root)? {
@@ -690,6 +715,24 @@ pub(crate) async fn push(opts: Options) -> Result<Report> {
                     &manifest_path(np.hash_part())?,
                     &m.encode_level(opts.zstd_level)?,
                 )?;
+                if v2 {
+                    report.manifests_v2 += write_v2(
+                        t,
+                        &m,
+                        np,
+                        bases.as_ref(),
+                        &mut base_content,
+                        opts.zstd_level,
+                    )?;
+                }
+            }
+            for m in &v1_only {
+                let hp = m.statement.hash_part()?;
+                t.write(
+                    &manifest_v2_path(hp)?,
+                    &ManifestV2::full(m)?.encode_level(opts.zstd_level)?,
+                )?;
+                report.manifests_v2 += 1;
             }
             if opts.nar {
                 for np in &new_paths {
@@ -701,7 +744,7 @@ pub(crate) async fn push(opts: Options) -> Result<Report> {
                     }
                 }
                 for np in &new_paths {
-                    let text = narinfo_text(np, &keys, store_dir, &infos[&np.path])?;
+                    let text = narinfo_text(np, &keys, store_dir, &infos[&np.path], v2)?;
                     t.write(&narinfo_path(np.hash_part())?, text.as_bytes())?;
                 }
             }
@@ -710,6 +753,9 @@ pub(crate) async fn push(opts: Options) -> Result<Report> {
                 for r in &roots {
                     write_listing(t, r, &infos)?;
                 }
+            }
+            if v2 {
+                advertise_v2(t)?;
             }
         }
         Target::Http(t) => {
@@ -729,12 +775,68 @@ pub(crate) async fn push(opts: Options) -> Result<Report> {
                 }
             }
             sealed.extend(packer.seal());
+            let mut known: HashMap<ObjectKey, Location> = HashMap::new();
+            let uploaded: Arc<str> = Arc::from("uploaded");
             for s in sealed {
                 report.packs += 1;
                 report.objects += s.rows.len();
                 report.pack_bytes += s.bytes.len() as u64;
+                for (k, offset, record_len) in &s.rows {
+                    known.insert(
+                        *k,
+                        Location {
+                            pack: uploaded.clone(),
+                            offset: *offset,
+                            record_len: *record_len,
+                        },
+                    );
+                }
                 t.put_pack(s.bytes).await?;
                 pause_hook(report.packs);
+            }
+            // Deltas (M7c WP10): uploaded to `push/delta-pack`; the server
+            // lists them in the manifests it serves. The chunks the server
+            // already had cost what the scratch store's records do.
+            if let Some(bases) = bases.as_ref().filter(|b| !b.is_empty()) {
+                for key in &upload_order {
+                    if key.kind == ObjectKind::Chunk && !known.contains_key(key) {
+                        let len = objects.read_record(key.digest, key.kind)?.len();
+                        known.insert(
+                            *key,
+                            Location {
+                                pack: uploaded.clone(),
+                                offset: 0,
+                                record_len: u32::try_from(len).unwrap_or(u32::MAX),
+                            },
+                        );
+                    }
+                }
+                let no_packs = |_: &str| false;
+                let input = crate::deltas::Input {
+                    store_dir,
+                    store_root: opts.store_root.as_deref(),
+                    paths: new_paths
+                        .iter()
+                        .map(|np| (&np.path, &np.tree, &np.statement.root))
+                        .collect(),
+                    known: &known,
+                    margin: opts.delta_margin,
+                    level: crate::deltas::LEVEL,
+                    pack_exists: &no_packs,
+                };
+                let j = std::sync::Mutex::new(journal);
+                let (records, _, stats) = crate::deltas::compute(&input, bases, Some(&j))?;
+                let mut packs = Vec::new();
+                let (_, n, bytes) = crate::deltas::pack(records, opts.pack_size, |b| {
+                    packs.push(b);
+                    Ok(format!("pending/{}", packs.len()))
+                })?;
+                for b in packs {
+                    t.put_delta_pack(b).await?;
+                }
+                report.packs += n;
+                report.pack_bytes += bytes;
+                report.deltas = Some(stats);
             }
             for np in &new_paths {
                 let m = np.manifest(&keys, Layout::new())?;
@@ -757,6 +859,72 @@ fn harvest(m: &PathManifest, known: &mut HashMap<ObjectKey, Location>) {
             known.entry(key).or_insert_with(|| loc.clone());
         }
     }
+}
+
+/// Writes the `ekm.v2` manifests of `m` (pushed path `np`): complete, and
+/// relative to each candidate base path whose `ekm.v1` manifest the cache
+/// has. Returns how many were written.
+fn write_v2(
+    t: &DirTarget,
+    m: &PathManifest,
+    np: &NewPath,
+    bases: Option<&crate::deltas::Bases>,
+    content: &mut HashMap<StorePath, Option<BaseContent>>,
+    level: i32,
+) -> Result<usize> {
+    let hp = np.hash_part();
+    t.write(
+        &manifest_v2_path(hp)?,
+        &ManifestV2::full(m)?.encode_level(level)?,
+    )?;
+    let mut n = 1;
+    for b in bases.map(|b| b.candidates(&np.path)).unwrap_or_default() {
+        let c = match content.get(&b) {
+            Some(c) => c,
+            None => {
+                let c = t
+                    .read(&manifest_path(b.hash_part())?)?
+                    .and_then(|bytes| PathManifest::decode(&bytes).ok())
+                    .map(|bm| BaseContent::of(&bm.tree, &bm.statement.root));
+                content.entry(b.clone()).or_insert(c)
+            }
+        };
+        let Some(c) = c else { continue };
+        let full_base = np
+            .statement
+            .store_path
+            .rsplit_once('/')
+            .map(|(dir, _)| format!("{dir}/{}", b.base_name()))
+            .ok_or_else(|| Error::new("bad store path"))?;
+        let v = ManifestV2::based(m, &full_base, c)?;
+        t.write(
+            &manifest_v2_based_path(hp, b.hash_part())?,
+            &v.encode_level(level)?,
+        )?;
+        n += 1;
+    }
+    Ok(n)
+}
+
+/// Adds `CASManifests: v1 v2` to `nix-cache-info` (every path pushed with
+/// `--manifest-version 2` has both).
+fn advertise_v2(t: &DirTarget) -> Result<()> {
+    let text = t
+        .read(NIX_CACHE_INFO)?
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
+        .unwrap_or_default();
+    let mut out = String::new();
+    for l in text.lines() {
+        if l.split_once(':').map(|(k, _)| k.trim()) != Some(CAS_MANIFESTS_KEY) {
+            out.push_str(l);
+            out.push('\n');
+        }
+    }
+    out.push_str(&format!("{CAS_MANIFESTS_KEY}: {CAS_MANIFESTS_V1_V2}\n"));
+    if out != text {
+        t.write(NIX_CACHE_INFO, out.as_bytes())?;
+    }
+    Ok(())
 }
 
 /// Writes `nix-cache-info` (with `CASLayout: v1`) and `cas/v1/config.json`
@@ -816,6 +984,7 @@ fn narinfo_text(
     keys: &[SecretKey],
     store_dir: &StoreDir,
     info: &UnkeyedValidPathInfo,
+    v2: bool,
 ) -> Result<String> {
     let nar = np
         .nar
@@ -836,6 +1005,12 @@ fn narinfo_text(
         cas_root(&np.statement.root),
         manifest_path(np.hash_part())?
     ));
+    if v2 {
+        text.push_str(&format!(
+            "{NARINFO_CAS_MANIFEST_V2}: {}\n",
+            manifest_v2_path(np.hash_part())?
+        ));
+    }
     for k in keys {
         text.push_str(&format!(
             "{NARINFO_CAS_SIG}: {}\n",

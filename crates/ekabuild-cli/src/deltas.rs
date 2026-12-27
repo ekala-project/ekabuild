@@ -33,9 +33,27 @@
 //!
 //! Deltas are written to their own packs (records of kind 4 only), after
 //! the object packs and before the manifests, which list them in their
-//! delta section. They are not journaled: a rerun recomputes the deltas of
-//! the paths it publishes.
+//! delta section.
+//!
+//! # Per-generation packs (M7c WP10, concern 158)
+//!
+//! Each `--delta-base` names one **generation** (one or more roots). A
+//! delta belongs to the generations whose closure holds its base path,
+//! and the delta packs are written **grouped by those generations**: a
+//! client updating from one generation wants only that generation's
+//! deltas, which are then contiguous (a few long ranges) instead of
+//! interleaved with deltas from the other bases (one range per delta). For
+//! chained releases a base path is in a contiguous run of generations, so
+//! groups are ordered newest generation first: a client on the newest
+//! generation reads one run, one on an older one a few.
+//!
+//! # Journal (concern 160 (b))
+//!
+//! Every computed pair goes to the push journal ([`crate::journal`]) as it
+//! completes: a rerun of an interrupted push reuses the records computed
+//! (or published) and skips the pairs rejected at the same level.
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
@@ -49,6 +67,7 @@ use ekacas::pack::{ObjectKind, PackBuilder};
 use ekacas::{BlobDigest, BlobIndex, Digest, Location, Node, Tree};
 
 use crate::error::{Error, Result};
+use crate::journal::{DeltaRow, Journal};
 
 /// Targets smaller than this get no delta: the record and manifest
 /// overhead (~210 bytes) eats most of what a delta of a small file saves.
@@ -73,32 +92,79 @@ const CONTEXT_MEMORY: u64 = 256 << 20;
 /// One published delta: its target and base blobs and where it is.
 pub(crate) type Published = (BlobDigest, BlobDigest, Location);
 
-/// A computed delta: target and base blobs and its record.
-pub(crate) type DeltaRecord = (BlobDigest, BlobDigest, Vec<u8>);
+/// A computed delta to publish.
+pub(crate) struct DeltaRecord {
+    pub(crate) target: BlobDigest,
+    pub(crate) base: BlobDigest,
+    pub(crate) record: Vec<u8>,
+    /// The generations (bit *i*: the *i*-th `--delta-base`) whose closure
+    /// holds a base path the base blob was taken from.
+    pub(crate) generations: u64,
+    /// The position of the target's path in the push.
+    pub(crate) order: usize,
+}
 
-/// A delta worth publishing: target, base, record, and the chunk record
-/// bytes it replaces.
-type Worth = (BlobDigest, BlobDigest, Vec<u8>, u64);
+/// What one pair gave.
+enum Outcome {
+    /// Nothing to publish.
+    None,
+    /// A record to publish, and the chunk record bytes it replaces.
+    Record(DeltaRecord, u64),
+    /// Published by an earlier, interrupted run (from the journal).
+    Published(BlobDigest, BlobDigest, Location, u64),
+}
+
+/// Most generations [`Bases`] tells apart (one bit each).
+const MAX_GENERATIONS: usize = 64;
 
 /// The generations to compute deltas from, indexed by name
-/// ([`ekacas::delta_base::NameIndex`]).
-pub(crate) struct Bases(NameIndex<StorePath>);
+/// ([`ekacas::delta_base::NameIndex`]), with the generations each base
+/// path belongs to.
+pub(crate) struct Bases {
+    index: NameIndex<StorePath>,
+    generations: HashMap<StorePath, u64>,
+}
 
 impl Bases {
-    pub(crate) fn new(paths: impl IntoIterator<Item = StorePath>) -> Self {
-        let paths: Vec<StorePath> = paths.into_iter().collect();
-        Bases(NameIndex::new(paths.iter().map(|p| (p.name(), p.clone()))))
+    /// The closures of the generations, in `--delta-base` order (the
+    /// 65th and later share the 64th's bit).
+    pub(crate) fn new(generations: Vec<Vec<StorePath>>) -> Self {
+        let mut gens: HashMap<StorePath, u64> = HashMap::new();
+        for (i, g) in generations.iter().enumerate() {
+            let bit = 1u64 << i.min(MAX_GENERATIONS - 1);
+            for p in g {
+                *gens.entry(p.clone()).or_default() |= bit;
+            }
+        }
+        let paths: Vec<&StorePath> = generations.iter().flatten().collect();
+        Bases {
+            index: NameIndex::new(paths.into_iter().map(|p| (p.name(), p.clone()))),
+            generations: gens,
+        }
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.index.is_empty()
     }
 
     /// The candidate base paths of `p`: none if `p` is itself one of the
     /// base generations' paths.
-    fn candidates(&self, p: &StorePath) -> Vec<StorePath> {
-        self.0.candidates(p.name(), p)
+    pub(crate) fn candidates(&self, p: &StorePath) -> Vec<StorePath> {
+        self.index.candidates(p.name(), p)
     }
+
+    fn generations_of(&self, p: &StorePath) -> u64 {
+        self.generations.get(p).copied().unwrap_or(1)
+    }
+}
+
+/// The pack order of a delta's generation set: groups holding the newest
+/// generation first, then by oldest generation, so that each generation's
+/// deltas form few runs (one for the newest).
+fn group_key(generations: u64) -> (Reverse<u32>, u32, u64) {
+    let newest = 63 - generations.leading_zeros();
+    let oldest = generations.trailing_zeros();
+    (Reverse(newest), oldest, generations)
 }
 
 /// Regular files under `dir` on disk (or `dir` itself), by relative path.
@@ -135,6 +201,10 @@ struct Task {
     target_file: PathBuf,
     base_file: PathBuf,
     base_size: u64,
+    /// Generations of the base path(s) the base file was found in.
+    generations: u64,
+    /// Position of the target's path in the push.
+    order: usize,
 }
 
 /// What a push computes deltas for: the pushed paths' trees and where
@@ -148,6 +218,8 @@ pub(crate) struct Input<'a> {
     pub(crate) known: &'a HashMap<ObjectKey, Location>,
     pub(crate) margin: f64,
     pub(crate) level: i32,
+    /// Whether a pack URL (of a journaled delta) still exists.
+    pub(crate) pack_exists: &'a (dyn Fn(&str) -> bool + Sync),
 }
 
 impl Input<'_> {
@@ -171,6 +243,8 @@ pub(crate) struct Stats {
     pub(crate) bytes: u64,
     /// The chunk record bytes they stand in for.
     pub(crate) replaced: u64,
+    /// Of the published ones, how many came from the journal.
+    pub(crate) journaled: usize,
 }
 
 /// A byte budget for work running in parallel.
@@ -235,15 +309,19 @@ fn chunk_set(contents: &[u8]) -> HashSet<Digest> {
 
 /// Computes the deltas of `input`'s paths and returns their records (in a
 /// stable order) with the target and base of each.
-pub(crate) fn compute(input: &Input<'_>, bases: &Bases) -> Result<(Vec<DeltaRecord>, Stats)> {
+pub(crate) fn compute(
+    input: &Input<'_>,
+    bases: &Bases,
+    journal: Option<&Mutex<Journal>>,
+) -> Result<(Vec<DeltaRecord>, Vec<Published>, Stats)> {
     use rayon::prelude::*;
 
     // Plan: (target, base file) pairs, deduplicated.
     let mut tasks: Vec<Task> = Vec::new();
-    let mut seen: HashSet<(BlobDigest, PathBuf)> = HashSet::new();
+    let mut seen: HashMap<(BlobDigest, PathBuf), usize> = HashMap::new();
     let mut tree_of: HashMap<BlobDigest, &Tree> = HashMap::new();
     let mut base_listing: HashMap<StorePath, Vec<(Vec<u8>, PathBuf, u64)>> = HashMap::new();
-    for (p, tree, root) in &input.paths {
+    for (order, (p, tree, root)) in input.paths.iter().enumerate() {
         let cands = bases.candidates(p);
         if cands.is_empty() {
             continue;
@@ -258,6 +336,7 @@ pub(crate) fn compute(input: &Input<'_>, bases: &Bases) -> Result<(Vec<DeltaReco
         let pv = version_of(p.name());
         let target_dir = input.on_disk(p);
         for b in cands {
+            let generations = bases.generations_of(&b);
             let listing = base_listing
                 .entry(b.clone())
                 .or_insert_with(|| disk_files(&input.on_disk(&b)));
@@ -274,9 +353,11 @@ pub(crate) fn compute(input: &Input<'_>, bases: &Bases) -> Result<(Vec<DeltaReco
                 if bsize == 0 || bsize > MAX_DELTA_BLOB {
                     continue;
                 }
-                if !seen.insert((*digest, bf.clone())) {
+                if let Some(&i) = seen.get(&(*digest, bf.clone())) {
+                    tasks[i].generations |= generations;
                     continue;
                 }
+                seen.insert((*digest, bf.clone()), tasks.len());
                 tree_of.entry(*digest).or_insert(tree);
                 let target_file = if rel.is_empty() {
                     target_dir.clone()
@@ -289,6 +370,8 @@ pub(crate) fn compute(input: &Input<'_>, bases: &Bases) -> Result<(Vec<DeltaReco
                     target_file,
                     base_file: bf.clone(),
                     base_size: bsize,
+                    generations,
+                    order,
                 });
             }
         }
@@ -304,11 +387,11 @@ pub(crate) fn compute(input: &Input<'_>, bases: &Bases) -> Result<(Vec<DeltaReco
         free: Mutex::new(MEMORY_BUDGET),
         cv: Condvar::new(),
     };
-    let results: Vec<Option<Worth>> = tasks
+    let results: Vec<Outcome> = tasks
         .par_iter()
         .map(|t| -> Result<_> {
             let held = budget.take(t.base_size + t.target_size + CONTEXT_MEMORY);
-            let r = one(input, t, tree_of[&t.target]);
+            let r = one(input, t, tree_of[&t.target], journal);
             budget.give(held);
             r
         })
@@ -317,29 +400,54 @@ pub(crate) fn compute(input: &Input<'_>, bases: &Bases) -> Result<(Vec<DeltaReco
         tried: tasks.len(),
         ..Stats::default()
     };
-    let mut out = Vec::new();
-    let mut pairs = HashSet::new();
-    for (target, base, rec, replaced) in results.into_iter().flatten() {
-        if pairs.insert((target, base)) {
-            stats.published += 1;
-            stats.bytes += rec.len() as u64;
-            stats.replaced += replaced;
-            out.push((target, base, rec));
+    let mut out: Vec<DeltaRecord> = Vec::new();
+    let mut published = Vec::new();
+    let mut pairs: HashMap<(BlobDigest, BlobDigest), Option<usize>> = HashMap::new();
+    for o in results {
+        match o {
+            Outcome::None => {}
+            Outcome::Record(rec, replaced) => match pairs.get(&(rec.target, rec.base)) {
+                // The same pair from another base path: one record, in
+                // every generation of either.
+                Some(Some(i)) => out[*i].generations |= rec.generations,
+                Some(None) => {}
+                None => {
+                    pairs.insert((rec.target, rec.base), Some(out.len()));
+                    stats.published += 1;
+                    stats.bytes += rec.record.len() as u64;
+                    stats.replaced += replaced;
+                    out.push(rec);
+                }
+            },
+            Outcome::Published(target, base, loc, replaced) => {
+                if pairs.insert((target, base), None).is_none() {
+                    stats.published += 1;
+                    stats.journaled += 1;
+                    stats.bytes += u64::from(loc.record_len);
+                    stats.replaced += replaced;
+                    published.push((target, base, loc));
+                }
+            }
         }
     }
-    Ok((out, stats))
+    Ok((out, published, stats))
 }
 
-/// Tries one delta; `Some((target, base, record, replaced bytes))` if it
-/// beats the margin.
-fn one(input: &Input<'_>, t: &Task, tree: &Tree) -> Result<Option<Worth>> {
+/// Tries one delta: a record if it beats the margin (or the journal's
+/// outcome for the pair).
+fn one(
+    input: &Input<'_>,
+    t: &Task,
+    tree: &Tree,
+    journal: Option<&Mutex<Journal>>,
+) -> Result<Outcome> {
     let read = |f: &Path| {
         std::fs::read(f).map_err(|e| Error::new(format!("reading '{}': {e}", f.display())))
     };
     let base = read(&t.base_file)?;
     let base_digest = BlobDigest::of(&base);
     if base_digest == t.target {
-        return Ok(None);
+        return Ok(Outcome::None);
     }
     let Some(cost) = new_chunk_cost(
         tree,
@@ -348,10 +456,42 @@ fn one(input: &Input<'_>, t: &Task, tree: &Tree) -> Result<Option<Worth>> {
         &chunk_set(&base),
         input.known,
     ) else {
-        return Ok(None);
+        return Ok(Outcome::None);
     };
     if cost == 0 {
-        return Ok(None);
+        return Ok(Outcome::None);
+    }
+    let worth =
+        |len: usize| ((len as u64 + MANIFEST_ENTRY_LEN) as f64) < input.margin * cost as f64;
+    let lock = |j: &Mutex<Journal>| {
+        j.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .delta(&t.target, &base_digest, input.level)
+    };
+    match journal.map(lock).transpose()?.flatten() {
+        Some(DeltaRow::Published(loc)) if (input.pack_exists)(&loc.pack) => {
+            return Ok(Outcome::Published(t.target, base_digest, loc, cost));
+        }
+        Some(DeltaRow::Computed(record)) => {
+            return Ok(if worth(record.len()) {
+                Outcome::Record(
+                    DeltaRecord {
+                        target: t.target,
+                        base: base_digest,
+                        record,
+                        generations: t.generations,
+                        order: t.order,
+                    },
+                    cost,
+                )
+            } else {
+                Outcome::None
+            });
+        }
+        Some(DeltaRow::Rejected { record_len }) if !worth(record_len as usize) => {
+            return Ok(Outcome::None);
+        }
+        _ => {}
     }
     let target = read(&t.target_file)?;
     if BlobDigest::of(&target) != t.target {
@@ -368,27 +508,55 @@ fn one(input: &Input<'_>, t: &Task, tree: &Tree) -> Result<Option<Worth>> {
                 t.base_file.display(),
                 t.target_file.display()
             );
-            return Ok(None);
+            return Ok(Outcome::None);
         }
     };
     let rec = d.record().bytes;
-    if ((rec.len() as u64 + MANIFEST_ENTRY_LEN) as f64) < input.margin * cost as f64 {
-        Ok(Some((t.target, base_digest, rec, cost)))
-    } else {
-        Ok(None)
+    let keep = worth(rec.len());
+    if let Some(j) = journal {
+        j.lock().unwrap_or_else(|e| e.into_inner()).delta_computed(
+            &t.target,
+            &base_digest,
+            input.level,
+            &rec,
+            keep,
+        )?;
     }
+    Ok(if keep {
+        Outcome::Record(
+            DeltaRecord {
+                target: t.target,
+                base: base_digest,
+                record: rec,
+                generations: t.generations,
+                order: t.order,
+            },
+            cost,
+        )
+    } else {
+        Outcome::None
+    })
 }
 
 /// The zstd level deltas are computed at.
 pub(crate) const LEVEL: i32 = DELTA_ZSTD_LEVEL;
 
-/// Packs `records` into published delta packs of about `pack_size` bytes;
-/// `write` stores each pack (given its bytes) and returns its URL.
+/// Packs `records` into published delta packs of about `pack_size` bytes,
+/// one pack sequence per generation group ([`group_key`]; within a group,
+/// in push order); `write` stores each pack (given its bytes and its
+/// deltas) and returns its URL.
 pub(crate) fn pack(
-    records: Vec<DeltaRecord>,
+    mut records: Vec<DeltaRecord>,
     pack_size: u64,
     mut write: impl FnMut(Vec<u8>) -> Result<String>,
 ) -> Result<(Vec<Published>, usize, u64)> {
+    records.sort_by(|a, b| {
+        group_key(a.generations)
+            .cmp(&group_key(b.generations))
+            .then(a.order.cmp(&b.order))
+            .then(a.target.cmp(&b.target))
+            .then(a.base.cmp(&b.base))
+    });
     let mut out = Vec::new();
     let mut packs = 0usize;
     let mut bytes = 0u64;
@@ -415,8 +583,19 @@ pub(crate) fn pack(
         }
         Ok(())
     };
-    for (target, base, rec) in records {
-        if !builder.is_empty() && builder.len() + rec.len() as u64 > pack_size {
+    let mut group = None;
+    for DeltaRecord {
+        target,
+        base,
+        record: rec,
+        generations,
+        ..
+    } in records
+    {
+        let g = group_key(generations);
+        let new_group = group.is_some_and(|p| p != g);
+        group = Some(g);
+        if !builder.is_empty() && (new_group || builder.len() + rec.len() as u64 > pack_size) {
             let full = std::mem::replace(&mut builder, PackBuilder::published());
             flush(full, &mut rows, &mut out)?;
         }
@@ -457,7 +636,8 @@ mod tests {
         let sp = |s: &str| StorePath::from_base_name(s).unwrap();
         let rebuild_old = sp("00000000000000000000000000000000-foo-1.0");
         let dev_old = sp("11111111111111111111111111111111-foo-1.0-dev");
-        let bases = Bases::new([rebuild_old.clone(), dev_old.clone()]);
+        let bases = Bases::new(vec![vec![rebuild_old.clone()], vec![dev_old.clone()]]);
+        assert_eq!(bases.generations_of(&dev_old), 2);
         assert!(!bases.is_empty());
         // A rebuild: same name.
         assert_eq!(
@@ -475,6 +655,60 @@ mod tests {
             bases
                 .candidates(&sp("44444444444444444444444444444444-bar-1.0"))
                 .is_empty()
+        );
+    }
+}
+
+#[cfg(test)]
+mod group_tests {
+    use super::*;
+
+    fn rec(generations: u64, order: usize) -> DeltaRecord {
+        DeltaRecord {
+            target: BlobDigest::of(format!("t{order}").as_bytes()),
+            base: BlobDigest::of(b"b"),
+            record: vec![0u8; 10],
+            generations,
+            order,
+        }
+    }
+
+    #[test]
+    fn packs_per_generation_group() {
+        // Generations 0 (oldest) .. 2 (newest), interleaved in push order.
+        let records = vec![
+            rec(0b001, 0),
+            rec(0b111, 1),
+            rec(0b110, 2),
+            rec(0b001, 3),
+            rec(0b100, 4),
+            rec(0b111, 5),
+        ];
+        let mut packs: Vec<usize> = Vec::new();
+        let (out, n, _) = pack(records, 1 << 20, |b| {
+            packs.push(b.len());
+            Ok(format!("cas/v1/p/{}.ekbp", packs.len()))
+        })
+        .unwrap();
+        // One pack per group: {0,1,2}, {1,2}, {2}, {0}.
+        assert_eq!(n, 4);
+        let url = |order: usize| {
+            out.iter()
+                .find(|(t, _, _)| *t == BlobDigest::of(format!("t{order}").as_bytes()))
+                .map(|(_, _, l)| l.pack.to_string())
+                .unwrap()
+        };
+        assert_eq!(url(1), url(5));
+        assert_eq!(url(0), url(3));
+        let order: Vec<String> = [1, 2, 4, 0].iter().map(|&o| url(o)).collect();
+        assert_eq!(
+            order,
+            [
+                "cas/v1/p/1.ekbp",
+                "cas/v1/p/2.ekbp",
+                "cas/v1/p/3.ekbp",
+                "cas/v1/p/4.ekbp"
+            ]
         );
     }
 }

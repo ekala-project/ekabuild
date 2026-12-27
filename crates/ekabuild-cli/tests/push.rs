@@ -6,7 +6,7 @@
 mod common;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -17,15 +17,17 @@ use common::{
     write_key,
 };
 use ekabuild_core::{HashAlgo, StoreDir, StorePath};
+use ekabuild_nar::NarWriter;
 use ekabuild_store::manifest::{object_keys, render_manifest};
 use ekabuild_store::objects::{MemoryIndex, ObjectKey, ObjectStore, RawRecord};
 use ekabuild_store::testutil::{KillOnDrop, TestDir};
 use ekabuild_subst::{Compression, NarInfo, PublicKeys};
 use ekabuild_wire::daemon::{ClientSettings, Request};
 use ekacas::fingerprint::cas_root;
+use ekacas::layout;
 use ekacas::layout::{config_json, listing_path, manifest_path, narinfo_path, parse_pack_path};
 use ekacas::pack::{PackRecords, parse_record_raw};
-use ekacas::{Listing, PathManifest};
+use ekacas::{Listing, ManifestV2, PathManifest};
 use sha2::{Digest as _, Sha256};
 
 fn sha256(b: &[u8]) -> Vec<u8> {
@@ -693,12 +695,256 @@ async fn publishes_byte_deltas_from_a_previous_generation() {
     assert_eq!(delta.apply(&big).unwrap(), big2);
     assert!(loc.record_len < 1024, "{}", loc.record_len);
 
-    // A client with the old generation substitutes the new one.
+    // ekm.v2 (M7c): complete, and relative to the old generation's path,
+    // carrying only the new root directory and the delta.
+    let info_text = std::fs::read_to_string(cache.join("nix-cache-info")).unwrap();
+    assert!(info_text.contains("CASManifests: v1 v2\n"), "{info_text}");
+    let v1_file = cache.join(manifest_path(new.hash_part()).unwrap());
+    let complete = cache.join(layout::manifest_v2_path(new.hash_part()).unwrap());
+    let based_file =
+        cache.join(layout::manifest_v2_based_path(new.hash_part(), old.hash_part()).unwrap());
+    let based = ManifestV2::decode(&std::fs::read(&based_file).unwrap()).unwrap();
+    assert_eq!(based.base.as_deref(), Some(old_full.as_str()));
+    assert_eq!(based.directories.len(), 1);
+    assert!(based.blob_indexes.is_empty());
+    assert_eq!(based.layout.deltas().len(), 1);
+    let full = ManifestV2::decode(&std::fs::read(&complete).unwrap()).unwrap();
+    assert_eq!(full.into_manifest().unwrap().tree, m.tree);
+    // Both v2 forms are smaller than the v1 manifest.
+    let len = |p: &Path| std::fs::metadata(p).unwrap().len();
+    assert!(len(&based_file) < len(&complete) && len(&complete) < len(&v1_file));
+
+    // A rerun that publishes the path again takes the delta from the
+    // journal (concern 160 (b)).
+    std::fs::remove_file(&v1_file).unwrap();
+    let out = d
+        .push_cmd(
+            home.path(),
+            &[
+                "--to",
+                &to,
+                "--key",
+                k,
+                "--no-nar",
+                "--delta-base",
+                &old_full,
+                &new_full,
+            ],
+        )
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert!(
+        err.contains("published 1 ") && err.contains("1 from the journal"),
+        "{err}"
+    );
+
+    // A client with the old generation substitutes the new one through
+    // the based manifest alone (the others are removed).
+    std::fs::remove_file(&v1_file).unwrap();
+    std::fs::remove_file(&complete).unwrap();
     d.wipe_and_restart();
     let mut c = d.connect().await;
     let pk = key().to_public_key().unwrap().to_string_repr();
     c.call(&settings(&[
         ("substituters", &to),
+        ("trusted-public-keys", &pk),
+    ]))
+    .await
+    .unwrap();
+    c.call(&Request::EnsurePath(old.clone())).await.unwrap();
+    c.call(&Request::EnsurePath(new.clone())).await.unwrap();
+    assert_eq!(c.nar_from_path(&new).await, new_nar);
+}
+
+fn file_nar(content: &[u8]) -> Vec<u8> {
+    let mut w = NarWriter::new(Vec::new()).unwrap();
+    w.file(true, content.len() as u64).unwrap();
+    w.write_all(content).unwrap();
+    w.finish().unwrap()
+}
+
+/// `--delta-base` for store paths that are a single file (M7c WP10), and
+/// a client updating through the based ekm.v2 manifest.
+#[tokio::test(flavor = "multi_thread")]
+async fn publishes_byte_deltas_for_single_file_paths() {
+    let mut d = Daemon::start("");
+    let old = store_path(1, "tool");
+    let new = store_path(3, "tool");
+    let big = noise(200 << 10, 7);
+    let mut big2 = big.clone();
+    big2[500..524].copy_from_slice(b"/nix/store/b-new-hash-yy");
+    let (old_nar, new_nar) = (file_nar(&big), file_nar(&big2));
+    let mut c = d.connect().await;
+    c.add(info(&old, &old_nar, &[]), &old_nar).await;
+    c.add(info(&new, &new_nar, &[]), &new_nar).await;
+    drop(c);
+    let home = TestDir::new().unwrap();
+    let cache = home.path().join("cache");
+    let to = format!("file://{}", cache.display());
+    let key_file = write_key(home.path());
+    let k = key_file.to_str().unwrap();
+    let (old_full, new_full) = (d.store_dir.display(&old), d.store_dir.display(&new));
+    d.push(
+        home.path(),
+        &["--to", &to, "--key", k, "--no-nar", &old_full],
+    );
+    let out = d
+        .push_cmd(
+            home.path(),
+            &[
+                "--to",
+                &to,
+                "--key",
+                k,
+                "--no-nar",
+                "--delta-base",
+                &old_full,
+                &new_full,
+            ],
+        )
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert!(err.contains("deltas: tried 1, published 1 "), "{err}");
+    let based_file =
+        cache.join(layout::manifest_v2_based_path(new.hash_part(), old.hash_part()).unwrap());
+    let based = ManifestV2::decode(&std::fs::read(&based_file).unwrap()).unwrap();
+    assert!(based.directories.is_empty() && based.blob_indexes.is_empty());
+    assert_eq!(based.layout.deltas().len(), 1);
+
+    std::fs::remove_file(cache.join(manifest_path(new.hash_part()).unwrap())).unwrap();
+    std::fs::remove_file(cache.join(layout::manifest_v2_path(new.hash_part()).unwrap())).unwrap();
+    d.wipe_and_restart();
+    let mut c = d.connect().await;
+    let pk = key().to_public_key().unwrap().to_string_repr();
+    c.call(&settings(&[
+        ("substituters", &to),
+        ("trusted-public-keys", &pk),
+    ]))
+    .await
+    .unwrap();
+    c.call(&Request::EnsurePath(old.clone())).await.unwrap();
+    c.call(&Request::EnsurePath(new.clone())).await.unwrap();
+    assert_eq!(c.nar_from_path(&new).await, new_nar);
+}
+
+/// `--delta-base` to an ekabuildd endpoint (M7c WP10): the delta pack goes
+/// to `push/delta-pack`, the endpoint's manifests list the delta, and its
+/// record is served by range; a client holding the old generation
+/// substitutes the new one from the endpoint through the delta.
+#[tokio::test(flavor = "multi_thread")]
+async fn pushes_byte_deltas_to_an_ekabuildd_endpoint() {
+    let d = Daemon::start("");
+    let old = store_path(1, "lib-1.0");
+    let new = store_path(3, "lib-1.0");
+    let big = noise(300 << 10, 43);
+    let mut big2 = big.clone();
+    big2[1000..1024].copy_from_slice(b"/nix/store/c-new-hash-zz");
+    let (old_nar, new_nar) = (lib_nar(&big), lib_nar(&big2));
+    let mut c = d.connect().await;
+    c.add(info(&old, &old_nar, &[]), &old_nar).await;
+    c.add(info(&new, &new_nar, &[]), &new_nar).await;
+    drop(c);
+
+    let home = TestDir::new().unwrap();
+    let key_file = write_key(home.path());
+    let token = home.path().join("token");
+    std::fs::write(&token, "s3cret\n").unwrap();
+    let pk = key().to_public_key().unwrap().to_string_repr();
+    let conf = format!(
+        "{}trusted-public-keys = {pk}\n",
+        Daemon::serve_conf(home.path(), Some("s3cret"))
+    );
+    let t = Daemon::start_relocated(&d.store_dir, &conf);
+    let url = t.cache_url.clone().unwrap();
+    let (old_full, new_full) = (d.store_dir.display(&old), d.store_dir.display(&new));
+    let base = [
+        "--to",
+        &url,
+        "--token-file",
+        token.to_str().unwrap(),
+        "--key",
+        key_file.to_str().unwrap(),
+    ];
+    let out = d
+        .push_cmd(home.path(), &[&base[..], &[old_full.as_str()]].concat())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out = d
+        .push_cmd(
+            home.path(),
+            &[&base[..], &["--delta-base", &old_full, &new_full]].concat(),
+        )
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert!(err.contains("deltas: tried 1, published 1 "), "{err}");
+
+    // The served manifest lists the delta; its record is served.
+    let http = reqwest::Client::new();
+    let m = http
+        .get(format!("{url}/{}", manifest_path(new.hash_part()).unwrap()))
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    let m = PathManifest::decode(&m).unwrap();
+    let ((target, b), loc) = m.layout.deltas().iter().next().unwrap();
+    assert_eq!(*target, ekacas::BlobDigest::of(&big2));
+    assert_eq!(*b, ekacas::BlobDigest::of(&big));
+    assert!(loc.pack.starts_with("cas/v1/d/"), "{}", loc.pack);
+    let r = http
+        .get(format!("{url}/{}", loc.pack))
+        .header(
+            "range",
+            format!(
+                "bytes={}-{}",
+                loc.offset,
+                loc.offset + u64::from(loc.record_len) - 1
+            ),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), reqwest::StatusCode::PARTIAL_CONTENT);
+    let rec = r.bytes().await.unwrap();
+    let (delta, _, _) = ekacas::delta::parse_record(&rec).unwrap();
+    assert_eq!(delta.apply(&big).unwrap(), big2);
+    // Only whole records: half a record is refused.
+    let r = http
+        .get(format!("{url}/{}", loc.pack))
+        .header("range", format!("bytes={}-{}", loc.offset, loc.offset + 10))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), reqwest::StatusCode::NOT_FOUND);
+    // Without the token, no delta pack is accepted.
+    let r = http
+        .put(format!("{url}/cas/v1/push/delta-pack"))
+        .body(vec![0u8; 20])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // A client holding the old generation substitutes the new one from
+    // the endpoint.
+    let pk = key().to_public_key().unwrap().to_string_repr();
+    let client = Daemon::start_relocated(&d.store_dir, &format!("trusted-public-keys = {pk}\n"));
+    let mut c = client.connect().await;
+    c.call(&settings(&[
+        ("substituters", &url),
         ("trusted-public-keys", &pk),
     ]))
     .await

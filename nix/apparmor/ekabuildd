@@ -1,0 +1,47 @@
+# AppArmor profiles for ekabuild (docs/m7-design.md §2.3, M7a WP4).
+#
+# Ubuntu 23.10+ (and 24.04 by default) set
+# `kernel.apparmor_restrict_unprivileged_userns = 1`: an unconfined process
+# that creates a user namespace is moved to the `unprivileged_userns`
+# profile and loses every capability there, which breaks the namespace
+# sandbox ("cannot create a user namespace" or EPERM on mounts; the daemon's
+# startup probe names the sysctl). These profiles leave ekabuild otherwise
+# unconfined and only allow user namespaces (`userns,`), as Ubuntu's own
+# profiles for browsers and container runtimes do:
+#
+# - `ekabuildd`: the daemon (runs the probe, and `newuidmap` with
+#   `build-userns-spawn = true`);
+# - `ekabuild-sandbox`: the build helper (stage 1 unshares the build's
+#   namespaces, `--userns-anchor` the per-build-subuid anchor, and the
+#   sibling unit's `--userns-serve`).
+#
+# Builders exec'd from the helper inherit its (unconfined-flagged) profile,
+# so nested user namespaces in builds (recursive Nix, `uid-range` builds
+# that `unshare`) are allowed as well.
+#
+# Install (Ubuntu, Debian): copy to /etc/apparmor.d/ekabuildd, adjust
+# @{ekabuild_bin} if the binaries live elsewhere, then
+#   sudo apparmor_parser -r /etc/apparmor.d/ekabuildd
+# NixOS: `services.ekabuild.apparmor.enable` (on with
+# `security.apparmor.enable`) loads it with the package's exact store path.
+# (NixOS kernels do not carry Ubuntu's restriction, so it is a no-op there.)
+#
+# Attachment is by the executable's resolved path: Nix profiles resolve to
+# /nix/store/<hash>-ekabuild-<version>/bin.
+
+abi <abi/4.0>,
+include <tunables/global>
+
+@{ekabuild_bin} = /usr/bin /usr/local/bin /usr/libexec/ekabuild /opt/ekabuild/bin /nix/store/*/bin
+
+profile ekabuildd @{ekabuild_bin}/ekabuildd flags=(unconfined) {
+  userns,
+
+  include if exists <local/ekabuildd>
+}
+
+profile ekabuild-sandbox @{ekabuild_bin}/ekabuild-sandbox flags=(unconfined) {
+  userns,
+
+  include if exists <local/ekabuild-sandbox>
+}

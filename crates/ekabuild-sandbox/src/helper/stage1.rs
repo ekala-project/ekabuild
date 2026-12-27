@@ -11,7 +11,7 @@ use rustix::event::{PollFd, PollFlags, Timespec};
 use rustix::io::Errno;
 use rustix::process::{Pid, PidfdFlags, Resource, Rlimit, Signal};
 
-use super::{STAGE2_ARG, isolation, procs, setup_failure_message, userns};
+use super::{STAGE2_ARG, isolation, pasta, procs, setup_failure_message, userns};
 use crate::{BuilderStatus, EXIT_SETUP_FAILED, MAX_SPEC_BYTES, Report, SandboxSpec};
 
 /// What stage 2 writes on its status pipe right before `exec`. On a
@@ -139,7 +139,7 @@ fn supervise() -> Result<Report, String> {
 fn supervise_spec(
     spec: &SandboxSpec,
     slot: Option<&userns::Slot>,
-    mut control: Option<Control>,
+    control: Option<Control>,
     early_input: &[u8],
     lifeline_input: bool,
     lifeline: &File,
@@ -148,14 +148,43 @@ fn supervise_spec(
     rustix::process::set_child_subreaper(Some(rustix::process::getpid()))
         .map_err(|e| format!("PR_SET_CHILD_SUBREAPER: {e}"))?;
     no_core_dumps();
+    // `fod-network = pasta`: the launcher must start in the host's
+    // namespaces, `pasta` itself once ours exist.
+    let launcher = match &spec.isolation {
+        crate::Isolation::Namespaces(ns) => ns.pasta.as_ref().map(pasta::Launcher::spawn),
+        crate::Isolation::None => None,
+    }
+    .transpose()?;
     if let Some(slot) = slot {
         slot.enter()?;
     }
     isolation::enter(&spec.isolation, slot.is_some())?;
+    let pasta_pids = match launcher {
+        Some(l) => l.start()?,
+        None => Vec::new(),
+    };
+    let result = run_builder(spec, slot, control, early_input, lifeline_input, lifeline);
+    pasta::stop(&pasta_pids);
+    let mut report = result?;
+    report.stragglers_killed = report
+        .stragglers_killed
+        .saturating_add(procs::kill_and_reap_all());
+    Ok(report)
+}
 
+/// Spawn stage 2, supervise it and kill its tree (but not `pasta`).
+fn run_builder(
+    spec: &SandboxSpec,
+    slot: Option<&userns::Slot>,
+    mut control: Option<Control>,
+    early_input: &[u8],
+    lifeline_input: bool,
+    lifeline: &File,
+) -> Result<Report, String> {
     let (mut child, stage2_stdin) = spawn_stage2(spec, slot.is_some())?;
     let pid = Pid::from_child(&child);
     let builder_pid = Some(child.id());
+    announce(child.id());
 
     let mut report = Report {
         status: None,
@@ -230,7 +259,11 @@ fn supervise_spec(
     }
     let status = wait_child(&mut child)?;
     drop(pidfd);
-    report.stragglers_killed = procs::kill_and_reap_all();
+    // With namespaces, the builder's PID namespace died with it; what is
+    // left is `pasta`, which the caller stops before the final sweep.
+    if !matches!(&spec.isolation, crate::Isolation::Namespaces(ns) if ns.pasta.is_some()) {
+        report.stragglers_killed = procs::kill_and_reap_all();
+    }
 
     if status_line == READY {
         report.status = Some(builder_status(status));
@@ -253,6 +286,19 @@ fn supervise_spec(
         report.setup_error = Some(msg);
     }
     Ok(report)
+}
+
+/// Tell the daemon the builder's pid ([`crate::Started`]) before it runs.
+fn announce(builder_pid: u32) {
+    let line = crate::Started {
+        started: crate::StartedBuilder { builder_pid },
+    };
+    if let Ok(mut json) = serde_json::to_vec(&line) {
+        json.push(b'\n');
+        let mut out = std::io::stdout();
+        let _ = out.write_all(&json);
+        let _ = out.flush();
+    }
 }
 
 /// Read until `buf` is full or EOF; the number of bytes read.

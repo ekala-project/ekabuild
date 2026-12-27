@@ -23,8 +23,8 @@ use ekabuild_subst::{
 };
 use ekacas::pack::{self, ObjectKind, PackBuilder};
 use ekacas::{
-    BlobDigest, BlobIndex, Digest, Directory, Layout, Location, Name, Node, PathManifest,
-    Statement, SymlinkTarget, Tree, layout,
+    BaseContent, BlobDigest, BlobIndex, Digest, Directory, Layout, Location, ManifestV2, Name,
+    Node, PathManifest, Statement, SymlinkTarget, Tree, layout,
 };
 use parking_lot::Mutex;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -547,6 +547,10 @@ impl NarSink for MemCas {
 impl CasSink for MemCas {
     fn cas_session(&self) -> Result<Arc<dyn CasSession>, SinkError> {
         Ok(Arc::new(self.clone()))
+    }
+
+    fn local_paths(&self) -> Result<Vec<StorePath>, SinkError> {
+        Ok(self.0.lock().valid.keys().cloned().collect())
     }
 }
 
@@ -1503,4 +1507,200 @@ async fn byte_deltas_need_the_base_and_never_bypass_verification() {
     assert_eq!(sub.cas_delta_stats().0, 0);
     // The big file's missing chunks came from the object pack.
     assert!(pack_bytes_fetched(&srv, &pub0.pack_file) > 0);
+}
+
+// --- ekm.v2 manifests (M7c WP9) ---------------------------------------------
+
+/// A package's tree: `big` (300 kB) and `small` (5 kB) from `big`/`small`,
+/// an unchanged tool and an unchanged subdirectory.
+fn package(big: Vec<u8>, small: Vec<u8>) -> Spec {
+    Spec::Dir(vec![
+        ("big", Spec::File(big, false)),
+        (
+            "share",
+            Spec::Dir(vec![("doc", Spec::File(noise(9, 70_000), false))]),
+        ),
+        ("small", Spec::File(small, false)),
+        ("tool", Spec::File(b"#!tool".to_vec(), true)),
+    ])
+}
+
+struct V2Fixture {
+    srv: Server,
+    base: StorePath,
+    target: StorePath,
+    pubs: Vec<Published>,
+    based_file: String,
+    complete_file: String,
+    delta_pack: String,
+}
+
+/// Publishes `pkg-1.0` twice (a base and a hash-only rebuild of it, with
+/// deltas for `big` and `small`) with ekm.v1 and ekm.v2 manifests.
+fn publish_v2(seed: u64) -> V2Fixture {
+    let srv = Server::default();
+    let base = path(1, "pkg-1.0");
+    let target = path(2, "pkg-1.0");
+    let (big0, small0) = (noise(seed, 300_000), noise(seed + 1, 5000));
+    let (big1, small1) = (rebuilt(seed, 300_000), rebuilt(seed + 1, 5000));
+    let mut pubs = publish(
+        &srv,
+        &[
+            PathSpec::new(base.clone(), &[], package(big0.clone(), small0.clone())),
+            PathSpec::new(target.clone(), &[], package(big1.clone(), small1.clone())),
+        ],
+    );
+    let mut pb = PackBuilder::published();
+    let mut deltas = Vec::new();
+    for (b, t) in [(&big0, &big1), (&small0, &small1)] {
+        let d = ekacas::Delta::compute(b, t, 3).unwrap();
+        let rec = d.record();
+        let off = pb.push(&rec);
+        deltas.push((d.target(), d.base(), off, rec.bytes.len()));
+    }
+    let bytes = pb.finish();
+    let delta_pack = layout::pack_path(&layout::pack_name(&bytes));
+    srv.put(&delta_pack, bytes);
+    let url: Arc<str> = Arc::from(delta_pack.as_str());
+    let mut m = pubs[1].manifest.clone();
+    for (t, b, offset, len) in deltas {
+        m.layout
+            .insert_delta(
+                t,
+                b,
+                Location {
+                    pack: url.clone(),
+                    offset,
+                    record_len: len as u32,
+                },
+            )
+            .unwrap();
+    }
+    srv.put(&pubs[1].manifest_file, m.encode().unwrap());
+    pubs[1].manifest = m;
+    let mut complete_file = String::new();
+    for (p, pb) in [&base, &target].into_iter().zip(&pubs) {
+        complete_file = layout::manifest_v2_path(p.hash_part()).unwrap();
+        srv.put(
+            &complete_file,
+            ManifestV2::full(&pb.manifest).unwrap().encode().unwrap(),
+        );
+    }
+    let bm = &pubs[0].manifest;
+    let v = ManifestV2::based(
+        &pubs[1].manifest,
+        &dir().display(&base),
+        &BaseContent::of(&bm.tree, &bm.statement.root),
+    )
+    .unwrap();
+    // Only the root directory and no blob index: both changed files come
+    // from deltas.
+    assert_eq!(v.directories.len(), 1);
+    assert!(v.blob_indexes.is_empty());
+    let based_file = layout::manifest_v2_based_path(target.hash_part(), base.hash_part()).unwrap();
+    srv.put(&based_file, v.encode().unwrap());
+    srv.put(
+        "nix-cache-info",
+        format!("{CAS_INFO}CASManifests: v1 v2\n").into_bytes(),
+    );
+    V2Fixture {
+        srv,
+        base,
+        target,
+        pubs,
+        based_file,
+        complete_file,
+        delta_pack,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ekm_v2_relative_to_a_held_base() {
+    let f = publish_v2(600);
+    let addr = f.srv.start().await;
+    let sub = substituter(addr, CasConfig::default());
+    let sink = MemCas::default();
+    // The client holds the base: a cold substitution (no local package
+    // of that name) uses the complete ekm.v2 manifest.
+    substitute(&sub, &f.base, &sink).await;
+    let base_v2 = layout::manifest_v2_path(f.base.hash_part()).unwrap();
+    assert_eq!(f.srv.hits(&base_v2), 1);
+    assert_eq!(f.srv.hits(&f.pubs[0].manifest_file), 0);
+
+    // The update: one based manifest, two deltas, nothing else.
+    let before = pack_bytes_fetched(&f.srv, &f.pubs[0].pack_file);
+    let infos = sub
+        .query_path_infos_cas([f.target.clone()], sink.arc())
+        .await
+        .unwrap();
+    // downloadSize counts the deltas (concern 160 (d)).
+    let delta_bytes: u64 = f.pubs[1]
+        .manifest
+        .layout
+        .deltas()
+        .values()
+        .map(|l| u64::from(l.record_len))
+        .sum();
+    assert_eq!(infos[&f.target].download_size, delta_bytes);
+    substitute(&sub, &f.target, &sink).await;
+    let st = sink.0.lock();
+    assert_eq!(st.valid[&f.target], f.pubs[1].nar);
+    assert!(st.via_cas.contains(&f.target));
+    drop(st);
+    assert_eq!(f.srv.hits(&f.based_file), 1);
+    assert_eq!(f.srv.hits(&f.complete_file), 0);
+    assert_eq!(f.srv.hits(&f.pubs[1].manifest_file), 0);
+    assert_eq!(sub.cas_delta_stats().0, 2);
+    assert_eq!(f.srv.ranges(&f.delta_pack).len(), 1);
+    assert_eq!(pack_bytes_fetched(&f.srv, &f.pubs[0].pack_file), before);
+    assert_eq!(sub.cas().manifest_stats(), (1, 1, 0));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ekm_v2_falls_back_to_the_complete_manifest() {
+    // The base's subdirectory is missing from the local CAS: the based
+    // manifest cannot be completed; the complete one is used.
+    let f = publish_v2(700);
+    let addr = f.srv.start().await;
+    let sub = substituter(addr, CasConfig::default());
+    let sink = MemCas::default();
+    substitute(&sub, &f.base, &sink).await;
+    let share = f.pubs[0].manifest.tree.directories()[1].digest();
+    sink.0
+        .lock()
+        .objects
+        .remove(&(ObjectKind::Directory, share.digest()));
+    substitute(&sub, &f.target, &sink).await;
+    assert_eq!(sink.0.lock().valid[&f.target], f.pubs[1].nar);
+    assert!(sink.0.lock().via_cas.contains(&f.target));
+    assert_eq!(f.srv.hits(&f.based_file), 1);
+    assert_eq!(f.srv.hits(&f.complete_file), 1);
+
+    // The deltas are gone (a 404): the elided blob indexes cannot be
+    // produced; the complete manifest's chunks are fetched.
+    let f = publish_v2(800);
+    f.srv.remove(&f.delta_pack);
+    let addr = f.srv.start().await;
+    let sub = substituter(addr, CasConfig::default());
+    let sink = MemCas::default();
+    substitute(&sub, &f.base, &sink).await;
+    substitute(&sub, &f.target, &sink).await;
+    assert_eq!(sink.0.lock().valid[&f.target], f.pubs[1].nar);
+    assert!(sink.0.lock().via_cas.contains(&f.target));
+    assert_eq!(f.srv.hits(&f.based_file), 1);
+    assert_eq!(f.srv.hits(&f.complete_file), 1);
+    assert_eq!(sub.cas_delta_stats().0, 0);
+
+    // A cache without `CASManifests` is only asked for ekm.v1.
+    let f = publish_v2(900);
+    f.srv.put("nix-cache-info", CAS_INFO.into());
+    let addr = f.srv.start().await;
+    let sub = substituter(addr, CasConfig::default());
+    let sink = MemCas::default();
+    substitute(&sub, &f.base, &sink).await;
+    substitute(&sub, &f.target, &sink).await;
+    assert_eq!(sink.0.lock().valid[&f.target], f.pubs[1].nar);
+    assert_eq!(f.srv.hits(&f.based_file), 0);
+    assert_eq!(f.srv.hits(&f.complete_file), 0);
+    assert_eq!(f.srv.hits(&f.pubs[1].manifest_file), 1);
 }

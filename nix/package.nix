@@ -11,6 +11,9 @@
   # Upstream's `SANDBOX_SHELL`: the default `sandbox-paths` entry
   # `/bin/sh=<this>` (overridable at run time with EKABUILD_SANDBOX_SHELL).
   busybox-sandbox-shell,
+  # `pasta` for `fod-network = pasta` (Decision 27): the default
+  # `pasta-path` (overridable at run time with EKABUILD_PASTA).
+  passt,
 }:
 
 let
@@ -34,6 +37,7 @@ rustPlatform.buildRustPackage {
   nativeBuildInputs = [ pkg-config ];
 
   env.EKABUILD_SANDBOX_SHELL = "${busybox-sandbox-shell}/bin/busybox";
+  env.EKABUILD_PASTA = "${passt}/bin/pasta";
 
   doCheck = false;
 

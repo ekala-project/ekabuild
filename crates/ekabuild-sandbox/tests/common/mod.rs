@@ -34,7 +34,7 @@ pub fn sh_spec(script: &str, cwd: &Path) -> SandboxSpec {
         version: SPEC_VERSION,
         builder: "/bin/sh".into(),
         args: vec!["-c".into(), script.into()],
-        env: BTreeMap::from([("PATH".into(), tool_dir().to_string_lossy().into_owned())]),
+        env: BTreeMap::from([("PATH".into(), tool_dir().into_os_string())]),
         cwd: cwd.to_owned(),
         isolation: Isolation::None,
         hardening: Hardening::available(),

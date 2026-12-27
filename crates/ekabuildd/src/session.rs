@@ -321,6 +321,7 @@ impl Session {
             settings: &self.settings,
             subst: self.subst(),
             nested: false,
+            peer: self.peer.is_some(),
         }
     }
 

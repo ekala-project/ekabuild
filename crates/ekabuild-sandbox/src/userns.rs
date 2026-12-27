@@ -45,6 +45,12 @@ pub const CHECK_ARG: &str = "--userns-check";
 /// with `newuidmap`/`newgidmap` and hands its fd to every connection from
 /// the same uid on `<socket>`.
 pub const SERVE_ARG: &str = "--userns-serve";
+/// `ekabuild-sandbox --userns-chown <fd> <uid>:<gid>:<count> <path>...`:
+/// `setns` into the inherited anchor and hand every entry of the trees
+/// owned by ids in `[uid, uid + count)` (or `[gid, gid + count)`) back to
+/// the daemon, as a build's own hand-back does ([`reclaim`]). For trees a
+/// build left behind when its helper was killed (concern 182).
+pub const CHOWN_ARG: &str = "--userns-chown";
 /// The `FDNAME=` of the anchor fd in systemd's fd store.
 pub const FD_NAME: &str = "ekabuild-userns";
 /// What the anchor child writes once it is in its new namespace.
@@ -285,6 +291,41 @@ pub fn inspect_anchor(helper: &Path, fd: &Arc<OwnedFd>) -> Result<AnchorView, St
         ));
     }
     serde_json::from_slice(&out.stdout).map_err(|e| format!("parsing the namespace check: {e}"))
+}
+
+/// Hand the trees `paths` back from the ids `[uid, uid + count)` and
+/// `[gid, gid + count)` to the daemon (`helper --userns-chown`), so it can
+/// delete or keep them. Missing paths are skipped.
+pub fn reclaim(
+    helper: &Path,
+    fd: &Arc<OwnedFd>,
+    uid: u32,
+    gid: u32,
+    count: u32,
+    paths: &[&Path],
+) -> Result<(), String> {
+    let mut cmd = Command::new(helper);
+    let raw = ekabuild_sys::sandbox::keep_fd_on_exec(&mut cmd, Arc::clone(fd));
+    let out = cmd
+        .arg(CHOWN_ARG)
+        .arg(raw.to_string())
+        .arg(format!("{uid}:{gid}:{count}"))
+        .args(paths)
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .output()
+        .map_err(|e| format!("spawning '{} {CHOWN_ARG}': {e}", helper.display()))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "handing files back from the build uids: {}",
+            String::from_utf8_lossy(&out.stderr)
+                .trim()
+                .trim_start_matches('\u{1}')
+        ))
+    }
 }
 
 /// Check that `fd` is an anchor with exactly `maps` that this uid can enter

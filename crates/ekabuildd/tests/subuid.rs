@@ -94,6 +94,10 @@ struct Drvs {
 
 impl Drvs {
     fn make(&self, name: &str, script: &str) -> Derivation {
+        self.make_env(name, script, &[])
+    }
+
+    fn make_env(&self, name: &str, script: &str, extra: &[(&str, &str)]) -> Derivation {
         let env: BTreeMap<_, _> = [
             ("builder", self.sh.as_str()),
             ("name", name),
@@ -101,6 +105,7 @@ impl Drvs {
             ("out", ""),
         ]
         .into_iter()
+        .chain(extra.iter().copied())
         .map(|(k, v)| (k.as_bytes().into(), v.as_bytes().into()))
         .collect();
         let mut drv = Derivation {
@@ -343,4 +348,184 @@ fn subuid_without_a_namespace_source_fails_loudly() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("no build user namespace"), "{err}");
     assert!(!r.join("socket").exists());
+}
+
+/// Build `drvs` through `c`; the results and the log messages.
+async fn build(
+    c: &mut Client,
+    drvs: &[&StorePath],
+) -> (Vec<ekabuild_core::KeyedBuildResult>, String) {
+    let req = Request::BuildPathsWithResults(BuildPathsRequest {
+        paths: drvs
+            .iter()
+            .map(|p| DerivedPath::built((*p).clone(), OutputsSpec::All))
+            .collect(),
+        mode: BuildMode::Normal,
+    });
+    c.send(&req).await;
+    let (msgs, err) = c.messages().await;
+    assert!(err.is_none(), "{err:?} {msgs:?}");
+    let Response::KeyedBuildResults(r) = Response::read(
+        req.op(),
+        &c.ctx,
+        &mut c.r,
+        ekabuild_wire::aio::ReadLimits::default(),
+    )
+    .await
+    .unwrap() else {
+        panic!()
+    };
+    (r, format!("{msgs:?}"))
+}
+
+/// Every entry below `p` (not following symlinks), with `p` itself.
+fn walk(p: &Path, out: &mut Vec<PathBuf>) {
+    out.push(p.to_owned());
+    if std::fs::symlink_metadata(p).unwrap().is_dir() {
+        for e in std::fs::read_dir(p).unwrap() {
+            walk(&e.unwrap().path(), out);
+        }
+    }
+}
+
+/// WP3: a `uid-range` build is root over 65536 ids of its slot (upstream's
+/// `id-test.nix` contract: `uid=0(root) gid=0(root)`), may give files to
+/// other ids, and its outputs come back as the daemon's. A `single` daemon
+/// refuses it with upstream's kind of message.
+#[tokio::test(flavor = "multi_thread")]
+async fn uid_range_builds_in_a_wide_slot() {
+    let Some((sh, sleep, (base, count))) = usable() else {
+        return;
+    };
+    let me = rustix::process::getuid().as_raw();
+    let bin = Path::new(&sleep).parent().unwrap().display().to_string();
+    let script = format!(
+        "PATH={bin}\n\
+         mkdir -p $out/d; echo \"$(id)\" > $out/id; grep nixbld /etc/passwd > $out/passwd\n\
+         echo x > $out/d/f; chown 5:7 $out/d/f; chown 65535:65535 $out/d\n\
+         touch /etc/written && echo etc=writable >> $out/id\n"
+    );
+    let features = [("requiredSystemFeatures", "uid-range")];
+    let conf = "sandbox = true\nsandbox-fallback = false\nsandbox-paths = /nix/store\n\
+                system-features = uid-range\n";
+    // `single`: refused, not built with one id.
+    let d = Daemon::start(&["--force-trusted"], conf);
+    let mut c = d.connect().await;
+    let drvs = Drvs {
+        store_dir: d.store_dir.clone(),
+        cache: MaskedHashCache::default(),
+        sh: sh.clone(),
+    };
+    let drv = drvs.make_env("uid-range-single", &script, &features);
+    let p = drvs.add(&mut c, &drv).await;
+    let (r, msgs) = build(&mut c, &[&p]).await;
+    let BuildOutcome::Failure(f) = &r[0].result.outcome else {
+        panic!("{r:?} {msgs}")
+    };
+    assert!(f.msg.contains("'uid-range' requires"), "{f:?}");
+    drop(c);
+    drop(d);
+
+    if count < 65536 + 16 {
+        eprintln!("SKIPPED: the subordinate range {base}:{count} has no room for a uid-range slot");
+        return;
+    }
+    let d = Daemon::start(
+        &["--force-trusted"],
+        &format!(
+            "{conf}build-uid-broker = subuid\nbuild-userns-spawn = true\nbuild-subuid-slots = 4\n"
+        ),
+    );
+    let mut c = d.connect().await;
+    let drvs = Drvs {
+        store_dir: d.store_dir.clone(),
+        cache: MaskedHashCache::default(),
+        sh,
+    };
+    let drv = drvs.make_env("uid-range", &script, &features);
+    let p = drvs.add(&mut c, &drv).await;
+    let (r, msgs) = build(&mut c, &[&p]).await;
+    assert!(
+        matches!(r[0].result.outcome, BuildOutcome::Success { .. }),
+        "{r:?} {msgs}"
+    );
+    let out = PathBuf::from(d.store_dir.display(&out_path(&drv)));
+    let id = std::fs::read_to_string(out.join("id")).unwrap();
+    assert!(id.starts_with("uid=0(root) gid=0(root)"), "{id}");
+    assert!(id.contains("etc=writable"), "{id}");
+    assert!(
+        std::fs::read_to_string(out.join("passwd"))
+            .unwrap()
+            .starts_with("nixbld:x:0:0:"),
+    );
+    let mut all = Vec::new();
+    walk(&out, &mut all);
+    for p in all {
+        assert_eq!(
+            std::fs::symlink_metadata(&p).unwrap().uid(),
+            me,
+            "{}",
+            p.display()
+        );
+    }
+}
+
+/// WP3: `keep-failed` leaves the failed build's directory to the daemon
+/// (handed back from the slot, 0755 at the top), readable and deletable,
+/// even where the builder made it unreadable to others.
+#[tokio::test(flavor = "multi_thread")]
+async fn keep_failed_dirs_are_the_daemons() {
+    let Some((sh, sleep, _)) = usable() else {
+        return;
+    };
+    let me = rustix::process::getuid().as_raw();
+    let d = Daemon::start(
+        &["--force-trusted"],
+        "sandbox = true\nsandbox-fallback = false\nsandbox-paths = /nix/store\n\
+         keep-failed = true\nbuild-uid-broker = subuid\nbuild-userns-spawn = true\n",
+    );
+    let mut c = d.connect().await;
+    let drvs = Drvs {
+        store_dir: d.store_dir.clone(),
+        cache: MaskedHashCache::default(),
+        sh,
+    };
+    let bin = Path::new(&sleep).parent().unwrap().display().to_string();
+    let drv = drvs.make(
+        "kept",
+        &format!(
+            "PATH={bin}\nmkdir -p sub/deep; echo s > sub/deep/f; chmod 700 sub; chmod 400 sub/deep/f\n\
+             mkdir $out; echo partial > $out/p; exit 3"
+        ),
+    );
+    let p = drvs.add(&mut c, &drv).await;
+    let (r, msgs) = build(&mut c, &[&p]).await;
+    assert!(
+        matches!(r[0].result.outcome, BuildOutcome::Failure(_)),
+        "{r:?}"
+    );
+    assert!(msgs.contains("keeping build directory"), "{msgs}");
+    let builds = d.root().join("var/nix/builds");
+    let kept: Vec<_> = std::fs::read_dir(&builds)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    let mut all = Vec::new();
+    walk(&kept[0], &mut all);
+    assert!(all.iter().any(|p| p.ends_with("sub/deep/f")), "{all:?}");
+    for p in &all {
+        assert_eq!(
+            std::fs::symlink_metadata(p).unwrap().uid(),
+            me,
+            "{}",
+            p.display()
+        );
+    }
+    assert_eq!(std::fs::metadata(&kept[0]).unwrap().mode() & 0o777, 0o755);
+    // No partial output and no chroot are left.
+    assert!(!PathBuf::from(d.store_dir.display(&out_path(&drv))).exists());
+    // Deletable by the daemon's uid (`make_writable` for the 0400 file's dir).
+    ekabuild_sandbox::chroot::remove_chroot(&kept[0]).unwrap();
 }

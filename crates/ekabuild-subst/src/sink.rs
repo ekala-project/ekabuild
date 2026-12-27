@@ -225,6 +225,13 @@ pub struct VerifiedTree {
 pub trait CasSink: NarSink {
     /// Open a session (an ingest lease).
     fn cas_session(&self) -> Result<Arc<dyn CasSession>, SinkError>;
+
+    /// Every valid path, to find the base path of an `ekm.v2` manifest
+    /// (M7c, [`crate::cas`]): the same package in the generation this store
+    /// holds. The default is none, so only complete manifests are used.
+    fn local_paths(&self) -> Result<Vec<StorePath>, SinkError> {
+        Ok(Vec::new())
+    }
 }
 
 /// One CAS substitution session; see [`CasSink`]. Dropping it releases the

@@ -22,10 +22,12 @@ use std::sync::Arc;
 use ekacas::fingerprint::{cas_root, parse_cas_root};
 use ekacas::layout::{config_json, pack_name, pack_path};
 use ekacas::manifest::{FLAG_DELTAS, MANIFEST_MAGIC};
+use ekacas::manifest_v2::{FLAG_BASE as FLAG_V2_BASE, FLAG_DELTAS as FLAG_V2_DELTAS};
 use ekacas::pack::{Codec, ObjectKind, PackBuilder, PackRecords, RecordError, prepare_record};
 use ekacas::{
-    BlobDigest, BlobIndex, Digest, Directory, Layout, Listing, Location, ManifestError, Name, Node,
-    PathManifest, SecretKey, Signature, Statement, SymlinkTarget, Tree,
+    BaseContent, BlobDigest, BlobIndex, Digest, Directory, Layout, Listing, Location,
+    ManifestError, ManifestV2, Name, Node, PathManifest, SecretKey, Signature, Statement,
+    SymlinkTarget, Tree,
 };
 
 const STORE_PATH: &str = "/nix/store/n5wkd9frr45pa74if5gpz9j7mifg27fh-sample-1.0";
@@ -727,4 +729,315 @@ fn delta_golden() {
         Delta::decode(&skippable),
         Err(DeltaError::Frame(_))
     ));
+}
+
+// --- ekm.v2 (M7c WP9, FORMATS.md §8) ---------------------------------------
+
+#[test]
+fn manifest_v2_golden() {
+    let s = sample();
+    let (p1, p2, locs) = packs(&s);
+    let urls = [pack_path(&pack_name(&p1)), pack_path(&pack_name(&p2))];
+    let m = manifest(&s, [&urls[0], &urls[1]], &locs);
+    let v = ManifestV2::full(&m).unwrap();
+    let content = v.encode_content().unwrap();
+    golden("sample.ekm2.content", &content, true);
+    assert_eq!(ManifestV2::decode_content(&content).unwrap(), v);
+    let file = golden("sample.ekm2", &v.encode().unwrap(), false);
+    assert_eq!(ManifestV2::decode(&file).unwrap(), v);
+    assert_eq!(&content[..8], b"EKM2\0\0\0\0");
+
+    // The chunk list: big's chunks, hello, README; all located.
+    let list = v.chunk_list();
+    assert_eq!(list.len(), s.big_index.chunks().len() + 2);
+    assert!(list.windows(2).all(|w| w[0] < w[1]));
+    let n = list.len();
+    let bitmap_at = content.len() - 16 * n - n.div_ceil(8);
+    assert_eq!(
+        content[bitmap_at..bitmap_at + n.div_ceil(8)]
+            .iter()
+            .map(|b| b.count_ones())
+            .sum::<u32>(),
+        n as u32
+    );
+
+    // Back to the ekm.v1 manifest, minus the inline objects' locations.
+    let mut want = m.clone();
+    let mut layout = Layout::new();
+    for ((kind, d), loc) in m.layout.locations() {
+        if *kind == ObjectKind::Chunk {
+            layout.insert(*kind, *d, loc.clone()).unwrap();
+        }
+    }
+    want.layout = layout;
+    let back = v.clone().into_manifest().unwrap();
+    assert!(!back.tree.is_partial());
+    assert_eq!(back, want);
+
+    // An empty layout (as pushed) is canonical: an all-zero bitmap.
+    let mut pushed = v.clone();
+    pushed.layout = Layout::new();
+    let c = pushed.encode_content().unwrap();
+    assert_eq!(ManifestV2::decode_content(&c).unwrap(), pushed);
+    assert_eq!(&c[c.len() - n.div_ceil(8)..], &vec![0; n.div_ceil(8)][..]);
+}
+
+const STORE_PATH_2: &str = "/nix/store/1b9p07z77phvv2hf6gm9f28syp2ar6ab-sample-1.0";
+
+/// A rebuild of the sample (`big` and `hello` changed, `sub` and `README`
+/// not), with a delta from the old `big`; its `ekm.v1` manifest.
+fn rebuild(s: &Sample) -> (PathManifest, BlobDigest) {
+    let big2 = noise("big2", 66_000);
+    let (d2, i2) = BlobIndex::from_contents(&big2).unwrap();
+    let hello2 = b"#!/bin/sh\necho hello again\n".to_vec();
+    let root = Directory::try_from_entries(s.root.iter().map(|(n, node)| {
+        let node = match n.as_bytes() {
+            b"big" => Node::File {
+                digest: d2,
+                size: big2.len() as u64,
+                executable: false,
+            },
+            b"hello" => Node::File {
+                digest: BlobDigest::of(&hello2),
+                size: hello2.len() as u64,
+                executable: true,
+            },
+            _ => node.clone(),
+        };
+        (n.clone(), node)
+    }))
+    .unwrap();
+    let st = Statement {
+        store_path: STORE_PATH_2.into(),
+        nar_hash: *Digest::of(b"rebuilt nar").as_bytes(),
+        nar_size: 69_000,
+        references: [DEP.to_owned()].into(),
+        deriver: None,
+        ca: None,
+        root: root.as_node(),
+    };
+    let tree = Tree::new(&st.root, [root.clone(), s.sub.clone()], [(d2, i2.clone())]).unwrap();
+    let loc = |pack: &str, offset: u64, record_len: u32| Location {
+        pack: Arc::from(pack),
+        offset,
+        record_len,
+    };
+    let mut layout = Layout::new();
+    let mut off = 16;
+    for c in i2.chunks() {
+        layout
+            .insert(
+                ObjectKind::Chunk,
+                c.digest.digest(),
+                loc("cas/v1/p/c.ekbp", off, c.len + 46),
+            )
+            .unwrap();
+        off += u64::from(c.len) + 46;
+    }
+    layout
+        .insert(
+            ObjectKind::Chunk,
+            Digest::of(&hello2),
+            loc("cas/v1/p/c.ekbp", off, 46 + 27),
+        )
+        .unwrap();
+    layout
+        .insert(
+            ObjectKind::Chunk,
+            Digest::of(&s.readme),
+            loc("cas/v1/p/a.ekbp", 16, 300),
+        )
+        .unwrap();
+    layout
+        .insert(
+            ObjectKind::Directory,
+            root.digest().digest(),
+            loc("cas/v1/p/c.ekbp", 9000, 400),
+        )
+        .unwrap();
+    layout
+        .insert_delta(d2, s.big_digest, loc("cas/v1/p/d.ekbp", 16, 700))
+        .unwrap();
+    let k = key();
+    let m = PathManifest {
+        sigs: [k.sign(st.nix_fingerprint().as_bytes())].into(),
+        cas_sigs: [st.sign_cas(&k)].into(),
+        statement: st,
+        tree,
+        layout,
+    };
+    (m, d2)
+}
+
+#[test]
+fn manifest_v2_based_golden() {
+    let s = sample();
+    let (p1, p2, locs) = packs(&s);
+    let urls = [pack_path(&pack_name(&p1)), pack_path(&pack_name(&p2))];
+    let base = manifest(&s, [&urls[0], &urls[1]], &locs);
+    let (m, d2) = rebuild(&s);
+    let bc = BaseContent::of(&base.tree, &base.statement.root);
+    let v = ManifestV2::based(&m, STORE_PATH, &bc).unwrap();
+    // Only the new root directory; big's blob index is elided (its delta
+    // produces it); of the chunk list (hello, README) only the new hello
+    // is located.
+    assert_eq!(v.base.as_deref(), Some(STORE_PATH));
+    assert_eq!(v.directories.len(), 1);
+    assert!(v.blob_indexes.is_empty());
+    assert_eq!(v.chunk_list().len(), 2);
+    assert_eq!(v.layout.len(), 1);
+    assert_eq!(v.layout.deltas().len(), 1);
+    assert!(v.layout.deltas().contains_key(&(d2, s.big_digest)));
+
+    let content = v.encode_content().unwrap();
+    golden("based.ekm2.content", &content, true);
+    assert_eq!(
+        u32::from_le_bytes(content[4..8].try_into().unwrap()),
+        FLAG_V2_BASE | FLAG_V2_DELTAS
+    );
+    assert_eq!(ManifestV2::decode_content(&content).unwrap(), v);
+    let file = v.encode_level(19).unwrap();
+    assert_eq!(ManifestV2::decode(&file).unwrap(), v);
+
+    // A client's view: a partial tree, which ekm.v1 cannot encode.
+    let back = v.clone().into_manifest().unwrap();
+    assert!(back.tree.is_partial());
+    assert_eq!(back.tree.directories().len(), 1);
+    assert_eq!(back.encode_content(), Err(ManifestError::PartialTree));
+
+    // Without the delta, big's blob index is inline, and its chunks are
+    // in the chunk list.
+    let mut no_delta = m.clone();
+    let mut layout = Layout::new();
+    for ((kind, d), loc) in m.layout.locations() {
+        layout.insert(*kind, *d, loc.clone()).unwrap();
+    }
+    no_delta.layout = layout;
+    let v2 = ManifestV2::based(&no_delta, STORE_PATH, &bc).unwrap();
+    assert_eq!(v2.blob_indexes.len(), 1);
+    assert!(v2.layout.deltas().is_empty());
+    let c = v2.encode_content().unwrap();
+    assert_eq!(
+        u32::from_le_bytes(c[4..8].try_into().unwrap()),
+        FLAG_V2_BASE
+    );
+    assert_eq!(ManifestV2::decode_content(&c).unwrap(), v2);
+}
+
+#[test]
+fn manifest_v2_rejections() {
+    let s = sample();
+    let (p1, p2, locs) = packs(&s);
+    let urls = [pack_path(&pack_name(&p1)), pack_path(&pack_name(&p2))];
+    let m = manifest(&s, [&urls[0], &urls[1]], &locs);
+    let v = ManifestV2::full(&m).unwrap();
+    let good = v.encode_content().unwrap();
+    let dec = |b: &[u8]| ManifestV2::decode_content(b);
+
+    let mut b = good.clone();
+    b[3] = b'1';
+    assert_eq!(dec(&b), Err(ManifestError::BadMagic));
+    // An ekm.v1 file is not an ekm.v2 one, and the reverse.
+    assert_eq!(
+        dec(&m.encode_content().unwrap()),
+        Err(ManifestError::BadMagic)
+    );
+    assert_eq!(
+        PathManifest::decode_content(&good),
+        Err(ManifestError::BadMagic)
+    );
+    let mut b = good.clone();
+    set_u32(&mut b, 4, 4);
+    assert_eq!(dec(&b), Err(ManifestError::UnknownFlags(4)));
+    let mut b = good.clone();
+    b.push(0);
+    assert_eq!(dec(&b), Err(ManifestError::TrailingBytes(1)));
+    assert_eq!(
+        dec(&good[..good.len() - 1]),
+        Err(ManifestError::CountTooLarge("location"))
+    );
+    // A padding bit of the bitmap.
+    let n = v.chunk_list().len();
+    assert_ne!(n % 8, 0);
+    let at = good.len() - 16 * n - 1;
+    let mut b = good.clone();
+    b[at] |= 0x80;
+    assert_eq!(dec(&b), Err(ManifestError::BadBitmap));
+    // The delta flag with an empty section.
+    let mut b = good.clone();
+    b.extend_from_slice(&[0, 0, 0, 0]);
+    set_u32(&mut b, 4, FLAG_V2_DELTAS);
+    assert_eq!(dec(&b), Err(ManifestError::EmptyDeltas));
+
+    // Without a base the tree must be complete.
+    let mut w = v.clone();
+    w.directories.remove(&s.sub.digest());
+    assert!(matches!(
+        w.encode_content(),
+        Err(ManifestError::MissingDirectory(_))
+    ));
+    // A location outside the chunk list.
+    let mut w = v.clone();
+    w.layout
+        .insert(
+            ObjectKind::BlobIndex,
+            s.big_digest.digest(),
+            Location {
+                pack: Arc::from("cas/v1/p/a.ekbp"),
+                offset: 16,
+                record_len: 100,
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        w.encode_content(),
+        Err(ManifestError::BadLocation(_))
+    ));
+
+    // With a base: not the path itself, and only what is reachable from
+    // the root through inline directories.
+    let (r, _) = rebuild(&s);
+    let bc = BaseContent::of(&m.tree, &m.statement.root);
+    let based = ManifestV2::based(&r, STORE_PATH, &bc).unwrap();
+    let mut w = based.clone();
+    w.base = Some(STORE_PATH_2.into());
+    assert!(matches!(w.encode_content(), Err(ManifestError::BadBase(_))));
+    let mut w = based.clone();
+    w.base = Some("/other/store/1b9p07z77phvv2hf6gm9f28syp2ar6ab-x".into());
+    assert!(w.encode_content().is_err());
+    let mut w = based.clone();
+    let mut stray = Directory::new();
+    stray
+        .insert(
+            name("x"),
+            Node::Symlink {
+                target: SymlinkTarget::new(b"y".to_vec()).unwrap(),
+            },
+        )
+        .unwrap();
+    w.directories.insert(stray.digest(), stray);
+    assert_eq!(w.encode_content(), Err(ManifestError::DirectoryOrder));
+    let mut w = based.clone();
+    w.blob_indexes.insert(s.big_digest, s.big_index.clone());
+    assert_eq!(
+        w.encode_content(),
+        Err(ManifestError::UnexpectedBlobIndex(s.big_digest))
+    );
+    // Byte level: directories out of order.
+    let (r2, _) = rebuild(&s);
+    let mut both = ManifestV2::based(&r2, STORE_PATH, &BaseContent::default()).unwrap();
+    both.layout = Layout::new();
+    assert_eq!(both.directories.len(), 2);
+    let c = both.encode_content().unwrap();
+    let encs: Vec<Vec<u8>> = both.directories.values().map(Directory::encode).collect();
+    let mut swapped = c.clone();
+    let p0 = c.windows(encs[0].len()).position(|w| w == encs[0]).unwrap() - 4;
+    let total = 8 + encs[0].len() + encs[1].len();
+    let mut seg = Vec::new();
+    for e in [&encs[1], &encs[0]] {
+        seg.extend_from_slice(&(e.len() as u32).to_le_bytes());
+        seg.extend_from_slice(e);
+    }
+    swapped.splice(p0..p0 + total, seg);
+    assert_eq!(dec(&swapped), Err(ManifestError::Unsorted("directories")));
 }

@@ -152,6 +152,61 @@ pub(super) fn run_serve(args: &[OsString]) -> ! {
     }
 }
 
+/// `--userns-chown <fd> <uid>:<gid>:<count> <path>...`: hand trees a
+/// killed build left behind back to the daemon (concern 182).
+pub(super) fn run_chown(args: &[OsString]) -> ! {
+    let r = (|| {
+        let [fd, ids, paths @ ..] = args else {
+            return Err(format!(
+                "usage: ekabuild-sandbox {} FD UID:GID:COUNT PATH...",
+                crate::userns::CHOWN_ARG
+            ));
+        };
+        let ids: Vec<u32> = ids
+            .to_str()
+            .unwrap_or_default()
+            .split(':')
+            .map(str::parse)
+            .collect::<Result<_, _>>()
+            .map_err(|_| format!("invalid ids {ids:?}"))?;
+        let [uid, gid, count] = ids[..] else {
+            return Err(format!("invalid ids {ids:?}"));
+        };
+        if uid == 0 || gid == 0 {
+            return Err("refusing to hand back ids from 0".into());
+        }
+        let anchor = adopt(fd)?;
+        let map = IdMap {
+            uid,
+            gid,
+            count,
+            give: Vec::new(),
+            give_group: Vec::new(),
+            hand_back: paths.iter().map(PathBuf::from).collect(),
+        };
+        // Entered first: the slot may have made the trees unreadable to
+        // the daemon. The mount namespace stays the host's.
+        enter(&anchor)?;
+        if !rustix::process::getuid().is_root() {
+            return Err("this daemon is not root in the build user namespace".into());
+        }
+        let mut trees = Vec::new();
+        for p in &map.hand_back {
+            match open_dir(rustix::fs::CWD, p) {
+                Ok(fd) => trees.push((p.clone(), fd)),
+                Err(rustix::io::Errno::NOENT) => {}
+                Err(e) => return Err(format!("opening {}: {e}", p.display())),
+            }
+        }
+        let slot = Slot { anchor, map, trees };
+        slot.hand_back()
+    })();
+    match r {
+        Ok(()) => std::process::exit(0),
+        Err(e) => fail(&e),
+    }
+}
+
 /// Stage 1's userns state for one build.
 pub(super) struct Slot {
     anchor: OwnedFd,

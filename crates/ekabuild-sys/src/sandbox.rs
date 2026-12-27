@@ -1,8 +1,10 @@
 //! Sandbox-helper syscalls (Decision 24, extended for M3 D2): `unshare`
 //! without `CLONE_FILES`/`CLONE_VM`, `personality(2)`, installing a
-//! seccomp filter and marking stray fds close-on-exec ([`cloexec_from`],
-//! concern 31). Used only by the single-threaded, exec'd `ekabuild-sandbox`
-//! helper, never by the daemon process.
+//! seccomp filter, marking stray fds close-on-exec ([`cloexec_from`],
+//! concern 31) and querying the Landlock ABI ([`landlock_abi`], concern
+//! 52). Used only by the single-threaded, exec'd `ekabuild-sandbox`
+//! helper, never by the daemon process, except the side-effect-free
+//! [`landlock_abi`] query of the kernel probe.
 //!
 //! One fd-inheritance case (M7a, `docs/m7-design.md` §2.2 item 6) lives
 //! here too because it exists only for the helper: [`keep_fd_on_exec`]
@@ -137,6 +139,27 @@ pub fn install_seccomp_filter(prog: &[SockFilter]) -> io::Result<()> {
     } else {
         Err(io::Error::last_os_error())
     }
+}
+
+/// The kernel's Landlock ABI version (`landlock_create_ruleset(NULL, 0,
+/// LANDLOCK_CREATE_RULESET_VERSION)`), or `None` without Landlock (not
+/// built in, or not an active LSM). For the kernel probe and the helper's
+/// "which rules can this kernel enforce" decision; the `landlock` crate
+/// keeps its own query private (concern 52).
+pub fn landlock_abi() -> Option<u32> {
+    const LANDLOCK_CREATE_RULESET_VERSION: libc::c_uint = 1;
+    // SAFETY: with the VERSION flag the kernel reads neither the (null)
+    // attribute pointer nor a size, and returns an integer; no memory or
+    // fd of ours is involved.
+    let v = unsafe {
+        libc::syscall(
+            libc::SYS_landlock_create_ruleset,
+            std::ptr::null::<libc::c_void>(),
+            0usize,
+            LANDLOCK_CREATE_RULESET_VERSION,
+        )
+    };
+    u32::try_from(v).ok().filter(|&v| v > 0)
 }
 
 #[cfg(test)]

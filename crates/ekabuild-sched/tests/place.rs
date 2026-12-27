@@ -544,6 +544,69 @@ async fn chunk_samples_pick_the_chunk_richer_machine() {
     assert!(!e.usable());
 }
 
+/// Decision 35's E4: chunk samples never move a job to where it ships more
+/// bytes than the path-level choice. `a` holds the input path and is busy;
+/// `b` holds 90% of its chunks and is free. Costed by its chunk estimate,
+/// `b` would win (51 MB of staging against `a`'s wait); costed by its NAR
+/// size (2 GB), it would not, and the path-level choice (`a`, nothing to
+/// send) stands.
+#[tokio::test(start_paused = true)]
+async fn chunk_samples_never_ship_more_than_path_level() {
+    let key = |i: u32| {
+        let mut k = [0u8; 32];
+        k[..4].copy_from_slice(&i.to_le_bytes());
+        k
+    };
+    let chunks: Vec<ChunkSample> = (0..200)
+        .map(|i| ChunkSample {
+            key: key(i),
+            stored_len: 40_000,
+        })
+        .collect();
+    let store = Arc::new(FakeStore::default());
+    let src = sp("big");
+    store.add_valid(&src);
+    store.meta.lock().insert(
+        src.clone(),
+        PathMeta {
+            nar_size: 2_000_000_000,
+            references: BTreeSet::new(),
+            samples: Some(chunks.clone().into()),
+        },
+    );
+    let a = FakeRemote::new("a", 1, 1.0);
+    let b = FakeRemote::new("b", 1, 1.0);
+    a.valid.lock().insert(src.clone());
+    a.chunks.apply(true, chunks.clone(), [], [], []);
+    b.chunks.apply(
+        true,
+        chunks.iter().take(180).copied().collect::<Vec<_>>(),
+        [],
+        [],
+        [],
+    );
+    a.durations
+        .lock()
+        .insert("busy".into(), Duration::from_secs(30));
+    let f = Fleet::new(1, vec![a, b], store);
+    let busy = f.store.drv("busy", &[], &[&src]);
+    let x = f.store.drv("x", &[], &[&src]);
+    let h = f.sched.submit(request(vec![built(&busy)], no_local()));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(f.remotes[0].running.load(Ordering::SeqCst), 1);
+    assert_eq!(f.build(&[&x], no_local()).await, vec![BUILT]);
+    h.finish().await.unwrap();
+    let log: Vec<String> = f
+        .sched
+        .executors()
+        .decisions()
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(f.remotes[0].built("x"), 1, "{log:#?}");
+    assert_eq!(f.remotes[1].staged_bytes.load(Ordering::SeqCst), 0);
+}
+
 /// The affine machine is busy: wait for it when shipping costs more than
 /// the wait (plus its bounded-load penalty), ship to the free one
 /// otherwise (`max(W, S) + R + Π`).

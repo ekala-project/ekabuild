@@ -57,13 +57,23 @@
 //! [`EXIT_SETUP_FAILED`] when the builder never ran. The [`Report`] is
 //! authoritative.
 //!
-//! **Cancellation.** Prefer closing the lifeline: the helper then kills and
-//! reaps the whole tree. `SIGKILL` on the helper kills the builder (through
-//! its `PR_SET_PDEATHSIG`), but not the builder's own descendants; send
-//! `SIGKILL` to the builder's process group ([`Report::builder_pid`], or the
-//! helper's child) first in that case.
+//! **Cancellation** (concern 34). Close the lifeline: the helper then kills
+//! and reaps the whole tree. That also covers the daemon's death, since the
+//! kernel closes its end of the pipe; stage 1 deliberately has no
+//! `PR_SET_PDEATHSIG` (concern 50), so it outlives the daemon long enough to
+//! do so. `SIGKILL` on the helper itself kills the builder (through its
+//! `PR_SET_PDEATHSIG`) and, with namespaces, everything else (the builder is
+//! PID 1), but not the descendants of an unsandboxed builder: for that case
+//! the helper announces the builder's pid ([`Started`]) as soon as it runs,
+//! and [`kill_build_session`] kills its process group and session.
+//!
+//! **Strings** (concern 34). The builder, its arguments and environment are
+//! OS strings: valid UTF-8 travels as a JSON string, as before, and anything
+//! else as `{"bytes": [..]}` ([`os`]), so specs written before stay valid.
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -71,6 +81,8 @@ use serde::{Deserialize, Serialize};
 pub mod chroot;
 #[doc(hidden)]
 pub mod helper;
+pub mod os;
+pub mod pasta;
 pub mod probe;
 pub mod seccomp;
 pub mod userns;
@@ -106,13 +118,17 @@ pub struct SandboxSpec {
     pub version: u32,
     /// Absolute path of the builder executable. `argv[0]` is its basename,
     /// as upstream (`unix-derivation-builder.cc`, `runChild`).
+    #[serde(with = "os::path")]
     pub builder: PathBuf,
     /// `argv[1..]`.
-    pub args: Vec<String>,
+    #[serde(with = "os::list")]
+    pub args: Vec<OsString>,
     /// The builder's complete environment; nothing else is inherited. It
     /// reaches `execve` sorted by key, as upstream's `std::map`.
-    pub env: BTreeMap<String, String>,
+    #[serde(with = "os::map")]
+    pub env: BTreeMap<OsString, OsString>,
     /// The builder's working directory (the build dir). Absolute.
+    #[serde(with = "os::path")]
     pub cwd: PathBuf,
     /// How the builder is isolated from the host.
     pub isolation: Isolation,
@@ -260,21 +276,86 @@ pub struct ControlReply {
     pub control: Result<(), String>,
 }
 
+/// The first line of the helper's stdout once the builder's process exists
+/// (before it is exec'd): its pid, for [`kill_build_session`] should the
+/// helper itself be killed (concern 34).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Started {
+    pub started: StartedBuilder,
+}
+
+/// [`Started`]'s payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StartedBuilder {
+    /// The builder's pid in the helper's PID namespace (the daemon's),
+    /// which is also its process group and session id.
+    pub builder_pid: u32,
+}
+
 /// One line of the helper's stdout.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HelperLine {
     Reply(ControlReply),
+    Started(Started),
     Report(Report),
 }
 
 impl HelperLine {
     /// Parse one line (without its newline).
     pub fn parse(line: &[u8]) -> Result<Self, serde_json::Error> {
-        match serde_json::from_slice::<ControlReply>(line) {
-            Ok(r) => Ok(Self::Reply(r)),
-            Err(_) => serde_json::from_slice::<Report>(line).map(Self::Report),
+        if let Ok(r) = serde_json::from_slice::<ControlReply>(line) {
+            return Ok(Self::Reply(r));
+        }
+        if let Ok(s) = serde_json::from_slice::<Started>(line) {
+            return Ok(Self::Started(s));
+        }
+        serde_json::from_slice::<Report>(line).map(Self::Report)
+    }
+}
+
+/// Kill what is left of an unsandboxed build whose helper died without
+/// cleaning up (`SIGKILL`, OOM): `SIGKILL` to the process group
+/// `builder_pid` and to every process whose session is `builder_pid` (the
+/// builder called `setsid`, so both ids are its pid; daemonised
+/// descendants that left the session with their own `setsid` are not
+/// found). Returns how many processes were signalled. Harmless when nothing
+/// is left; a recycled pid would have to have become a session leader in
+/// the meantime to be hit.
+pub fn kill_build_session(builder_pid: u32) -> usize {
+    use rustix::process::{Pid, Signal};
+    let Some(sid) = i32::try_from(builder_pid).ok().and_then(Pid::from_raw) else {
+        return 0;
+    };
+    let mut n = usize::from(rustix::process::kill_process_group(sid, Signal::KILL).is_ok());
+    let Ok(dir) = std::fs::read_dir("/proc") else {
+        return n;
+    };
+    for entry in dir.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|s| s.parse::<i32>().ok())
+        else {
+            continue;
+        };
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            continue;
+        };
+        // `pid (comm) state ppid pgrp session …`
+        let session = stat
+            .rfind(')')
+            .and_then(|i| stat[i + 1..].split_ascii_whitespace().nth(3))
+            .and_then(|s| s.parse::<i32>().ok());
+        if session == Some(sid.as_raw_nonzero().get())
+            && let Some(p) = Pid::from_raw(pid)
+            && rustix::process::kill_process(p, Signal::KILL).is_ok()
+        {
+            n += 1;
         }
     }
+    n
 }
 
 /// The isolation mode: the seam where the M3b namespace sandbox plugs in.
@@ -297,8 +378,16 @@ pub struct NamespaceSpec {
     /// Give the builder a private network namespace with only `lo`, and no
     /// host `/etc/resolv.conf` and friends: upstream's
     /// `derivationType.isSandboxed()` (everything but fixed-output and
-    /// impure derivations, §4.4; `fod-network = host`).
+    /// impure derivations, §4.4). When `false`, the builder shares the
+    /// host's network namespace (`fod-network = host`) unless
+    /// [`Self::pasta`] is set.
     pub private_network: bool,
+    /// `fod-network = pasta` (Decision 27, M7b): with `private_network =
+    /// false`, the builder still gets its own network namespace, connected
+    /// to the host's network by rootless `pasta` without access to the
+    /// host's loopback services ([`pasta`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pasta: Option<pasta::PastaSpec>,
     /// The chroot root on the host, prepared by
     /// [`chroot::prepare_chroot`] (`<real store>/<drv>.chroot/root`).
     pub root: PathBuf,
@@ -343,6 +432,7 @@ impl NamespaceSpec {
     pub fn new(root: PathBuf, store_dir: PathBuf, private_network: bool) -> Self {
         Self {
             private_network,
+            pasta: None,
             root,
             store_dir,
             paths: Vec::new(),
@@ -384,6 +474,14 @@ impl NamespaceSpec {
         if let Some(ca) = &self.ca_file {
             abs("ca file", ca)?;
         }
+        if let Some(p) = &self.pasta {
+            if self.private_network {
+                return Err(SpecError::Unsupported(
+                    "pasta with a private network namespace",
+                ));
+            }
+            abs("pasta", &p.path)?;
+        }
         for p in &self.paths {
             abs("sandbox path target", &p.target)?;
             abs("sandbox path source", &p.source)?;
@@ -419,10 +517,16 @@ pub struct Hardening {
     /// The seccomp filter of §4.4 (`filter-syscalls`), see [`seccomp`].
     /// A setup error on an architecture without a filter.
     pub filter_syscalls: bool,
-    /// Landlock `LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET`, best effort as
-    /// upstream. Not implemented yet (the `landlock` crate is not a workspace
-    /// dependency); `true` logs a setup debug line and continues, as upstream
-    /// does on a kernel without Landlock.
+    /// Landlock, best effort by the kernel's ABI (concern 52):
+    /// `LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET` (ABI 6) as upstream, so the
+    /// builder cannot connect to abstract sockets outside its domain; and,
+    /// in the namespace sandbox (ABI 2, not for `uid-range` builds, which
+    /// may mount), filesystem rules: everything below the chroot's store
+    /// dir, build dir, `/tmp`, `/dev`, `/proc` and `sandbox-paths` targets,
+    /// read-only `/etc`, and listing `/`; nothing reached any other way (an
+    /// fd smuggled in from outside the chroot). Without Landlock a setup
+    /// debug line says so, as upstream; with `allow-new-privileges` and no
+    /// `CAP_SYS_ADMIN`, a warning.
     pub landlock: bool,
     /// `personality(2)` flags (`nix:src/libstore/linux/personality.cc`).
     pub personality: Personality,
@@ -480,13 +584,10 @@ impl Hardening {
         }
     }
 
-    /// [`Hardening::upstream_defaults`] minus Landlock, which this helper
-    /// cannot apply yet (it would only log a line saying so).
+    /// What this helper applies by default: [`Hardening::upstream_defaults`]
+    /// (Landlock included since M7b, concern 52).
     pub fn available() -> Self {
-        Self {
-            landlock: false,
-            ..Self::upstream_defaults()
-        }
+        Self::upstream_defaults()
     }
 }
 
@@ -530,16 +631,20 @@ impl SandboxSpec {
             }
         }
         for (i, arg) in self.args.iter().enumerate() {
-            if arg.contains('\0') {
+            if arg.as_bytes().contains(&0) {
                 return Err(SpecError::Nul(format!("argument {}", i + 1)));
             }
         }
         for (name, value) in &self.env {
-            if name.is_empty() || name.contains(['=', '\0']) {
-                return Err(SpecError::EnvName(name.clone()));
+            let n = name.as_bytes();
+            if n.is_empty() || n.contains(&b'=') || n.contains(&0) {
+                return Err(SpecError::EnvName(name.to_string_lossy().into_owned()));
             }
-            if value.contains('\0') {
-                return Err(SpecError::Nul(format!("environment variable {name}")));
+            if value.as_bytes().contains(&0) {
+                return Err(SpecError::Nul(format!(
+                    "environment variable {}",
+                    name.to_string_lossy()
+                )));
             }
         }
         if let Isolation::Namespaces(ns) = &self.isolation {
@@ -744,13 +849,13 @@ mod tests {
         ));
         assert!(matches!(
             bad(|s| {
-                s.env.insert("A=B".into(), String::new());
+                s.env.insert("A=B".into(), "".into());
             }),
             SpecError::EnvName(_)
         ));
         assert!(matches!(
             bad(|s| {
-                s.env.insert(String::new(), String::new());
+                s.env.insert("".into(), "".into());
             }),
             SpecError::EnvName(_)
         ));

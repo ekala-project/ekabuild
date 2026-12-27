@@ -17,6 +17,8 @@
 //! - the `ekabuild-cas-1`, `ekabuild-cas-stream-1` and `ekabuild-peer-1`
 //!   operations, trusted-only for socket clients (concern 154), are open
 //!   to peers with the right role.
+//! - fixed-output and impure builds run in their own network namespace
+//!   with `pasta`, or are refused (`fod-network`, M6 §8.4, concern 196).
 //!
 //! | Need | Operations |
 //! |---|---|

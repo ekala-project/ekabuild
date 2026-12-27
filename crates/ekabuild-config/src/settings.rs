@@ -250,6 +250,11 @@ pub static KNOWN_SETTINGS: &[SettingInfo] = &[
     o("cas-serve-push-token-file", &[], false),
     // ekabuild: `memory.max` of each build's cgroup (with `use-cgroups`).
     o("build-memory-max", &[], false),
+    // ekabuild's own: the network of fixed-output and impure builds
+    // (Decision 27, docs/m7-design.md M7b WP6): `host` or `pasta`, and where
+    // `pasta` is (named as Lix's). Daemon-wide, so no client can change them.
+    o("fod-network", &[], false),
+    o("pasta-path", &[], false),
     // ekabuild's own: per-machine policy for `builders` (docs/m5-design.md
     // §5, §7, Decision 33). Daemon-wide, so no client can relax it.
     o("builder-trust", &[], true),
@@ -290,6 +295,12 @@ pub static KNOWN_SETTINGS: &[SettingInfo] = &[
     o("build-subuid-slots", &[], false),
     o("build-userns-socket", &[], false),
     o("build-userns-spawn", &[], false),
+    // Upstream's local-store `use-roots-daemon`
+    // (`nix:src/libstore/include/nix/store/local-store.hh`): runtime roots
+    // from `nix store roots-daemon` on `<state>/gc-roots-socket/socket`
+    // instead of `/proc`, which an unprivileged daemon cannot fully read
+    // (concern 36, M7a D2).
+    o("use-roots-daemon", &[], false),
 ];
 
 /// Look up a setting by canonical name or alias (exact match, no `extra-`).

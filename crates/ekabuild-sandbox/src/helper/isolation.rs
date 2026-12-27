@@ -44,7 +44,7 @@ pub(super) fn enter(isolation: &Isolation, anchored: bool) -> Result<(), String>
                 | UnshareFlags::NEWPID
                 | UnshareFlags::NEWIPC
                 | UnshareFlags::NEWUTS;
-            if ns.private_network {
+            if ns.private_network || ns.pasta.is_some() {
                 flags |= UnshareFlags::NEWNET;
             }
             if ns.cgroup_namespace {
@@ -60,7 +60,7 @@ pub(super) fn enter(isolation: &Isolation, anchored: bool) -> Result<(), String>
                 | UnshareFlags::NEWPID
                 | UnshareFlags::NEWIPC
                 | UnshareFlags::NEWUTS;
-            if ns.private_network {
+            if ns.private_network || ns.pasta.is_some() {
                 flags |= UnshareFlags::NEWNET;
             }
             if ns.cgroup_namespace {
@@ -164,7 +164,7 @@ fn log(msg: &str) {
 /// Stage 1, in its new namespaces: everything of `enterChroot` up to the
 /// `/proc` mount, which needs a process in the new PID namespace.
 fn setup_mounts(ns: &NamespaceSpec) -> Result<(), String> {
-    if ns.private_network {
+    if ns.private_network || ns.pasta.is_some() {
         netlink::loopback_up().map_err(|e| format!("cannot set loopback interface flags: {e}"))?;
     }
     rustix::system::sethostname(b"localhost").map_err(sys(|| "cannot set host name".into()))?;
@@ -246,9 +246,22 @@ fn setup_mounts(ns: &NamespaceSpec) -> Result<(), String> {
         )
         .map_err(|e| format!("writing /etc/nsswitch.conf: {e}"))?;
         for path in ["/etc/resolv.conf", "/etc/services", "/etc/hosts"] {
-            if Path::new(path).exists() {
-                extra.push(path);
+            if !Path::new(path).exists() {
+                continue;
             }
+            if path == "/etc/resolv.conf" && ns.pasta.is_some() {
+                // Loopback resolvers are not reachable from the namespace:
+                // point the builder at `pasta`'s DNS forwarder instead.
+                let host = fs::read_to_string(path)
+                    .map_err(|e| format!("reading /etc/resolv.conf: {e}"))?;
+                fs::write(
+                    root.join("etc/resolv.conf"),
+                    crate::pasta::resolv_conf(&host),
+                )
+                .map_err(|e| format!("writing /etc/resolv.conf: {e}"))?;
+                continue;
+            }
+            extra.push(path);
         }
         if let Some(ca) = &ns.ca_file
             && ca.exists()

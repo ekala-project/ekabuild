@@ -388,9 +388,9 @@ fn namespace_build_in_a_slot() {
     let spec = SandboxSpec {
         version: SPEC_VERSION,
         builder: bash.clone(),
-        args: vec!["-c".into(), script],
+        args: vec!["-c".into(), script.into()],
         env: BTreeMap::from([
-            ("PATH".into(), coreutils.display().to_string()),
+            ("PATH".into(), coreutils.display().to_string().into()),
             ("HOME".into(), "/homeless-shelter".into()),
             ("out".into(), OUT.into()),
         ]),
@@ -482,4 +482,60 @@ fn sibling_serves_the_anchor() {
         a.gids,
     );
     check_anchor(Path::new(HELPER), &fd, &maps).unwrap();
+}
+
+/// Concern 182: a tree a build left owned by its slot (here: no
+/// hand-back, as when the helper is killed) cannot be deleted by the
+/// daemon until `--userns-chown` hands it back, which also clears what a
+/// whole-range reclaim covers.
+#[test]
+fn orphaned_slot_trees_are_reclaimed() {
+    let Some(a) = anchor() else { return };
+    let me = rustix::process::getuid().as_raw();
+    let my_gid = rustix::process::getgid().as_raw();
+    let dir = tempfile::tempdir().unwrap();
+    let t = dir.path().to_owned();
+    std::fs::set_permissions(&t, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let own = t.join("own");
+    std::fs::create_dir(&own).unwrap();
+    let spec = SandboxSpec {
+        userns_fd: Some(a.raw()),
+        id_map: Some(IdMap {
+            give: vec![own.clone()],
+            ..a.slot(2)
+        }),
+        timeout_secs: Some(60),
+        ..common::sh_spec(
+            "mkdir -p sub/deeper; echo x > sub/deeper/f; chmod 500 sub; chmod 700 .",
+            &own,
+        )
+    };
+    ok(&finish(a.spawn(&spec)));
+    assert_eq!(owner(&own).0, a.uids.base + 2);
+    assert!(remove_chroot(&own).is_err());
+    // A slot's own range, then everything left by any slot.
+    let helper = Path::new(HELPER);
+    let slot = a.slot(2);
+    ekabuild_sandbox::userns::reclaim(helper, &a.fd, slot.uid, slot.gid, 1, &[&own]).unwrap();
+    for p in [&own, &own.join("sub"), &own.join("sub/deeper/f")] {
+        assert_eq!(owner(p), (me, my_gid), "{}", p.display());
+    }
+    // Ids outside the range are left alone; missing paths are skipped.
+    ekabuild_sandbox::userns::reclaim(
+        helper,
+        &a.fd,
+        a.uids.base,
+        a.gids.base,
+        a.uids.count.min(a.gids.count),
+        &[&own, &t.join("missing")],
+    )
+    .unwrap();
+    remove_chroot(&own).unwrap();
+    assert!(!own.exists());
+    // Id 0 (the daemon in the anchor) is never a source.
+    assert!(
+        ekabuild_sandbox::userns::reclaim(helper, &a.fd, 0, 0, 10, &[&t])
+            .unwrap_err()
+            .contains("refusing")
+    );
 }

@@ -26,6 +26,18 @@
 //! output against the target blob digest; whatever fails is fetched as
 //! chunks.
 //!
+//! **`ekm.v2` manifests** (M7c WP9, [`ekacas::manifest_v2`]): when the
+//! cache says `CASManifests: v1 v2`, the client first asks for the path's
+//! manifest **relative to a base path it holds** (the same package among
+//! its valid paths, chosen by name as the publisher's delta bases are:
+//! [`ekacas::delta_base::NameIndex`]; at most two candidates), which
+//! carries only what that base lacks; else the complete `ekm.v2`; else
+//! `ekm.v1`. A based manifest becomes a [`PathManifest`] with a *partial*
+//! tree: the rest of the tree is the base's, in the local CAS (checked by
+//! [`plan`] before anything is fetched). Any failure of a partial
+//! manifest (a base object missing, a delta that does not apply, a
+//! mismatch) retries the path once with the complete manifest.
+//!
 //! Any failure falls back, **per path**, to the stock NAR of the same
 //! cache: no manifest, an invalid or untrusted manifest, an object that
 //! cannot be fetched, a cache that ignores `Range` for large packs, or a
@@ -43,12 +55,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ekabuild_core::{Hash, StoreDir, StorePath};
+use ekacas::delta_base::NameIndex;
 use ekacas::layout;
-use ekacas::{Listing, PathManifest};
+use ekacas::{Listing, ManifestV2, PathManifest};
 use parking_lot::Mutex;
 
 use crate::cache::BinaryCache;
 use crate::error::SubstError;
+use crate::sink::CasSink;
 
 pub use fetch::{CasFetcher, CasStats, FetchError};
 pub use trust::TrustLevel;
@@ -153,6 +167,14 @@ pub enum CasError {
          substitution cannot verify"
     )]
     CaNotVerifiable(String),
+    #[error(
+        "the base of the ekm.v2 manifest of '{path}' is not in the local CAS ({kind} {digest})"
+    )]
+    BaseMissing {
+        path: String,
+        kind: ekacas::ObjectKind,
+        digest: ekacas::Digest,
+    },
     #[error("manifest of '{path}' gives no location for {kind} {digest}")]
     MissingLocation {
         path: String,
@@ -206,7 +228,19 @@ pub struct CasState {
     delta_locks: Mutex<HashMap<ekacas::BlobDigest, Arc<tokio::sync::Mutex<()>>>>,
     delta_applied: std::sync::atomic::AtomicU64,
     delta_bytes: std::sync::atomic::AtomicU64,
+    /// Valid local paths by name, for `ekm.v2` bases (refreshed every
+    /// [`LOCAL_NAMES_TTL`]).
+    local_names: Mutex<Option<(Instant, NameIndex<StorePath>)>>,
+    /// Manifests fetched as `ekm.v2` (based, complete) and as `ekm.v1`.
+    manifest_kinds: [std::sync::atomic::AtomicU64; 3],
 }
+
+/// How long the index of local paths for `ekm.v2` bases is reused (paths
+/// substituted meanwhile are added as they become valid).
+const LOCAL_NAMES_TTL: Duration = Duration::from_secs(300);
+
+/// Base paths tried per manifest (each miss is one 404).
+const MAX_BASE_CANDIDATES: usize = 2;
 
 /// Cap on cached manifests (they can be large).
 const MAX_CACHED_MANIFESTS: usize = 4096;
@@ -222,6 +256,8 @@ impl CasState {
             delta_locks: Mutex::new(HashMap::new()),
             delta_applied: std::sync::atomic::AtomicU64::new(0),
             delta_bytes: std::sync::atomic::AtomicU64::new(0),
+            local_names: Mutex::new(None),
+            manifest_kinds: Default::default(),
             config,
             manifests: Mutex::new(HashMap::new()),
             bad: Mutex::new(HashMap::new()),
@@ -235,6 +271,94 @@ impl CasState {
 
     pub fn fetcher(&self) -> &CasFetcher {
         &self.fetcher
+    }
+
+    /// Manifests fetched since start: `ekm.v2` relative to a base,
+    /// complete `ekm.v2`, and `ekm.v1`.
+    pub fn manifest_stats(&self) -> (u64, u64, u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let k = &self.manifest_kinds;
+        (k[0].load(Relaxed), k[1].load(Relaxed), k[2].load(Relaxed))
+    }
+
+    /// Candidate base paths of `path` among the valid paths of `local`.
+    async fn base_candidates(&self, local: &Arc<dyn CasSink>, path: &StorePath) -> Vec<StorePath> {
+        let pick = |i: &NameIndex<StorePath>| {
+            let mut c = i.candidates(path.name(), path);
+            c.sort();
+            c.truncate(MAX_BASE_CANDIDATES);
+            c
+        };
+        if let Some((at, i)) = &*self.local_names.lock()
+            && at.elapsed() < LOCAL_NAMES_TTL
+        {
+            return pick(i);
+        }
+        let l = local.clone();
+        let paths = match tokio::task::spawn_blocking(move || l.local_paths()).await {
+            Ok(Ok(p)) => p,
+            Ok(Err(e)) => {
+                tracing::debug!("listing local paths: {e}");
+                Vec::new()
+            }
+            Err(e) => {
+                tracing::debug!("listing local paths: {e}");
+                Vec::new()
+            }
+        };
+        let i = NameIndex::new(paths.iter().map(|p| (p.name(), p.clone())));
+        let c = pick(&i);
+        *self.local_names.lock() = Some((Instant::now(), i));
+        c
+    }
+
+    /// `path` became valid locally: a base candidate from now on.
+    pub fn note_valid(&self, path: &StorePath) {
+        if let Some((_, i)) = &mut *self.local_names.lock() {
+            i.insert(path.name(), path.clone());
+        }
+    }
+
+    /// Fetches and decodes the `ekm.v2` manifest at `file`, as a
+    /// [`PathManifest`] for `shown`. `None`: absent, invalid (logged), for
+    /// another path, or (with `base`) relative to another base.
+    async fn fetch_v2(
+        &self,
+        cache: &BinaryCache,
+        file: &str,
+        shown: &str,
+        base: Option<&str>,
+    ) -> Option<PathManifest> {
+        let bytes = match cache.get_capped(file, self.config.max_manifest_size).await {
+            Ok(Some(b)) => b,
+            Ok(None) => return None,
+            Err(e) => {
+                tracing::debug!("'{}': {file}: {e}", cache.uri());
+                return None;
+            }
+        };
+        let decoded = tokio::task::spawn_blocking(move || {
+            ManifestV2::decode(&bytes).and_then(|v| {
+                let b = v.base.clone();
+                v.into_manifest().map(|m| (m, b))
+            })
+        })
+        .await;
+        match decoded {
+            Ok(Ok((m, b))) if m.statement.store_path == shown && b.as_deref() == base => Some(m),
+            Ok(Ok(_)) => {
+                tracing::debug!("'{}': {file} is for another path or base", cache.uri());
+                None
+            }
+            Ok(Err(e)) => {
+                tracing::debug!("'{}': invalid manifest {file}: {e}", cache.uri());
+                None
+            }
+            Err(e) => {
+                tracing::debug!("'{}': {file}: {e}", cache.uri());
+                None
+            }
+        }
     }
 
     /// Deltas applied and delta record bytes fetched, since start.
@@ -354,19 +478,55 @@ impl CasState {
     /// (or it was marked bad, or it describes another path). With `fresh`,
     /// the manifest cache is bypassed (a stale manifest named a pack that
     /// is gone). An invalid manifest is an error and is marked bad.
+    ///
+    /// With `local` (the store substituting into), an `ekm.v2` manifest
+    /// relative to a base path valid there is asked for first; the result
+    /// may then have a [partial](ekacas::Tree::is_partial) tree. Without,
+    /// the manifest is complete.
     pub async fn manifest(
         &self,
         cache: &BinaryCache,
         store_dir: &StoreDir,
         path: &StorePath,
         fresh: bool,
+        local: Option<&Arc<dyn CasSink>>,
     ) -> Result<Option<Arc<PathManifest>>, CasError> {
+        use std::sync::atomic::Ordering::Relaxed;
         let k = Self::key(cache, path);
         if self.is_bad(&k) {
             return Ok(None);
         }
-        if !fresh && let Some(v) = self.cached(&k) {
+        if !fresh
+            && let Some(v) = self.cached(&k)
+            && (local.is_some() || !v.as_ref().is_some_and(|m| m.tree.is_partial()))
+        {
             return Ok(v);
+        }
+        if cache.has_manifest_v2() {
+            let shown = store_dir.display(path);
+            let hp = path.hash_part();
+            if let Some(local) = local {
+                for b in self.base_candidates(local, path).await {
+                    let Ok(file) = layout::manifest_v2_based_path(hp, b.hash_part()) else {
+                        continue;
+                    };
+                    let base = store_dir.display(&b);
+                    if let Some(m) = self.fetch_v2(cache, &file, &shown, Some(&base)).await {
+                        self.manifest_kinds[0].fetch_add(1, Relaxed);
+                        let m = Arc::new(m);
+                        self.remember(k, Some(m.clone()));
+                        return Ok(Some(m));
+                    }
+                }
+            }
+            if let Ok(file) = layout::manifest_v2_path(hp)
+                && let Some(m) = self.fetch_v2(cache, &file, &shown, None).await
+            {
+                self.manifest_kinds[1].fetch_add(1, Relaxed);
+                let m = Arc::new(m);
+                self.remember(k, Some(m.clone()));
+                return Ok(Some(m));
+            }
         }
         let file = layout::manifest_path(path.hash_part()).map_err(|e| CasError::BadManifest {
             cache: cache.uri().to_owned(),
@@ -407,6 +567,7 @@ impl CasState {
             self.remember(k, None);
             return Ok(None);
         }
+        self.manifest_kinds[2].fetch_add(1, Relaxed);
         let m = Arc::new(m);
         self.remember(k, Some(m.clone()));
         Ok(Some(m))

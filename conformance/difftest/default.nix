@@ -81,8 +81,14 @@ let
     sandbox-identity = probe {
       drv = mk {
         name = "difftest-sandbox-identity";
+        # An input, for the store owner check (M7a WP5): the daemon user's
+        # files appear as the overflow id (65534) to a build with its own
+        # uid (upstream with build users, ekabuild with `subuid`), as the
+        # sandbox uid otherwise (both daemons here run as one user).
+        depFile = dep;
         script = ''
           {
+            echo "store owner: $(stat -c '%u:%g' "$depFile")"
             echo "id: $(id -u) $(id -g) $(id -un) $(id -gn) [$(id -G)]"
             echo "uid_map: $(tr -s ' ' < /proc/self/uid_map)"
             echo "gid_map: $(tr -s ' ' < /proc/self/gid_map)"

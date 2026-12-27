@@ -10,7 +10,7 @@ like the crate (MIT OR Apache-2.0), and so are the golden vectors in
 `directory.v1`, or a path prefix such as `cas/v1/`) and frozen. A change
 needs a new version, not new golden values. Golden tests:
 `tests/golden.rs`, `tests/blob_golden.rs` (objects), `tests/golden_cache.rs`
-(cache v1, including the M4b delta object). Property tests: `tests/properties.rs`,
+(cache v1, including the M4b delta object and the M7c `ekm.v2` manifest). Property tests: `tests/properties.rs`,
 `tests/cache_properties.rs`.
 
 **Canonical encodings.** Every encoding has exactly one byte string per
@@ -279,6 +279,8 @@ bytes. An empty listing is `"EKC1\n"`. A listing is an unsigned hint.
 | `<hashpart>.narinfo` | stock, plus `CASRoot`/`CASManifest`/`CASSig` |
 | `cas/v1/config.json` | the exact bytes below |
 | `cas/v1/m/<hashpart>.ekm` | manifest (§3); `Cache-Control: max-age=300` |
+| `cas/v1/m2/<hashpart>.ekm` | complete `ekm.v2` manifest (§8), when published; same caching |
+| `cas/v1/m2/<hashpart>-<base hashpart>.ekm` | `ekm.v2` manifest relative to base path `<base hashpart>` (§8) |
 | `cas/v1/p/<blake3 hex of the pack>.ekbp` | published pack (§2); `Cache-Control: max-age=31536000, immutable` |
 | `cas/v1/r/<hashpart>.ekc` | closure listing (§5) |
 
@@ -288,6 +290,11 @@ hex. `config.json` is exactly (one line, with a trailing newline):
 ```json
 {"format":"ekacas-cache-v1","digest":"blake3","directory":"directory.v1","blob_index":"blob.v1","pack":"EKBPACK1","chunker":{"algo":"fastcdc-v2020","min":4096,"avg":16384,"max":65536,"threshold":65536}}
 ```
+
+A cache that publishes `ekm.v2` for **every** path adds the line
+`CASManifests: v1 v2` to `nix-cache-info` (absent: `v1` only), and
+narinfos it writes gain `CASManifestV2: cas/v1/m2/<hashpart>.ekm` beside
+`CASManifest` (which keeps naming the `ekm.v1` file).
 
 Publication order: packs, manifest, NAR, narinfo, listing. Packs are served
 with single-range `Range` support (`206` with an exact `Content-Range`, no
@@ -346,3 +353,99 @@ fetches the target's chunks.
 Golden vector: `testdata/cache-v1/rebuild.ekd` (a delta of a 100 kB
 hash-only rebuild; header exact, frame decode-only).
 
+
+## 8. Path manifest: `ekm.v2` (M7c, Decision 36)
+
+Frozen beside `ekm.v1` (which is unchanged and stays published for one
+transition window, `docs/m7-design.md` §4). Same statement, signatures and
+sub-encodings as §3; it differs in two ways: locations carry no digest,
+and a manifest may be relative to a **base path** whose objects the client
+holds. Files: `cas/v1/m2/<hashpart>.ekm` (no base) and
+`cas/v1/m2/<hashpart>-<base hashpart>.ekm` (base); one zstd frame (§0)
+with the caps of §3.
+
+### 8.1 Content
+
+```text
+-- header --
+[4]    magic "EKM2"
+u32le  flags                    bit 0: base present; bit 1: delta section present;
+                                other bits must be 0
+-- statement, signatures: exactly as ekm.v1 (§3.1) --
+str    store_path; [32] nar_hash; u64le nar_size; count refs; str deriver; str ca; node root
+count  n; n × str sig
+count  n; n × str cas_sig
+-- only if flags bit 0 --
+str    base_path                full store path
+-- tree (inline part) --
+count  n; n × (u32le len, directory.v1 bytes)       strictly ascending by digest
+count  n; n × ([32] blob digest, u32le len, blob.v1 bytes)   strictly ascending by digest
+-- layout (unauthenticated hints) --
+count  n; n × str pack_url      as ekm.v1
+bitmap ⌈c / 8⌉ bytes            c = length of the chunk list (below)
+k × (u32le pack, u64le offset, u32le record_len)    k = set bits, in chunk-list order
+-- only if flags bit 1 --
+count  n; n × ([32] target blob, [32] base blob, u32le pack, u64le offset, u32le record_len)
+```
+
+**Chunk list.** The distinct digests of: the root, if it is a file of at
+most 65536 bytes; every file entry of at most 65536 bytes of the inline
+directories; every chunk of the inline blob indexes. Sorted ascending by
+digest bytes. Bit *i* of the bitmap is bit `i mod 8` (least significant
+first) of byte `⌊i / 8⌋`; when set, chunk *i* has a location (a chunk
+record, kind 1) and the next location entry is its. Bits past *c* must be
+0. Only chunks have locations: directories and blob indexes are inline.
+
+### 8.2 Rules
+
+As §3.2 for the statement, signatures, pack URLs and the delta section
+(entries strictly ascending by `(target, base)`, `target ≠ base`, flag bit 1
+set iff the section is non-empty), and the location fields (`offset ≥ 16`,
+`record_len ≥ 46`, no overflow, every pack URL used by a location or a
+delta). Nothing may follow the last section. Then:
+
+**Without a base** (flag bit 0 clear) the inline tree is complete: the
+directories are exactly those reachable from the root (each once; the
+order is by digest, not walk order), the blob indexes exactly those of
+§3.2, sizes consistent, depth < 64, and file sizes ≤ `nar_size`.
+
+**With a base** (flag bit 0 set):
+- `base_path` is a store path in the manifest's store directory, other
+  than `store_path`.
+- Every inline directory is reachable from the root through inline
+  directories, with each directory's `size` equal to its node's (a
+  directory not in the base has no ancestor in the base, so a publisher's
+  inline directories always satisfy this). If the root is not an inline
+  directory, there are none.
+- Every inline blob index is that of a file larger than 65536 bytes of
+  the root or an inline directory, with that file's size; one blob digest
+  never appears with two sizes there.
+
+A publisher derives a based manifest from the path's complete tree and
+the base's (`ManifestV2::based`), and includes exactly:
+- the directories of the tree not in the base's tree;
+- the deltas of the complete manifest whose base blob is a file of the
+  base and whose target is not, and every delta of a target (not a file
+  of the base) that has no delta from the base (the client may hold
+  another of its bases);
+- the blob indexes of the tree's chunked files that are neither files of
+  the base nor targets of deltas from the base;
+- a location for each chunk of the chunk list that is not a chunk of the
+  base (when the cache has one).
+
+The rest of the tree is the base's. A client uses a based manifest only
+for a base path that is valid in its store (so its objects are in its
+CAS); a target of a delta whose blob index is elided is produced by
+applying that delta (its blob index is computed by chunking the output,
+which must have the target's digest). Anything missing (an object of the
+base, a failed delta) makes the client fall back to the complete
+manifest, as for `ekm.v1` failures.
+
+Converted back (`ManifestV2::into_manifest`), a manifest without a base is
+the `ekm.v1` manifest of the same path minus the locations of directories
+and blob indexes; one with a base gives a *partial* tree, which is never
+encoded as `ekm.v1`.
+
+Golden vectors: `testdata/cache-v1/sample.ekm2.content` (the §3 sample, no
+base) and `testdata/cache-v1/based.ekm2.content` (a rebuild of the sample
+relative to it, with a delta whose target's blob index is elided).
