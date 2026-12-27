@@ -157,6 +157,10 @@ struct Job {
     /// Bytes of home-only inputs (sources, toolchains).
     home_inputs: f64,
     home_input_paths: f64,
+    /// Jobs with the same key read the same home-only inputs: once staged
+    /// to an executor they are present there (its inventory), as for W1's
+    /// shared toolchain.
+    home_key: String,
     requested: bool,
 }
 
@@ -184,6 +188,7 @@ impl Workload {
                     out_bytes: if last { 1024.0 } else { mib * MIB },
                     home_inputs: tool_mib * MIB,
                     home_input_paths: 2.0,
+                    home_key: "toolchain".into(),
                     requested: last,
                 });
             }
@@ -204,6 +209,7 @@ impl Workload {
                     out_bytes: 512.0,
                     home_inputs: 0.0,
                     home_input_paths: 0.0,
+                    home_key: format!("w3-{i}"),
                     requested: true,
                 })
                 .collect(),
@@ -222,6 +228,7 @@ impl Workload {
                 out_bytes: 512.0,
                 home_inputs: mib * MIB,
                 home_input_paths: 4.0,
+                home_key: "w4".into(),
                 requested: true,
             }],
         }
@@ -294,6 +301,8 @@ fn simulate_with(
     };
     // Where each job's output is valid, and when it became available there.
     let mut held: Vec<BTreeMap<usize, f64>> = vec![BTreeMap::new(); n];
+    // Home-only inputs (by `home_key`) staged to each executor.
+    let mut homes: std::collections::BTreeSet<(&str, usize)> = Default::default();
     let mut done = vec![false; n];
     let mut started = vec![false; n];
     let mut running: Vec<Running> = Vec::new();
@@ -353,7 +362,7 @@ fn simulate_with(
                         .map(|e| {
                             let used = busy(e, &running);
                             let (mut paths, mut bytes) = (0.0, 0.0);
-                            if e != 0 {
+                            if e != 0 && !homes.contains(&(job.home_key.as_str(), e)) {
                                 paths += job.home_input_paths;
                                 bytes += job.home_inputs;
                             }
@@ -417,7 +426,7 @@ fn simulate_with(
             // Stage what `e` lacks: home inputs, then dependencies (relayed
             // through home when only another builder has them).
             let mut ready = t;
-            if e != 0 {
+            if e != 0 && homes.insert((job.home_key.as_str(), e)) {
                 ready = ready.max(link.send(t, job.home_inputs));
             }
             for &d in &job.deps {

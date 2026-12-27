@@ -23,9 +23,12 @@
 //!
 //! **Policies.**
 //! - `path` (M5): `narSize × (1 − ρ(e))` over the missing paths;
-//! - `sample` (M6c): the chunk-sample estimate (k = 64) for the missing
-//!   paths, `ρ` below 32 samples;
-//! - `exact`: the exact missing CAS bytes (an oracle, for reference);
+//! - `sample` (M6c, what the daemon does): the chunk-sample estimate
+//!   (k = 64) for the missing paths, `ρ` below 32 samples, under Decision
+//!   35's rule (`choose_guarded`): the chunk-level choice is taken only
+//!   when it agrees with the path-level one or ships clearly fewer bytes;
+//! - `sample-raw`: the chunk-level costs alone (M6c before that rule);
+//! - `exact`: the exact missing CAS bytes (an oracle), under the same rule;
 //! - `only-A`: every job on A (the lower bound on bytes, for reference).
 //!
 //! **Measured:** the bytes actually shipped (stored sizes of the objects
@@ -37,8 +40,8 @@ use std::path::{Path, PathBuf};
 use clap::Args;
 use ekabuild_sched::executor::ExecutorId;
 use ekabuild_sched::place::{
-    ChunkSample, CostInput, Ewma, ExecStats, PlaceConfig, SAMPLE_K, Scored, choose, cost,
-    estimate_missing,
+    ChunkSample, CostInput, Ewma, ExecStats, PlaceConfig, SAMPLE_K, Scored, choose, choose_guarded,
+    cost, estimate_missing,
 };
 use ekacas::{Node, ObjectKind, PathManifest, SAMPLE_DIVISOR};
 
@@ -214,7 +217,12 @@ impl Universe {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Policy {
     Path,
+    /// What the daemon does: chunk-level, guarded by path-level
+    /// (`choose_guarded`).
     Sample,
+    /// M6c before the guard: chunk-level costs alone.
+    SampleRaw,
+    /// The exact missing CAS bytes (an oracle), guarded as `Sample`.
     Exact,
     /// Every job on A (the old generation's holder), whatever the wait:
     /// the lower bound on bytes, for reference.
@@ -229,6 +237,9 @@ pub(crate) struct Outcome {
     pub(crate) per_exec: [usize; 3],
     /// Decisions that used the sample estimate.
     pub(crate) sampled_decisions: usize,
+    /// Decisions where the guard kept the path-level choice against the
+    /// chunk-level one.
+    pub(crate) overruled: usize,
     /// Mean |estimate − exact| / exact over sample-estimated decisions
     /// with exact > 0.
     pub(crate) est_error: f64,
@@ -313,6 +324,8 @@ pub(crate) fn simulate(
             let mut sampled_here = [false; 3];
             let mut exacts = [0u64; 3];
             let mut ests = [0f64; 3];
+            let mut bytes = [None; 3];
+            let mut path_scored = Vec::new();
             for (e, m) in ms.iter().enumerate() {
                 let missing: Vec<usize> =
                     closure.iter().copied().filter(|&p| !m.paths[p]).collect();
@@ -351,19 +364,24 @@ pub(crate) fn simulate(
                     out.beyond_6_sigma += usize::from(z > 6.0);
                     out.max_sigmas = out.max_sigmas.max(z);
                 }
+                // The path-level (M5) input, and the chunk-level one the
+                // policy sees; `bytes` is the latter's estimate of what is
+                // sent.
+                let path_level = (nar as f64, None, m.rho.get());
                 let (missing_bytes, cas, dedup) = match policy {
-                    Policy::Path => (nar as f64, None, m.rho.get()),
-                    Policy::Sample if est.usable() => {
+                    Policy::Path => path_level,
+                    Policy::Sample | Policy::SampleRaw if est.usable() => {
                         sampled_here[e] = true;
                         ests[e] = est.missing_bytes;
                         (0.0, Some(est.missing_bytes), 0.0)
                     }
-                    Policy::Sample => (nar as f64, None, m.rho.get()),
+                    Policy::Sample | Policy::SampleRaw => path_level,
                     Policy::Exact | Policy::OnlyA => (0.0, Some(exact as f64), 0.0),
                 };
+                bytes[e] = cas;
                 let free = (m.running.len() as u32) < a.slots;
                 let earliest = m.running.iter().copied().fold(f64::INFINITY, f64::min);
-                let input = CostInput {
+                let input = |(missing_bytes, cas, dedup): (f64, Option<f64>, f64)| CostInput {
                     free_slot: free,
                     earliest_end: if free { 0.0 } else { earliest - t },
                     queued_work: ahead[e],
@@ -389,13 +407,30 @@ pub(crate) fn simulate(
                     },
                     n_eligible: 3,
                 };
+                let free_slots = a.slots.saturating_sub(m.running.len() as u32);
+                path_scored.push(Scored {
+                    exec: ids[e].clone(),
+                    cost: cost(&input(path_level), &cfg),
+                    free_slots,
+                });
                 scored.push(Scored {
                     exec: ids[e].clone(),
-                    cost: cost(&input, &cfg),
-                    free_slots: a.slots.saturating_sub(m.running.len() as u32),
+                    cost: cost(&input((missing_bytes, cas, dedup)), &cfg),
+                    free_slots,
                 });
             }
-            let Some(c) = choose(&scored, &cfg, seq) else {
+            let c = match policy {
+                Policy::Sample | Policy::Exact => {
+                    choose_guarded(&path_scored, &scored, &bytes, &cfg, seq, false).map(
+                        |(c, chunk)| {
+                            out.overruled += usize::from(!chunk);
+                            c
+                        },
+                    )
+                }
+                _ => choose(&scored, &cfg, seq),
+            };
+            let Some(c) = c else {
                 still.push(j);
                 continue;
             };
@@ -541,10 +576,11 @@ pub(crate) fn run(a: &AffinityArgs) -> Result<(), String> {
         );
     }
     println!(
-        "| seed | policy | MiB shipped | makespan s | jobs A/B/C | sample decisions | mean est err | estimates checked / > 3σ / > 6σ (max) |"
+        "| seed | policy | MiB shipped | makespan s | jobs A/B/C | sample decisions | overruled | mean est err | estimates checked / > 3σ / > 6σ (max) |"
     );
-    println!("|---|---|---|---|---|---|---|---|");
-    let mut per_seed: Vec<(u64, u64)> = Vec::new();
+    println!("|---|---|---|---|---|---|---|---|---|");
+    // (path bytes, sample bytes, path makespan, sample makespan)
+    let mut per_seed: Vec<(u64, u64, f64, f64)> = Vec::new();
     let mut bound = (0usize, 0usize, 0usize, 0f64);
     let mut totals: HashMap<&str, (u64, f64)> = HashMap::new();
     for seed in 0..a.seeds {
@@ -558,6 +594,7 @@ pub(crate) fn run(a: &AffinityArgs) -> Result<(), String> {
         for (name, p) in [
             ("path", Policy::Path),
             ("sample", Policy::Sample),
+            ("sample-raw", Policy::SampleRaw),
             ("exact", Policy::Exact),
             ("only-A", Policy::OnlyA),
         ] {
@@ -566,10 +603,11 @@ pub(crate) fn run(a: &AffinityArgs) -> Result<(), String> {
             t.0 += o.bytes;
             t.1 += o.makespan;
             match p {
-                Policy::Path => per_seed.push((o.bytes, 0)),
+                Policy::Path => per_seed.push((o.bytes, 0, o.makespan, 0.0)),
                 Policy::Sample => {
                     if let Some(s) = per_seed.last_mut() {
                         s.1 = o.bytes;
+                        s.3 = o.makespan;
                     }
                     bound.0 += o.bound_checked;
                     bound.1 += o.beyond_3_sigma;
@@ -587,13 +625,14 @@ pub(crate) fn run(a: &AffinityArgs) -> Result<(), String> {
                 "-".to_owned()
             };
             println!(
-                "| {seed} | {name} | {:.1} | {:.1} | {}/{}/{} | {} | {:.1}% | {checked} |",
+                "| {seed} | {name} | {:.1} | {:.1} | {}/{}/{} | {} | {} | {:.1}% | {checked} |",
                 o.bytes as f64 / (1 << 20) as f64,
                 o.makespan,
                 o.per_exec[0],
                 o.per_exec[1],
                 o.per_exec[2],
                 o.sampled_decisions,
+                o.overruled,
                 o.est_error * 100.0
             );
         }
@@ -614,11 +653,16 @@ pub(crate) fn run(a: &AffinityArgs) -> Result<(), String> {
     // and the estimator stays within its error bound.
     let more: Vec<f64> = per_seed
         .iter()
-        .filter(|(p, s)| s > p)
-        .map(|(p, s)| (*s as f64 / (*p).max(1) as f64 - 1.0) * 100.0)
+        .filter(|(p, s, ..)| s > p)
+        .map(|(p, s, ..)| (*s as f64 / (*p).max(1) as f64 - 1.0) * 100.0)
         .collect();
+    let slower = per_seed
+        .iter()
+        .map(|(.., pm, sm)| (sm / pm.max(f64::MIN_POSITIVE) - 1.0) * 100.0)
+        .fold(f64::NEG_INFINITY, f64::max);
     println!(
         "E4 (Decision 35): sample ships more bytes than path on {} of {} seeds{}; \
+         worst makespan change {:+.1}%; \
          estimator: {} estimates checked, {} beyond 3σ, {} beyond 6σ (max {:.1}σ)",
         more.len(),
         per_seed.len(),
@@ -630,6 +674,7 @@ pub(crate) fn run(a: &AffinityArgs) -> Result<(), String> {
                 more.iter().copied().fold(0.0f64, f64::max)
             )
         },
+        slower,
         bound.0,
         bound.1,
         bound.2,

@@ -43,7 +43,7 @@ pub enum Class {
     Info,
     /// `<hashpart>.narinfo`.
     Narinfo,
-    /// `cas/v1/m/<hashpart>.ekm`.
+    /// `cas/v1/m/<hashpart>.ekm`, and `ekm.v2` under `cas/v1/m2/` (M7c).
     Manifest,
     /// `cas/v1/r/<hashpart>.ekc`.
     Listing,
@@ -71,7 +71,7 @@ impl Class {
             Class::Info
         } else if path.ends_with(".narinfo") && !path.contains('/') {
             Class::Narinfo
-        } else if path.starts_with("cas/v1/m/") {
+        } else if path.starts_with("cas/v1/m/") || path.starts_with("cas/v1/m2/") {
             Class::Manifest
         } else if path.starts_with("cas/v1/r/") {
             Class::Listing
@@ -421,6 +421,7 @@ mod tests {
         assert_eq!(Class::of("cas/v1/config.json"), Class::Info);
         assert_eq!(Class::of("abc.narinfo"), Class::Narinfo);
         assert_eq!(Class::of("cas/v1/m/abc.ekm"), Class::Manifest);
+        assert_eq!(Class::of("cas/v1/m2/abc-def.ekm"), Class::Manifest);
         assert_eq!(Class::of("cas/v1/r/abc.ekc"), Class::Listing);
         assert_eq!(Class::of("cas/v1/p/abc.ekbp"), Class::Pack);
         assert_eq!(Class::of("nar/abc.nar.zst"), Class::Nar);

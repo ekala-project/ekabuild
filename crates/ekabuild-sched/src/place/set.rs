@@ -12,7 +12,10 @@ use parking_lot::{Mutex, RwLock};
 use tokio::sync::watch;
 use tokio::time::Instant;
 
-use super::cost::{CostInput, ExecStats, PlaceConfig, Scored, choose_for, cost};
+use super::cost::{
+    CHUNK_SAVING, CHUNK_SAVING_ABS, CostInput, ExecStats, PlaceConfig, Scored, choose_for,
+    choose_guarded, cost,
+};
 use super::estimate::Estimates;
 use super::inventory::{
     ChunkSample, Holders, MIN_SAMPLES, PathMeta, Presence, SAMPLE_K, SampleEstimate, SampleKey,
@@ -77,6 +80,35 @@ pub struct ExecutorSet {
     import: Option<Arc<dyn ImportSink>>,
     tick: Arc<watch::Sender<u64>>,
     decisions: Mutex<VecDeque<Decision>>,
+}
+
+/// Path-level (M5) scores of the candidates and the chunk-level estimate
+/// of the bytes each would be sent ([`choose_guarded`]).
+type PathLevel = (Vec<Scored>, Vec<Option<f64>>);
+
+/// The staging terms of one candidate ([`CostInput`]'s fields of the same
+/// meaning), and the chunk-level estimate of all bytes it would be sent
+/// when every missing input has samples.
+struct Ship {
+    paths: f64,
+    bytes: f64,
+    peer_secs: f64,
+    cas: Option<f64>,
+    stats: ExecStats,
+    chunk_bytes: Option<f64>,
+}
+
+impl CostInput {
+    fn with_ship(self, s: &Ship) -> Self {
+        Self {
+            missing_paths: s.paths,
+            missing_bytes: s.bytes,
+            peer_secs: s.peer_secs,
+            missing_cas_bytes: s.cas,
+            stats: s.stats,
+            ..self
+        }
+    }
 }
 
 impl std::fmt::Debug for ExecutorSet {
@@ -486,13 +518,10 @@ impl ExecutorSet {
     /// The staging terms for remote candidate `i`: expected missing
     /// paths, NAR bytes over home's link, seconds of direct peer fetches,
     /// the chunk-sample estimate of CAS bytes over home's link (M6c), and
-    /// the calibration.
-    fn remote_ship(
-        &self,
-        job: &PlaceJob<'_>,
-        i: usize,
-        now: Instant,
-    ) -> (f64, f64, f64, Option<f64>, ExecStats) {
+    /// the calibration; with `chunks` false, path-level (M5) terms only.
+    /// Last, the chunk-level estimate of all bytes `i` would be sent, when
+    /// every missing input has samples ([`choose_guarded`]'s `bytes`).
+    fn remote_ship(&self, job: &PlaceJob<'_>, i: usize, now: Instant, chunks: bool) -> Ship {
         let m = &self.m(i);
         let stats = m.exec.remote().map(|r| r.stats()).unwrap_or_default();
         let mut n = 0.0;
@@ -522,7 +551,7 @@ impl ExecutorSet {
             .exec
             .remote()
             .and_then(|r| r.chunk_samples())
-            .filter(|s| self.config.chunk_affinity && s.is_ready());
+            .filter(|s| chunks && self.config.chunk_affinity && s.is_ready());
         let mut ks: Vec<Option<Vec<ChunkSample>>> = Vec::new();
         if samples.is_some() {
             ks = missing
@@ -546,6 +575,7 @@ impl ExecutorSet {
         let mut direct: HashMap<usize, f64> = HashMap::new();
         let mut seen: HashSet<SampleKey> = HashSet::new();
         let mut est = SampleEstimate::default();
+        let mut all_sampled = use_samples;
         for (j, &(_, _, b, src)) in missing.iter().enumerate() {
             let sampled = if use_samples { ks[j].as_ref() } else { None };
             match (sampled, samples) {
@@ -561,12 +591,20 @@ impl ExecutorSet {
                         None => cas += e.missing_bytes,
                     }
                 }
-                _ => match src {
-                    Some(k) => *direct.entry(k).or_default() += b * keep,
-                    None => bytes += b,
-                },
+                _ => {
+                    all_sampled &= b <= 0.0;
+                    match src {
+                        Some(k) => *direct.entry(k).or_default() += b * keep,
+                        None => bytes += b,
+                    }
+                }
             }
         }
+        let chunk_bytes = if missing.is_empty() {
+            Some(0.0)
+        } else {
+            all_sampled.then(|| cas + direct.values().sum::<f64>())
+        };
         let peer_secs = direct
             .iter()
             .map(|(&k, b)| {
@@ -589,7 +627,14 @@ impl ExecutorSet {
                 est.missing_bytes
             );
         }
-        (n, bytes, peer_secs, use_samples.then_some(cas), stats)
+        Ship {
+            paths: n,
+            bytes,
+            peer_secs,
+            cas: use_samples.then_some(cas),
+            stats,
+            chunk_bytes,
+        }
     }
 
     /// `K_p`: the sampled chunks of `p`, from home's store if home holds
@@ -605,7 +650,9 @@ impl ExecutorSet {
         })
     }
 
-    /// `T(j, e)`'s inputs for candidate `i`.
+    /// `T(j, e)`'s inputs for candidate `i`, chunk-level (M6c) and, when
+    /// that used chunk samples, path-level (M5) with the chunk-level
+    /// estimate of the bytes sent ([`choose_guarded`]).
     fn cost_input(
         &self,
         job: &PlaceJob<'_>,
@@ -613,7 +660,7 @@ impl ExecutorSet {
         cands: &[usize],
         placed: &[usize],
         now: Instant,
-    ) -> (CostInput, u32) {
+    ) -> (CostInput, u32, Option<CostInput>, Option<f64>) {
         let m = &self.m(i);
         let pool = m.exec.pool();
         let (slots, cpus) = pool.limits();
@@ -629,19 +676,24 @@ impl ExecutorSet {
         } else {
             self.queue.load(i, job.seq, now)
         };
-        let (missing_paths, missing_bytes, peer_secs, missing_cas_bytes, stats) =
-            if m.exec.remote().is_none() {
-                let bytes: u64 = job.home_missing.iter().map(|p| self.size_of(job, p)).sum();
-                (
-                    job.home_missing.len() as f64,
-                    bytes as f64,
-                    0.0,
-                    None,
-                    ExecStats::default(),
-                )
-            } else {
-                self.remote_ship(job, i, now)
-            };
+        let ship = if m.exec.remote().is_none() {
+            let bytes: u64 = job.home_missing.iter().map(|p| self.size_of(job, p)).sum();
+            Ship {
+                paths: job.home_missing.len() as f64,
+                bytes: bytes as f64,
+                peer_secs: 0.0,
+                cas: None,
+                stats: ExecStats::default(),
+                chunk_bytes: job.home_missing.is_empty().then_some(0.0),
+            }
+        } else {
+            self.remote_ship(job, i, now, true)
+        };
+        // The path-level terms, only where chunk samples were used.
+        let path = ship
+            .cas
+            .is_some()
+            .then(|| self.remote_ship(job, i, now, false));
         let crowding = if m.exec.remote().is_none() && cpus > 0 {
             (f64::from(used_cpus) / f64::from(cpus)).max(1.0)
         } else {
@@ -659,11 +711,11 @@ impl ExecutorSet {
             earliest_end: load.earliest_end,
             queued_work: load.queued_ahead,
             slots,
-            missing_paths,
-            missing_bytes,
-            peer_secs,
-            missing_cas_bytes,
-            stats,
+            missing_paths: 0.0,
+            missing_bytes: 0.0,
+            peer_secs: 0.0,
+            missing_cas_bytes: None,
+            stats: ExecStats::default(),
             est: job
                 .shape
                 .est
@@ -682,7 +734,14 @@ impl ExecutorSet {
             },
             n_eligible: cands.len(),
         };
-        (input, slots.saturating_sub(used))
+        let path = path.map(|p| input.clone().with_ship(&p));
+        let chunk_bytes = ship.chunk_bytes;
+        (
+            input.with_ship(&ship),
+            slots.saturating_sub(used),
+            path,
+            chunk_bytes,
+        )
     }
 
     /// Pick an executor among `cands` (§3.3 steps 2–4), logging the
@@ -693,8 +752,44 @@ impl ExecutorSet {
         if cands.len() <= 1 {
             return cands.first().copied().unwrap_or(0);
         }
-        let scored = self.score(job, cands);
-        let Some(c) = choose_for(&scored, &self.config, job.seq, job.shape.est.is_some()) else {
+        let (scored, path) = self.score(job, cands);
+        let estimated = job.shape.est.is_some();
+        let (c, scored) = match &path {
+            // M6c under Decision 35's E4: chunk samples may only move a job
+            // to where it ships clearly fewer bytes than path-level would.
+            Some((path_scored, bytes)) => {
+                match choose_guarded(
+                    path_scored,
+                    &scored,
+                    bytes,
+                    &self.config,
+                    job.seq,
+                    estimated,
+                ) {
+                    Some((c, true)) => (Some(c), &scored),
+                    Some((c, false)) => {
+                        if c.chosen
+                            != choose_for(&scored, &self.config, job.seq, estimated)
+                                .map_or(c.chosen, |c| c.chosen)
+                        {
+                            tracing::debug!(
+                                target: "ekabuild::place",
+                                "affinity {}: kept path-level {} (chunk-level saves too little)",
+                                job.drv,
+                                path_scored[c.chosen].exec.0
+                            );
+                        }
+                        (Some(c), path_scored)
+                    }
+                    None => (None, &scored),
+                }
+            }
+            None => (
+                choose_for(&scored, &self.config, job.seq, estimated),
+                &scored,
+            ),
+        };
+        let Some(c) = c else {
             return cands[0];
         };
         if !log {
@@ -717,21 +812,40 @@ impl ExecutorSet {
         cands[c.chosen]
     }
 
-    /// `T(j, e)` for every candidate.
-    fn score(&self, job: &PlaceJob<'_>, cands: &[usize]) -> Vec<Scored> {
+    /// `T(j, e)` for every candidate; and when chunk samples were used for
+    /// any, the path-level scores with the chunk-level byte estimates
+    /// ([`choose_guarded`]).
+    fn score(&self, job: &PlaceJob<'_>, cands: &[usize]) -> (Vec<Scored>, Option<PathLevel>) {
         let now = Instant::now();
         let placed = self.queue.placed(cands, job.seq);
-        cands
-            .iter()
-            .map(|&i| {
-                let (input, free_slots) = self.cost_input(job, i, cands, &placed, now);
-                Scored {
-                    exec: self.m(i).exec.id(),
-                    cost: cost(&input, &self.config),
-                    free_slots,
+        let mut scored = Vec::with_capacity(cands.len());
+        let mut path = Vec::with_capacity(cands.len());
+        let mut bytes = Vec::with_capacity(cands.len());
+        let mut sampled = false;
+        for &i in cands {
+            let (input, free_slots, p, b) = self.cost_input(job, i, cands, &placed, now);
+            let exec = self.m(i).exec.id();
+            let chunk = cost(&input, &self.config);
+            let path_cost = match p {
+                Some(p) => {
+                    sampled = true;
+                    cost(&p, &self.config)
                 }
-            })
-            .collect()
+                None => chunk,
+            };
+            path.push(Scored {
+                exec: exec.clone(),
+                cost: path_cost,
+                free_slots,
+            });
+            bytes.push(b);
+            scored.push(Scored {
+                exec,
+                cost: chunk,
+                free_slots,
+            });
+        }
+        (scored, sampled.then_some((path, bytes)))
     }
 
     /// Re-evaluation of a job waiting (tentatively) on `current` (§3.3
@@ -749,15 +863,31 @@ impl ExecutorSet {
         if cands.len() <= 1 {
             return false;
         }
-        let scored = self.score(job, cands);
-        let mine = scored[k].cost.total();
-        let best = scored
-            .iter()
-            .filter(|s| s.free_slots > 0 && s.cost.w <= 0.0)
-            .map(|s| s.cost.total())
-            .fold(f64::INFINITY, f64::min);
-        let margin = (mine * self.config.tie).max(self.config.debounce.as_secs_f64());
-        best < mine - margin
+        let (scored, path) = self.score(job, cands);
+        let beats = |scored: &[Scored], ok: &dyn Fn(usize) -> bool| {
+            let mine = scored[k].cost.total();
+            let margin = (mine * self.config.tie).max(self.config.debounce.as_secs_f64());
+            scored.iter().enumerate().any(|(j, s)| {
+                s.free_slots > 0 && s.cost.w <= 0.0 && s.cost.total() < mine - margin && ok(j)
+            })
+        };
+        match &path {
+            None => beats(&scored, &|_| true),
+            // As in `decide`: path-level costs move a job as in M5; chunk
+            // samples only towards clearly fewer bytes.
+            Some((path_scored, bytes)) => {
+                beats(path_scored, &|_| true)
+                    || beats(&scored, &|j| match (
+                        bytes.get(k).copied().flatten(),
+                        bytes.get(j).copied().flatten(),
+                    ) {
+                        (Some(theirs), Some(ours)) => {
+                            ours <= theirs * CHUNK_SAVING && ours + CHUNK_SAVING_ABS <= theirs
+                        }
+                        _ => false,
+                    })
+            }
+        }
     }
 
     /// Where remote `i` gets `p` from (§4.1 of `docs/m6-design.md`): home

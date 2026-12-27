@@ -99,6 +99,21 @@ Round 1 of the first full run, with the tree before the fixes below, for compari
 | W3 | 107.9 / 3.3 | 86.0 / 1.3 | **1.25×** (marginal against 1.2×) |
 | W4 | 98.1 / 1151 | 5.9 / 0.002 | 16.6× |
 
+### Re-run at M7 (2026-12-26): no regression, with and without estimates
+
+One full run (5 alternating rounds each) of the same benchmark with the tree at `75b5172` plus the placement changes of concern 209 (Decision 35's chunk-level rule, which stock builders never reach; the simulator fix), built in a separate worktree: `placement-estimates = off` (`vmTests.…bench-remote`, the default) and `= history` (`vmTests.…bench-remote-history`, new). The two runs ran **at the same time** on the workstation (6 VMs), so the C++ spread is wider than in the M5 run; medians of 5.
+
+| Workload | C++ s / MB (off run) | ekabuildd `off` s / MB | speed-up | C++ s / MB (history run) | ekabuildd `history` s / MB | speed-up | target |
+|---|---|---|---|---|---|---|---|
+| W1 pipeline | 92.2 / 1347 | 29.1 (27.7–50.7) / **112** | **3.17×**, bytes 12.0× | 91.9 / 1347 | 29.0 (24.9–35.7) / **0.03** | **3.17×** | ≥ 1.3×, bytes ≥ 2× |
+| W2 second generation | 56.8 / 899 | 21.1 (19.3–36.8) / 0.04 | **2.69×** | 57.4 / 899 | 23.4 (21.6–51.0) / 0.007 | **2.45×** | ≥ 1.3× |
+| W3 fan-out | 99.5 / 4 | 43.5 (42.1–54.6) / 0.9 | **2.29×** | 88.7 / 3 | 43.7 (43.2–84.6) / 0.9 | **2.03×** | ≥ 1.2× |
+| W4 cold big inputs | 98.1 / 1151 | 6.2 (5.9–6.5) / 0.002 | **15.95×** | 98.5 / 1149 | 5.9 (5.9–6.1) / 0.002 | **16.57×** | ≤ 1.05× slower |
+
+- **Every Decision 33 threshold is met in both modes, with 0 unchecked imports.** `off` reproduces M5 (W1 112 MB, the same as M5's 112 MB): the "315 MB at HEAD" of concern 180 was the simulator, not placement (above, Placement simulator).
+- With `history`, W1 ships nothing from round 3 on (rounds 1 and 2: 112 MB, as `off`; median 0.03 MB): once the stages' family has history the estimate is about 5 s, not 60 s, so `Π` no longer sends the second chain to a builder and both chains run at home (as `ekabuild-placesim estimates` predicted: 14.9 s / 0 MB in the model). Its wall clock is the same as `off` here because home runs both chains in parallel on its 2 slots.
+- Results: `/nix/store/nrks259nsw3zpjw9gzciycc77jvyakk9-vm-test-run-ekabuild-bench-remote` (`off`) and `/nix/store/3ipdhshr55j7z9k4cfcq3572yw7zigyj-vm-test-run-ekabuild-bench-remote` (`history`): `report.md`, `runs.jsonl`, `place.log`.
+
 ## Fixes
 
 Both fixes are in `ekabuild-sched/src/place/{set,cost}.rs` and `nodes.rs`, with unit tests.
@@ -118,7 +133,8 @@ WP9 also exposes `casStagedPaths` and `casFetchedPaths` per machine in `remote/m
 Findings on the D1 fleet:
 
 - With exact estimates, every setting in the grid keeps W1 at 0 home-link bytes (15 s, against 147 s and 1.47 GB for the hook rule) and W4 at home.
-- With the 60 s default estimate, a tie window of 0.2, or λ > 0 with ε = 0, makes W1 ship intermediates (40 s, 315 MB). The defaults (ε = 0.25, λ = 1, tie = 0.05) do not.
+- With the 60 s default estimate and λ > 0 (the defaults: ε = 0.25, λ = 1, tie = 0.05), the bounded-load term `Π` (λ · (share − (1 + ε)/n) · R, 35 s with R = 60 s) sends the second chain to a builder: W1 takes 23.4 s and ships the 100 MiB toolchain once (105 MB), and no intermediate crosses the link. This is what the VM run measured (one chain at home, one on builder1, 112 MB). With λ = 0 both chains stay at home (15 s, 0 MB).
+- *Correction (2026-12-26).* An earlier version of this section said the defaults ship nothing and that "a tie window of 0.2, or λ > 0 with ε = 0" makes W1 ship intermediates (40 s, 315 MB). At the M5 exit commit (`bc81948`) the simulator already reported 40.2 s and 315 MB for the defaults, which M7d WP12 noticed at HEAD (concern 180) and read as a regression. It is a simulator defect, not a placement change: the model charged and re-sent the home-only toolchain for **every** stage on a builder (it had no inventory for home inputs), so the remote chain shipped it three times (3 × 100 MiB = 315 MB) and each stage waited 8.4 s for it. ekabuildd's inventory knows the toolchain is there after the first staging. The simulator now records staged home inputs per executor (`Job::home_key`); the tie window never mattered for W1. The placement code that runs without `placement-estimates` or chunk samples (stock builders) is unchanged since `bc81948` apart from M7d's `history`-only paths (`git diff bc81948 -- crates/ekabuild-sched/src/place`), and the VM re-run below agrees.
 - The delay cap does not matter at these scales.
 - The simulator does not model per-build connection cost or re-placement churn, which is why it showed no W3 difference. The VM run found that defect (fix 1).
 
@@ -142,4 +158,5 @@ nix build .#vmTests.x86_64-linux.bench-remote-smoke -L     # one small round, ~2
 nix run .#bench-remote -- results/                         # 5 rounds, ~1.5 h, outside the sandbox
 nix run .#placesim -- log results/place.log
 nix run .#placesim -- sweep --est 60
+nix build .#vmTests.x86_64-linux.bench-remote-history -L    # placement-estimates = history
 ```

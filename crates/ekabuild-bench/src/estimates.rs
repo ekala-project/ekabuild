@@ -204,6 +204,7 @@ fn mixed(long: usize, long_run: f64, short: usize, short_run: f64, est: f64) -> 
 
 fn job(drv: String, name: String, run: f64, est: f64) -> Job {
     Job {
+        home_key: drv.clone(),
         drv,
         name,
         run,

@@ -401,6 +401,55 @@ pub fn choose_for(
     Some(Choice { chosen, runner_up })
 }
 
+/// Chunk-level placement (M6c) may only move a job away from the
+/// path-level (M5) choice when it ships at most this fraction of the
+/// path-level choice's bytes ...
+pub const CHUNK_SAVING: f64 = 0.9;
+/// ... and at least this many bytes fewer.
+pub const CHUNK_SAVING_ABS: f64 = (1 << 20) as f64;
+
+/// Decision 35's E4 rule for chunk-level affinity (M6c): `path` and
+/// `chunk` score the same candidates, in the same order, without and with
+/// chunk samples (`docs/m6-design.md` §5); `bytes` is the chunk-level
+/// estimate of the bytes each candidate would be sent, `None` where it has
+/// no usable sample estimate for all its missing inputs (NAR sizes at `ρ`
+/// are not comparable with stored CAS bytes). The chunk-level choice is
+/// taken only when it agrees with the path-level one, or when both have
+/// estimates and it ships clearly fewer bytes ([`CHUNK_SAVING`],
+/// [`CHUNK_SAVING_ABS`]); otherwise the path-level choice stands. Chunk
+/// samples thus only add affinity (they find where the content already
+/// is); they never make shipping to another executor look cheaper than M5
+/// would. Without this rule, chunk-level costs (stored, compressed bytes
+/// against `narSize × (1 − ρ)`) traded home-link bytes for a little wall
+/// clock with short jobs (`placesim affinity`: more bytes than path-level
+/// on 3 of 5 seeds, the exact oracle too). Returns the choice and whether
+/// it is the chunk-level one.
+pub fn choose_guarded(
+    path: &[Scored],
+    chunk: &[Scored],
+    bytes: &[Option<f64>],
+    cfg: &PlaceConfig,
+    salt: u64,
+    estimated: bool,
+) -> Option<(Choice, bool)> {
+    let p = choose_for(path, cfg, salt, estimated)?;
+    let Some(c) = choose_for(chunk, cfg, salt, estimated) else {
+        return Some((p, false));
+    };
+    if c.chosen == p.chosen {
+        return Some((c, true));
+    }
+    let at = |i: usize| bytes.get(i).copied().flatten().map(|b| b.max(0.0));
+    match (at(p.chosen), at(c.chosen)) {
+        (Some(theirs), Some(ours))
+            if ours <= theirs * CHUNK_SAVING && ours + CHUNK_SAVING_ABS <= theirs =>
+        {
+            Some((c, true))
+        }
+        _ => Some((p, false)),
+    }
+}
+
 /// Seconds of `max(W, S)` by which near-tied candidates may differ.
 const NEAR_TIE_ABS: f64 = 0.5;
 
@@ -619,6 +668,55 @@ mod tests {
             let c = choose(&[scored("a", &busy, 0), scored("b", &ship, 1)], &cfg, salt).unwrap();
             assert_eq!(c.chosen, 1);
         }
+    }
+
+    /// Decision 35's E4: chunk samples only move a job off the path-level
+    /// choice towards clearly fewer bytes.
+    #[test]
+    fn chunk_level_only_moves_towards_fewer_bytes() {
+        let cfg = PlaceConfig::default();
+        // `a` holds the inputs but is busy for 10 s; `b` is free.
+        // Path-level costs `b` at the NAR size (200 MB: 16 s), chunk-level
+        // at its compressed missing chunks (50 MB: 4 s).
+        let a = CostInput {
+            free_slot: false,
+            earliest_end: 10.0,
+            ..input()
+        };
+        let b_path = CostInput {
+            missing_paths: 10.0,
+            missing_bytes: 200e6,
+            ..input()
+        };
+        let b_chunk = CostInput {
+            missing_paths: 10.0,
+            missing_cas_bytes: Some(50e6),
+            ..input()
+        };
+        let path = [scored("a", &a, 0), scored("b", &b_path, 1)];
+        let chunk = [scored("a", &a, 0), scored("b", &b_chunk, 1)];
+        assert_eq!(choose(&path, &cfg, 0).unwrap().chosen, 0);
+        assert_eq!(choose(&chunk, &cfg, 0).unwrap().chosen, 1);
+        // `b` would be sent more than `a` (nothing): the path-level choice.
+        let bytes = [Some(0.0), Some(50e6)];
+        let (c, chunked) = choose_guarded(&path, &chunk, &bytes, &cfg, 0, false).unwrap();
+        assert_eq!((c.chosen, chunked), (0, false));
+        // No usable estimate for one of them: the path-level choice.
+        let (c, chunked) =
+            choose_guarded(&path, &chunk, &[None, Some(0.0)], &cfg, 0, false).unwrap();
+        assert_eq!((c.chosen, chunked), (0, false));
+        // Chunk-level finds that `b` lacks far less than `a`: it moves.
+        let bytes = [Some(150e6), Some(50e6)];
+        let (c, chunked) = choose_guarded(&path, &chunk, &bytes, &cfg, 0, false).unwrap();
+        assert_eq!((c.chosen, chunked), (1, true));
+        // ... but not for a saving under 10% or 1 MiB.
+        for bytes in [[Some(52e6), Some(50e6)], [Some(1.5e6), Some(0.6e6)]] {
+            let (c, _) = choose_guarded(&path, &chunk, &bytes, &cfg, 0, false).unwrap();
+            assert_eq!(c.chosen, 0, "{bytes:?}");
+        }
+        // Agreement: the chunk-level choice (and its costs).
+        let (c, chunked) = choose_guarded(&chunk, &chunk, &[None, None], &cfg, 0, false).unwrap();
+        assert_eq!((c.chosen, chunked), (1, true));
     }
 
     #[test]

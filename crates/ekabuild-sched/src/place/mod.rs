@@ -13,8 +13,8 @@ mod queue;
 mod set;
 
 pub use cost::{
-    Choice, Cost, CostInput, DELAY_FLOOR, Ewma, ExecStats, KeepIntermediates, PlaceConfig, Scored,
-    choose, choose_for, cost,
+    CHUNK_SAVING, CHUNK_SAVING_ABS, Choice, Cost, CostInput, DELAY_FLOOR, Ewma, ExecStats,
+    KeepIntermediates, PlaceConfig, Scored, choose, choose_for, choose_guarded, cost,
 };
 pub use estimate::{
     BuildRecord, DRV_RUNS, Estimate, EstimateSource, Estimates, FAMILY_RUNS, HistoryBook,
