@@ -435,10 +435,16 @@ fn late_check(req: &Request, trusted: bool, private_ok: bool) -> Option<OpError>
         Request::QueryActiveBuilds if !trusted => {
             Some(err("you are not privileged to query active builds"))
         }
-        Request::Private(op) if !trusted && !private_ok => Some(OpError::new(format!(
-            "you are not privileged to use the ekabuild operation {}",
-            op.name()
-        ))),
+        Request::Private(op)
+            if !trusted
+                && !private_ok
+                && super::ops::op_info(*op).trust != super::TrustRequirement::Any =>
+        {
+            Some(OpError::new(format!(
+                "you are not privileged to use the ekabuild operation {}",
+                op.name()
+            )))
+        }
         _ => None,
     }
 }

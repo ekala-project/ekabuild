@@ -123,6 +123,8 @@ pub(crate) fn need(op: Op) -> Need {
         | VerifyStore | AddSignatures | AddBuildLog | QueryActiveBuilds | SubmitOutput
         | AddToStoreScanning | HasSubstitutes | QueryPathHash | QueryReferences | ExportPath
         | QueryFailedPaths | ClearFailedPaths | ImportPaths | LeaseAdmin => Need::Never,
+        // Experimental tree uploads are for socket clients (M7f WP17).
+        TreesMissing | TreesPush | TreesAdd => Need::Never,
     }
 }
 

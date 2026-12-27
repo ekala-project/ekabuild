@@ -21,6 +21,7 @@ mod cold;
 mod compactor;
 mod drv;
 mod gc;
+mod grpc;
 mod keys;
 mod lease;
 mod log;
@@ -39,6 +40,7 @@ mod server;
 mod session;
 mod state;
 mod subst;
+mod trees;
 mod verify;
 
 use std::process::ExitCode;

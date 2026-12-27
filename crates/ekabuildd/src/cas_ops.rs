@@ -520,6 +520,10 @@ pub(crate) async fn serve_op(
     op: Op,
     payload: &mut Payload<'_>,
 ) -> Result<Vec<u8>, OpError> {
+    // Experimental tree uploads (M7f WP17), open to untrusted clients.
+    if crate::trees::is_trees_op(op) {
+        return crate::trees::serve_op(daemon, roots, caller, op, payload).await;
+    }
     if op == Op::CasPushStream {
         let _t = crate::peer_ops::TransferGuard::new();
         let mut sink = QuotaSink {

@@ -251,6 +251,9 @@ pub static KNOWN_SETTINGS: &[SettingInfo] = &[
     o("cas-serve-listen", &[], false),
     o("cas-serve-secret-key-file", &[], false),
     o("cas-serve-push-token-file", &[], false),
+    // ekabuild's own: the nix-grpc-store `NixRemote` front-end (M7f WP16,
+    // docs/m7-design.md §7 item 4). Daemon-wide.
+    o("grpc-listen", &[], false),
     // ekabuild: `memory.max` of each build's cgroup (with `use-cgroups`).
     o("build-memory-max", &[], false),
     // ekabuild's own: the network of fixed-output and impure builds
@@ -865,6 +868,13 @@ pub struct DaemonSettings {
     /// can use it as a substituter (`docs/m4-design.md` §5.5). Anyone who
     /// can connect can read every valid path. Daemon-wide.
     pub cas_serve_listen: String,
+    /// `grpc-listen` (ekabuild; default empty: off): where ekabuildd serves
+    /// nix-grpc-store's `NixRemote` gRPC service (`docs/m7-design.md` §7
+    /// item 4). `unix:PATH` (or an absolute path): a Unix socket whose
+    /// clients are trusted exactly as on the daemon socket (`allowed-users`,
+    /// `trusted-users`); `HOST:PORT`: plaintext TCP on a loopback address
+    /// only, every client untrusted. Daemon-wide.
+    pub grpc_listen: String,
     /// `cas-serve-secret-key-file` (ekabuild; default empty): a secret key
     /// (as `secret-key-files`) with which the endpoint signs narinfos and
     /// manifests on serve (`Sig` and `CASSig`). Daemon-wide.
@@ -959,6 +969,7 @@ impl DaemonSettings {
             cas_min_free: 1 << 30,
             cas_pending_expiry: 3600,
             cas_serve_listen: String::new(),
+            grpc_listen: String::new(),
             cas_serve_secret_key_file: String::new(),
             cas_serve_push_token_file: String::new(),
             builder_trust: Vec::new(),
@@ -1073,6 +1084,7 @@ impl DaemonSettings {
             "cas-min-free" => self.cas_min_free = parse_int(n, value)?,
             "cas-pending-expiry" => self.cas_pending_expiry = parse_duration(n, value)?,
             "cas-serve-listen" => self.cas_serve_listen = value.trim().to_owned(),
+            "grpc-listen" => self.grpc_listen = value.trim().to_owned(),
             "cas-serve-secret-key-file" => self.cas_serve_secret_key_file = value.trim().to_owned(),
             "cas-serve-push-token-file" => self.cas_serve_push_token_file = value.trim().to_owned(),
             "builder-trust" => {
@@ -1482,6 +1494,7 @@ mod tests {
             ("cas-serve-listen", Scope::Other),
             ("cas-serve-secret-key-file", Scope::Other),
             ("cas-serve-push-token-file", Scope::Other),
+            ("grpc-listen", Scope::Other),
         ] {
             assert_eq!(lookup(name).unwrap().scope, scope, "{name}");
             assert!(!lookup(name).unwrap().appendable);

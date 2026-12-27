@@ -57,6 +57,26 @@
           uid-isolation = pkgs.callPackage ./nix/tests/uid-isolation.nix args;
           # Needs the network: run its driver outside the build sandbox.
           dogfood = pkgs.callPackage ./nix/tests/dogfood.nix args;
+          # M7b WP8 (docs/m7-design.md §3.2, concern 170): owner mode on the
+          # VM's real /nix/store; takeover from, rollback to and forward
+          # again from the C++ nix-daemon; remote builds from the owner.
+          owner = pkgs.callPackage ./nix/tests/owner.nix { inherit (args) module; };
+          # The soak (docs/m7-design.md §3.3): long-running, driven outside
+          # the build sandbox (`nix run .#soak`); `soak` shares the host's
+          # channel fixture, `soak-smoke` uses only the VM's own closure.
+          soak = pkgs.callPackage ./nix/tests/soak.nix (
+            args // { inherit (self.packages.${system}) ekabuild; }
+          );
+          soak-smoke = pkgs.callPackage ./nix/tests/soak.nix (
+            args
+            // {
+              inherit (self.packages.${system}) ekabuild;
+              fixture = false;
+              hours = 0.25;
+              faultIntervalMin = 4;
+              deepCheckIntervalMin = 10;
+            }
+          );
 
           # M5 WP9 (docs/m5-design.md §8.1): ekabuildd orchestrating remote
           # builders. Upstream's remote-builds{,-ssh-ng} with the client on
@@ -182,6 +202,11 @@
           grep -q '^DelegateSubgroup=supervisor' $out/ekabuild.service
           grep -q 'ekabuildd --coexistence owner' $out/ekabuild.service
           grep -q '^ListenStream=/nix/var/nix/daemon-socket/socket' $out/ekabuild.socket
+          # NixOS's read-only /nix/store: a writable view bound over it in
+          # the unit's namespace only.
+          grep -q '^ReadWritePaths=/nix/store$' $out/ekabuild.service
+          grep -q '^BindPaths=/run/ekabuild-store-rw:/nix/store$' $out/ekabuild.service
+          grep -q 'remount,bind,rw /run/ekabuild-store-rw' ${units."ekabuild-store-rw.service".unit}/ekabuild-store-rw.service
         '';
 
       # M7a WP4: `buildUsers = "subuid"` with AppArmor and the roots daemon
@@ -578,6 +603,58 @@
           );
           meta.description = "W5: chunk- vs path-level placement over a channel bump on 4 VMs";
         };
+        # nix run .#soak -- [--hours H] [--out DIR] [--fault-interval MIN]
+        #   [--deep-check-interval MIN] [--seed N] [--smoke]
+        # The M7b soak (docs/m7-design.md §3.3, docs/release-readiness.md):
+        # 2 VMs (needs KVM), cycles of substitution, builds, evaluations,
+        # GC and rollbacks with faults (restart, SIGKILL, power cut) and
+        # invariant checks until the deadline. Writes cycles.jsonl,
+        # metrics.jsonl, summary.json and report.md to OUT_DIR (default
+        # ./soak-results). Offline; the channel fixture comes from
+        # `$EKABUILD_BENCH_FIXTURE` (default ~/.cache/ekabuild-bench, from
+        # `bench-update-delta`) unless --smoke. The 7-day run: --hours 168.
+        soak = {
+          type = "app";
+          program = pkgs.lib.getExe (
+            pkgs.writeShellApplication {
+              name = "ekabuild-soak";
+              text = ''
+                out=soak-results smoke=
+                while [ $# -gt 0 ]; do
+                  case $1 in
+                    --hours) export SOAK_HOURS=$2; shift ;;
+                    --out) out=$2; shift ;;
+                    --fault-interval) export SOAK_FAULT_INTERVAL_MIN=$2; shift ;;
+                    --deep-check-interval) export SOAK_DEEP_CHECK_INTERVAL_MIN=$2; shift ;;
+                    --seed) export SOAK_SEED=$2; shift ;;
+                    --smoke) smoke=1 ;;
+                    *) echo "usage: soak [--hours H] [--out DIR] [--fault-interval MIN] [--deep-check-interval MIN] [--seed N] [--smoke]" >&2; exit 2 ;;
+                  esac
+                  shift
+                done
+                out=$(realpath -m "$out")
+                mkdir -p "$out/vm"
+                export out
+                if [ -z "$smoke" ]; then
+                  export EKABUILD_BENCH_FIXTURE="''${EKABUILD_BENCH_FIXTURE:-$HOME/.cache/ekabuild-bench}"
+                  test -e "$EKABUILD_BENCH_FIXTURE/channel-v2/nix-cache-info" || {
+                    echo "no channel fixture in $EKABUILD_BENCH_FIXTURE/channel-v2 (run bench-update-delta once, or use --smoke)" >&2
+                    exit 1
+                  }
+                  driver=${self.vmTests.${pkgs.stdenv.hostPlatform.system}.soak.driver}
+                else
+                  driver=${self.vmTests.${pkgs.stdenv.hostPlatform.system}.soak-smoke.driver}
+                fi
+                # VM disk images go to $out/vm, not a small tmpfs; removed
+                # at the end (the results stay).
+                trap 'rm -rf "$out/vm"' EXIT
+                cd "$out/vm"
+                XDG_RUNTIME_DIR="$out/vm" TMPDIR="$out/vm" "$driver/bin/nixos-test-driver" -o "$out"
+              '';
+            }
+          );
+          meta.description = "M7b soak: ekabuildd under looping work, faults and invariant checks in VMs";
+        };
         # nix run .#placesim -- sweep|log …   (ekabuild-placesim, offline)
         placesim = {
           type = "app";
@@ -628,6 +705,23 @@
             ekabuild = self.packages.${system}.ekabuild;
             sandboxShell = sandboxShellFor system;
           };
+
+        # The upgrade test (nix/tests/upgrade.nix): run it with
+        # conformance/upgrade/run.sh, which builds the old releases from
+        # their commits (`--impure`: `builtins.fetchGit` of this
+        # repository). `old`: `[ { name; rev; builds; package; } ]`, oldest
+        # first.
+        upgradeTest =
+          { system, old }:
+          nixpkgs.legacyPackages.${system}.callPackage ./nix/tests/upgrade.nix {
+            module = self.nixosModules.ekabuild;
+            inherit (nix-upstream.packages.${system}) nix-cli;
+            inherit old;
+          };
+        # An earlier commit's package, from that commit's own
+        # nix/package.nix.
+        oldEkabuild =
+          { system, src }: nixpkgs.legacyPackages.${system}.callPackage "${src}/nix/package.nix" { };
       };
 
       # NixOS VM tests: `nix build .#vmTests.x86_64-linux.<name> -L`.
@@ -724,6 +818,12 @@
           vm-peer-faults = vm.peer-faults;
           # leases between VMs and an ekalease1 lender.
           vm-lease = vm.lease;
+
+          # M7b WP8 (docs/m7-design.md §3.2 item 3, concern 170), needs KVM:
+          # owner mode on the VM's /nix/store; takeover from the C++
+          # daemon, remote builds from the owner, rollback and forward again
+          # (the procedure of docs/release-readiness.md).
+          vm-owner = vm.owner;
 
           # The peer difftest (M6 gate): every probe built on two
           # ekabuildd peers over iroh vs the C++ daemon locally; outputs,

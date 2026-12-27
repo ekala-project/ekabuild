@@ -6,10 +6,12 @@
 //!               [--manifest-version 1|2] PATH...
 //! ekabuild machines [--json] [--state-dir DIR]
 //! ekabuild lease issue|accept|list|revoke|drain …
+//! ekabuild add-tree [--name NAME] [--mode nar|git|flat] [--hash-algo ALGO] [--json] PATH
 //! ```
 //!
 //! See [`push`] and `docs/m4-design.md` §4; [`machines`] and
-//! `docs/m5-design.md` §7; [`lease`] and `docs/m6-design.md` §3.
+//! `docs/m5-design.md` §7; [`lease`] and `docs/m6-design.md` §3;
+//! [`trees`] (experimental) and `docs/m7-design.md` §7.
 
 mod client;
 mod decompose;
@@ -20,6 +22,7 @@ mod lease;
 mod machines;
 mod push;
 mod target;
+mod trees;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -54,6 +57,29 @@ resumes an interrupted push.")]
     /// Lend build slots to another ekabuildd, or borrow them (tickets).
     #[command(subcommand)]
     Lease(lease::LeaseCommand),
+    /// Add a file system tree, sending only the objects the daemon lacks
+    /// (experimental: needs an ekabuildd with `experimental-features =
+    /// ekabuild-trees`).
+    AddTree(AddTreeArgs),
+}
+
+#[derive(Debug, clap::Args)]
+struct AddTreeArgs {
+    /// The store path name (default: the file name of PATH).
+    #[arg(long)]
+    name: Option<String>,
+    /// How the content is addressed: `nar`, `git` or `flat`.
+    #[arg(long, default_value = "nar")]
+    mode: String,
+    /// The content address's hash algorithm.
+    #[arg(long, default_value = "sha256")]
+    hash_algo: String,
+    /// Print upload statistics as JSON on stderr.
+    #[arg(long)]
+    json: bool,
+    /// The file or directory to add.
+    #[arg(value_name = "PATH")]
+    path: PathBuf,
 }
 
 #[derive(Debug, clap::Args)]
@@ -136,6 +162,53 @@ fn daemon_socket() -> String {
     })
 }
 
+fn add_tree(a: AddTreeArgs) -> ExitCode {
+    use ekabuild_core::content_address::ContentAddressMethod;
+    let method = match a.mode.as_str() {
+        "nar" => ContentAddressMethod::NixArchive,
+        "git" => ContentAddressMethod::Git,
+        "flat" => ContentAddressMethod::Flat,
+        m => {
+            eprintln!("error: unknown --mode '{m}' (nar, git or flat)");
+            return ExitCode::FAILURE;
+        }
+    };
+    let Ok(algo) = a.hash_algo.parse() else {
+        eprintln!("error: unknown --hash-algo '{}'", a.hash_algo);
+        return ExitCode::FAILURE;
+    };
+    let store_dir = env_or("NIX_STORE_DIR", || "/nix/store".to_owned());
+    let opts = trees::Options {
+        socket: daemon_socket().into(),
+        store_dir: StoreDir::new(store_dir.trim_end_matches('/')),
+        path: a.path,
+        name: a.name,
+        method,
+        algo,
+        json: a.json,
+    };
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match rt.block_on(trees::run(opts)) {
+        Ok(s) => {
+            print!("{s}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let a = match cli.command {
@@ -163,6 +236,7 @@ fn main() -> ExitCode {
                 }
             };
         }
+        Command::AddTree(a) => return add_tree(a),
         Command::Machines(m) => {
             let dir = m.state_dir.unwrap_or_else(machines::default_state_dir);
             return match machines::run(&dir, m.json) {

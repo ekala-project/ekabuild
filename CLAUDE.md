@@ -101,6 +101,15 @@ nix build .#checks.x86_64-linux.difftest-control --builders '' -L   # in the san
 `vmTests.<system>.m3-builds` is the M3 skeleton; only its driver is a check until
 ekabuildd builds.
 
+## Release-readiness tests (M7b, docs/release-readiness.md)
+
+- `nix build .#checks.x86_64-linux.vm-owner -L`: owner mode on a real `/nix/store`,
+  takeover from and rollback to the C++ daemon (the dev-machine rollback guide).
+- `conformance/upgrade/run.sh`: old releases (built from their commits) upgrade one
+  store to HEAD.
+- `nix run .#soak -- --hours H --out DIR` (`--smoke` without the channel fixture): the
+  soak. Never start the 7-day run (`--hours 168`) unasked.
+
 ## Conventions
 
 - Match upstream Nix exactly where behaviour is observable on the wire or on disk, and

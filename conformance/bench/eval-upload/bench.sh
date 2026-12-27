@@ -26,6 +26,9 @@
 # walk is timed too (`nix-store --dump`, `nix-hash`), to show which side
 # dominates.
 #
+# The tree upload of WP17 (`ekabuild add-tree`, the experimental
+# `ekabuild-trees-1` feature) against the NAR path is trees.sh beside this.
+#
 # Usage:
 #   bench.sh [--rounds N] [--work DIR] [--keep] [--only cpp,ekabuild,base]
 #            [--groups src,git,nixos]

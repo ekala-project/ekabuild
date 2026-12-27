@@ -850,7 +850,7 @@ impl Store {
     /// added to `set`, committed ones count as dedup hits (kept by a
     /// concurrent compaction), and absent ones are returned. Directories
     /// and blob indexes are read (verified) to find what lies below them.
-    fn check_objects(
+    pub(crate) fn check_objects(
         &self,
         root: &Node,
         set: &mut CommitSet,

@@ -147,7 +147,7 @@ impl Write for ChanWriter {
     }
 }
 
-fn build_log_path(d: &Daemon, drv: &StorePath) -> std::path::PathBuf {
+pub(crate) fn build_log_path(d: &Daemon, drv: &StorePath) -> std::path::PathBuf {
     let base = drv.base_name();
     d.paths
         .log_dir

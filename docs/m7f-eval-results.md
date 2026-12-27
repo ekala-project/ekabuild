@@ -8,6 +8,8 @@
 - **Most of what is re-sent is already in the store, verbatim.** 591 of the NixOS eval's 613 non-`.drv` paths are files or directories of the nixpkgs tree being evaluated; the largest remaining path (an 18.3 MB filtered `source`) is a union of unchanged nixpkgs subtrees (`nixos/modules` 15.4 MB, `nixos/doc`, most of `lib/`). A nixpkgs bump changes 4% of the tree.
 - **A tree upload by root would send 4.3% of the NAR for a nixpkgs bump** (9.1 MB instead of 212 MB: 7.1 MB of zstd blobs plus a 2.1 MB `DirRef` manifest). This meets §7's internal exit (≤ 10%).
 - **Over today's worker protocol, ekabuildd was slower than the C++ daemon on a cold eval**: 19.8 s against 3.2 s (best runs) for a NixOS eval of 4,554 adds, because every add was a durable commit (≈ 1 `fsync`, 1 `fdatasync` and 2 `syncfs` per path). **Fixed after WP15 (concern 203, [below](#write-behind-for-single-adds-concern-203))**: single adds are now made durable behind the reply, a window at a time; the cold NixOS eval takes 3.6–3.8 s against 2.4–2.9 s for C++ (medians, 1.3–1.5×; was 15.8 s on the same runs). §7's other exit ("cold upload ≥ 4× faster than the C++ daemon") still needs a protocol change.
+- **WP17's tree upload (`ekabuild-trees-1`, experimental) sends 3.76% of the NAR for the nixpkgs bump** (8.0 MB instead of 212.4 MB) and **141 bytes for an unchanged nixpkgs** (instead of 212.1 MB), measured end to end with `ekabuild add-tree` ([below](#wp17-tree-uploads-ekabuild-trees-1)). §7's internal bytes exit (≤ 10%) is met. Wall time over a local socket: unchanged tree 0.44 s against 1.16 s for the NAR (minima); a bump is still slower than the NAR path (2.90 s against 2.11 s), because the daemon must render the new tree once to compute its narHash and again to stage it.
+- **WP16's `NixRemote` gRPC front-end** serves the vendored MIT proto on `grpc-listen` (off by default), mapping every RPC onto the worker session code ([below](#wp16-the-nixremote-grpc-front-end)); not benchmarked yet.
 - **The `(root → narHash)` cache works and is cheap**, but it saves little for unmodified clients: when the bytes arrive, the SHA-256 is computed in the same pass as the ingest anyway. It does remove the second walk of Git-hashed (and `nar:sha512`, …) adds: 1.46 s → 2 µs for the nixpkgs tree's `git:sha1` in-process, and ~0.5 s off the wall time of a re-add under a new name. Its real job is to make a tree upload by root possible: the daemon's narHash of a known root goes from a 0.7 s render to a 2 µs lookup.
 
 ## The benchmark
@@ -153,9 +155,61 @@ What is left (≈ 0.3 ms per add over C++): zstd and BLAKE3 of every file, the C
 
 Crash evidence: `ekabuild-store` `tests/powerloss.rs` `power_loss_loop` now runs deferred chains (one-step and two-step) in its child; `simulate_power_loss` removes or cuts the trees no `syncfs` covered (`trees.unsynced` note), cuts packs and the WAL as before, and every invariant (`check_invariants`: renders, objects, valid ⇒ exact tree, closure, cold tier) holds after the open-time check; one run (12 kills) had 24 unsynced trees listed, 6 damaged, 5 paths re-materialised by the open-time check. `tests/writebehind.rs` covers the flusher, close, flush-before-durable, damaged/missing trees, and lost content invalidating a referrer whose own content was durable.
 
+## WP17: tree uploads (`ekabuild-trees-1`)
+
+*Run 2026-12-26 late evening, same machine, offline; other agents' builds running (load average 7–10), so medians and minima of 3 rounds.*
+
+**What it is.** An experimental worker-protocol feature (`ekabuild-wire/src/trees.rs`; daemon `ekabuildd/src/trees.rs` and `add::add_tree`), offered only with `experimental-features = ekabuild-trees`, so stock clients never see it:
+- `TreesMissing` (keys → the keys the store lacks), `TreesPush` (a record stream of `EKOB` records, as `CasPushStream`), `TreesAdd` (name, `nar`/`git`/`flat`, algorithm, root node, references → path and narHash, or the keys still missing). Opcodes `0x6b30`–`0x6b32`, feature string `ekabuild-trees-1`.
+- The client describes the tree in ekacas's object model (`directory.v1`, BLAKE3 blobs, FastCDC chunks, `blob.v1`) and asks level by level from the root; a directory the daemon has is not descended into. This is the design's `DirRef`: an unchanged subtree costs one key. `Tree` (an inline manifest) is the pushed directory records.
+- **The daemon trusts only the root it is named**: pushed records are BLAKE3-verified, the tree is walked in its own CAS (`Store::tree_in_cas`, which also leases pending objects), the narHash is its own render or its `RootHashCache` entry (only ever its own computations), and the content address, the path and the reference check are its own. The path is then registered exactly as an `AddToStore` (`add::finish_add`: write-behind, staging from the CAS, rollback on failure). Paths are content-addressed, so untrusted clients may use it, as `AddToStore`; `.drv` names and `text` are refused.
+- Test client: `ekabuild add-tree [--name N] [--mode nar|git|flat] [--hash-algo A] [--json] PATH` (files hashed in parallel, the records the daemon asks for compressed in parallel).
+
+**Benchmark.** `conformance/bench/eval-upload/trees.sh` (`EKABUILDD`, `EKABUILD`, `NIX_BIN`; trees A and B as in WP15). ekabuildd in socket mode on a fresh relocated store, untrusted clients; the NAR path is `builtins.path` through `nix-instantiate` against the same daemon. NAR bytes are the NAR size (what `builtins.path` sends regardless, WP15's proxy counts); `add-tree` bytes are every request body it sent (keys, records, `TreesAdd`).
+
+| Step | NAR bytes | NAR s | `add-tree` bytes | % of NAR | objects sent (dirs) | `add-tree` s |
+|---|---:|---:|---:|---:|---:|---:|
+| cold (A, empty store) | 212,098,824 | 2.19 / 2.11 | 82,990,064 | 39.1% | 95,595 (37,880) | 4.61 / 3.89 |
+| **same** (A again) | 212,098,824 | 1.25 / 1.16 | **141** | 0.00007% | 0 | **0.46 / 0.44** |
+| **bump** (A → B) | 212,427,408 | 2.13 / 2.11 | **7,989,885** | **3.76%** | 5,068 (2,487) | 3.09 / 2.90 |
+| rename (A, new name) | 212,098,824 (WP15 `git-rename`) | — | 149 | 0.00007% | 0 | 1.86 / 1.65 |
+| restart, then A again (cache empty) | 212,098,824 | — | 141 | 0.00007% | 0 | 1.85 / 1.48 |
+
+Seconds are median / minimum. The bump's 8.0 MB is 6.5 MB of records (5,068 objects; 2,487 changed directories) plus 1.4 MB of keys asked over 9 round trips (41,529 keys); WP15's estimate was 9.1 MB (4.3%). Cold is 39% because the records are zstd-compressed and the client never sends what it already sent in the same upload.
+
+**Where the time goes** (one bump, daemon debug timings and the client's `--json`):
+
+| Part | Time |
+|---|---:|
+| client walk: read and hash 53,730 files (BLAKE3, FastCDC), 24 threads | 0.4–0.7 s |
+| 9 `TreesMissing` round trips (41,529 keys) | ≈ 0.08 s |
+| `TreesPush` of 5,068 records | 0.14 s |
+| daemon: check every object of the tree is present (`tree_in_cas`) | 0.36 s |
+| daemon: narHash of the new root (render from the CAS) | 0.93 s |
+| daemon: register and stage the path (write-behind, as `AddToStore`) | 1.1 s |
+
+Reading:
+- **Unchanged tree: 2.6× faster and ~1.5 million times fewer bytes.** The daemon computes the path from the cached `(root → narHash)` and finds it valid before touching any object. After a restart the cache is empty and the narHash is rendered again (0.9 s): the persistent tier of WP15's follow-ups would remove that.
+- **Bump: 26× fewer bytes, but 1.4× slower on a local socket.** The NAR path's ingest hashes the NAR as it arrives (0.38 s in-process for B after A, WP15); the tree path has no bytes to hash, so the daemon renders the new tree once for the narHash and again to stage it. Over a network link the byte saving dominates (at 1 Gbit/s the NAR alone is 1.7 s on the wire; at 100 Mbit/s 17 s). A single pass (stage while hashing, under a temporary name) would remove ≈ 0.9 s; not done.
+- **Rename** sends nothing; it costs the staging of a new 92k-entry path.
+- The client's walk (0.4–0.7 s) is comparable to its NAR walk today (`nix-store --dump` 0.36 s); an evaluator that keeps BLAKE3 digests of its inputs (iets does, `research/iets-inspiration.md` §3) would skip it.
+
+Tests: `ekabuildd` `trees::tests` (an untrusted client: cold, unchanged, one file changed sends that blob and the three directories above it, a rename and `git:sha1`/`nar:sha512` send nothing, paths equal to `AddToStore`'s for the same NAR; missing objects named; feature off by default), `ekabuild-wire` `trees::tests` (encodings, records verify), `ekabuild-cli` `trees::tests`.
+
+## WP16: the `NixRemote` gRPC front-end
+
+`ekabuildd/src/grpc/` serves nix-grpc-store's `NixRemote` (`crates/ekabuildd/proto/nix_remote.proto`, vendored unchanged from Mic92/nix-grpc-store `b67b3697` via the copy in the local iets clone, MIT, licence beside it) when `grpc-listen` is set (default unset). tonic 0.14.9 / prost 0.14.6 and their dependencies resolved and built **offline** from the cargo cache (a scratch crate in `/tmp` first, `cargo tree --offline`); the code is generated at build time with protox (pure Rust, no `protoc`). The client constructors are not generated (`build_transport(false)`): the rpc `Connect` clashes with tonic's `connect`.
+
+- Each RPC opens an in-process worker session (`server::serve`, the socket's code) with the connection's trust: `Connect` is the session itself (zstd each way, flushed per message, decompressed in ≤ 256 KiB pieces); `QueryValidPaths`, `QueryPathInfos` (infos at 1.16), `QueryMissing`, `AddMultipleToStore` (the decompressed stream is passed through as the op's framed payload, so the session parses and checks it as for any client), `FetchNars` (`NarFromPath` per path, one zstd stream, `eof` per path) and `BuildDerivation` (BasicDerivation and BuildResult at the request's `protocol`; log lines and phases streamed; output infos in `Done`) are the worker ops; `StoreInfo` reports the trust; `GetBuildLog` reads the stored log (`NOT_FOUND` without one). `Scheduler` is not served (`UNIMPLEMENTED`).
+- **Trust is never more than on the daemon socket.** `grpc-listen = unix:PATH`: peer credentials, `allowed-users`/`trusted-users` exactly as the socket. `HOST:PORT`: plaintext TCP, refused at startup unless loopback, every client untrusted (no TLS or tokens yet).
+- Tests (`grpc::tests`, a generated client over the Unix socket and loopback TCP): trust per listener; an untrusted client's unsigned `AddMultipleToStore` refused; a trusted client's add, `QueryValidPaths`, `QueryPathInfos` (decoded back), `FetchNars` of two paths, `QueryMissing`, a malformed `BuildDerivation` refused, and a worker handshake and queries tunnelled through `Connect`. Not tested: a real build through `BuildDerivation` (needs the sandbox), and iets or the C++ plugin as clients (not built here).
+
 ## Follow-ups
 
 - ~~Group commit for serial `AddToStore`~~: done as write-behind (concern 203, below).
 - A persistent cache: the in-memory cache is empty after a restart. The `paths` table already holds `(root, narHash)` for every registered path, but has no index on the root columns; an index (a store migration, numbered in landing order) would make it a persistent lower tier. A `narHash → root` lookup (for "subpath of the tree whose narHash is H", iets-inspiration §4c) needs an index on `nar_hash` too.
 - Adoption's staging render (`ekabuild-store/src/adopt.rs`, WP11) could skip the render hash when the cache holds the manifest's root with the statement's narHash; left alone, because adoption is the place that verifies substituted content.
 - A flake app `bench-eval-upload` once `flake.nix` is free.
+- WP17: one render for a new tree (stage while hashing, then rename into the computed path) instead of two; the persistent `(root → narHash)` tier; batching several roots per `TreesAdd` from a client (the op takes up to 4,096).
+- WP16: map `Scheduler` onto the orchestrator; TLS and an authentication scheme before any non-loopback TCP; benchmark the cold NixOS upload through `AddMultipleToStore` against the socket.
+- Nothing here has been proposed to or shared with numtide or Mic92 (Decision 36, D5).

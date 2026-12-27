@@ -226,6 +226,15 @@ ops! {
     /// ekabuild `ekabuild-peer-1`: `ekabuild lease` (issue, accept, list,
     /// revoke, drain); trusted socket clients only.
     LeaseAdmin = 0x6b22, Private;
+    /// ekabuild `ekabuild-trees-1` (experimental): which objects of a tree
+    /// the store lacks ([`crate::trees`]).
+    TreesMissing = 0x6b30, Private;
+    /// ekabuild `ekabuild-trees-1`: push a tree's missing objects (a record
+    /// stream, as `CasPushStream`).
+    TreesPush = 0x6b31, Private;
+    /// ekabuild `ekabuild-trees-1`: add paths from tree roots in the CAS,
+    /// hashed by the daemon.
+    TreesAdd = 0x6b32, Private;
 }
 
 impl Op {

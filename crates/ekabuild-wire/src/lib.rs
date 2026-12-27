@@ -17,6 +17,7 @@
 //! - [`legacy`]: pre-2.37 hash-modulo realisation encodings.
 //! - [`aio`]: async primitives over tokio, framed streams, raw NARs.
 //! - [`client`]: async worker- and serve-protocol clients.
+//! - [`trees`]: `ekabuild-trees-1`, experimental tree uploads (M7f).
 //! - [`daemon`]: the async server side of the worker protocol: handshake,
 //!   operation loop, stderr logger, error framing, typed requests and
 //!   responses.
@@ -35,6 +36,7 @@ pub mod legacy;
 pub mod peer;
 pub mod primitives;
 pub mod serve;
+pub mod trees;
 pub mod types;
 pub mod version;
 pub mod worker;

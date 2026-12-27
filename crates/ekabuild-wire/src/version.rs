@@ -102,6 +102,13 @@ pub const FEATURE_EKABUILD_CAS_DELTA: &str = "ekabuild-cas-delta-1";
 /// [`FEATURE_EKABUILD_CAS`].
 pub const FEATURE_EKABUILD_PEER: &str = "ekabuild-peer-1";
 
+/// ekabuild extension (experimental, `docs/m7-design.md` §7 item 5):
+/// tree uploads that send only the objects the daemon lacks
+/// ([`crate::trees`]): `TreesMissing`, `TreesPush`, `TreesAdd`. Offered by
+/// ekabuildd only with the experimental feature `ekabuild-trees`; open to
+/// untrusted clients (the added paths are content-addressed).
+pub const FEATURE_EKABUILD_TREES: &str = "ekabuild-trees-1";
+
 /// The version at which features are exchanged in the handshake.
 pub const FEATURES_SINCE: VersionNumber = VersionNumber::new(1, 38);
 

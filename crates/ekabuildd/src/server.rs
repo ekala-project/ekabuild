@@ -79,6 +79,21 @@ fn split_activation(
     (listeners, fence, userns)
 }
 
+/// Inodes of the listening sockets systemd passed (`LISTEN_FDS`). They are
+/// ekabuild's own, so the coexistence policy must not take them for a
+/// foreign daemon: in owner mode the unit listens on nix-daemon's own path
+/// (`/nix/var/nix/daemon-socket/socket`), which detection inspects
+/// (concern 170; found by `vm-owner`).
+static ACTIVATED_SOCKET_INODES: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
+
+/// The socket inodes of `listeners`, as `/proc/net/unix` lists them.
+fn socket_inodes(listeners: &[(String, std::os::unix::net::UnixListener)]) -> Vec<u64> {
+    listeners
+        .iter()
+        .filter_map(|(_, l)| rustix::fs::fstat(l).ok().map(|st| st.st_ino))
+        .collect()
+}
+
 /// Runs the daemon until a signal (socket mode) or the end of the session
 /// (`--stdio`).
 pub(crate) fn run(args: Args) -> Result<(), BoxError> {
@@ -88,6 +103,7 @@ pub(crate) fn run(args: Args) -> Result<(), BoxError> {
     } else {
         split_activation(ekabuild_sys::listen_fds()?)
     };
+    let _ = ACTIVATED_SOCKET_INODES.set(socket_inodes(&activated));
     let paths = NixPaths::from_env()?;
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -153,12 +169,19 @@ fn open_daemon(
             };
             let mut c = NixCoexist::new(NixStateDir::new(&paths.state_dir), requested)
                 .with_store_dir(paths.store_dir.as_str());
+            let own_socket_inodes = ACTIVATED_SOCKET_INODES.get().cloned().unwrap_or_default();
             if paths.real_store_dir.is_some() {
                 // A relocated ("chroot") store: the system's nix-daemon
                 // units serve the system store, not this one; only its own
                 // state dir (locks, socket) tells whether C++ Nix uses it.
                 c = c.with_detect(ekabuild_coexist::DetectOptions {
                     systemd: false,
+                    own_socket_inodes,
+                    ..ekabuild_coexist::DetectOptions::default()
+                });
+            } else if !own_socket_inodes.is_empty() {
+                c = c.with_detect(ekabuild_coexist::DetectOptions {
+                    own_socket_inodes,
                     ..ekabuild_coexist::DetectOptions::default()
                 });
             }
@@ -380,6 +403,12 @@ async fn run_socket(
     }
     if !args.stdio_server {
         crate::mesh::start(&daemon).await?;
+    }
+    // The `NixRemote` gRPC front-end (M7f WP16), when `grpc-listen` is set.
+    if !args.stdio_server
+        && let Some((t, _)) = crate::grpc::start(&daemon).await?
+    {
+        tasks.push(t);
     }
     let mut owned_socket: Option<(PathBuf, (u64, u64))> = None;
     let std_listeners = if activated.is_empty() {
@@ -646,6 +675,14 @@ where
         // and ekabuildd orchestrators over ssh.
         crate::cas_ops::FEATURE_EKABUILD_PEER,
     ]);
+    // Experimental tree uploads (`docs/m7-design.md` §7 item 5), only with
+    // `experimental-features = ekabuild-trees`.
+    if crate::trees::enabled(&daemon) {
+        config.version = config
+            .version
+            .clone()
+            .with_features([ekabuild_wire::version::FEATURE_EKABUILD_TREES]);
+    }
     let conn = match ServerConnection::handshake(r, w, config).await {
         Ok(c) => c,
         // A client that connects and goes away (e.g. a socket probe).
@@ -1151,6 +1188,30 @@ mod tests {
 
     /// A stored fence fd (or any other non-socket fd) among the inherited
     /// ones no longer stops the daemon (concern 56).
+    #[test]
+    fn activated_socket_inodes_match_proc_net_unix() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("socket");
+        let listeners = [(
+            "nix-daemon".to_owned(),
+            std::os::unix::net::UnixListener::bind(&path).unwrap(),
+        )];
+        let inodes = socket_inodes(&listeners);
+        assert_eq!(inodes.len(), 1);
+        // Num RefCount Protocol Flags Type St Inode Path: the listener's
+        // inode is listed, as detection reads it.
+        let table = std::fs::read_to_string("/proc/net/unix").unwrap();
+        let listed: Vec<u64> = table
+            .lines()
+            .skip(1)
+            .filter_map(|l| l.split_whitespace().nth(6)?.parse().ok())
+            .collect();
+        assert!(
+            listed.contains(&inodes[0]),
+            "{inodes:?} not in /proc/net/unix"
+        );
+    }
+
     #[test]
     fn inherited_fds_are_sorted() {
         let dir = tempfile::tempdir().unwrap();

@@ -45,10 +45,21 @@ http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 parking_lot.workspace = true
+tonic.workspace = true
+tonic-prost.workspace = true
+prost.workspace = true
+zstd.workspace = true
+
+[build-dependencies]
+tonic-prost-build.workspace = true
+protox.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
 reqwest.workspace = true
+tonic = { workspace = true, features = ["channel"] }
+hyper-util.workspace = true
+tower = "0.5"
 
 [lints]
 workspace = true

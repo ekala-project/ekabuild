@@ -141,6 +141,63 @@ impl IngestedNar {
     }
 }
 
+/// A tree whose objects are all in the CAS (committed, or pending and
+/// held by its lease), from [`Store::tree_in_cas`]: what a tree upload
+/// (`ekabuild-trees`, `docs/m7-design.md` §7 item 5) registers instead of
+/// an ingested NAR.
+#[derive(Debug)]
+pub struct CasTree {
+    root: Node,
+    set: CommitSet,
+    lease: IngestLease,
+}
+
+impl CasTree {
+    /// The tree's root.
+    pub fn root(&self) -> &Node {
+        &self.root
+    }
+
+    /// As an [`IngestedNar`] with `nar` as its narHash and narSize, to
+    /// register through the same paths as an ingest
+    /// ([`Store::add_deferred`], [`Store::register_ingested`]). The caller
+    /// vouches that `nar` is the tree's: rendered from the CAS
+    /// ([`Store::root_nar_digest`]), never a client's claim. Materialising
+    /// reads (and verifies) every object again, and the write-behind
+    /// recovery re-renders unsynced paths against `nar`.
+    pub fn into_ingested(self, nar: NarDigest) -> IngestedNar {
+        IngestedNar {
+            root: self.root,
+            nar,
+            stats: TreeStats::default(),
+            set: self.set,
+            lease: self.lease,
+        }
+    }
+}
+
+impl Store {
+    /// Whether every object of the tree `root` is in the CAS: `Err` with
+    /// the missing keys, or the tree, its pending objects joined to its
+    /// commit set and held (from before the check) against compaction.
+    pub fn tree_in_cas(
+        &self,
+        root: &Node,
+    ) -> Result<Result<CasTree, Vec<crate::objects::ObjectKey>>, StoreError> {
+        let lease = self.objects().ingest_lease();
+        let mut set = CommitSet::new();
+        let missing = self.check_objects(root, &mut set)?;
+        if !missing.is_empty() {
+            return Ok(Err(missing));
+        }
+        Ok(Ok(CasTree {
+            root: root.clone(),
+            set,
+            lease,
+        }))
+    }
+}
+
 /// How to register an [`IngestedNar`] ([`Store::register_ingested`]).
 #[derive(Debug, Clone)]
 pub struct Registration {

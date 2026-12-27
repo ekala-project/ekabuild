@@ -77,6 +77,13 @@ landlock = "0.4.7"
 # or metrics. Confined to ekabuild-peer and ekabuildd (and the test lender in
 # ekabuild-bench).
 iroh = { version = "=1.5.0", default-features = false, features = ["tls-ring"] }
+# The `NixRemote` gRPC front-end (M7f WP16): the server only; generated at
+# build time from the vendored proto with protox (no `protoc`).
+tonic = { version = "0.14.9", default-features = false, features = ["codegen", "router", "server"] }
+tonic-prost = "0.14.9"
+prost = "0.14.6"
+tonic-prost-build = "0.14.9"
+protox = "0.10.0"
 
 # dev
 tempfile = "3.27"

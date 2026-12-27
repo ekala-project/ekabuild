@@ -122,6 +122,12 @@ impl Writer {
         self
     }
 
+    /// `b` as is (no length).
+    pub fn raw(&mut self, b: &[u8]) -> &mut Self {
+        self.0.extend_from_slice(b);
+        self
+    }
+
     pub fn path(&mut self, p: &StorePath) -> &mut Self {
         self.bytes(p.base_name().as_bytes())
     }
@@ -189,6 +195,11 @@ impl<'a> Reader<'a> {
     pub fn bytes(&mut self) -> Result<&'a [u8]> {
         let n = self.u64()?;
         let n = usize::try_from(n).map_err(|_| bad("length"))?;
+        self.take(n, "truncated bytes")
+    }
+
+    /// Exactly `n` bytes (no length).
+    pub fn bytes_exact(&mut self, n: usize) -> Result<&'a [u8]> {
         self.take(n, "truncated bytes")
     }
 

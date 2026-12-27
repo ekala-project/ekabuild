@@ -36,7 +36,8 @@ use crate::primitives::{
 use crate::version::{
     FEATURE_ADD_TO_STORE_SCANNING, FEATURE_DELETE_DEAD_SPECIFIC_REFERRERS, FEATURE_EKABUILD_CAS,
     FEATURE_EKABUILD_CAS_DELTA, FEATURE_EKABUILD_CAS_STREAM, FEATURE_EKABUILD_PEER,
-    FEATURE_QUERY_ACTIVE_BUILDS, FEATURE_QUERY_PATH_INFOS, VersionNumber, WorkerVersion,
+    FEATURE_EKABUILD_TREES, FEATURE_QUERY_ACTIVE_BUILDS, FEATURE_QUERY_PATH_INFOS, VersionNumber,
+    WorkerVersion,
 };
 use crate::worker::{BuildMode, GcAction, Op};
 
@@ -229,6 +230,15 @@ pub fn op_info(op: Op) -> OpInfo {
         | Op::LeaseAdmin => {
             info.feature = Some(FEATURE_EKABUILD_PEER);
             info.trust = TrustRequirement::TrustedRecoverable;
+            info.input = InputStream::Framed;
+        }
+        // Experimental tree uploads (`docs/m7-design.md` §7 item 5,
+        // [`crate::trees`]): the daemon verifies and hashes everything and
+        // the paths are content-addressed, so any client may, as with
+        // `AddToStore`.
+        Op::TreesMissing | Op::TreesPush | Op::TreesAdd => {
+            info.feature = Some(FEATURE_EKABUILD_TREES);
+            info.trust = TrustRequirement::Any;
             info.input = InputStream::Framed;
         }
         _ => {}
@@ -1225,7 +1235,10 @@ impl Request {
             | Op::PeerFetch
             | Op::LeaseRedeem
             | Op::LeaseStatus
-            | Op::LeaseAdmin => Self::Private(op),
+            | Op::LeaseAdmin
+            | Op::TreesMissing
+            | Op::TreesPush
+            | Op::TreesAdd => Self::Private(op),
             Op::HasSubstitutes
             | Op::QueryPathHash
             | Op::QueryReferences
@@ -1538,7 +1551,10 @@ impl Response {
             | Op::PeerFetch
             | Op::LeaseRedeem
             | Op::LeaseStatus
-            | Op::LeaseAdmin => {
+            | Op::LeaseAdmin
+            | Op::TreesMissing
+            | Op::TreesPush
+            | Op::TreesAdd => {
                 let mut f = FramedReader::new(r, u32::MAX.into());
                 Self::Framed(f.read_to_end_bounded(u64::MAX)?)
             }
@@ -1731,7 +1747,10 @@ async fn read_response_raw<R: AsyncRead + Unpin + ?Sized>(
         | Op::PeerFetch
         | Op::LeaseRedeem
         | Op::LeaseStatus
-        | Op::LeaseAdmin => return read_framed_raw(r, limits, out).await,
+        | Op::LeaseAdmin
+        | Op::TreesMissing
+        | Op::TreesPush
+        | Op::TreesAdd => return read_framed_raw(r, limits, out).await,
         Op::HasSubstitutes
         | Op::QueryPathHash
         | Op::QueryReferences

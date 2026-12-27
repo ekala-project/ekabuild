@@ -918,6 +918,109 @@ pub(crate) fn add_dump(
     finish_add_text(daemon, &info, ing, optimise, drv_text)
 }
 
+/// What [`add_tree`] did.
+#[derive(Debug)]
+pub(crate) enum TreeAdded {
+    /// The path is valid (added now, or already).
+    Valid(ValidPathInfo),
+    /// These objects of the tree are not in the CAS.
+    Missing(Vec<ekabuild_store::objects::ObjectKey>),
+}
+
+/// Adds a content-addressed path from a tree already in the CAS: the
+/// `TreesAdd` of the experimental `ekabuild-trees` feature
+/// (`docs/m7-design.md` §7 item 5, `ekabuild_wire::trees`).
+///
+/// Nothing the client says is trusted but the root it names: the narHash
+/// and the content address are computed here from the CAS (or taken from
+/// the store's `(root → hash)` cache, which holds only hashes the daemon
+/// computed), and the path follows from them. The path is then registered
+/// as an ingested add is ([`finish_add`]), from the objects in the CAS.
+///
+/// An unchanged tree under a known name costs a cache lookup and a DB
+/// read: the path is computed from the cached hash and found valid
+/// before any object is touched. Blocking.
+pub(crate) fn add_tree(
+    daemon: &Daemon,
+    roots: &TempRootSession,
+    req: &ekabuild_wire::trees::TreeAddRequest,
+    optimise: bool,
+) -> Result<TreeAdded, OpError> {
+    let (name, method, algo, root) = (req.name.as_str(), req.method, req.algo, &req.root);
+    if name.ends_with(ekabuild_core::derivation::DRV_EXTENSION) {
+        return Err(OpError::new(format!(
+            "'{name}': derivations cannot be added as trees (use AddToStore)"
+        )));
+    }
+    match (method, root) {
+        (ContentAddressMethod::Text, _) => {
+            return Err(OpError::new("the text method cannot add a tree"));
+        }
+        (ContentAddressMethod::Flat, Node::Directory { .. } | Node::Symlink { .. }) => {
+            return Err(OpError::new(format!("file '{name}' is not a regular file")));
+        }
+        _ => {}
+    }
+    let store = &daemon.store;
+    let valid = |info: &ValidPathInfo| -> Result<Option<ValidPathInfo>, OpError> {
+        roots.add(&info.path);
+        if daemon.is_valid(&info.path)?
+            && let Some(rec) = daemon.valid_record(&info.path)?
+        {
+            return Ok(Some(rec.info));
+        }
+        Ok(None)
+    };
+    // The fast path: the hash is cached and the path valid.
+    let cached = match method {
+        ContentAddressMethod::NixArchive if algo == HashAlgo::Sha256 => {
+            store.cached_root_hash(root, RootHashKind::Nar(HashAlgo::Sha256))
+        }
+        ContentAddressMethod::NixArchive => store.cached_root_hash(root, RootHashKind::Nar(algo)),
+        ContentAddressMethod::Git => store.cached_root_hash(root, RootHashKind::Git(algo)),
+        _ => None,
+    };
+    if let Some(hash) = cached {
+        let info = ca_info(daemon, name, method, hash, req.references.clone())?;
+        if let Some(v) = valid(&info)? {
+            return Ok(TreeAdded::Valid(v));
+        }
+    }
+    let t = std::time::Instant::now();
+    // Every object present (pending ones held from here on), or the
+    // client is told what to send.
+    let tree = match store.tree_in_cas(root).map_err(op_err)? {
+        Ok(tree) => tree,
+        Err(missing) => return Ok(TreeAdded::Missing(missing)),
+    };
+    let checked = t.elapsed();
+    let nar = store.root_nar_digest(root).map_err(op_err)?;
+    let hash = content_hash(store, root, &nar.hash, method, algo, name)?;
+    let hashed = t.elapsed();
+    let mut info = ca_info(daemon, name, method, hash, req.references.clone())?;
+    if let Some(v) = valid(&info)? {
+        return Ok(TreeAdded::Valid(v));
+    }
+    let _guard = daemon.path_lock(&info.path);
+    if let Some(v) = valid(&info)? {
+        return Ok(TreeAdded::Valid(v));
+    }
+    crate::autogc::auto_gc_sync(daemon);
+    check_references(daemon, &info)?;
+    info.info.nar_hash = nar.hash.clone();
+    info.info.nar_size = nar.size;
+    // The same registration as an ingested add (write-behind unless
+    // `fsync-store-paths`): staging reads every object again.
+    let added = finish_add(daemon, &info, tree.into_ingested(nar), optimise)?;
+    tracing::debug!(
+        "add_tree '{name}': objects checked {:.0} ms, hashed {:.0} ms, added {:.0} ms",
+        checked.as_secs_f64() * 1e3,
+        (hashed - checked).as_secs_f64() * 1e3,
+        (t.elapsed() - hashed).as_secs_f64() * 1e3
+    );
+    Ok(TreeAdded::Valid(added))
+}
+
 /// Largest `.drv` whose text an add keeps for its invariant check.
 const KEEP_DRV_TEXT: u64 = 16 << 20;
 

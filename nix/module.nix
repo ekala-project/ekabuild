@@ -90,6 +90,14 @@ let
 
   ownerTakesNixDaemon = cfg.coexistence == "owner" && config.nix.enable;
 
+  # NixOS bind-mounts /nix/store read-only (stage 2, nix.readOnlyStore). An
+  # owner must write it: a root oneshot makes a second bind mount of it and
+  # remounts that one writable (a per-mount flag: the global /nix/store
+  # stays read-only), and the daemon unit binds it over the store.
+  roNixStore = lib.elem "ro" (config.boot.nixStoreMountOpts or [ ]);
+  storeRwView = cfg.coexistence == "owner" && cfg.storeDir == "/nix/store" && roNixStore;
+  storeRwDir = "/run/ekabuild-store-rw";
+
   # The deepest directory containing every writable path. Materialisation
   # stages inside the store dir itself (`tmp-ekabuild-*`, concern 57), but
   # other moves between these directories (build outputs, spooled adds)
@@ -827,11 +835,20 @@ in
 
             # --- Hardening, compatible with the unprivileged sandbox ---
             # Filesystem view: everything read-only except what the daemon
-            # owns, as one mount (see `writableRoot`). ReadWritePaths also
-            # undoes nix.readOnlyStore's ro bind mount inside the unit
-            # (privilege-model.md §2.3).
+            # owns, as one mount (see `writableRoot`). ReadWritePaths cannot
+            # undo nix.readOnlyStore's ro bind mount; `storeRwView` does
+            # (privilege-model.md §2.3, concern 213).
             ProtectSystem = "strict";
-            ReadWritePaths = if writableRoot == "/" then writableDirs else [ writableRoot ];
+            ReadWritePaths =
+              (if writableRoot == "/" then writableDirs else [ writableRoot ])
+              # NixOS's /nix/store is a separate read-only mount; the unit
+              # binds a writable view over it (`storeRwView`), named here so
+              # ProtectSystem leaves it writable.
+              ++ lib.optional storeRwView cfg.storeDir;
+            # ReadWritePaths= cannot make a read-only mount writable: bind
+            # ekabuild-store-rw's writable view over the store in the
+            # unit's namespace only (concern 213, `vm-owner`).
+            BindPaths = lib.mkIf storeRwView [ "${storeRwDir}:${cfg.storeDir}" ];
             # read-only, not yes: indirect GC roots and sandbox-paths may
             # live under /home (privilege-model.md §2.4).
             ProtectHome = "read-only";
@@ -1019,7 +1036,46 @@ in
         };
       })
 
+      (lib.mkIf storeRwView {
+        systemd.services.ekabuild-store-rw = {
+          description = "Writable view of the read-only /nix/store for ekabuild";
+          before = [ "ekabuild.service" ];
+          unitConfig.RequiresMountsFor = [ cfg.storeDir ];
+          serviceConfig = {
+            Type = "oneshot";
+            RemainAfterExit = true;
+            ExecStart = [
+              "${pkgs.coreutils}/bin/mkdir -p ${storeRwDir}"
+              "${pkgs.util-linux}/bin/mount --bind ${cfg.storeDir} ${storeRwDir}"
+              "${pkgs.util-linux}/bin/mount -o remount,bind,rw ${storeRwDir}"
+            ];
+            ExecStop = "${pkgs.util-linux}/bin/umount ${storeRwDir}";
+          };
+        };
+        systemd.services.ekabuild = {
+          requires = [ "ekabuild-store-rw.service" ];
+          after = [ "ekabuild-store-rw.service" ];
+        };
+      })
+
       (lib.mkIf ownerTakesNixDaemon {
+        # A root C++ `LocalStore` (e.g. `nix-store --store local`, which the
+        # fence then blocks) re-owns the store dir to root:<build-users-group>
+        # 1775 in its constructor, before it waits for big-lock; as a member
+        # of that group the daemon user can still create entries
+        # (concern 214, `vm-owner`).
+        # (NixOS's nix module creates `nixbld` and defaults the setting to
+        # it without always defining it in nix.settings.)
+        users.users.${cfg.user}.extraGroups =
+          let
+            g = config.nix.settings.build-users-group or "nixbld";
+          in
+          lib.optional (g != "") g;
+        # The nix package's tmpfiles.d (still installed with nix.enable)
+        # set /nix/var/nix/builds to root 0755 on every switch: build
+        # elsewhere (concern 214).
+        services.ekabuild.settings.build-dir = lib.mkDefault "${cfg.stateDir}/ekabuild-builds";
+        systemd.tmpfiles.rules = [ "d ${cfg.stateDir}/ekabuild-builds 0755 ${cfg.user} ${cfg.group} 7d" ];
         # Socket handover (coexistence.md §7.3): unit -> /dev/null.
         systemd.services.nix-daemon.enable = false;
         systemd.sockets.nix-daemon.enable = false;
