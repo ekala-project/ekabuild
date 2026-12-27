@@ -8,25 +8,29 @@ shared machines are considered (D4 (b)).
 
 **Verdict (2026-12-27): not yet beyond VMs, for the soak only.** The tests
 and the procedure exist and pass in VMs (below). The two **must** items the
-rehearsal found are closed: the unprivileged GC now fails closed on a
+rehearsal found are closed: the unprivileged GC fails closed on a
 potential root it cannot read (`/root/result`, 0700 homes; concern 221),
-and the optional root-run `ekabuild-roots` resolves such roots so GC works
-(awaiting sign-off against Decision 23, §6); the takeover has an import
-tool, `ekabuild-store-check import-nix-db`, which adopts C++'s store in place
-(concern 210). Of the **should** items, the fence is released by a stop
-(concern 222) and rollback keeps signatures and C++-era CA fields (concern
-211; ekabuild-era CA fields still need a Decision 12 call). What remains
-is the 7-day soak. Four bugs that made owner mode unusable on a standard
-NixOS layout were fixed in WP8 (concerns 218–220, 222).
+and `ekabuild-roots`, now **on by default** in the module (Decision 37
+(a): a dynamic user with only `CAP_DAC_READ_SEARCH` and `CAP_SYS_PTRACE`,
+read-only file system, no network), resolves such roots so GC works; the
+takeover has an import tool, `ekabuild-store-check import-nix-db`, which
+adopts C++'s store in place (concern 210). Of the **should** items, the
+fence is released by a stop (concern 222) and rollback keeps signatures
+and every CA field (concern 211): `ekabuild rollback --to-nix` writes the
+CA fields of ekabuild-era paths into `db.sqlite` after `--load-db`, with
+the daemon stopped and the fence held (Decision 37 (b); never during
+normal operation). The 7-day soak is **running** (§3.2). Four bugs that
+made owner mode unusable on a standard NixOS layout were fixed in WP8
+(concerns 218–220, 222).
 
 ## 1. What is proven, and by what
 
 | Claim | Evidence | Status |
 |---|---|---|
-| Owner mode on the machine's real `/nix/store` (ext4, NixOS read-only bind mount), takeover from the C++ daemon with the in-place import (`import-nix-db`), fence, local sandboxed builds, remote builds orchestrated from the owner and imported by signature (concern 170), GC keeping the system, C++ roots and roots in `/root` and a 0700 home (`ekabuild-roots`), and refusing to delete without the resolver | `vm-owner` (`nix/tests/owner.nix`) | pass (2026-12-27) |
-| Rollback to the C++ daemon on the same store (`export-validity` → `--load-db` + `copy-sigs` → `--verify --check-contents`), with no fd-store step, signatures and C++-era CA fields kept; C++ building on ekabuild outputs, C++ GC keeping ekabuild's rooted paths; forward again with `--verify --repair` invalidating paths C++ removed | `vm-owner`; fence released on stop, kept over a crash: `vm-module` | pass (2026-12-27) |
+| Owner mode on the machine's real `/nix/store` (ext4, NixOS read-only bind mount), takeover from the C++ daemon with the in-place import (`import-nix-db`), fence, local sandboxed builds, remote builds orchestrated from the owner and imported by signature (concern 170), GC keeping the system, C++ roots and roots in `/root` and a 0700 home (`ekabuild-roots`, the module's default), and refusing to delete without the resolver; `db.sqlite` and its WAL unchanged over the owner era | `vm-owner` (`nix/tests/owner.nix`) | pass (2026-12-27) |
+| Rollback to the C++ daemon on the same store (`export-validity` → `--load-db` + `copy-sigs` → `ekabuild rollback --to-nix` → `--verify --check-contents`), with no fd-store step, signatures and every CA field kept (C++-era and ekabuild-era: `nix store verify --sigs-needed 1` trusts them); C++ building on ekabuild outputs, C++ GC keeping ekabuild's rooted paths; forward again with `--verify --repair` invalidating paths C++ removed | `vm-owner`; fence released on stop, kept over a crash: `vm-module` | pass (2026-12-27) |
 | Upgrade across every store and DB migration (ekabuild-db v1, ekabuild-store v1→v7, ekabuild-lease v1) with populated stores from M2b, M3b and M6 releases; inventory journal; cold tier; store-check clean | `conformance/upgrade/run.sh` (`nix/tests/upgrade.nix`) | pass (§5) |
-| Long-run stability under work, faults and invariant checks | `nix run .#soak` (`nix/tests/soak.nix`, `conformance/soak/`) | harness validated by a short run (§3); **7-day run not started** |
+| Long-run stability under work, faults and invariant checks | `nix run .#soak` (`nix/tests/soak.nix`, `conformance/soak/`) | harness validated by short runs (§3.1); **7-day run started 2026-12-27** (§3.2) |
 | Per-build subuids, AppArmor, roots daemon | `vm-uid-isolation` (M7a WP5) | pass (earlier WPs) |
 | Upstream functional suite | `conformance-ekabuild` | per `conformance/upstream/expectations.toml` |
 
@@ -34,11 +38,13 @@ NixOS layout were fixed in WP8 (concerns 218–220, 222).
 
 1. `subuid` in the module: done (M7a); the soak runs with it.
 2. Every **must** row of §3.1: closed except 36's privhelper part (runtime
-   roots go through upstream's `nix store roots-daemon`, D2 (a)). The
-   **must** items WP8 found are closed (221 unreadable indirect roots: fail
-   closed, plus the candidate `ekabuild-roots`; 210: `import-nix-db`).
+   and permanent roots go through the read-only `ekabuild-roots`, on by
+   default, Decision 37 (a)). The **must** items WP8 found are closed (221
+   unreadable indirect roots: fail closed, plus `ekabuild-roots`; 210:
+   `import-nix-db`).
 3. Rollback rehearsed in a VM: **done** (`vm-owner`, §4).
-4. 7-day soak: harness ready (§3), run pending (the user starts it).
+4. 7-day soak: **running** since 2026-12-27 (§3.2); passes if it ends
+   with zero failures and no trend (`report.md`).
 5. Upgrade path: **done** (`upgrade`, §5), on a store populated by three old
    releases; not yet on a *soaked* store (§5).
 6. Operator docs: this file's §4 (rollback guide) and §3 (logs and metrics);
@@ -50,7 +56,9 @@ NixOS layout were fixed in WP8 (concerns 218–220, 222).
 `nix/tests/soak.nix` (two VMs) with the driver `conformance/soak/driver.py`.
 
 - **home** runs `services.ekabuild` as production would: `buildUsers =
-  "subuid"` (sibling unit, NoNewPrivileges daemon), sandbox without fallback,
+  "subuid"` (sibling unit, NoNewPrivileges daemon), the default roots
+  daemon (`ekabuild-roots`, Decision 37 (a); reporting under the logical
+  `/nix/store`), sandbox without fallback,
   `fod-network = pasta` (default), automatic GC with a tight `min-free` (free
   space at start minus 3 GiB, 400 MiB for `--smoke`), write-behind
   durability (default), CAS substitution from local caches. Its store
@@ -146,6 +154,56 @@ relocated store's physical paths, trend verdicts from too few samples);
 no ekabuild defect showed up in the soak itself. The owner-mode defects came
 from `vm-owner` (§4, §6).
 
+### 3.2 The 7-day run (started 2026-12-27)
+
+Approved by the user (Decision 37 (c)); it runs while the remaining M7 work
+continues, on a frozen snapshot so edits in the tree do not affect it.
+
+- **Started:** 2026-12-27T11:46:14-08:00; deadline 168 h later
+  (2027-01-03 ~11:50 -08:00), then the final deep check and `report.md`.
+- **Code:** snapshot of the tree at that time: base commit `12953b2` plus
+  the uncommitted working tree, including Decision 37 (a) (`ekabuild-roots`
+  on by default; the soak's `home` runs it) and (b) (`ekabuild rollback
+  --to-nix`), and the other agents' M7d/M7e work in progress then. Frozen
+  as git commit `78f746b` in `/tmp/ekabuild-soak-20261227` and as
+  `snapshot.bundle` in the run directory (`git clone snapshot.bundle`).
+  Validated first from the same snapshot: `vm-owner`, `vm-module`,
+  `module-owner-units`, `module-subuid-units` and `nix run .#soak --
+  --smoke --hours 0.25` (PASS: 0.30 h, 40 cycles, 13 rollbacks, powercut,
+  powercut-build and restart faults, 5 deep checks, 20 auto-GC runs through
+  `ekabuild-roots`, zero violations, failures or daemon error lines).
+- **Run directory:** `~/.cache/ekabuild-soak/2026-12-27/`: `soak.log`
+  (driver output), `cycles.jsonl`, `metrics.jsonl`, `meta.json`, at the end
+  `summary.json` and `report.md`; `watchdog.log`; `soak.pid` (the run's
+  process group), `watchdog.pid`; `gcroot-app`/`gcroot-driver` keep the
+  built driver from host GCs; `start-soak.sh` is the launcher
+  (`start-soak.sh SNAPSHOT OUT`: builds `.#vmTests.x86_64-linux.soak.driver`
+  and the `soak` app from the snapshot, then runs `--hours 168 --out OUT`
+  under `setsid`, detached from any terminal or agent).
+- **Progress:** `wc -l ~/.cache/ekabuild-soak/2026-12-27/cycles.jsonl` (one
+  line per cycle, a few per minute); `tail -n1 …/cycles.jsonl | jq .`
+  (failures and invariant results of the last cycle); `tail …/soak.log`;
+  `tail -n1 …/metrics.jsonl` (one a minute); `kill -0 $(cat …/soak.pid)`
+  (still running). An interim report: `python3
+  conformance/soak/report.py ~/.cache/ekabuild-soak/2026-12-27` (writes
+  `summary.json`/`report.md` there; the final run overwrites them). A
+  violation or failed operation ends the run early with exit status ≠ 0
+  in `soak.log`.
+- **Stop:** `kill -TERM -- -$(cat ~/.cache/ekabuild-soak/2026-12-27/soak.pid)`
+  (the whole process group: driver and both QEMUs), then `kill $(cat
+  …/watchdog.pid)` if it is still there, and `rm -rf …/vm` if the VM
+  images remain.
+- **Disk budget: ≤ 40 GiB.** The VM images are sparse qcow2 files in
+  `…/vm`: `home`'s store disk is fixed at 24 GiB (its automatic GC keeps
+  the store within it: `min-free` at the free space at start minus 3 GiB,
+  `cas-retention-max-size = 2G`), its root disk 8 GiB, `cache`'s 1 GiB; the
+  fixture is shared read-only. So at most ~33 GiB plus results (a few
+  hundred MiB of JSON lines over 7 days). The watchdog checks every 5
+  minutes and stops the run (`SIGTERM` to the process group) if the run
+  directory exceeds 40 GiB allocated or `/` has less than 10 GiB free;
+  `watchdog.log` records both numbers each time. `/` had 88 GiB free at
+  the start.
+
 ## 4. Rollback guide (dev machine)
 
 This is the procedure `vm-owner` runs, step for step. It assumes NixOS with
@@ -171,9 +229,8 @@ Keep a root shell open throughout. Commands as root.
       coexistence = "owner";
       buildUsers = "subuid";
       settings = { trusted-users = [ "root" "@wheel" ]; build-users-group = ""; };
-      # Runtime roots, and (pending sign-off, Decision 23) every permanent
-      # root resolved as root by `ekabuild-roots`:
-      rootsDaemon = { enable = true; permanentRoots = true; };
+      # Runtime and permanent roots come from `ekabuild-roots`, on by
+      # default (`rootsDaemon`, Decision 37 (a)).
     };
   };
   ```
@@ -183,8 +240,11 @@ Keep a root shell open throughout. Commands as root.
   --gc`, `--delete`, auto-GC) refuses with `cannot read potential root
   '/root/result' (from '/nix/var/nix/gcroots/auto/…'): Permission denied;
   refusing to delete garbage …`, while `--print-dead`/`--print-live` answer
-  with a warning. With `rootsDaemon.permanentRoots` the root-run
-  `ekabuild-roots` resolves every root and GC works; without it, move such
+  with a warning. The module's default roots daemon (`ekabuild-roots`,
+  `rootsDaemon.permanentRoots = true`) resolves every root and GC works; it
+  runs as a dynamic user with only `CAP_DAC_READ_SEARCH` (read and search
+  checks) and `CAP_SYS_PTRACE` (other users' `/proc/<pid>`), on a
+  read-only file system, without network. With it turned off, move such
   links under a readable directory or remove them before collecting.
 - The module handles three NixOS specifics (concerns 219, 220): a writable
   view of the read-only `/nix/store` bound into the daemon's namespace only
@@ -246,21 +306,30 @@ unshare -m sh -c 'mount -o remount,rw,bind /nix/store && chown -R root:root /nix
 chown -R root:root /nix/var/nix
 nix-store --load-db < $EXPORT/validity.dump
 nix store copy-sigs --all -s file://$EXPORT/cache        # signatures back (C++ writes them)
+# CA fields (and ultimate, registration times, realisations) of
+# ekabuild-era paths, which --load-db cannot carry (Decision 37 (b)).
+# Takes ekabuild's state lock (refuses while ekabuildd runs) and the fence
+# (big-lock; waits up to 30 s for C++ processes); only updates rows C++
+# wrote with the same narHash. --dry-run reports without writing.
+ekabuild rollback --to-nix
 nix-store --verify --check-contents          # "disappeared" lines for paths ekabuild GC'd are expected
 nix-store --gc --print-dead | grep -F -f <(nix-store -qR /run/current-system) && echo "STOP: system paths dead"
 systemctl start nix-daemon.socket
 ```
 
 Kept: every path's signatures (C++-era paths keep their `db.sqlite` row,
-ekabuild-era ones get theirs back through `copy-sigs`) and the `ca` field
-and realisations of every C++-era path. Still lost: the `ca` field of
-ekabuild-era content-addressed paths and their realisations, since C++ Nix
-can only register those by copying the NAR again and Decision 12 keeps
-ekabuild from writing `db.sqlite` (concern 211); such paths need a
-signature (`nix store sign`) to be copied to a store that requires one, and
-CA derivations rebuild or re-substitute. ekabuild's state
-(`/nix/var/nix/ekabuild`) stays; delete it only once the C++ daemon has run
-for a while.
+ekabuild-era ones get theirs back through `copy-sigs`), and the `ca` field
+of every path: C++-era rows are untouched, ekabuild-era ones get theirs
+from `ekabuild rollback --to-nix` (when the content address reproduces the
+path, as C++'s own `addValidPath` checks), so C++ trusts them as
+content-addressed (`nix store verify --sigs-needed 1`). Realisations are
+written only if C++ Nix has its `BuildTraceV3` table (`ca-derivations`
+enabled there once); otherwise CA derivations rebuild or re-substitute.
+This is the only time ekabuild writes `db.sqlite` (Decision 12, exception
+37 (b)): ekabuildd never opens it for writing (`owner_never_writes_the_nix_db`,
+and `vm-owner` checks the DB and its WAL are byte-for-byte unchanged over
+the owner era). ekabuild's state (`/nix/var/nix/ekabuild`) stays; delete it
+only once the C++ daemon has run for a while.
 
 ### 4.4 Forward again
 
@@ -328,16 +397,15 @@ upgrade on a soaked store.
 | # | Concern | Why it blocks | Bar |
 |---|---|---|---|
 | — | The 7-day soak (§3). | Decision 36 | must |
-| 221 | **Sign-off: `ekabuild-roots`**, a root-run reader of permanent and runtime roots (module `rootsDaemon.permanentRoots`, off by default): a root helper of ekabuild's own, which Decision 23 defers. Without it the GC is safe (it fails closed) but refuses to delete while any `result` link sits in `/root` or a 0700 home. | GC usability on a desktop | decision |
 | 223 | A user can block every deleting GC with a root even root cannot read (a link in their FUSE mount). | GC availability | should |
-| 211 | The `ca` fields and realisations of ekabuild-era paths are still lost on rollback: registering them needs a NAR copy or writing `db.sqlite` (Decision 12 forbids). Signatures and C++-era fields are kept. | Rollback fidelity | should (decision) |
-| 36 | Runtime roots need upstream's `nix store roots-daemon` (module `rootsDaemon.enable`); the soak's relocated store does not run it. | GC safety on a desktop with long-running processes | should (enable it on the dev machine) |
+| 36 | Runtime roots of other users' processes come from `ekabuild-roots` (on by default); in a relocated store (the soak) it reports under the logical store dir, as ekabuildd's own scan would, so runtime roots of processes running from the physical dir are not seen. | GC safety with relocated stores only | should |
 | 172 | iptables fault cases and `verified` pairs untested in VMs. | Peers only | should |
 | 9, 26/95, 39 | Operational (dropped log lines, narinfo cache in memory, late warnings). | Operability | should |
 
-Closed on 2026-12-27: 221 (fail closed, plus the candidate helper above),
-210 (`import-nix-db`), 222 (fd store released on stop) and 211's
-signatures. Fixed by WP8: 218 (owner mode refused its own socket-activated listener
+Closed on 2026-12-27: 221 (fail closed, and `ekabuild-roots` on by
+default, Decision 37 (a)), 210 (`import-nix-db`), 222 (fd store released on
+stop) and 211 (signatures by `copy-sigs`; CA fields by `ekabuild rollback
+--to-nix`, Decision 37 (b)). Fixed by WP8: 218 (owner mode refused its own socket-activated listener
 as "foreign": it never started on `/nix/var/nix`), 219 (`ReadWritePaths`
 cannot make NixOS's read-only store writable), 220 (store dir and build dir
 re-owned by C++ `LocalStore` and the nix package's tmpfiles). Concern 140

@@ -235,6 +235,17 @@ ops! {
     /// ekabuild `ekabuild-trees-1`: add paths from tree roots in the CAS,
     /// hashed by the daemon.
     TreesAdd = 0x6b32, Private;
+    /// ekabuild `ekabuild-reserve-1`: reserve a build slot
+    /// (`docs/m7-design.md` §5.2, [`crate::peer::ReserveRequest`]).
+    ReserveSlot = 0x6b40, Private;
+    /// ekabuild `ekabuild-reserve-1`: withdraw a reservation.
+    ReserveCancel = 0x6b41, Private;
+    /// ekabuild `ekabuild-reserve-1`: a reservation's state (waiting for a
+    /// change up to a bound), and the per-orchestrator shares.
+    ReserveStatus = 0x6b42, Private;
+    /// ekabuild `ekabuild-reserve-1`: bind the session's next build to a
+    /// granted reservation (late binding).
+    ReserveBind = 0x6b43, Private;
 }
 
 impl Op {
@@ -576,6 +587,8 @@ mod tests {
         assert_eq!(Op::from_u64(0x6b05), Some(Op::InventorySince));
         assert_eq!(Op::from_u64(0x6b07), Some(Op::CasFetchStream));
         assert_eq!(Op::from_u64(0x6b12), Some(Op::InventoryWatch));
+        assert_eq!(Op::from_u64(0x6b40), Some(Op::ReserveSlot));
+        assert_eq!(Op::from_u64(0x6b43), Some(Op::ReserveBind));
         assert_eq!(Op::Ping.status(), OpStatus::Private);
         assert_eq!(Op::CasMissing.status(), OpStatus::Private);
     }

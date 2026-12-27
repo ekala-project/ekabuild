@@ -33,6 +33,8 @@ use clap::{Parser, Subcommand};
 
 mod affinity;
 mod estimates;
+mod fairshare;
+mod hedge;
 use ekabuild_sched::executor::ExecutorId;
 use ekabuild_sched::place::{Cost, CostInput, ExecStats, PlaceConfig, Scored, choose_for, cost};
 use estimates::Learner;
@@ -235,6 +237,8 @@ impl Workload {
     }
 }
 
+// `PlaceConfig` is large (M7e's hedge knobs); a handful of these exist.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
 enum Policy {
     /// ekabuildd: `T(j, e)` and `choose` with this configuration; lazy
@@ -554,6 +558,13 @@ enum Cmd {
     /// M7d: placement with build-history estimates vs without, after a
     /// warm-up round (`docs/m7-design.md` §5.1).
     Estimates(estimates::EstimatesArgs),
+    /// M7d: reservations and weighted DRF fair share across 2–3
+    /// orchestrators sharing two builders, against FIFO
+    /// (`docs/m7-design.md` §5.2, `bench-fairshare`).
+    Fairshare(fairshare::FairshareArgs),
+    /// M7e: speculative execution with injected stragglers, against
+    /// `speculative = off` (`docs/m7-design.md` §6, `bench-hedge`).
+    Hedge(hedge::HedgeArgs),
     /// Summarise decision logs (`place …` lines).
     Log {
         files: Vec<PathBuf>,
@@ -607,6 +618,14 @@ fn main() -> ExitCode {
         },
         Cmd::Estimates(a) => {
             estimates::run(&a);
+            ExitCode::SUCCESS
+        }
+        Cmd::Fairshare(a) => {
+            fairshare::run(&a);
+            ExitCode::SUCCESS
+        }
+        Cmd::Hedge(a) => {
+            hedge::run(&a);
             ExitCode::SUCCESS
         }
         Cmd::Log { files, tie } => {

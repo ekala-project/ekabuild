@@ -44,12 +44,18 @@
 # - AppArmor (§2.3): `apparmor.enable` loads `nix/apparmor/ekabuildd`
 #   (user namespaces for ekabuildd and its helper; needed where
 #   `apparmor_restrict_unprivileged_userns` is set, e.g. Ubuntu 24.04).
-# - Runtime roots (concern 36, D2): `rootsDaemon.enable` runs upstream's
-#   `nix store roots-daemon` as root (socket-activated) and sets
-#   `use-roots-daemon`, since an unprivileged daemon cannot read other
-#   users' `/proc/<pid>` links. `rootsDaemon.permanentRoots` swaps in
-#   ekabuild's own `ekabuild-roots` (also every permanent root, resolved as
-#   root; concern 221), off by default pending sign-off (Decision 23).
+# - Roots (concerns 36, 221; Decision 37 (a)): on by default, ekabuild's
+#   own `ekabuild-roots` (socket-activated, `use-roots-daemon` and
+#   `roots-daemon-permanent-roots`) serves the runtime roots of every
+#   user's processes and the store path of every permanent root (indirect
+#   roots in `/root` or 0700 homes included), which the unprivileged daemon
+#   cannot read. It only reads: a dynamic user with `CAP_DAC_READ_SEARCH`
+#   and `CAP_SYS_PTRACE` (no other privilege of root), a read-only file
+#   system, no network. GC stays fail-closed when a root is unreadable.
+#   `rootsDaemon.permanentRoots = false` runs upstream's `nix store
+#   roots-daemon` instead (runtime roots only); `rootsDaemon.enable =
+#   false` none (the daemon then scans `/proc` itself, seeing only its own
+#   user's processes).
 #
 # Usage from the flake: `imports = [ ekabuild.nixosModules.default ];`
 # (which sets `package`).
@@ -165,6 +171,40 @@ let
   usernsSocket = "/run/ekabuild-userns/socket";
   usesFdStore = cfg.coexistence == "owner" || subuid;
   rootsSocketDir = "${cfg.stateDir}/gc-roots-socket";
+  # A relocated store (`--store local?root=…&store=/nix/store` in
+  # extraArgs) names paths under its logical store dir.
+  storeUriArg =
+    let
+      i = lib.lists.findFirstIndex (a: a == "--store") null cfg.extraArgs;
+    in
+    if i != null && i + 1 < lib.length cfg.extraArgs then lib.elemAt cfg.extraArgs (i + 1) else null;
+  storeParam =
+    if storeUriArg == null then null else builtins.match ".*[?&]store=([^&]*).*" storeUriArg;
+  logicalStoreDir = if storeParam == null then cfg.storeDir else lib.head storeParam;
+  # Hardening shared by both roots daemons: they only read, and talk only
+  # over the socket systemd hands them.
+  rootsHardening = {
+    NoNewPrivileges = true;
+    ProtectSystem = "strict";
+    ProtectHome = "read-only";
+    PrivateTmp = true;
+    PrivateDevices = true;
+    PrivateNetwork = true;
+    IPAddressDeny = "any";
+    RestrictAddressFamilies = [ "AF_UNIX" ];
+    RestrictNamespaces = true;
+    RestrictRealtime = true;
+    RestrictSUIDSGID = true;
+    ProtectKernelTunables = true;
+    ProtectKernelModules = true;
+    ProtectKernelLogs = true;
+    ProtectControlGroups = true;
+    ProtectClock = true;
+    ProtectHostname = true;
+    LockPersonality = true;
+    SystemCallArchitectures = "native";
+    UMask = "0077";
+  };
 
   stateSubdirs = [
     "gcroots"
@@ -260,29 +300,44 @@ in
 
     rootsDaemon.enable = lib.mkOption {
       type = lib.types.bool;
-      default = false;
+      default = true;
       description = ''
-        Run upstream's `nix store roots-daemon` as root on
-        `''${stateDir}/gc-roots-socket/socket` and set `use-roots-daemon`,
-        so the GC sees runtime roots (open files, environments, mappings) of
-        every user's processes, which the unprivileged daemon cannot read
-        in `/proc` (concern 36, docs/m7-design.md D2).
+        Run a roots daemon on `''${stateDir}/gc-roots-socket/socket`
+        (socket-activated, read-only, no network) and set
+        `use-roots-daemon`, so the GC sees runtime roots (open files,
+        environments, mappings) of every user's processes, which the
+        unprivileged daemon cannot read in `/proc` (concern 36,
+        docs/m7-design.md D2). On by default (Decision 37 (a)).
       '';
     };
 
     rootsDaemon.permanentRoots = lib.mkOption {
       type = lib.types.bool;
-      default = false;
+      default = true;
       description = ''
-        Serve the roots socket with ekabuild's own `ekabuild-roots` instead
-        of upstream's `nix store roots-daemon`: the same protocol, plus the
-        store path every permanent root names (`gcroots/`, `profiles/`, and
-        indirect roots such as `/root/result` or links in 0700 homes),
-        resolved as root, with an end marker; sets
+        Serve the roots socket with ekabuild's own `ekabuild-roots` (the
+        default) instead of upstream's `nix store roots-daemon`: the same
+        protocol, plus the store path every permanent root names
+        (`gcroots/`, `profiles/`, and indirect roots such as `/root/result`
+        or links in 0700 homes), with an end marker; sets
         `roots-daemon-permanent-roots`. Without it the unprivileged daemon
         refuses to delete garbage while any potential root is unreadable to
-        it (concern 221). A small root-run reader of ekabuild's own: pending
-        sign-off against Decision 23, so off by default.
+        it (concern 221). `ekabuild-roots` runs as a dynamic user with only
+        `CAP_DAC_READ_SEARCH` and `CAP_SYS_PTRACE` (Decision 37 (a)).
+      '';
+    };
+
+    rootsDaemon.storeDir = lib.mkOption {
+      type = lib.types.str;
+      default = logicalStoreDir;
+      defaultText = lib.literalExpression ''
+        the `store=` of a `--store local?root=…&store=…` in `extraArgs`, else `storeDir`
+      '';
+      description = ''
+        The store dir as the daemon names paths (its logical store dir):
+        what `ekabuild-roots` reports roots under. Differs from `storeDir`
+        only for a relocated store (`extraArgs = [ "--store"
+        "local?root=/x&store=/nix/store" ]`).
       '';
     };
 
@@ -1043,41 +1098,59 @@ in
             NIX_STATE_DIR = cfg.stateDir;
             NIX_REMOTE = "";
           };
-          serviceConfig = {
-            ExecStart =
+          serviceConfig =
+            rootsHardening
+            // {
+              # Reads every process's /proc/<pid>/{exe,cwd,fd,maps,environ}
+              # (CAP_SYS_PTRACE: ptrace read access to other users'
+              # processes); `ekabuild-roots` also reads root links in
+              # directories such as /root or 0700 homes (lstat and readlink
+              # only; CAP_DAC_READ_SEARCH: read and search permission
+              # checks bypassed, nothing else).
+              CapabilityBoundingSet = [
+                "CAP_SYS_PTRACE"
+                "CAP_DAC_READ_SEARCH"
+              ];
+            }
+            // (
               if cfg.rootsDaemon.permanentRoots then
-                lib.escapeShellArgs [
-                  (lib.getExe' cfg.package "ekabuild-roots")
-                  "--store-dir"
-                  cfg.storeDir
-                  "--state-dir"
-                  cfg.stateDir
-                ]
+                {
+                  ExecStart = lib.escapeShellArgs [
+                    (lib.getExe' cfg.package "ekabuild-roots")
+                    "--store-dir"
+                    cfg.rootsDaemon.storeDir
+                    "--state-dir"
+                    cfg.stateDir
+                  ];
+                  # Not root (Decision 37 (a)): a dynamic user holding just
+                  # the two capabilities; nothing on the file system is
+                  # writable to it (the socket comes from systemd).
+                  DynamicUser = true;
+                  AmbientCapabilities = [
+                    "CAP_SYS_PTRACE"
+                    "CAP_DAC_READ_SEARCH"
+                  ];
+                  MemoryDenyWriteExecute = true;
+                  SystemCallFilter = [
+                    "@system-service"
+                    "~@privileged @resources"
+                  ];
+                }
               else
-                lib.escapeShellArgs [
-                  (lib.getExe' cfg.rootsDaemon.package "nix")
-                  "--extra-experimental-features"
-                  "nix-command local-overlay-store"
-                  "store"
-                  "roots-daemon"
-                  "--store"
-                  "local"
-                ];
-            # Reads every process's /proc/<pid>/{exe,cwd,fd,maps,environ};
-            # `ekabuild-roots` also reads root links anywhere (lstat and
-            # readlink only), hence CAP_DAC_READ_SEARCH.
-            CapabilityBoundingSet = [
-              "CAP_SYS_PTRACE"
-              "CAP_DAC_READ_SEARCH"
-            ];
-            NoNewPrivileges = true;
-            ProtectSystem = "strict";
-            ProtectHome = "read-only";
-            PrivateTmp = true;
-            PrivateNetwork = true;
-            RestrictAddressFamilies = [ "AF_UNIX" ];
-            RestrictNamespaces = true;
-          };
+                {
+                  # Upstream's, as root within the bounding set (it opens
+                  # the local store).
+                  ExecStart = lib.escapeShellArgs [
+                    (lib.getExe' cfg.rootsDaemon.package "nix")
+                    "--extra-experimental-features"
+                    "nix-command local-overlay-store"
+                    "store"
+                    "roots-daemon"
+                    "--store"
+                    "local"
+                  ];
+                }
+            );
         };
       })
 

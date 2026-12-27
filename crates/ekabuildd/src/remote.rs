@@ -239,6 +239,20 @@ pub(crate) fn place_config(r: &RemoteBuildSettings) -> PlaceConfig {
         } else {
             ekabuild_sched::place::Estimates::Off
         },
+        hedge: ekabuild_sched::place::HedgeConfig {
+            mode: match r.speculative {
+                ekabuild_config::Speculative::Off => ekabuild_sched::place::Speculative::Off,
+                ekabuild_config::Speculative::Stragglers => {
+                    ekabuild_sched::place::Speculative::Stragglers
+                }
+                ekabuild_config::Speculative::CriticalPath => {
+                    ekabuild_sched::place::Speculative::CriticalPath
+                }
+            },
+            max_share: f64::from(r.speculative_max_share) / 1000.0,
+            reconnect_cost: secs(r.reconnect_cost),
+            ..ekabuild_sched::place::HedgeConfig::default()
+        },
         ..PlaceConfig::default()
     }
 }
@@ -297,7 +311,10 @@ impl RemoteBuilders {
             // `ekabuild://` machines (M6 WP1).
             iroh: Some(daemon.mesh.connector()),
         };
-        let settings = remote_settings(&daemon.settings.remote, use_substitutes);
+        let mut settings = remote_settings(&daemon.settings.remote, use_substitutes);
+        // Reserve a slot on ekabuildd builders first (M7d WP13).
+        settings.reservations = daemon.settings.peer.reservations;
+        settings.reserve_ttl = Duration::from_secs(daemon.settings.peer.reserve_ttl.max(1));
         let relays = Relays::default();
         relays.set_granter(Arc::new(DaemonGranter::new(daemon, Arc::clone(&gate))));
         let me = Arc::new(Self {
@@ -832,7 +849,13 @@ impl Executor for Tracked {
         });
         // The build log is kept at home, wherever the build runs
         // (`nix log`), as for local builds.
-        let (relay, log_done) = log_relay(self.log.clone(), &job.drv_path, events);
+        // A speculative second run (M7e) leaves the log file to the first.
+        let log = if job.speculative {
+            None
+        } else {
+            self.log.clone()
+        };
+        let (relay, log_done) = log_relay(log, &job.drv_path, events);
         let events = relay.clone();
         let warn_to = relay;
         let key = self.next.fetch_add(1, Ordering::Relaxed);
@@ -991,6 +1014,17 @@ impl ImportSink for Sink {
         let roots = Arc::new(daemon.temp_roots.session("remote-import"));
         DaemonImportSink::new(daemon, roots, Arc::clone(&self.gate))
             .import(from, class, path, info, nar)
+    }
+
+    /// The trust check alone, for a speculative race's winner (M7e).
+    fn vet(
+        &self,
+        from: &ExecutorId,
+        class: TrustClass,
+        path: &StorePath,
+        info: &UnkeyedValidPathInfo,
+    ) -> Result<(), String> {
+        self.gate.vet(from, class, path, info)
     }
 
     /// Copy-back by CAS delta from ekabuildd builders (WP7).
@@ -1227,6 +1261,17 @@ mod tests {
             ekabuild_sched::place::Estimates::History
         );
         assert!(h.set("placement-estimates", "exact").is_err());
+        // M7e: `speculative` is off by default.
+        assert_eq!(p.hedge.mode, ekabuild_sched::place::Speculative::Off);
+        h.set("speculative", "critical-path").unwrap();
+        h.set("speculative-max-share", "0.2").unwrap();
+        h.set("remote-reconnect-cost", "30s").unwrap();
+        let hp = place_config(&h.remote).hedge;
+        assert_eq!(hp.mode, ekabuild_sched::place::Speculative::CriticalPath);
+        assert!((hp.max_share - 0.2).abs() < 1e-9);
+        assert_eq!(hp.reconnect_cost, Duration::from_secs(30));
+        assert!(h.set("speculative", "always").is_err());
+        assert!(h.set("speculative-max-share", "2").is_err());
         for (k, v) in [
             ("keep-intermediates", "small"),
             ("keep-intermediates-max-size", "1M"),

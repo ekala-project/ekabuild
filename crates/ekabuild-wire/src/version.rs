@@ -109,6 +109,15 @@ pub const FEATURE_EKABUILD_PEER: &str = "ekabuild-peer-1";
 /// untrusted clients (the added paths are content-addressed).
 pub const FEATURE_EKABUILD_TREES: &str = "ekabuild-trees-1";
 
+/// ekabuild extension: builder slot reservations across orchestrators
+/// (`docs/m7-design.md` §5.2, M7d WP13; [`crate::peer`]): `ReserveSlot`,
+/// `ReserveCancel`, `ReserveStatus`, `ReserveBind`, opcodes
+/// `0x6b40`–`0x6b43` (the design's `0x6b30`–`0x6b32` went to
+/// [`FEATURE_EKABUILD_TREES`]). Same framing and trust rule as
+/// [`FEATURE_EKABUILD_PEER`]. Offered by ekabuildd only with
+/// `peer-reservations = on`, on both sides.
+pub const FEATURE_EKABUILD_RESERVE: &str = "ekabuild-reserve-1";
+
 /// The version at which features are exchanged in the handshake.
 pub const FEATURES_SINCE: VersionNumber = VersionNumber::new(1, 38);
 

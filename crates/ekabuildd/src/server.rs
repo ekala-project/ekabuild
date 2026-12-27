@@ -676,6 +676,14 @@ where
         // and ekabuildd orchestrators over ssh.
         crate::cas_ops::FEATURE_EKABUILD_PEER,
     ]);
+    // Slot reservations (`docs/m7-design.md` §5.2, M7d), only with
+    // `peer-reservations = on`.
+    if crate::reserve::enabled(&daemon) {
+        config.version = config
+            .version
+            .clone()
+            .with_features([ekabuild_wire::version::FEATURE_EKABUILD_RESERVE]);
+    }
     // Experimental tree uploads (`docs/m7-design.md` §7 item 5), only with
     // `experimental-features = ekabuild-trees`.
     if crate::trees::enabled(&daemon) {

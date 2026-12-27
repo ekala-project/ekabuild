@@ -57,6 +57,9 @@ pub(crate) struct Session {
     /// came over iroh: never trusted, every operation role-checked
     /// ([`crate::peer_auth`]).
     peer: Option<Arc<PeerSession>>,
+    /// The grant `ReserveBind` bound the session's next build to
+    /// (`ekabuild-reserve-1`, [`crate::reserve`]).
+    reserved: Option<crate::reserve::Held>,
 }
 
 async fn blocking<T, F>(daemon: &Arc<Daemon>, f: F) -> OpResult<T>
@@ -166,6 +169,7 @@ impl Session {
             roots,
             settings,
             peer: None,
+            reserved: None,
         }
     }
 
@@ -197,6 +201,13 @@ impl Session {
             Some(l) => l.build_slot().await.map(Some).map_err(OpError::new),
             None => Ok(None),
         }
+    }
+
+    /// The reservation one build request runs under (M7d,
+    /// [`crate::reserve::for_build`]): the bound grant, or for a peer on a
+    /// builder with `peer-reservations = on`, an implicit one.
+    async fn reservation(&mut self) -> Option<crate::reserve::Held> {
+        crate::reserve::for_build(&self.daemon, self.peer.as_ref(), &mut self.reserved).await
     }
 
     /// Record paths in the session's lease set (M6b).
@@ -361,6 +372,16 @@ impl OpHandler for Session {
         op: ekabuild_wire::worker::Op,
         payload: &mut Payload<'_>,
     ) -> OpResult<Vec<u8>> {
+        if crate::reserve::is_reserve_op(op) {
+            return crate::reserve::serve_op(
+                &self.daemon,
+                self.peer.as_ref(),
+                op,
+                payload,
+                &mut self.reserved,
+            )
+            .await;
+        }
         let caller = crate::cas_ops::Caller {
             trusted: cx.trusted,
             peer: self.peer.as_ref(),
@@ -524,6 +545,7 @@ impl OpHandler for Session {
     async fn build_paths(&mut self, cx: &OpContext, req: BuildPathsRequest) -> OpResult<()> {
         let targets = build_ops::path_targets(&req.paths);
         let slot = self.lease_slot().await?;
+        let reserved = self.reservation().await;
         let results = build_ops::run(
             &self.request_cx(),
             cx,
@@ -532,6 +554,7 @@ impl OpHandler for Session {
         )
         .await?;
         drop(slot);
+        drop(reserved);
         self.lease_record(crate::lease::built_paths(&results), true)
             .await;
         // `Worker::buildPaths`: one failure is re-thrown as itself; with
@@ -820,6 +843,7 @@ impl OpHandler for Session {
         })
         .await?;
         let slot = self.lease_slot().await?;
+        let reserved = self.reservation().await;
         let results = build_ops::run(
             &self.request_cx(),
             cx,
@@ -828,6 +852,7 @@ impl OpHandler for Session {
         )
         .await?;
         drop(slot);
+        drop(reserved);
         self.lease_record(crate::lease::built_paths(&results), true)
             .await;
         Ok(results.into_iter().next().flatten().unwrap_or_else(|| {
@@ -1069,6 +1094,7 @@ impl OpHandler for Session {
     ) -> OpResult<Vec<KeyedBuildResult>> {
         let targets = build_ops::path_targets(&req.paths);
         let slot = self.lease_slot().await?;
+        let reserved = self.reservation().await;
         let results = build_ops::run(
             &self.request_cx(),
             cx,
@@ -1077,6 +1103,7 @@ impl OpHandler for Session {
         )
         .await?;
         drop(slot);
+        drop(reserved);
         self.lease_record(crate::lease::built_paths(&results), true)
             .await;
         // Cancelled goals are omitted (`entry-points.cc:105-115`).

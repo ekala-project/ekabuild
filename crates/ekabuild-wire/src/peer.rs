@@ -16,6 +16,25 @@
 //! | [`PeerGrant`](crate::worker::Op::PeerGrant) | a [`SignedGrant`] | empty: the session may now read the granted paths and their objects |
 //! | [`PeerFetch`](crate::worker::Op::PeerFetch) | [`PeerFetchRequest`] | [`PeerFetchReport`] |
 //!
+//! Under [`FEATURE_EKABUILD_RESERVE`](crate::version::FEATURE_EKABUILD_RESERVE)
+//! (`docs/m7-design.md` §5.2, M7d), same framing:
+//!
+//! | Op | Request | Response |
+//! |---|---|---|
+//! | [`ReserveSlot`](crate::worker::Op::ReserveSlot) | [`ReserveRequest`] | [`ReserveAnswer`] |
+//! | [`ReserveCancel`](crate::worker::Op::ReserveCancel) | [`ReserveToken`] | `u64` 1 if it existed |
+//! | [`ReserveStatus`](crate::worker::Op::ReserveStatus) | [`ReserveStatusRequest`] | [`ReserveStatusReport`] |
+//! | [`ReserveBind`](crate::worker::Op::ReserveBind) | [`ReserveToken`] | [`ReserveAnswer`]: `Bound`, `Queued` (bound when granted), or `Refused` |
+//!
+//! `ReserveBind` binds the **session's next build** (`BuildDerivation`,
+//! `BuildPathsWithResults`, `BuildPaths`) to a reservation: the worker
+//! protocol's `BuildDerivation` has no room for a token, so the token
+//! rides on the session the build is sent on. Bound while granted, it
+//! answers `Bound`; bound while queued, it answers `Queued` and the build
+//! starts when the reservation is granted, with no round trip in between
+//! (the build waits on the builder, keeping the reservation alive). Late
+//! binding across several builders binds only on a grant.
+//!
 //! # `InventoryWatch` (§4.3)
 //!
 //! The push replacement for `InventorySince` polling. The first entry
@@ -672,6 +691,370 @@ impl PeerFetchReport {
     }
 }
 
+// ---------------------------------------------------------------------------
+// `ekabuild-reserve-1` (`docs/m7-design.md` §5.2, M7d WP13)
+
+/// Largest reservation response a client accepts.
+pub const RESERVE_MAX_RESPONSE: u64 = 1 << 20;
+
+/// A reservation's handle: the builder's epoch (per daemon start) and a
+/// sequence number. A token of another epoch is refused with
+/// [`RefuseReason::Restarted`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct ReserveToken {
+    pub epoch: u64,
+    pub id: u64,
+}
+
+impl ReserveToken {
+    fn put(&self, w: &mut Writer) {
+        w.u64(self.epoch).u64(self.id);
+    }
+
+    fn get(r: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            epoch: r.u64()?,
+            id: r.u64()?,
+        })
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = Writer::new();
+        self.put(&mut w);
+        w.finish()
+    }
+
+    pub fn decode(b: &[u8]) -> Result<Self> {
+        let mut r = Reader::new(b);
+        let t = Self::get(&mut r)?;
+        r.end()?;
+        Ok(t)
+    }
+}
+
+/// `ReserveSlot` request: the job shape and who asks.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReserveRequest {
+    pub system: String,
+    /// `requiredSystemFeatures`.
+    pub features: Vec<String>,
+    /// Cores the job would like (informational).
+    pub cpus: u64,
+    /// Memory the job needs, bytes (0: not stated).
+    pub memory: u64,
+    /// Expected run time, milliseconds (0: unknown).
+    pub est_ms: u64,
+    /// The orchestrator's node id. Over iroh the builder uses the
+    /// authenticated id instead; trusted sessions are taken at their word.
+    pub orchestrator: String,
+    /// How long an unused grant (or an unpolled queued reservation) is
+    /// kept, milliseconds (0: the builder's default).
+    pub ttl_ms: u64,
+}
+
+impl ReserveRequest {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = Writer::new();
+        w.bytes(self.system.as_bytes());
+        put_strings(&mut w, &self.features);
+        w.u64(self.cpus)
+            .u64(self.memory)
+            .u64(self.est_ms)
+            .bytes(self.orchestrator.as_bytes())
+            .u64(self.ttl_ms);
+        w.finish()
+    }
+
+    pub fn decode(b: &[u8]) -> Result<Self> {
+        let mut r = Reader::new(b);
+        let q = Self {
+            system: get_string(&mut r)?,
+            features: get_strings(&mut r)?,
+            cpus: r.u64()?,
+            memory: r.u64()?,
+            est_ms: r.u64()?,
+            orchestrator: get_string(&mut r)?,
+            ttl_ms: r.u64()?,
+        };
+        r.end()?;
+        Ok(q)
+    }
+}
+
+/// Why a reservation (or a bind) was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefuseReason {
+    /// The builder restarted since the token was issued: reserve again.
+    Restarted,
+    /// The reservation expired or is unknown: reserve again.
+    Expired,
+    /// Not granted (reserved for later use).
+    NotGranted,
+    /// Too many queued reservations from this orchestrator.
+    QueueFull,
+    /// The builder cannot run this shape at all (system, features, size).
+    Unsupported,
+    /// Reservations are off on the builder.
+    Disabled,
+}
+
+impl RefuseReason {
+    fn tag(self) -> u64 {
+        match self {
+            Self::Restarted => 0,
+            Self::Expired => 1,
+            Self::NotGranted => 2,
+            Self::QueueFull => 3,
+            Self::Unsupported => 4,
+            Self::Disabled => 5,
+        }
+    }
+
+    fn from_tag(t: u64) -> Result<Self> {
+        Ok(match t {
+            0 => Self::Restarted,
+            1 => Self::Expired,
+            2 => Self::NotGranted,
+            3 => Self::QueueFull,
+            4 => Self::Unsupported,
+            5 => Self::Disabled,
+            _ => return Err(bad("refuse reason")),
+        })
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Restarted => "restarted",
+            Self::Expired => "expired",
+            Self::NotGranted => "not granted",
+            Self::QueueFull => "queue full",
+            Self::Unsupported => "unsupported",
+            Self::Disabled => "disabled",
+        }
+    }
+
+    /// Whether reserving again may succeed.
+    pub fn retry(self) -> bool {
+        matches!(self, Self::Restarted | Self::Expired | Self::NotGranted)
+    }
+}
+
+/// A reservation's state (`ReserveSlot`, `ReserveStatus`, `ReserveBind`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReserveAnswer {
+    /// The slot is held until `expires_ms` from now unless bound.
+    Granted {
+        token: ReserveToken,
+        expires_ms: u64,
+    },
+    /// Waiting; poll with `ReserveStatus` within the ttl to stay queued.
+    Queued {
+        token: ReserveToken,
+        position: u64,
+        eta_ms: u64,
+    },
+    /// A job is bound to it.
+    Bound { token: ReserveToken },
+    Refused {
+        reason: RefuseReason,
+        message: String,
+    },
+}
+
+impl ReserveAnswer {
+    fn put(&self, w: &mut Writer) {
+        match self {
+            Self::Granted { token, expires_ms } => {
+                w.u64(0);
+                token.put(w);
+                w.u64(*expires_ms);
+            }
+            Self::Queued {
+                token,
+                position,
+                eta_ms,
+            } => {
+                w.u64(1);
+                token.put(w);
+                w.u64(*position).u64(*eta_ms);
+            }
+            Self::Bound { token } => {
+                w.u64(2);
+                token.put(w);
+            }
+            Self::Refused { reason, message } => {
+                w.u64(3).u64(reason.tag()).bytes(message.as_bytes());
+            }
+        }
+    }
+
+    fn get(r: &mut Reader<'_>) -> Result<Self> {
+        Ok(match r.u64()? {
+            0 => Self::Granted {
+                token: ReserveToken::get(r)?,
+                expires_ms: r.u64()?,
+            },
+            1 => Self::Queued {
+                token: ReserveToken::get(r)?,
+                position: r.u64()?,
+                eta_ms: r.u64()?,
+            },
+            2 => Self::Bound {
+                token: ReserveToken::get(r)?,
+            },
+            3 => Self::Refused {
+                reason: RefuseReason::from_tag(r.u64()?)?,
+                message: get_string(r)?,
+            },
+            _ => return Err(bad("reserve answer")),
+        })
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = Writer::new();
+        self.put(&mut w);
+        w.finish()
+    }
+
+    pub fn decode(b: &[u8]) -> Result<Self> {
+        let mut r = Reader::new(b);
+        let a = Self::get(&mut r)?;
+        r.end()?;
+        Ok(a)
+    }
+
+    /// The token, unless refused.
+    pub fn token(&self) -> Option<ReserveToken> {
+        match self {
+            Self::Granted { token, .. } | Self::Queued { token, .. } | Self::Bound { token } => {
+                Some(*token)
+            }
+            Self::Refused { .. } => None,
+        }
+    }
+}
+
+/// `ReserveStatus` request: a reservation to report (none: only the
+/// shares), and how long the builder may wait for it to leave the queue
+/// before answering (long poll).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ReserveStatusRequest {
+    pub token: Option<ReserveToken>,
+    pub wait_ms: u64,
+}
+
+impl ReserveStatusRequest {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = Writer::new();
+        match &self.token {
+            Some(t) => {
+                w.u64(1);
+                t.put(&mut w);
+            }
+            None => {
+                w.u64(0);
+            }
+        }
+        w.u64(self.wait_ms);
+        w.finish()
+    }
+
+    pub fn decode(b: &[u8]) -> Result<Self> {
+        let mut r = Reader::new(b);
+        let token = match r.u64()? {
+            0 => None,
+            1 => Some(ReserveToken::get(&mut r)?),
+            _ => return Err(bad("reserve status")),
+        };
+        let q = Self {
+            token,
+            wait_ms: r.u64()?,
+        };
+        r.end()?;
+        Ok(q)
+    }
+}
+
+/// One orchestrator's share on a builder (visibility, §5.2).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OrchestratorShare {
+    pub orchestrator: String,
+    /// `peer-share` weight, thousandths.
+    pub weight_milli: u64,
+    pub granted: u64,
+    pub bound: u64,
+    pub queued: u64,
+    /// Dominant share of the builder, thousandths.
+    pub dominant_milli: u64,
+}
+
+/// `ReserveStatus` response.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReserveStatusReport {
+    pub answer: Option<ReserveAnswer>,
+    /// Slots the table grants from (after local clients' strict priority).
+    pub slots: u64,
+    pub free: u64,
+    pub shares: Vec<OrchestratorShare>,
+}
+
+impl ReserveStatusReport {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = Writer::new();
+        match &self.answer {
+            Some(a) => {
+                w.u64(1);
+                a.put(&mut w);
+            }
+            None => {
+                w.u64(0);
+            }
+        }
+        w.u64(self.slots)
+            .u64(self.free)
+            .u64(self.shares.len() as u64);
+        for s in &self.shares {
+            w.bytes(s.orchestrator.as_bytes())
+                .u64(s.weight_milli)
+                .u64(s.granted)
+                .u64(s.bound)
+                .u64(s.queued)
+                .u64(s.dominant_milli);
+        }
+        w.finish()
+    }
+
+    pub fn decode(b: &[u8]) -> Result<Self> {
+        let mut r = Reader::new(b);
+        let answer = match r.u64()? {
+            0 => None,
+            1 => Some(ReserveAnswer::get(&mut r)?),
+            _ => return Err(bad("reserve status report")),
+        };
+        let slots = r.u64()?;
+        let free = r.u64()?;
+        let n = r.u64()?;
+        let mut shares = Vec::new();
+        for _ in 0..n {
+            shares.push(OrchestratorShare {
+                orchestrator: get_string(&mut r)?,
+                weight_milli: r.u64()?,
+                granted: r.u64()?,
+                bound: r.u64()?,
+                queued: r.u64()?,
+                dominant_milli: r.u64()?,
+            });
+        }
+        r.end()?;
+        Ok(Self {
+            answer,
+            slots,
+            free,
+            shares,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
@@ -825,5 +1208,67 @@ mod tests {
         let mut long = rep.encode();
         long.push(0);
         assert!(PeerFetchReport::decode(&long).is_err());
+    }
+
+    #[test]
+    fn reservations_round_trip() {
+        let t = ReserveToken { epoch: 5, id: 9 };
+        assert_eq!(ReserveToken::decode(&t.encode()).unwrap(), t);
+        let q = ReserveRequest {
+            system: "x86_64-linux".into(),
+            features: vec!["kvm".into()],
+            cpus: 4,
+            memory: 1 << 30,
+            est_ms: 60_000,
+            orchestrator: "ab".repeat(32),
+            ttl_ms: 10_000,
+        };
+        assert_eq!(ReserveRequest::decode(&q.encode()).unwrap(), q);
+        for a in [
+            ReserveAnswer::Granted {
+                token: t,
+                expires_ms: 10_000,
+            },
+            ReserveAnswer::Queued {
+                token: t,
+                position: 3,
+                eta_ms: 5,
+            },
+            ReserveAnswer::Bound { token: t },
+            ReserveAnswer::Refused {
+                reason: RefuseReason::Restarted,
+                message: "the builder restarted".into(),
+            },
+        ] {
+            assert_eq!(ReserveAnswer::decode(&a.encode()).unwrap(), a);
+        }
+        assert!(RefuseReason::Expired.retry() && !RefuseReason::Disabled.retry());
+        let s = ReserveStatusRequest {
+            token: Some(t),
+            wait_ms: 1000,
+        };
+        assert_eq!(ReserveStatusRequest::decode(&s.encode()).unwrap(), s);
+        let none = ReserveStatusRequest::default();
+        assert_eq!(ReserveStatusRequest::decode(&none.encode()).unwrap(), none);
+        let rep = ReserveStatusReport {
+            answer: Some(ReserveAnswer::Bound { token: t }),
+            slots: 4,
+            free: 1,
+            shares: vec![OrchestratorShare {
+                orchestrator: "o1".into(),
+                weight_milli: 2000,
+                granted: 1,
+                bound: 2,
+                queued: 7,
+                dominant_milli: 750,
+            }],
+        };
+        assert_eq!(ReserveStatusReport::decode(&rep.encode()).unwrap(), rep);
+        let mut long = rep.encode();
+        long.push(0);
+        assert!(ReserveStatusReport::decode(&long).is_err());
+        let mut bad_tag = ReserveAnswer::Bound { token: t }.encode();
+        bad_tag[0] = 9;
+        assert!(ReserveAnswer::decode(&bad_tag).is_err());
     }
 }

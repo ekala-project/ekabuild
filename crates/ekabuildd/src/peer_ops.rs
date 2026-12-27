@@ -67,7 +67,7 @@ fn key_name(entry: &str) -> Option<String> {
 }
 
 /// Physical memory (`MemTotal`), bytes.
-fn mem_total() -> u64 {
+pub(crate) fn mem_total() -> u64 {
     std::fs::read_to_string("/proc/meminfo")
         .ok()
         .and_then(|t| {

@@ -23,15 +23,20 @@
 #    (a stock nix-daemon over ssh, signing; concern 170), imported into
 #    /nix/store by signature; the fence keeps `--store local` out; a GC
 #    through ekabuild keeps every root (the system, the C++ root, links in
-#    /root and in alice's 0700 home, resolved by the root-run
-#    `ekabuild-roots`) and deletes dead paths, including a C++-era one.
+#    /root and in alice's 0700 home, resolved by `ekabuild-roots`, which the
+#    module runs by default: Decision 37 (a)) and deletes dead paths,
+#    including a C++-era one. ekabuild adds content-addressed paths (a
+#    `nix-store --add`, a `.drv`). db.sqlite and its WAL stay byte-for-byte
+#    as C++ left them for the whole owner era (Decision 12).
 # 4. Rollback: `ekabuild-store-check export-validity`, switch back
 #    (stopping ekabuild releases the fence, nix-daemon returns), `chown -R
 #    root`, `nix-store --load-db` of the paths C++ lacks, `nix store
-#    copy-sigs` (concern 211), `nix-store --verify --check-contents`; C++'s
-#    `--print-dead` lists no rooted ekabuild path; signatures and the C++
-#    path's CA field survive; C++ builds on an ekabuild output without
-#    rebuilding it; a C++ GC.
+#    copy-sigs`, `ekabuild rollback --to-nix` (the CA fields of
+#    ekabuild-era paths; Decision 37 (b), concern 211), `nix-store --verify
+#    --check-contents`; C++'s `--print-dead` lists no rooted ekabuild path;
+#    signatures and every CA field survive (`nix store verify
+#    --sigs-needed 1` trusts the ekabuild-era CA paths); C++ builds on an
+#    ekabuild output without rebuilding it; a C++ GC.
 # 5. Forward again: as 2, then `nix-store --verify --check-contents
 #    --repair` through ekabuild (paths the C++ GC removed are invalidated),
 #    and build again, locally and remotely.
@@ -150,15 +155,11 @@ testers.runNixOSTest {
         };
 
         specialisation.ekabuild.configuration = {
+          # Runtime roots and every permanent root come from the default
+          # `rootsDaemon` (`ekabuild-roots`, Decision 37 (a), concern 221).
           services.ekabuild = {
             enable = true;
             coexistence = "owner";
-            # Runtime roots and every permanent root, resolved as root
-            # (`ekabuild-roots`, concern 221).
-            rootsDaemon = {
-              enable = true;
-              permanentRoots = true;
-            };
             machines = [ "ssh-ng://root@builder i686-linux ${sshKey} 1 1" ];
             useNixBuildMachines = false;
             builderKeys.builder = [ rl.keys.builderPub ];
@@ -218,11 +219,19 @@ testers.runNixOSTest {
       def du(path):
           return int(home.succeed(f"(du -sb {path} 2>/dev/null || echo 0) | cut -f1").split()[0])
 
+      def nix_db_digest():
+          # Contents of C++'s DB and WAL (Decision 12: ekabuild never writes them).
+          return home.succeed("cd /nix/var/nix/db && sha256sum db.sqlite; sha256sum db.sqlite-wal 2>/dev/null || true")
+
+      nix_db_at_takeover = None
+
       def takeover():
+          global nix_db_at_takeover
           # The rollback guide's takeover, step by step.
           home.succeed("systemctl stop nix-daemon.socket nix-daemon.service")
           home.wait_until_fails("pgrep -x nix-daemon", timeout=60)
           assert big_lock_holders() == [], big_lock_holders()
+          nix_db_at_takeover = nix_db_digest()
           # No WAL checkpoint: the import reads db.sqlite with its WAL.
           print("WAL: " + home.succeed("stat -c %s /nix/var/nix/db/db.sqlite-wal 2>/dev/null || echo none"))
           t0 = time.monotonic()
@@ -329,6 +338,21 @@ testers.runNixOSTest {
           alice_rooted = must("su - alice -c 'nix-build /etc/owner-test/ekaLocal.nix --argstr salt alice-root -o /home/alice/result'").strip()
           eka_root_home = build("ekaLocal", extra="--argstr salt root-home", root="/root/result-eka")
           home.fail("runuser -u ekabuild -- test -e /root/result-eka")
+          # Content-addressed paths registered by ekabuild: a fixed:r add
+          # and a text-hashed .drv, rooted (their CA fields must survive
+          # the rollback, Decision 37 (b)).
+          eka_ca = must("echo eka-ca > /tmp/eka-ca && nix-store --add /tmp/eka-ca").strip()
+          home.succeed(f"ln -s {eka_ca} /nix/var/nix/gcroots/eka-ca")
+          must("nix-instantiate /etc/owner-test/ekaLocal.nix --argstr salt ca-drv "
+               "--add-root /var/lib/owner-roots/eka-drv >&2")
+          eka_drv = home.succeed("readlink /var/lib/owner-roots/eka-drv").strip()
+          assert eka_drv.endswith(".drv"), eka_drv
+          eka_ca_fields = {}
+          for p in [eka_ca, eka_drv]:
+              i = json.loads(must(f"nix path-info --json {p}"))
+              eka_ca_fields[p] = (i[p] if isinstance(i, dict) else i[0])["ca"]
+              assert eka_ca_fields[p], (p, i)
+          print(eka_ca_fields)
 
       with subtest("owner era: GC keeps roots, deletes dead paths"):
           sys_before = must("nix-store -qR /run/current-system | wc -l").strip()
@@ -373,6 +397,8 @@ testers.runNixOSTest {
           # concern 222): no manual step.
           home.succeed("systemctl stop ekabuild.socket ekabuild.service")
           assert big_lock_holders() == [], big_lock_holders()
+          # The owner era never wrote C++'s DB (Decision 12).
+          assert nix_db_digest() == nix_db_at_takeover, (nix_db_digest(), nix_db_at_takeover)
           home.succeed(f"{BASE}/bin/switch-to-configuration test >&2")
           home.fail("systemctl is-active ekabuild.service")
           assert big_lock_holders() == [], big_lock_holders()
@@ -382,6 +408,17 @@ testers.runNixOSTest {
           )
           home.succeed(f"nix-store --load-db < {export}/validity.dump")
           print(must(f"nix store copy-sigs --all -s file://{export}/cache 2>&1"))
+          # --load-db drops the CA fields of ekabuild-era paths: C++ does
+          # not trust them without a signature yet.
+          home.fail(f"nix store verify --sigs-needed 1 {eka_ca} {eka_drv}")
+          # Decision 37 (b): the explicit write-back, ekabuild stopped, the
+          # fence held by the command.
+          out = must("ekabuild rollback --to-nix")
+          print(out)
+          assert " 0 CA fields set" not in out, out
+          out = must("ekabuild rollback --to-nix")
+          assert " 0 CA fields set" in out and "0 rows gained signatures" in out, out
+          assert big_lock_holders() == [], big_lock_holders()
           print(f"rollback registration: {time.monotonic() - t0:.1f} s")
           out = must("nix-store --verify --check-contents 2>&1")
           print(out)
@@ -394,6 +431,11 @@ testers.runNixOSTest {
           sigs = path_info(eka_remote)["signatures"]
           assert any(s.startswith("builder-1:") for s in sigs), sigs
           assert path_info(cpp_ca)["ca"] == ca_field, path_info(cpp_ca)
+          # ekabuild-era CA fields too (Decision 37 (b)): C++ now trusts
+          # those paths by content address.
+          for p, ca in eka_ca_fields.items():
+              assert path_info(p)["ca"] == ca, (p, path_info(p))
+          must(f"nix store verify --sigs-needed 1 {eka_ca} {eka_drv} >&2")
           home.wait_for_unit("nix-daemon.socket")
           dead = must("nix-store --gc --print-dead 2>/dev/null").split()
           for p in [cpp_rooted, eka_local, eka_remote, cpp_root_home, alice_rooted, eka_root_home]:

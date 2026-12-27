@@ -1,6 +1,6 @@
 [package]
 name = "ekabuild-cli"
-description = "The `ekabuild` command line: `ekabuild push` (M4)"
+description = "The `ekabuild` command line: `ekabuild push` (M4), `ekabuild rollback` (M7b)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -13,7 +13,9 @@ name = "ekabuild"
 path = "src/main.rs"
 
 [dependencies]
+ekabuild-coexist.workspace = true
 ekabuild-core.workspace = true
+ekabuild-db.workspace = true
 ekabuild-nar.workspace = true
 ekabuild-store.workspace = true
 ekabuild-subst.workspace = true

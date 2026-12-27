@@ -955,7 +955,9 @@ version = "0.0.0"
 dependencies = [
  "blake3",
  "clap",
+ "ekabuild-coexist",
  "ekabuild-core",
+ "ekabuild-db",
  "ekabuild-nar",
  "ekabuild-store",
  "ekabuild-subst",

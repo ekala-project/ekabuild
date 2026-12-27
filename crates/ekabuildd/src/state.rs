@@ -50,6 +50,9 @@ pub(crate) struct Daemon {
     /// Where build uids come from (`build-uid-broker`, M7a); set at
     /// startup, [`ekabuild_build::local::SingleUid`] when unset.
     pub(crate) uid_broker: std::sync::OnceLock<Arc<dyn ekabuild_build::local::UidBroker>>,
+    /// Slot reservations from orchestrators (`peer-reservations`, M7d
+    /// WP13): set on first use, `None` when off.
+    pub(crate) reservations: std::sync::OnceLock<Option<Arc<crate::reserve::Reservations>>>,
     path_locks: Arc<PathLocks>,
     spool_seq: AtomicU64,
 }
@@ -136,6 +139,7 @@ impl Daemon {
             mesh,
             delta_cache: crate::peer_delta::DeltaCache::default(),
             uid_broker: std::sync::OnceLock::new(),
+            reservations: std::sync::OnceLock::new(),
             path_locks: Arc::default(),
             spool_seq: AtomicU64::new(0),
         }

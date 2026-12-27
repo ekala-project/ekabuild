@@ -1,4 +1,5 @@
-//! ekabuild metadata DB, and read-only access to Nix's `db.sqlite`.
+//! ekabuild metadata DB, and read-only access to Nix's `db.sqlite` (plus
+//! the explicit rollback's narrow write-back, [`nixdb_rollback`]).
 //!
 //! # Schema (v1, domain `ekabuild-db`)
 //!
@@ -48,6 +49,10 @@
 //! why `mode=ro` with Nix's own VFS, and never `immutable=1`), iterates
 //! `ValidPaths`/`Refs`/`DerivationOutputs`/`BuildTraceV3` in short
 //! transactions, and [`nixdb::import`]s the metadata incrementally.
+//! [`nixdb_rollback`] is the one exception (Decision 37 (b)): run only by
+//! `ekabuild rollback --to-nix`, with the daemon stopped and the fence
+//! held, it fills content addresses and realisations into rows C++ Nix's
+//! `nix-store --load-db` wrote. Never during normal operation.
 
 mod db;
 mod error;
@@ -55,6 +60,7 @@ mod model;
 mod ops;
 
 pub mod nixdb;
+pub mod nixdb_rollback;
 pub mod schema;
 pub mod sync_note;
 

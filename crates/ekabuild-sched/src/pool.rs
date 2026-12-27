@@ -340,6 +340,27 @@ impl TokenPool {
         }
     }
 
+    /// Admit at once if a slot is free and nobody waits, else `None`: a
+    /// speculative run (`docs/m7-design.md` §6) uses only spare capacity
+    /// and never overtakes a waiting build. CPU tokens as for a lone
+    /// waiter (at least one, at most `cores`; 0 = all that are free).
+    pub fn try_acquire(&self, cores: u32) -> Option<Grant> {
+        let mut st = self.state.lock();
+        if st.used_slots >= st.slots || !st.queue.is_empty() {
+            return None;
+        }
+        let free = st.cpus.saturating_sub(st.used_cpus);
+        let want = if cores == 0 { st.cpus } else { cores };
+        let cores = want.min(free).max(1);
+        st.used_slots += 1;
+        st.used_cpus += cores;
+        Some(Grant {
+            pool: Arc::clone(&self.state),
+            cores,
+            live: true,
+        })
+    }
+
     /// Wait for admission. `cores` is the build's effective `cores`
     /// setting (0 = all). Cancel-safe: dropping the future leaves the queue.
     pub async fn acquire(&self, ticket: Ticket, class: Priority, cores: u32) -> Grant {

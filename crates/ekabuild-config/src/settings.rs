@@ -286,6 +286,9 @@ pub static KNOWN_SETTINGS: &[SettingInfo] = &[
     o("remote-defer-substitution", &[], false),
     o("remote-chunk-affinity", &[], false),
     o("placement-estimates", &[], false),
+    o("speculative", &[], false),
+    o("speculative-max-share", &[], false),
+    o("remote-reconnect-cost", &[], false),
     // ekabuild's own: ekabuildd peers over iroh (docs/m6-design.md §2.5,
     // [`PeerSettings`]). Daemon-wide.
     o("peer-listen", &[], false),
@@ -294,6 +297,12 @@ pub static KNOWN_SETTINGS: &[SettingInfo] = &[
     o("peer-max-streams", &[], false),
     o("peer-pending-quota", &[], false),
     o("peer-max-ops", &[], false),
+    // ekabuild's own: slot reservations and fair share across orchestrators
+    // (docs/m7-design.md §5.2, M7d WP13). Daemon-wide.
+    o("peer-reservations", &[], false),
+    o("peer-share", &[], true),
+    o("peer-reserve-ttl", &[], false),
+    o("local-reserved-slots", &[], false),
     // ekabuild's own: per-build subuids (docs/m7-design.md §2.2, M7a,
     // [`BuildUidSettings`]). Daemon-wide.
     o("build-uid-broker", &[], false),
@@ -463,6 +472,27 @@ pub struct RemoteBuildSettings {
     /// estimates run times from the build history (store migration v6)
     /// and learns machine speeds; `off` is M5's 60 s for every job.
     pub placement_estimates: bool,
+    /// `speculative = off | stragglers | critical-path` (default `off`,
+    /// `docs/m7-design.md` §6, M7e): second runs of stragglers (and of
+    /// the critical-path head) on idle capacity.
+    pub speculative: Speculative,
+    /// `speculative-max-share` (default 0.1): the fraction of the fleet's
+    /// slots speculative runs may hold at once (at least one), in
+    /// thousandths.
+    pub speculative_max_share: u32,
+    /// `remote-reconnect-cost` (default 10s): a race that would cancel a
+    /// run on a stock `ssh-ng` builder (closing its session) is started
+    /// only when it saves more than this.
+    pub reconnect_cost: u64,
+}
+
+/// `speculative` (`docs/m7-design.md` §6).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Speculative {
+    #[default]
+    Off,
+    Stragglers,
+    CriticalPath,
 }
 
 impl Default for RemoteBuildSettings {
@@ -486,6 +516,9 @@ impl Default for RemoteBuildSettings {
             defer_substitution: false,
             chunk_affinity: true,
             placement_estimates: false,
+            speculative: Speculative::Off,
+            speculative_max_share: 100,
+            reconnect_cost: 10,
         }
     }
 }
@@ -567,6 +600,24 @@ pub struct PeerSettings {
     /// `peer-max-ops` (default 60000; `0`: unlimited): operations a peer
     /// may start per minute, over all its sessions.
     pub max_ops_per_minute: u64,
+    /// `peer-reservations = off | on` (default `off`, `docs/m7-design.md`
+    /// §5.2, M7d): as a builder, offer `ekabuild-reserve-1` and admit
+    /// peers' builds through the weighted DRF grant table; as an
+    /// orchestrator, reserve a slot on ekabuildd builders before each
+    /// build.
+    pub reservations: bool,
+    /// `peer-share` (default empty): `<node-id>=<weight> …`, the
+    /// orchestrators' weights in the grant table (others weigh 1), in
+    /// thousandths (`2` is 2000; at least 0.001).
+    pub share: Vec<(String, u64)>,
+    /// `peer-reserve-ttl` (default 10s): how long an unused grant, or a
+    /// queued reservation nobody asks about, is kept; also the ttl an
+    /// orchestrator asks for.
+    pub reserve_ttl: u64,
+    /// `local-reserved-slots` (default 0): build slots never granted to
+    /// reservations (local clients keep strict priority on them, and on
+    /// the slots their builds hold).
+    pub local_reserved_slots: u32,
 }
 
 impl Default for PeerSettings {
@@ -578,6 +629,10 @@ impl Default for PeerSettings {
             max_streams: 64,
             pending_quota: 8 << 30,
             max_ops_per_minute: 60_000,
+            reservations: false,
+            share: Vec::new(),
+            reserve_ttl: 10,
+            local_reserved_slots: 0,
         }
     }
 }
@@ -593,6 +648,19 @@ impl PeerSettings {
         }
         found
     }
+}
+
+/// A `peer-share` value: `<node-id>=<weight> …`, weights positive, in
+/// thousandths.
+pub fn parse_peer_share(value: &str) -> Result<Vec<(String, u64)>, String> {
+    crate::machines::parse_keyed(value, |v| {
+        v.parse::<f64>()
+            .ok()
+            .filter(|w| w.is_finite() && *w > 0.0 && *w < 1e12)
+            .map(|w| (w * 1000.0).round() as u64)
+            .filter(|w| *w >= 1)
+            .ok_or_else(|| format!("'{v}' is not a positive weight"))
+    })
 }
 
 /// A `peer-allow` value.
@@ -1176,6 +1244,36 @@ impl DaemonSettings {
                     }
                 };
             }
+            "speculative" => {
+                self.remote.speculative = match value.trim() {
+                    "off" => Speculative::Off,
+                    "stragglers" => Speculative::Stragglers,
+                    "critical-path" => Speculative::CriticalPath,
+                    _ => {
+                        return Err(ValueError::Invalid(
+                            n.to_owned(),
+                            value.to_owned(),
+                            "expected 'off', 'stragglers' or 'critical-path'".to_owned(),
+                        ));
+                    }
+                };
+            }
+            "speculative-max-share" => {
+                self.remote.speculative_max_share = value
+                    .trim()
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|f| (0.0..=1.0).contains(f))
+                    .map(|f| (f * 1000.0).round() as u32)
+                    .ok_or_else(|| {
+                        ValueError::Invalid(
+                            n.to_owned(),
+                            value.to_owned(),
+                            "expected a fraction between 0 and 1".to_owned(),
+                        )
+                    })?;
+            }
+            "remote-reconnect-cost" => self.remote.reconnect_cost = parse_duration(n, value)?,
             "peer-listen" => {
                 self.peer.listen = parse_peer_listen(value)
                     .map_err(|e| ValueError::Invalid(n.to_owned(), value.to_owned(), e))?;
@@ -1200,6 +1298,34 @@ impl DaemonSettings {
             }
             "peer-pending-quota" => self.peer.pending_quota = parse_int(n, value)?,
             "peer-max-ops" => self.peer.max_ops_per_minute = parse_int(n, value)?,
+            "peer-reservations" => {
+                self.peer.reservations = match value.trim() {
+                    "off" | "false" => false,
+                    "on" | "true" => true,
+                    _ => {
+                        return Err(ValueError::Invalid(
+                            n.to_owned(),
+                            value.to_owned(),
+                            "expected 'off' or 'on'".to_owned(),
+                        ));
+                    }
+                };
+            }
+            "peer-share" => {
+                let v = parse_peer_share(value)
+                    .map_err(|e| ValueError::Invalid(n.to_owned(), value.to_owned(), e))?;
+                if !append {
+                    self.peer.share.clear();
+                }
+                self.peer.share.extend(v);
+            }
+            "peer-reserve-ttl" => {
+                self.peer.reserve_ttl = parse_duration(n, value)
+                    .ok()
+                    .filter(|d| *d >= 1)
+                    .ok_or_else(|| ValueError::Int(n.to_owned(), value.to_owned()))?;
+            }
+            "local-reserved-slots" => self.peer.local_reserved_slots = parse_int(n, value)?,
             "build-uid-broker" => {
                 self.build_uids.broker = match value.trim() {
                     "single" => UidBrokerKind::Single,
@@ -1563,8 +1689,28 @@ mod tests {
         assert_eq!(d.peer.max_ops_per_minute, 0);
         assert!(d.set("peer-max-ops", "many").is_err());
         assert!(d.set("peer-max-streams", "0").is_err());
+        // Reservations (M7d WP13): off by default.
+        assert!(!d.peer.reservations);
+        assert_eq!(d.peer.reserve_ttl, 10);
+        d.set("peer-reservations", "on").unwrap();
+        assert!(d.peer.reservations);
+        assert!(d.set("peer-reservations", "maybe").is_err());
+        let (x, y) = ("a".repeat(64), "b".repeat(64));
+        d.set("peer-share", &format!("{x}=2 {y}=0.5")).unwrap();
+        assert_eq!(d.peer.share, vec![(x.clone(), 2000), (y, 500)]);
+        assert!(d.set("peer-share", &format!("{x}=0")).is_err());
+        assert!(d.set("peer-share", &format!("{x}=-1")).is_err());
+        d.set("peer-reserve-ttl", "30s").unwrap();
+        assert_eq!(d.peer.reserve_ttl, 30);
+        assert!(d.set("peer-reserve-ttl", "0").is_err());
+        d.set("local-reserved-slots", "2").unwrap();
+        assert_eq!(d.peer.local_reserved_slots, 2);
         // Daemon-wide: no client may change them.
         for n in [
+            "peer-reservations",
+            "peer-share",
+            "peer-reserve-ttl",
+            "local-reserved-slots",
             "peer-listen",
             "peer-relays",
             "peer-allow",

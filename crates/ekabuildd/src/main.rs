@@ -35,6 +35,7 @@ mod peer_ops;
 mod recursive;
 mod remote;
 mod remote_import;
+mod reserve;
 mod roots;
 mod server;
 mod session;

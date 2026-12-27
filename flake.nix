@@ -194,11 +194,29 @@
         pkgs.runCommand "ekabuild-module-owner-units" { } ''
           mkdir $out
           cp ${units."ekabuild.service".unit}/ekabuild.service \
-             ${units."ekabuild.socket".unit}/ekabuild.socket $out/
+             ${units."ekabuild.socket".unit}/ekabuild.socket \
+             ${units."ekabuild-roots.service".unit}/ekabuild-roots.service \
+             ${units."ekabuild-roots.socket".unit}/ekabuild-roots.socket $out/
+          cp ${eval.config.environment.etc."ekabuild/nix.conf".source} $out/nix.conf
+          # Decision 37 (a): by default `ekabuild-roots` serves runtime and
+          # permanent roots, as a dynamic user with two capabilities, on a
+          # read-only file system without network.
+          grep -q '^use-roots-daemon = true' $out/nix.conf
+          grep -q '^roots-daemon-permanent-roots = true' $out/nix.conf
+          grep -q '^ExecStart=.*/bin/ekabuild-roots --store-dir /nix/store --state-dir /nix/var/nix$' $out/ekabuild-roots.service
+          grep -q '^DynamicUser=true' $out/ekabuild-roots.service
+          for l in AmbientCapabilities=CAP_SYS_PTRACE AmbientCapabilities=CAP_DAC_READ_SEARCH \
+                   CapabilityBoundingSet=CAP_SYS_PTRACE CapabilityBoundingSet=CAP_DAC_READ_SEARCH \
+                   NoNewPrivileges=true ProtectSystem=strict ProtectHome=read-only PrivateNetwork=true \
+                   RestrictAddressFamilies=AF_UNIX IPAddressDeny=any; do
+            grep -qx "$l" $out/ekabuild-roots.service || { echo "ekabuild-roots.service lacks $l"; exit 1; }
+          done
+          ! grep -q '^ReadWritePaths' $out/ekabuild-roots.service
+          grep -q '^ListenStream=/nix/var/nix/gc-roots-socket/socket' $out/ekabuild-roots.socket
           # nix-daemon is masked (a /dev/null unit).
           test "$(readlink ${units."nix-daemon.service".unit}/nix-daemon.service)" = /dev/null
           test "$(readlink ${units."nix-daemon.socket".unit}/nix-daemon.socket)" = /dev/null
-          grep -q '^FileDescriptorStorePreserve=yes' $out/ekabuild.service
+          grep -q '^FileDescriptorStorePreserve=restart' $out/ekabuild.service
           grep -q '^DelegateSubgroup=supervisor' $out/ekabuild.service
           grep -q 'ekabuildd --coexistence owner' $out/ekabuild.service
           grep -q '^ListenStream=/nix/var/nix/daemon-socket/socket' $out/ekabuild.socket
@@ -281,7 +299,7 @@
           grep -q '^build-uid-broker = subuid' $out/nix.conf
           grep -q '^build-userns-socket = /run/ekabuild-userns/socket' $out/nix.conf
           grep -q '^use-roots-daemon = true' $out/nix.conf
-          grep -q 'store roots-daemon --store local' $out/ekabuild-roots.service
+          grep -q 'ekabuild-roots --store-dir /ekabuild/nix/store --state-dir /ekabuild/nix/var/nix' $out/ekabuild-roots.service
           grep -q '^ListenStream=/ekabuild/nix/var/nix/gc-roots-socket/socket' $out/ekabuild-roots.socket
           grep -q '^FileDescriptorName=nix-roots-daemon.socket' $out/ekabuild-roots.socket
           # The policy names the package's binaries and parses.

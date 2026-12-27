@@ -26,8 +26,11 @@
 //! stale links (the daemon does). Socket-activated (`LISTEN_FDS`), or
 //! binds `--socket` (default `<state>/gc-roots-socket/socket`).
 //!
-//! Status: a candidate for sign-off against Decision 23 ("no root helper
-//! yet"); the module ships it disabled (`rootsDaemon.permanentRoots`).
+//! Status: on by default in the NixOS module (Decision 37 (a), a narrow
+//! exception to Decision 23): `rootsDaemon.permanentRoots`, run as a
+//! dynamic user with only `CAP_DAC_READ_SEARCH` and `CAP_SYS_PTRACE`, a
+//! read-only file system and no network. `--store-dir` is the daemon's
+//! logical store dir (`/nix/store` for a relocated store).
 
 use std::collections::BTreeSet;
 use std::io::Write;

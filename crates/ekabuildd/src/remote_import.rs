@@ -342,6 +342,23 @@ impl ImportGate {
         }
     }
 
+    /// [`ImportGate::check`] on a remote's `BuiltRemote` info, uncounted:
+    /// whether a speculative race's finisher has outputs that would be
+    /// imported (`docs/m7-design.md` §6, the winner rule).
+    pub(crate) fn vet(
+        &self,
+        from: &ExecutorId,
+        class: TrustClass,
+        path: &StorePath,
+        info: &UnkeyedValidPathInfo,
+    ) -> Result<(), String> {
+        let info = ValidPathInfo {
+            path: path.clone(),
+            info: info.clone(),
+        };
+        self.check(from, class, &info).map(drop)
+    }
+
     /// `verified`: another machine claimed the same output.
     fn agreement(
         &self,
@@ -517,6 +534,16 @@ enum Fail {
 }
 
 impl ImportSink for DaemonImportSink {
+    fn vet(
+        &self,
+        from: &ExecutorId,
+        class: TrustClass,
+        path: &StorePath,
+        info: &UnkeyedValidPathInfo,
+    ) -> Result<(), String> {
+        self.gate.vet(from, class, path, info)
+    }
+
     fn import(
         &self,
         from: &ExecutorId,
@@ -1320,6 +1347,60 @@ mod tests {
         let c = gate.counts();
         assert_eq!((c.by_ca, c.unsigned, c.rejected), (1, 1, 2), "{c:?}");
         assert_eq!(c.unchecked(), 1);
+    }
+
+    /// M7e: a speculative race's winner is the first finisher whose
+    /// outputs pass this gate (`ImportSink::vet`, uncounted); the winner's
+    /// copy is then imported through it, and the cancelled loser, which
+    /// claimed nothing, is never imported.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hedge_winners_import_through_the_gate() {
+        let f = fixture();
+        let gate = daemon_gate(&f);
+        let sink = sink(&f, &gate);
+        let (sk1, _) = key(1);
+
+        // Trusted: an unsigned finisher is no winner; a signed one is.
+        let (unsigned, _) = ia("raced", b"raced output");
+        let (mut signed, nar) = ia("raced", b"raced output");
+        sign(&mut signed, "cache-1", &sk1);
+        assert!(
+            sink.vet(&id("a"), T, &unsigned.path, &unsigned.info)
+                .is_err()
+        );
+        assert_eq!(sink.vet(&id("a"), T, &signed.path, &signed.info), Ok(()));
+        assert_eq!(gate.counts(), ImportCounts::default(), "vet counts nothing");
+        let mut a = FakeRemote::new("a", T);
+        a.hold(&signed, nar);
+        a.fetch(vec![signed.path.clone()], Arc::clone(&sink))
+            .await
+            .unwrap();
+        assert!(valid(&f, &signed.path));
+        assert_eq!(gate.counts().by_signature, 1);
+
+        // Verified: a verified finisher passes only once a second machine
+        // claimed the same output; a different claim never passes.
+        let v = TrustClass::Verified;
+        let (out, nar) = ia("vraced", b"verified output");
+        assert!(sink.vet(&id("v1"), v, &out.path, &out.info).is_err());
+        gate.claim(&id("v1"), v, &out.path, &out.info);
+        assert!(sink.vet(&id("v1"), v, &out.path, &out.info).is_err());
+        gate.claim(&id("v2"), v, &out.path, &out.info);
+        assert_eq!(sink.vet(&id("v1"), v, &out.path, &out.info), Ok(()));
+        let mut v1 = FakeRemote::new("v1", v);
+        v1.hold(&out, nar);
+        v1.fetch(vec![out.path.clone()], Arc::clone(&sink))
+            .await
+            .unwrap();
+        assert!(valid(&f, &out.path));
+        assert_eq!(gate.counts().by_agreement, 1);
+
+        let (odd, _) = ia("vodd", b"one way");
+        let (other, _) = ia("vodd", b"another way");
+        gate.claim(&id("v1"), v, &odd.path, &odd.info);
+        gate.claim(&id("v2"), v, &other.path, &other.info);
+        let err = sink.vet(&id("v1"), v, &odd.path, &odd.info).unwrap_err();
+        assert!(err.contains("not deterministic"), "{err}");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

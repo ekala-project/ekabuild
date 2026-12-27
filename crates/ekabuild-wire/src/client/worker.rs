@@ -763,6 +763,13 @@ where
         self.version.has_feature(FEATURE_EKABUILD_PEER)
     }
 
+    /// Whether the daemon negotiated slot reservations ([`crate::peer`],
+    /// `ekabuild-reserve-1`).
+    pub fn has_reserve(&self) -> bool {
+        self.version
+            .has_feature(crate::version::FEATURE_EKABUILD_RESERVE)
+    }
+
     /// Whether the daemon negotiated the experimental tree uploads
     /// ([`crate::trees`], `ekabuild-trees-1`).
     pub fn has_trees(&self) -> bool {
@@ -784,6 +791,15 @@ where
         ) {
             if !self.has_peer() {
                 return Err(self.unsupported(op.name(), "needs the ekabuild-peer-1 feature"));
+            }
+            return self.ready();
+        }
+        if matches!(
+            op,
+            Op::ReserveSlot | Op::ReserveCancel | Op::ReserveStatus | Op::ReserveBind
+        ) {
+            if !self.has_reserve() {
+                return Err(self.unsupported(op.name(), "needs the ekabuild-reserve-1 feature"));
             }
             return self.ready();
         }

@@ -37,6 +37,7 @@ pub mod grant;
 mod peer;
 mod pin;
 mod pool;
+mod reserve;
 mod serve;
 pub mod ssh;
 mod stage;
@@ -220,6 +221,12 @@ pub struct RemoteSettings {
     /// `remote-inventory-ttl`: how often an ekabuildd builder's inventory
     /// journal is followed (`InventorySince`, §3.1).
     pub inventory_ttl: Duration,
+    /// `peer-reservations = on` (`docs/m7-design.md` §5.2, M7d): reserve
+    /// a slot on builders that offer `ekabuild-reserve-1` and bind the
+    /// build to the grant ([`reserve`]).
+    pub reservations: bool,
+    /// `peer-reserve-ttl`: the ttl asked for.
+    pub reserve_ttl: Duration,
 }
 
 impl Default for RemoteSettings {
@@ -232,6 +239,8 @@ impl Default for RemoteSettings {
             pin_rotate: Duration::from_secs(30 * 60),
             use_substitutes: false,
             inventory_ttl: Duration::from_secs(600),
+            reservations: false,
+            reserve_ttl: Duration::from_secs(10),
         }
     }
 }
@@ -671,6 +680,11 @@ impl Core {
                         ekabuild_wire::version::FEATURE_EKABUILD_CAS_DELTA,
                         ekabuild_wire::version::FEATURE_EKABUILD_PEER,
                     ]);
+                    if self.settings.reservations {
+                        cfg.version = cfg
+                            .version
+                            .with_features([ekabuild_wire::version::FEATURE_EKABUILD_RESERVE]);
+                    }
                     ekabuild_wire::client::WorkerClient::handshake(r, w, cfg)
                         .await
                         .map(Client::Worker)

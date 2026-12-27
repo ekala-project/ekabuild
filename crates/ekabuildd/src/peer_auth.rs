@@ -116,7 +116,11 @@ pub(crate) fn need(op: Op) -> Need {
         | RegisterDrvOutput
         | CasPushPack
         | CasPushStream
-        | CasAdoptPaths => Need::Build,
+        | CasAdoptPaths
+        | ReserveSlot
+        | ReserveCancel
+        | ReserveStatus
+        | ReserveBind => Need::Build,
         QueryAllValidPaths | CasManifests | CasFetch | CasFetchStream | CasDeltas
         | InventorySince | InventoryWatch => Need::Serve,
         AddIndirectRoot | AddPermRoot | FindRoots | CollectGarbage | OptimiseStore

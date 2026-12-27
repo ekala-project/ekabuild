@@ -113,7 +113,7 @@ pub struct NixDb {
 /// Journal modes detected per canonical DB path (see module docs).
 static DETECTED: Mutex<Vec<(PathBuf, bool)>> = Mutex::new(Vec::new());
 
-fn detect_wal(path: &Path) -> Result<bool, DbError> {
+pub(crate) fn detect_wal(path: &Path) -> Result<bool, DbError> {
     let mut cache = DETECTED.lock();
     if let Some((_, wal)) = cache.iter().find(|(p, _)| p == path) {
         return Ok(*wal);
@@ -147,7 +147,7 @@ fn detect_wal(path: &Path) -> Result<bool, DbError> {
 }
 
 /// Percent-encode a path for an SQLite URI filename.
-fn uri_path(path: &Path) -> String {
+pub(crate) fn uri_path(path: &Path) -> String {
     let mut out = String::from("file:");
     for &b in path.as_os_str().as_encoded_bytes() {
         if b.is_ascii_alphanumeric() || b"/-._~".contains(&b) {

@@ -166,6 +166,10 @@ pub struct BuildJob {
     /// placement, §3.3). `None` for the local executor, whose inputs are
     /// valid at home.
     pub staging: Option<StagingPlan>,
+    /// A speculative second run of a build that is already running
+    /// elsewhere (`docs/m7-design.md` §6): it must not write the build's
+    /// log file, which belongs to the first run.
+    pub speculative: bool,
 }
 
 /// A structured `@nix` log line or activity (`LogJson` in the design);
@@ -379,6 +383,21 @@ pub trait ImportSink: Send + Sync + 'static {
     /// only.
     fn cas(&self) -> Option<Arc<dyn CasImport>> {
         None
+    }
+
+    /// Whether [`ImportSink::import`] would accept `path` from `from` on
+    /// its metadata (the trust check alone, nothing ingested): how a
+    /// speculative race picks its winner, the first run whose outputs
+    /// pass (`docs/m7-design.md` §6). Accepts everything by default.
+    fn vet(
+        &self,
+        from: &ExecutorId,
+        class: TrustClass,
+        path: &StorePath,
+        info: &UnkeyedValidPathInfo,
+    ) -> Result<(), String> {
+        let _ = (from, class, path, info);
+        Ok(())
     }
 }
 

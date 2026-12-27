@@ -36,8 +36,8 @@ use crate::primitives::{
 use crate::version::{
     FEATURE_ADD_TO_STORE_SCANNING, FEATURE_DELETE_DEAD_SPECIFIC_REFERRERS, FEATURE_EKABUILD_CAS,
     FEATURE_EKABUILD_CAS_DELTA, FEATURE_EKABUILD_CAS_STREAM, FEATURE_EKABUILD_PEER,
-    FEATURE_EKABUILD_TREES, FEATURE_QUERY_ACTIVE_BUILDS, FEATURE_QUERY_PATH_INFOS, VersionNumber,
-    WorkerVersion,
+    FEATURE_EKABUILD_RESERVE, FEATURE_EKABUILD_TREES, FEATURE_QUERY_ACTIVE_BUILDS,
+    FEATURE_QUERY_PATH_INFOS, VersionNumber, WorkerVersion,
 };
 use crate::worker::{BuildMode, GcAction, Op};
 
@@ -239,6 +239,12 @@ pub fn op_info(op: Op) -> OpInfo {
         Op::TreesMissing | Op::TreesPush | Op::TreesAdd => {
             info.feature = Some(FEATURE_EKABUILD_TREES);
             info.trust = TrustRequirement::Any;
+            info.input = InputStream::Framed;
+        }
+        // Reservations (`docs/m7-design.md` §5.2): as the peer operations.
+        Op::ReserveSlot | Op::ReserveCancel | Op::ReserveStatus | Op::ReserveBind => {
+            info.feature = Some(FEATURE_EKABUILD_RESERVE);
+            info.trust = TrustRequirement::TrustedRecoverable;
             info.input = InputStream::Framed;
         }
         _ => {}
@@ -1238,7 +1244,11 @@ impl Request {
             | Op::LeaseAdmin
             | Op::TreesMissing
             | Op::TreesPush
-            | Op::TreesAdd => Self::Private(op),
+            | Op::TreesAdd
+            | Op::ReserveSlot
+            | Op::ReserveCancel
+            | Op::ReserveStatus
+            | Op::ReserveBind => Self::Private(op),
             Op::HasSubstitutes
             | Op::QueryPathHash
             | Op::QueryReferences
@@ -1554,7 +1564,11 @@ impl Response {
             | Op::LeaseAdmin
             | Op::TreesMissing
             | Op::TreesPush
-            | Op::TreesAdd => {
+            | Op::TreesAdd
+            | Op::ReserveSlot
+            | Op::ReserveCancel
+            | Op::ReserveStatus
+            | Op::ReserveBind => {
                 let mut f = FramedReader::new(r, u32::MAX.into());
                 Self::Framed(f.read_to_end_bounded(u64::MAX)?)
             }
@@ -1750,7 +1764,11 @@ async fn read_response_raw<R: AsyncRead + Unpin + ?Sized>(
         | Op::LeaseAdmin
         | Op::TreesMissing
         | Op::TreesPush
-        | Op::TreesAdd => return read_framed_raw(r, limits, out).await,
+        | Op::TreesAdd
+        | Op::ReserveSlot
+        | Op::ReserveCancel
+        | Op::ReserveStatus
+        | Op::ReserveBind => return read_framed_raw(r, limits, out).await,
         Op::HasSubstitutes
         | Op::QueryPathHash
         | Op::QueryReferences

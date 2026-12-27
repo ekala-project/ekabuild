@@ -80,6 +80,8 @@ pub struct ExecutorSet {
     import: Option<Arc<dyn ImportSink>>,
     tick: Arc<watch::Sender<u64>>,
     decisions: Mutex<VecDeque<Decision>>,
+    /// Speculative runs (M7e): the cap, the critical-path head, the log.
+    hedges: super::hedge::HedgeBook,
 }
 
 /// Path-level (M5) scores of the candidates and the chunk-level estimate
@@ -166,6 +168,7 @@ impl ExecutorSet {
             import: None,
             tick,
             decisions: Mutex::new(VecDeque::new()),
+            hedges: super::hedge::HedgeBook::default(),
         }
     }
 
@@ -332,6 +335,48 @@ impl ExecutorSet {
 
     pub fn config(&self) -> &PlaceConfig {
         &self.config
+    }
+
+    /// The speculative runs' bookkeeping (M7e, `docs/m7-design.md` §6).
+    pub fn hedges(&self) -> &super::hedge::HedgeBook {
+        &self.hedges
+    }
+
+    /// Where remote outputs are imported, if anywhere.
+    pub(crate) fn import_sink(&self) -> Option<&Arc<dyn ImportSink>> {
+        self.import.as_ref()
+    }
+
+    /// The slots of the members that take jobs (not retired).
+    pub(crate) fn fleet_slots(&self) -> u32 {
+        self.members
+            .read()
+            .iter()
+            .filter(|m| !m.retired.load(Ordering::Relaxed))
+            .map(|m| m.exec.pool().limits().0)
+            .sum()
+    }
+
+    /// Whether a build waits for admission in any member's pool (then no
+    /// speculative run may start, Decision 22).
+    pub(crate) fn any_waiting(&self) -> bool {
+        self.members
+            .read()
+            .iter()
+            .any(|m| m.exec.pool().waiting() > 0)
+    }
+
+    /// `T(j, e)` (total seconds) for each of `cands`, as placement scores
+    /// them, without logging: what a second run there is expected to take.
+    pub(crate) fn expected(&self, job: &PlaceJob<'_>, cands: &[usize]) -> Vec<f64> {
+        if cands.is_empty() {
+            return Vec::new();
+        }
+        self.score(job, cands)
+            .0
+            .iter()
+            .map(|s| s.cost.total())
+            .collect()
     }
 
     /// A copy of executor `i`'s health.

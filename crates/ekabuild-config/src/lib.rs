@@ -40,5 +40,5 @@ pub use parse::{ConfigEntry, ParseError, parse_config};
 pub use paths::{NixPaths, PathsError};
 pub use settings::{
     BuildUidSettings, DaemonSettings, KeepIntermediates, PeerRelays, PeerRole, PeerSettings,
-    RemoteBuildSettings, SandboxMode, UidBrokerKind, ValueError,
+    RemoteBuildSettings, SandboxMode, Speculative, UidBrokerKind, ValueError,
 };

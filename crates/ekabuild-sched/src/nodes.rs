@@ -24,6 +24,7 @@ use crate::executor::{
 use crate::graph::{self, Dep, NodeCx, NodeKey, Outcome, Parent, Policy, Profile, Shared};
 use crate::locks::LockKey;
 use crate::monitor::{self, Monitored, Tail};
+use crate::place::hedge::{self, HedgeEnd, HedgeEvent, HedgeSlot, Speculative};
 use crate::place::{
     BuildRecord, Estimate, Estimates, HistoryKey, HistoryRows, PathMeta, PlaceJob, estimate,
     speed_reference,
@@ -1776,6 +1777,22 @@ async fn build_node(
         }
     }
 
+    // M7e (`docs/m7-design.md` §6): a second run elsewhere for
+    // stragglers, the critical-path head and `verified` agreement; never
+    // for the excluded classes (logged once, for the exit's assertion).
+    let hedgeable = multi
+        && set.config().hedge.mode != Speculative::Off
+        && match hedge::excluded(mode, drv_type.is_impure(), &shape.required_features) {
+            Some(why) => {
+                set.hedges().record(HedgeEvent::Excluded {
+                    drv: shown.clone(),
+                    why: why.to_owned(),
+                });
+                false
+            }
+            None => true,
+        };
+
     let ticket = local_pool.ticket();
     local_pool.set_rank(ticket, cx.rank.clone());
     let entry = multi.then(|| {
@@ -1963,19 +1980,108 @@ async fn build_node(
             context: policy.borrow().context.clone(),
             path_locks: crate::locks::PathLocks::new(Arc::clone(&inner.locks)),
             staging,
+            speculative: false,
         };
         let mut tail = Tail::default();
         let started = tokio::time::Instant::now();
-        let res = monitor::run(
-            &inner,
-            exec.as_ref(),
-            &cx,
-            &mut policy,
-            job,
-            grant,
-            &mut tail,
-        )
-        .await;
+        let (idx, exec, res, started) = if hedgeable {
+            // A run that needs a confirming run (a `verified` executor's
+            // first run) gets it as its hedge (concern 162).
+            let agreement = needs_agreement && {
+                let v = verify.lock();
+                v.first.is_none() && !v.trusted_rerun
+            };
+            let others: Vec<usize> = live(&policy.borrow().clone(), &excluded)
+                .into_iter()
+                .filter(|&i| {
+                    i != idx
+                        && id_of(i) != id_of(idx)
+                        && (!agreement || class_of(idx) != TrustClass::Verified || confirms(i, idx))
+                })
+                .collect();
+            let pj = PlaceJob {
+                drv: &shown,
+                shape: &shape,
+                meta: &meta,
+                home_missing: &home_missing,
+                seq: ticket.seq(),
+                waiting_in: None,
+            };
+            let cores = policy.borrow().cores;
+            let raced = run_hedged(
+                &inner,
+                &cx,
+                &mut policy,
+                job,
+                grant,
+                &mut tail,
+                Race {
+                    set: &set,
+                    idx,
+                    exec: &exec,
+                    others,
+                    pj: &pj,
+                    agreement,
+                    cores,
+                    drv_path: &drv_path,
+                },
+            )
+            .await;
+            let Some(winner) = set.get(raced.idx) else {
+                return Err("internal error: a hedge on no executor".to_owned());
+            };
+            // Both runs finished: with a `verified` run among them, it is
+            // the first run and the other its confirming run, compared
+            // below as two sequential runs would be.
+            let (ridx, res, started) = match (raced.res, raced.second) {
+                (
+                    Monitored::Done(crate::RunOutcome::BuiltRemote(a, ta)),
+                    Some((idx2, Monitored::Done(crate::RunOutcome::BuiltRemote(b, tb)), s2)),
+                ) if agreement
+                    && (class_of(raced.idx) == TrustClass::Verified
+                        || class_of(idx2) == TrustClass::Verified) =>
+                {
+                    let ((fi, fo), (ci, co, ct, cs)) = if class_of(idx2) == TrustClass::Verified {
+                        ((idx2, b), (raced.idx, a, ta, raced.started))
+                    } else {
+                        ((raced.idx, a), (idx2, b, tb, s2))
+                    };
+                    verify.lock().first = Some(FirstRun {
+                        idx: fi,
+                        uri: id_of(fi).map_or_else(String::new, |e| e.0),
+                        outs: fo,
+                    });
+                    let _ = set.ran(fi, None, None);
+                    (
+                        ci,
+                        Monitored::Done(crate::RunOutcome::BuiltRemote(co, ct)),
+                        cs,
+                    )
+                }
+                (res, _) => (raced.idx, res, raced.started),
+            };
+            let exec = if ridx == raced.idx {
+                winner
+            } else {
+                match set.get(ridx) {
+                    Some(e) => e,
+                    None => return Err("internal error: a hedge on no executor".to_owned()),
+                }
+            };
+            (ridx, exec, res, started)
+        } else {
+            let res = monitor::run(
+                &inner,
+                exec.as_ref(),
+                &cx,
+                &mut policy,
+                job,
+                grant,
+                &mut tail,
+            )
+            .await;
+            (idx, exec, res, started)
+        };
         if let Some(e) = &entry {
             e.requeue();
         }
@@ -2152,6 +2258,587 @@ async fn build_node(
                 timings,
             },
         });
+    }
+}
+
+/// A run that may be hedged (M7e, `docs/m7-design.md` §6).
+struct Race<'a> {
+    set: &'a Arc<crate::ExecutorSet>,
+    idx: usize,
+    exec: &'a Arc<dyn crate::Executor>,
+    /// Where a second run may go: eligible for the job, another machine
+    /// (and one that can confirm a `verified` run).
+    others: Vec<usize>,
+    pj: &'a PlaceJob<'a>,
+    /// The run is a `verified` executor's first run, which needs a
+    /// confirming run anyway.
+    agreement: bool,
+    cores: u32,
+    drv_path: &'a StorePath,
+}
+
+/// How a race ended: the run whose result counts, and the other run's
+/// result if both finished.
+struct Raced {
+    idx: usize,
+    res: Monitored,
+    started: tokio::time::Instant,
+    second: Option<(usize, Monitored, tokio::time::Instant)>,
+}
+
+/// The speculative second run.
+struct HedgeRun {
+    idx: usize,
+    started: tokio::time::Instant,
+    fut: Option<futures::future::BoxFuture<'static, crate::RunOutcome>>,
+    done: Option<Monitored>,
+    _slot: HedgeSlot,
+}
+
+/// A run's outputs if it succeeded: `Some(None)` for a local run (valid
+/// at home), `Some(Some(outs))` for a remote one.
+fn succeeded(m: &Monitored) -> Option<Option<&crate::RemoteOutputs>> {
+    match m {
+        Monitored::Done(crate::RunOutcome::Registered(..)) => Some(None),
+        Monitored::Done(crate::RunOutcome::BuiltRemote(outs, _)) => Some(Some(outs)),
+        _ => None,
+    }
+}
+
+/// Whether run `m` on `idx` succeeded with outputs that pass the import
+/// check (the winner rule): a local run's are home already.
+fn passes(set: &crate::ExecutorSet, idx: usize, m: &Monitored) -> bool {
+    match succeeded(m) {
+        None => false,
+        Some(None) => true,
+        Some(Some(outs)) => {
+            let (Some(exec), Some(sink)) = (set.get(idx), set.import_sink()) else {
+                return true;
+            };
+            let (id, class) = (exec.id(), exec.class());
+            outs.values()
+                .all(|o| match sink.vet(&id, class, &o.path, &o.info) {
+                    Ok(()) => true,
+                    Err(e) => {
+                        tracing::info!(target: "ekabuild::hedge", "not a winner: {e}");
+                        false
+                    }
+                })
+        }
+    }
+}
+
+/// Whether cancelling a run on `i` closes a stock `ssh-ng` session.
+fn costs_reconnect(set: &crate::ExecutorSet, i: usize) -> bool {
+    i != 0
+        && set
+            .get(i)
+            .and_then(|e| e.remote().map(|r| r.peer_node().is_none()))
+            .unwrap_or(false)
+}
+
+/// Run `job` on `r.exec` as [`monitor::run`] does, and race a second run
+/// elsewhere when the hedging policy says so (`docs/m7-design.md` §6):
+///
+/// - the hedge takes only a free slot nobody waits for, under the
+///   fleet-wide cap, and is cancelled when a real build starts waiting in
+///   its pool (Decision 22);
+/// - the first run to succeed with outputs that pass the import check
+///   ([`crate::ImportSink::vet`]) wins; a `verified` run is not a winner
+///   while its confirming run is still going. The other run is cancelled
+///   by dropping it (its build killed, its remote connection, temp roots
+///   and slot released), so nothing of it is ever imported;
+/// - when both finish, their outputs are compared, and a mismatch is
+///   recorded (a reproducibility check, as `verified` agreement);
+/// - a lost original run is dropped and the hedge carries on.
+///
+/// The hedge's events (its log) are not forwarded: clients see the
+/// original run's, and the log file stays the original run's.
+#[allow(clippy::too_many_arguments)]
+async fn run_hedged(
+    inner: &Inner,
+    cx: &NodeCx,
+    policy: &mut tokio::sync::watch::Receiver<Policy>,
+    job: BuildJob,
+    grant: crate::pool::Grant,
+    tail: &mut Tail,
+    r: Race<'_>,
+) -> Raced {
+    use futures::FutureExt;
+    use tokio::time::Instant;
+
+    let set = r.set;
+    let book = set.hedges().clone();
+    let cfg = set.config().hedge.clone();
+    let sd = inner.store_dir();
+    let shown = sd.display(r.drv_path);
+    let started = Instant::now();
+    let class = |i: usize| set.get(i).map_or(TrustClass::Untrusted, |e| e.class());
+    let id = |i: usize| {
+        set.get(i)
+            .map_or_else(|| crate::ExecutorId(String::new()), |e| e.id())
+    };
+    let expected =
+        r.pj.shape
+            .est
+            .map(|e| e.as_secs_f64() / set.speed(r.idx).max(1e-3));
+    let _head = expected.map(|e| book.running(started, e));
+    let mut hedge_job = job.clone();
+    hedge_job.speculative = true;
+    let mut primary = Some(Box::pin(monitor::run(
+        inner,
+        r.exec.as_ref(),
+        cx,
+        policy,
+        job,
+        grant,
+        tail,
+    )));
+    let mut p_done: Option<Monitored> = None;
+    let mut primary_lost = false;
+    let mut hedge: Option<HedgeRun> = None;
+    let mut attempts = 0;
+    // A `verified` run is no winner while its confirming run goes on.
+    let awaits = |i: usize, other_running: bool| {
+        r.agreement && other_running && class(i) == TrustClass::Verified
+    };
+    loop {
+        tokio::select! {
+            biased;
+            out = async {
+                match primary.as_mut() {
+                    Some(f) => f.await,
+                    None => futures::future::pending().await,
+                }
+            }, if primary.is_some() => {
+                primary = None;
+                if hedge.is_none() {
+                    return Raced { idx: r.idx, res: out, started, second: None };
+                }
+                if let Monitored::Done(crate::RunOutcome::Lost(l)) = &out {
+                    // "If a hedge is running elsewhere, just drop this run"
+                    // (OR §6).
+                    if !drop_lost_holders(set, r.idx, l) {
+                        set.lost(r.idx);
+                    }
+                    primary_lost = true;
+                    if let Some(h) = &hedge {
+                        book.record(HedgeEvent::Ended {
+                            drv: shown.clone(),
+                            hedge: id(h.idx),
+                            end: HedgeEnd::PrimaryLost,
+                        });
+                    }
+                } else {
+                    p_done = Some(out);
+                }
+            }
+            out = async {
+                match hedge.as_mut().and_then(|h| h.fut.as_mut()) {
+                    Some(f) => f.await,
+                    None => futures::future::pending().await,
+                }
+            }, if hedge.as_ref().is_some_and(|h| h.fut.is_some()) => {
+                if let Some(h) = hedge.as_mut() {
+                    h.fut = None;
+                    h.done = Some(Monitored::Done(out));
+                }
+            }
+            () = tokio::time::sleep(cfg.poll) => {
+                let now = Instant::now();
+                if let Some(h) = &hedge
+                    && h.fut.is_some()
+                    && set.get(h.idx).is_some_and(|e| e.pool().waiting() > 0)
+                {
+                    // A real build waits for the hedge's slot: give it back.
+                    book.add_extra(now.saturating_duration_since(h.started));
+                    book.record(HedgeEvent::Ended {
+                        drv: shown.clone(),
+                        hedge: id(h.idx),
+                        end: HedgeEnd::Preempted,
+                    });
+                    hedge = None;
+                    if let Some(res) = p_done.take() {
+                        // The original run finished; it stands alone.
+                        return Raced { idx: r.idx, res, started, second: None };
+                    }
+                    if primary.is_none() {
+                        // The original run was lost: re-place.
+                        return Raced {
+                            idx: r.idx,
+                            res: Monitored::Done(crate::RunOutcome::Lost(Lost::new(
+                                LostAt::Running,
+                                "the run was lost and its hedge pre-empted",
+                            ))),
+                            started,
+                            second: None,
+                        };
+                    }
+                    continue;
+                }
+                if hedge.is_none()
+                    && primary.is_some()
+                    && attempts < 2
+                    && let Some(h) = start_hedge(
+                        &r, &cfg, &book, &hedge_job, expected, started, now, &shown,
+                    )
+                {
+                    attempts += 1;
+                    hedge = Some(h);
+                }
+                continue;
+            }
+        }
+
+        // Settle: is there a winner?
+        let h_running = hedge.as_ref().is_some_and(|h| h.fut.is_some());
+        let p_running = primary.is_some();
+        let p_wins = p_done
+            .as_ref()
+            .is_some_and(|m| passes(set, r.idx, m) && !awaits(r.idx, h_running));
+        let h_wins = !p_wins
+            && hedge.as_ref().is_some_and(|h| {
+                h.done
+                    .as_ref()
+                    .is_some_and(|m| passes(set, h.idx, m) && !awaits(h.idx, p_running))
+            });
+        if p_wins {
+            let Some(mut h) = hedge.take() else {
+                continue;
+            };
+            let res = p_done.take().unwrap_or_else(cancelled_run);
+            // Done at the same moment?
+            if h.done.is_none()
+                && let Some(f) = h.fut.as_mut()
+                && let Some(o) = f.now_or_never()
+            {
+                h.done = Some(Monitored::Done(o));
+            }
+            return match h.done.take() {
+                Some(other) => finish_both(
+                    set,
+                    cx,
+                    sd,
+                    &book,
+                    &shown,
+                    r.drv_path,
+                    r.agreement,
+                    (r.idx, res, started),
+                    (h.idx, other, h.started),
+                ),
+                None => {
+                    book.add_extra(Instant::now().saturating_duration_since(h.started));
+                    book.record(HedgeEvent::Ended {
+                        drv: shown.clone(),
+                        hedge: id(h.idx),
+                        end: HedgeEnd::PrimaryWon,
+                    });
+                    drop(h);
+                    Raced {
+                        idx: r.idx,
+                        res,
+                        started,
+                        second: None,
+                    }
+                }
+            };
+        }
+        if h_wins {
+            let Some(mut h) = hedge.take() else {
+                continue;
+            };
+            let res = h.done.take().unwrap_or_else(cancelled_run);
+            if p_done.is_none()
+                && let Some(f) = primary.as_mut()
+                && let Some(o) = f.now_or_never()
+            {
+                p_done = Some(o);
+            }
+            drop(primary.take());
+            return match p_done.take() {
+                Some(other) => finish_both(
+                    set,
+                    cx,
+                    sd,
+                    &book,
+                    &shown,
+                    r.drv_path,
+                    r.agreement,
+                    (h.idx, res, h.started),
+                    (r.idx, other, started),
+                ),
+                None => {
+                    if !primary_lost {
+                        let elapsed = Instant::now().saturating_duration_since(started);
+                        // A cancelled straggler teaches its machine's speed
+                        // with its expected total (`hedge::remaining`: twice
+                        // its elapsed time); otherwise a machine that only
+                        // ever loses races would never look slow.
+                        if expected.is_some_and(|e| elapsed.as_secs_f64() >= e) {
+                            let _ = set.ran(r.idx, r.pj.shape.est, Some(elapsed * 2));
+                        }
+                        book.add_extra(elapsed);
+                        book.record(HedgeEvent::Ended {
+                            drv: shown.clone(),
+                            hedge: id(h.idx),
+                            end: HedgeEnd::HedgeWon,
+                        });
+                    }
+                    Raced {
+                        idx: h.idx,
+                        res,
+                        started: h.started,
+                        second: None,
+                    }
+                }
+            };
+        }
+        // No winner yet.
+        if let Some(h) = &hedge
+            && let Some(m) = &h.done
+            && !passes(set, h.idx, m)
+            && (succeeded(m).is_none() || p_done.is_none())
+        {
+            // The hedge failed (or its outputs would not be imported):
+            // the original run goes on alone.
+            if primary_lost {
+                let Some(h) = hedge.take() else { continue };
+                return Raced {
+                    idx: h.idx,
+                    res: h.done.unwrap_or_else(cancelled_run),
+                    started: h.started,
+                    second: None,
+                };
+            }
+            if succeeded(m).is_none() {
+                if let Monitored::Done(crate::RunOutcome::Lost(l)) = m
+                    && !drop_lost_holders(set, h.idx, l)
+                {
+                    set.lost(h.idx);
+                }
+                book.add_extra(Instant::now().saturating_duration_since(h.started));
+                book.record(HedgeEvent::Ended {
+                    drv: shown.clone(),
+                    hedge: id(h.idx),
+                    end: HedgeEnd::HedgeFailed,
+                });
+                hedge = None;
+            }
+        }
+        if let Some(m) = &p_done {
+            let h_running = hedge.as_ref().is_some_and(|h| h.fut.is_some());
+            if succeeded(m).is_none() || !h_running {
+                // The original run's verdict stands (a failure, or no
+                // hedge left to win): cancel the hedge.
+                let res = p_done.take().unwrap_or_else(cancelled_run);
+                match hedge.take() {
+                    Some(h) if h.done.is_some() => {
+                        let other = h.done.unwrap_or_else(cancelled_run);
+                        return finish_both(
+                            set,
+                            cx,
+                            sd,
+                            &book,
+                            &shown,
+                            r.drv_path,
+                            r.agreement,
+                            (r.idx, res, started),
+                            (h.idx, other, h.started),
+                        );
+                    }
+                    Some(h) => {
+                        book.add_extra(Instant::now().saturating_duration_since(h.started));
+                        book.record(HedgeEvent::Ended {
+                            drv: shown.clone(),
+                            hedge: id(h.idx),
+                            end: HedgeEnd::PrimaryWon,
+                        });
+                    }
+                    None => {}
+                }
+                return Raced {
+                    idx: r.idx,
+                    res,
+                    started,
+                    second: None,
+                };
+            }
+        }
+    }
+}
+
+fn cancelled_run() -> Monitored {
+    Monitored::Done(crate::RunOutcome::Lost(Lost::new(
+        LostAt::Running,
+        "internal error: a hedged run without a result",
+    )))
+}
+
+/// Start the second run if the policy, the cap and idle capacity allow.
+#[allow(clippy::too_many_arguments)]
+fn start_hedge(
+    r: &Race<'_>,
+    cfg: &hedge::HedgeConfig,
+    book: &crate::place::HedgeBook,
+    job: &BuildJob,
+    expected: Option<f64>,
+    started: tokio::time::Instant,
+    now: tokio::time::Instant,
+    shown: &str,
+) -> Option<HedgeRun> {
+    let set = r.set;
+    // Spare capacity only: no build waits anywhere (Decision 22).
+    if set.any_waiting() {
+        return None;
+    }
+    let free: Vec<usize> = r
+        .others
+        .iter()
+        .copied()
+        .filter(|&i| {
+            !set.is_retired(i)
+                && set.usable(i, now)
+                && set.get(i).is_some_and(|e| {
+                    let p = e.pool();
+                    p.in_use().0 < p.limits().0 && p.waiting() == 0
+                })
+        })
+        .collect();
+    if free.is_empty() {
+        return None;
+    }
+    let ts = set.expected(r.pj, &free);
+    let (k, target) = ts
+        .iter()
+        .copied()
+        .enumerate()
+        .min_by(|a, b| a.1.total_cmp(&b.1))?;
+    let best = free[k];
+    let primary_class = set.get(r.idx).map(|e| e.class());
+    let run = hedge::RunView {
+        elapsed: now.saturating_duration_since(started).as_secs_f64(),
+        expected,
+        is_fod: r.pj.shape.is_fod,
+        needs_agreement: r.agreement && primary_class == Some(TrustClass::Verified),
+        costs_reconnect: costs_reconnect(set, r.idx) || costs_reconnect(set, best),
+    };
+    let fleet = hedge::FleetView {
+        target,
+        top_remaining: book.top_remaining(now),
+    };
+    let why = hedge::decide(cfg, &run, &fleet)?;
+    let slot = book.try_slot(
+        cfg.cap(set.fleet_slots()),
+        r.pj.shape.is_fod.then_some(cfg.fod_max),
+    )?;
+    let exec = set.get(best)?;
+    let grant = exec.pool().try_acquire(r.cores)?;
+    let mut job = job.clone();
+    job.staging = exec.remote().map(|_| {
+        let plan = set.plan(r.pj, best);
+        set.staged(best, &plan);
+        plan
+    });
+    // The hedge's events are dropped (its receiver is gone).
+    let (sink, _) = crate::EventSink::channel();
+    tracing::info!(
+        target: "ekabuild::hedge",
+        "hedging {shown} ({why}) on '{}' (T={target:.1}s) beside '{}'",
+        exec.id().0,
+        set.get(r.idx).map(|e| e.id().0).unwrap_or_default()
+    );
+    book.record(HedgeEvent::Started {
+        drv: shown.to_owned(),
+        primary: set.get(r.idx).map(|e| e.id())?,
+        hedge: exec.id(),
+        why,
+    });
+    Some(HedgeRun {
+        idx: best,
+        started: now,
+        fut: Some(exec.run(job, grant, sink)),
+        done: None,
+        _slot: slot,
+    })
+}
+
+/// Both runs finished: `win` counts. Compare their outputs (a
+/// reproducibility check); with a `verified` run among them the build
+/// node compares them as agreement instead.
+#[allow(clippy::too_many_arguments)]
+fn finish_both(
+    set: &crate::ExecutorSet,
+    cx: &NodeCx,
+    sd: &ekabuild_core::StoreDir,
+    book: &crate::place::HedgeBook,
+    shown: &str,
+    drv_path: &StorePath,
+    agreement: bool,
+    win: (usize, Monitored, tokio::time::Instant),
+    other: (usize, Monitored, tokio::time::Instant),
+) -> Raced {
+    let id = |i: usize| {
+        set.get(i)
+            .map_or_else(|| crate::ExecutorId(String::new()), |e| e.id())
+    };
+    let class = |i: usize| set.get(i).map_or(TrustClass::Untrusted, |e| e.class());
+    let hedge_idx = if win.2 > other.2 { win.0 } else { other.0 };
+    let agree = match (succeeded(&win.1), succeeded(&other.1)) {
+        (Some(Some(a)), Some(Some(b))) => {
+            let verified =
+                class(win.0) == TrustClass::Verified || class(other.0) == TrustClass::Verified;
+            match disagreement(sd, a, b) {
+                None => {
+                    // Both copies are the same: both are holders (if the
+                    // other's would be imported too).
+                    if !(agreement && verified) && passes(set, other.0, &other.1) {
+                        set.built_remote(other.0, drv_path, b);
+                    }
+                    Some(true)
+                }
+                Some(d) => {
+                    let d = format!("'{}' and '{}' disagree: {d}", id(win.0).0, id(other.0).0);
+                    book.record(HedgeEvent::Mismatch {
+                        drv: shown.to_owned(),
+                        a: id(win.0),
+                        b: id(other.0),
+                        why: d.clone(),
+                    });
+                    if !(agreement && verified) {
+                        cx.warn(&format!(
+                            "warning: hedged runs of '{shown}' differ, the derivation is not \
+                             deterministic: {d}; keeping the output of '{}'",
+                            id(win.0).0
+                        ));
+                        // The other copy is not used, nor a staging source.
+                        if let Some(r) = set.get(other.0).as_ref().and_then(|e| e.remote()) {
+                            r.inventory().mark_absent(
+                                b.values().map(|o| &o.path),
+                                tokio::time::Instant::now(),
+                            );
+                        }
+                    }
+                    Some(false)
+                }
+            }
+        }
+        (Some(_), Some(_)) => None,
+        _ => None,
+    };
+    if let (Some(_), Some(_)) = (succeeded(&win.1), succeeded(&other.1)) {
+        let loser_secs = other.2.elapsed();
+        book.add_extra(loser_secs);
+    }
+    book.record(HedgeEvent::Ended {
+        drv: shown.to_owned(),
+        hedge: id(hedge_idx),
+        end: HedgeEnd::BothFinished { agree },
+    });
+    Raced {
+        idx: win.0,
+        res: win.1,
+        started: win.2,
+        second: Some(other),
     }
 }
 

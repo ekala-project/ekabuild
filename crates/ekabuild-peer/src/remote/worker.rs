@@ -138,6 +138,48 @@ pub(super) async fn build(
     let mode = wire_mode(job.mode);
     let drv_shown = core.store_dir.display(&job.drv_path);
 
+    // A slot reservation first (M7d WP13), on this session.
+    if core.settings.reservations && c.has_reserve() {
+        let uri = core.uri.clone();
+        let shown = drv_shown.clone();
+        let queued = move |position: u64, eta_ms: u64| {
+            tracing::debug!(
+                "'{shown}' queued on '{uri}' at position {position} (about {:.1} s)",
+                eta_ms as f64 / 1000.0
+            );
+        };
+        match super::reserve::acquire(c, job, core.settings.reserve_ttl, queued).await {
+            Ok(super::reserve::Reserved::Bound(t)) => {
+                tracing::debug!(
+                    "'{drv_shown}' bound to reservation {:x}/{} on '{}'",
+                    t.epoch,
+                    t.id,
+                    core.uri
+                );
+            }
+            Ok(super::reserve::Reserved::Unreserved(why)) => {
+                tracing::info!(
+                    "building '{drv_shown}' on '{}' without a reservation: {why}",
+                    core.uri
+                );
+            }
+            Err(e) if e.is_recoverable() => {
+                tracing::info!(
+                    "building '{drv_shown}' on '{}' without a reservation: {e}",
+                    core.uri
+                );
+            }
+            Err(e) => {
+                return Err(Built::Lost(core.lost(
+                    LostAt::Running,
+                    Some(conn),
+                    "reserving a slot on",
+                    e,
+                )));
+            }
+        }
+    }
+
     c.set_log_sink(Box::new(log_sink(events.clone(), core.uri.clone())));
     let r = if trusted || is_ca {
         let drv = wire_derivation(&core.store_dir, &job.drv).map_err(|e| {

@@ -7,11 +7,13 @@
 //! ekabuild machines [--json] [--state-dir DIR]
 //! ekabuild lease issue|accept|list|revoke|drain …
 //! ekabuild add-tree [--name NAME] [--mode nar|git|flat] [--hash-algo ALGO] [--json] PATH
+//! ekabuild rollback --to-nix [--state-dir DIR] [--nix-state-dir DIR] [--dry-run]
 //! ```
 //!
 //! See [`push`] and `docs/m4-design.md` §4; [`machines`] and
 //! `docs/m5-design.md` §7; [`lease`] and `docs/m6-design.md` §3;
-//! [`trees`] (experimental) and `docs/m7-design.md` §7.
+//! [`trees`] (experimental) and `docs/m7-design.md` §7; [`rollback`] and
+//! `docs/release-readiness.md` §4.3.
 
 mod client;
 mod decompose;
@@ -21,6 +23,7 @@ mod journal;
 mod lease;
 mod machines;
 mod push;
+mod rollback;
 mod target;
 mod trees;
 
@@ -61,6 +64,36 @@ resumes an interrupted push.")]
     /// (experimental: needs an ekabuildd with `experimental-features =
     /// ekabuild-trees`).
     AddTree(AddTreeArgs),
+    /// Roll back to C++ Nix: after `nix-store --load-db`, write the content
+    /// addresses, signatures and realisations of ekabuild's paths into
+    /// Nix's `db.sqlite` (as root; ekabuildd stopped, the fence held).
+    #[command(after_help = "\
+The last registration step of docs/release-readiness.md §4.3: run it after \
+`nix-store --load-db < validity.dump` and before starting nix-daemon. It holds \
+ekabuild's state lock and Nix's big-lock while it writes, and only updates \
+rows C++ Nix already has with the same narHash. ekabuildd never writes \
+db.sqlite.")]
+    Rollback(RollbackArgs),
+}
+
+#[derive(Debug, clap::Args)]
+struct RollbackArgs {
+    /// Roll back to C++ Nix (the only target).
+    #[arg(long, required = true)]
+    to_nix: bool,
+    /// The daemon's ekabuild state directory (default:
+    /// $EKABUILD_STATE_DIR, else $NIX_STATE_DIR/ekabuild).
+    #[arg(long, value_name = "DIR")]
+    state_dir: Option<PathBuf>,
+    /// Nix's state directory (default: $NIX_STATE_DIR, else /nix/var/nix).
+    #[arg(long, value_name = "DIR")]
+    nix_state_dir: Option<PathBuf>,
+    /// Report what would be written; write nothing.
+    #[arg(long)]
+    dry_run: bool,
+    /// Seconds to wait for C++ Nix processes to release the big-lock.
+    #[arg(long, value_name = "SECS", default_value_t = 30)]
+    fence_timeout: u64,
 }
 
 #[derive(Debug, clap::Args)]
@@ -237,6 +270,28 @@ fn main() -> ExitCode {
             };
         }
         Command::AddTree(a) => return add_tree(a),
+        Command::Rollback(r) => {
+            debug_assert!(r.to_nix);
+            let o = rollback::Options {
+                state_dir: r.state_dir.unwrap_or_else(machines::default_state_dir),
+                nix_state: r.nix_state_dir.unwrap_or_else(|| {
+                    env_or("NIX_STATE_DIR", || "/nix/var/nix".to_owned()).into()
+                }),
+                store_dir: env_or("NIX_STORE_DIR", || "/nix/store".to_owned()),
+                dry_run: r.dry_run,
+                fence_timeout: std::time::Duration::from_secs(r.fence_timeout),
+            };
+            return match rollback::run(&o) {
+                Ok(s) => {
+                    print!("{s}");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
         Command::Machines(m) => {
             let dir = m.state_dir.unwrap_or_else(machines::default_state_dir);
             return match machines::run(&dir, m.json) {

@@ -49,6 +49,9 @@ pub struct PlaceConfig {
     /// build history, the relative delay cap, and recording finished
     /// builds. `Off` (the default until M7d's exit) is M5's behaviour.
     pub estimates: super::estimate::Estimates,
+    /// `speculative` and its knobs (`docs/m7-design.md` §6, M7e). `Off`
+    /// (the default until M7e's exit) never starts a second run.
+    pub hedge: super::hedge::HedgeConfig,
 }
 
 /// `keep-intermediates` (`docs/m5-design.md` §4.2).
@@ -124,6 +127,7 @@ impl Default for PlaceConfig {
             transient_retries: 2,
             chunk_affinity: true,
             estimates: super::estimate::Estimates::Off,
+            hedge: super::hedge::HedgeConfig::default(),
         }
     }
 }

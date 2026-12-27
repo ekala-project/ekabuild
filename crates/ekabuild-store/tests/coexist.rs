@@ -340,3 +340,84 @@ fn system_defaults_are_never_owner() {
         Err(e) => panic!("unexpected error: {e}"),
     }
 }
+
+/// Decision 12: in normal operation an owner store never writes Nix's
+/// `db.sqlite` (only `ekabuild rollback --to-nix` may, Decision 37 (b)).
+/// An owner adds, materialises into the shared store dir, runs the
+/// takeover import (which reads the DB), restarts and compacts while a
+/// "nix-daemon" connection keeps the DB in WAL mode; the DB and its WAL
+/// stay byte-for-byte unchanged.
+#[test]
+fn owner_never_writes_the_nix_db() {
+    use ekabuild_core::{StorePath, UnkeyedValidPathInfo};
+    use ekabuild_store::{AddNar, CompactOptions, TakeoverOptions};
+
+    let tmp = ekabuild_store::testutil::TestDir::new().unwrap();
+    let state = fake_nix(tmp.path());
+    let nix_src = std::env::var_os("EKABUILD_NIX_SRC")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../nix")
+        });
+    let schema = fs::read_to_string(nix_src.join("src/libstore/schema.sql"))
+        .expect("upstream Nix source (EKABUILD_NIX_SRC) with src/libstore/schema.sql");
+    let db = state.db_sqlite();
+    let cxx = rusqlite::Connection::open(&db).unwrap();
+    let _: String = cxx
+        .query_row("pragma journal_mode = wal", [], |r| r.get(0))
+        .unwrap();
+    cxx.execute_batch(&schema).unwrap();
+    let snapshot = || {
+        let mut out = Vec::new();
+        for f in ["db.sqlite", "db.sqlite-wal"] {
+            let p = state.db_dir().join(f);
+            let m = fs::metadata(&p).unwrap();
+            out.push((f, fs::read(&p).unwrap(), m.modified().unwrap()));
+        }
+        out
+    };
+    let before = snapshot();
+
+    let sd = tmp.path().join("nix/store");
+    let ek = tmp.path().join("ek");
+    let store = Store::open(&ek, config(tmp.path(), &state, Requested::Owner)).unwrap();
+    let src = tmp.path().join("src");
+    fs::create_dir_all(src.join("bin")).unwrap();
+    fs::write(src.join("bin/hello"), b"hello\n").unwrap();
+    let nar = ekabuild_nar::dump_path(&src, Vec::new()).unwrap();
+    let p = StorePath::from_base_name("00000000000000000000000000000001-hello").unwrap();
+    store
+        .add_nar(
+            &nar[..],
+            &AddNar {
+                path: p.clone(),
+                expected: None,
+                info: Some(UnkeyedValidPathInfo::new(UnkeyedValidPathInfo::dummy_hash())),
+            },
+        )
+        .unwrap();
+    let r = store.materialise(std::slice::from_ref(&p), &sd).unwrap();
+    assert!(sd.join(p.base_name()).join("bin/hello").exists(), "{r:?}");
+    let nix = ekabuild_db::nixdb::NixDb::open(
+        &db,
+        ekabuild_db::nixdb::NixDbOptions {
+            store_dir: ekabuild_core::StoreDir::new(sd.to_str().unwrap()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    store
+        .takeover_import(&nix, &sd, &TakeoverOptions::default())
+        .unwrap();
+    drop(nix);
+    drop(store);
+    let store = Store::open(&ek, config(tmp.path(), &state, Requested::Owner)).unwrap();
+    store.compact_objects(&CompactOptions::default()).unwrap();
+    drop(store);
+
+    assert!(
+        before == snapshot(),
+        "an owner store changed Nix's db.sqlite or its WAL"
+    );
+    drop(cxx);
+}

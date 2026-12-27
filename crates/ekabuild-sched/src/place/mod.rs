@@ -5,11 +5,14 @@
 
 mod cost;
 mod estimate;
+pub mod hedge;
 mod inventory;
 mod log;
 mod machine;
 mod plan;
 mod queue;
+/// `ekabuild-reserve-1`'s builder-side grant table (M7d WP13).
+pub mod reserve;
 mod set;
 
 pub use cost::{
@@ -21,6 +24,7 @@ pub use estimate::{
     HistoryKey, HistoryRows, MAX_EST, MIN_EST, MIN_SIZED, PNAME_RUNS, PastRun, SIZED_RUNS,
     estimate, family, speed_reference, split_name,
 };
+pub use hedge::{HedgeBook, HedgeConfig, HedgeEnd, HedgeEvent, HedgeStats, HedgeWhy, Speculative};
 pub use inventory::{
     ChunkSample, ChunkSamples, Held, Holders, MIN_SAMPLES, Observed, ObservedSource, PathInventory,
     PathMeta, Presence, SAMPLE_K, SampleEstimate, SampleKey, estimate_missing,
