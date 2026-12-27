@@ -106,6 +106,9 @@ enum LeafKind {
     Symlink(Vec<u8>),
 }
 
+/// Most leaves of a single path staged without the thread pool.
+const SMALL_LEAVES: usize = 64;
+
 /// A file or symlink to create: `name` in the directory `parent`
 /// (relative to the batch dir; empty for a top-level leaf).
 #[derive(Debug)]
@@ -192,6 +195,32 @@ impl Store {
         paths: &[StorePath],
         store_dir: &Path,
     ) -> Result<MaterialiseReport, StoreError> {
+        // No path becomes durably valid before a deferred add it may refer
+        // to (`crate::writebehind`).
+        self.write_behind().flush_completed()?;
+        self.materialise_with(paths, store_dir, true)
+    }
+
+    /// [`materialise`](Self::materialise) for a deferred add
+    /// ([`crate::writebehind`], after
+    /// [`register_ingested_deferred`](Self::register_ingested_deferred)):
+    /// the same procedure without its two `syncfs` calls, and the paths are
+    /// marked valid in a relaxed write. The caller holds the paths'
+    /// [`WriteBehindTicket`](crate::WriteBehindTicket)s until this returns.
+    pub fn materialise_deferred(
+        &self,
+        paths: &[StorePath],
+        store_dir: &Path,
+    ) -> Result<MaterialiseReport, StoreError> {
+        self.materialise_with(paths, store_dir, false)
+    }
+
+    fn materialise_with(
+        &self,
+        paths: &[StorePath],
+        store_dir: &Path,
+        sync: bool,
+    ) -> Result<MaterialiseReport, StoreError> {
         self.check_writable_store_dir(store_dir)?;
         let mut report = MaterialiseReport::default();
         let store_fd = fsutil::open_dir(store_dir).map_err(StoreError::io("open", store_dir))?;
@@ -274,8 +303,12 @@ impl Store {
         let published = if todo.is_empty() {
             Vec::new()
         } else {
-            self.stage_and_publish(&todo, store_dir, store_fd.as_fd(), &mut report)?
+            self.stage_and_publish(&todo, store_dir, store_fd.as_fd(), &mut report, sync)?
         };
+        if !sync {
+            let names: Vec<&str> = published.iter().map(|p| p.base_name()).collect();
+            self.write_behind().note_trees(store_dir, &names);
+        }
 
         let mut published = published;
         let mut mark = published.clone();
@@ -311,7 +344,12 @@ impl Store {
         }
         if !mark.is_empty() {
             let m = mark.clone();
-            self.db().write(Durability::Durable, move |t| {
+            let durability = if sync {
+                Durability::Durable
+            } else {
+                Durability::Relaxed
+            };
+            self.db().write(durability, move |t| {
                 for p in &m {
                     t.set_state(p, PathState::Materialised)?;
                 }
@@ -329,10 +367,17 @@ impl Store {
         store_dir: &Path,
         store_fd: BorrowedFd<'_>,
         report: &mut MaterialiseReport,
+        sync: bool,
     ) -> Result<Vec<StorePath>, StoreError> {
-        self.stage_and_publish_checked(todo, store_dir, store_fd, report, None, &mut |_, _| {
-            HashMap::new()
-        })
+        self.stage_and_publish_checked(
+            todo,
+            store_dir,
+            store_fd,
+            report,
+            None,
+            sync,
+            &mut |_, _| HashMap::new(),
+        )
     }
 
     /// [`stage_and_publish`](Self::stage_and_publish) with a last check
@@ -341,6 +386,7 @@ impl Store {
     /// (and, with `render`, each path's NAR as staged) and returns more
     /// failures by index (e.g. a narHash mismatch); those paths are not
     /// published, and their staged trees are removed.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn stage_and_publish_checked(
         &self,
         todo: &[(StorePath, Node)],
@@ -348,13 +394,21 @@ impl Store {
         store_fd: BorrowedFd<'_>,
         report: &mut MaterialiseReport,
         render: Option<&[u64]>,
+        sync: bool,
         before_publish: BeforePublish<'_>,
     ) -> Result<Vec<StorePath>, StoreError> {
         let batch = StoreTmpDir::new(store_dir)
             .map_err(StoreError::io("create a staging directory in", store_dir))?;
         let batch_path = batch.path();
-        let result =
-            self.stage_and_publish_in(todo, batch.fd(), store_fd, report, render, before_publish);
+        let result = self.stage_and_publish_in(
+            todo,
+            batch.fd(),
+            store_fd,
+            report,
+            render,
+            sync,
+            before_publish,
+        );
         // Whatever was not published (failed paths) goes, still locked.
         let cleanup = batch
             .remove()
@@ -373,6 +427,7 @@ impl Store {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn stage_and_publish_in(
         &self,
         todo: &[(StorePath, Node)],
@@ -380,9 +435,10 @@ impl Store {
         store_fd: BorrowedFd<'_>,
         report: &mut MaterialiseReport,
         render: Option<&[u64]>,
+        sync: bool,
         before_publish: BeforePublish<'_>,
     ) -> Result<Vec<StorePath>, StoreError> {
-        let staged = self.stage_in(todo, batch_fd, report, render)?;
+        let staged = self.stage_in(todo, batch_fd, report, render, sync)?;
         let mut failures = staged.failures;
         let failed: HashSet<usize> = failures.keys().copied().collect();
         for (i, reason) in before_publish(&failed, &staged.rendered) {
@@ -395,6 +451,7 @@ impl Store {
             batch_fd,
             store_fd,
             report,
+            sync,
         )
     }
 
@@ -414,9 +471,10 @@ impl Store {
         batch_fd: BorrowedFd<'_>,
         report: &mut MaterialiseReport,
         render: Option<&[u64]>,
+        sync: bool,
     ) -> Result<Staged, StoreError> {
         if let Some(sizes) = render {
-            return self.stage_rendering(todo, batch_fd, report, sizes);
+            return self.stage_rendering(todo, batch_fd, report, sizes, sync);
         }
         let failures: Mutex<HashMap<usize, String>> = Mutex::new(HashMap::new());
         let fail = |i: usize, reason: String| {
@@ -424,24 +482,29 @@ impl Store {
         };
 
         // Phase 1: directories, per path in parallel.
-        let plans: Vec<Plan> = todo
-            .par_iter()
-            .enumerate()
-            .map(
-                |(i, (p, root))| match self.plan_path(i, p, root, batch_fd) {
-                    Ok(plan) => plan,
-                    Err(e) => {
-                        fail(i, format!("staging directories: {e}"));
-                        Plan::default()
-                    }
-                },
-            )
-            .collect();
+        let plan = |(i, (p, root)): (usize, &(StorePath, Node))| match self
+            .plan_path(i, p, root, batch_fd)
+        {
+            Ok(plan) => plan,
+            Err(e) => {
+                fail(i, format!("staging directories: {e}"));
+                Plan::default()
+            }
+        };
+        // A single small path (a serial client's add) is staged on the
+        // calling thread: handing it to the pool costs more than the work.
+        let small = todo.len() == 1;
+        let plans: Vec<Plan> = if small {
+            todo.iter().enumerate().map(plan).collect()
+        } else {
+            todo.par_iter().enumerate().map(plan).collect()
+        };
 
         // Phase 2: files and symlinks of the whole batch in parallel.
         let leaves: Vec<&Leaf> = plans.iter().flat_map(|p| p.leaves.iter()).collect();
+        let small = small && leaves.len() <= SMALL_LEAVES;
         let counts = Mutex::new((0u64, 0u64, 0u64));
-        leaves.par_iter().with_max_len(16).for_each(|leaf| {
+        let write = |leaf: &&Leaf| {
             if failures.lock().contains_key(&leaf.path_idx) {
                 return;
             }
@@ -464,14 +527,19 @@ impl Store {
                     ),
                 ),
             }
-        });
+        };
+        if small {
+            leaves.iter().for_each(write);
+        } else {
+            leaves.par_iter().with_max_len(16).for_each(write);
+        }
         let (files, bytes, symlinks) = *counts.lock();
         report.files += files;
         report.bytes += bytes;
         report.symlinks += symlinks;
 
         // Phase 3: directory metadata, children before parents.
-        plans.par_iter().enumerate().for_each(|(i, plan)| {
+        let dir_meta = |(i, plan): (usize, &Plan)| {
             if failures.lock().contains_key(&i) {
                 return;
             }
@@ -486,15 +554,23 @@ impl Store {
                     return;
                 }
             }
-        });
+        };
+        if small {
+            plans.iter().enumerate().for_each(dir_meta);
+        } else {
+            plans.par_iter().enumerate().for_each(dir_meta);
+        }
         report.dirs += plans
             .iter()
             .map(|p| p.dirs.len() as u64 + u64::from(p.root_is_dir))
             .sum::<u64>();
 
-        // Phase 4: one syncfs for all staged data.
-        self.syncfs(batch_fd)
-            .map_err(StoreError::io("syncfs", "staging directory"))?;
+        // Phase 4: one syncfs for all staged data (a deferred add leaves it
+        // to the write-behind flusher).
+        if sync {
+            self.syncfs(batch_fd)
+                .map_err(StoreError::io("syncfs", "staging directory"))?;
+        }
 
         Ok(Staged {
             failures: failures.into_inner(),
@@ -510,6 +586,7 @@ impl Store {
         batch_fd: BorrowedFd<'_>,
         report: &mut MaterialiseReport,
         sizes: &[u64],
+        sync: bool,
     ) -> Result<Staged, StoreError> {
         let mut order: Vec<usize> = (0..todo.len()).collect();
         order.sort_by_key(|&i| std::cmp::Reverse(sizes.get(i).copied().unwrap_or(0)));
@@ -551,8 +628,10 @@ impl Store {
                 }
             }
         }
-        self.syncfs(batch_fd)
-            .map_err(StoreError::io("syncfs", "staging directory"))?;
+        if sync {
+            self.syncfs(batch_fd)
+                .map_err(StoreError::io("syncfs", "staging directory"))?;
+        }
         Ok(staged)
     }
 
@@ -710,6 +789,7 @@ impl Store {
 
     /// Phase 5: publish every staged path of `todo` (under `batch_fd`)
     /// except `failures` (reported), then `syncfs` the store dir.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn publish_from(
         &self,
         todo: &[(StorePath, Node)],
@@ -718,6 +798,7 @@ impl Store {
         batch_fd: BorrowedFd<'_>,
         store_fd: BorrowedFd<'_>,
         report: &mut MaterialiseReport,
+        sync: bool,
     ) -> Result<Vec<StorePath>, StoreError> {
         let mut published = Vec::new();
         for (i, ((p, _), &root_is_dir)) in todo.iter().zip(root_is_dir).enumerate() {
@@ -754,8 +835,10 @@ impl Store {
             published.push(p.clone());
         }
         // The renames and root metadata changes, before the DB says so.
-        self.syncfs(store_fd)
-            .map_err(StoreError::io("syncfs", "store dir"))?;
+        if sync {
+            self.syncfs(store_fd)
+                .map_err(StoreError::io("syncfs", "store dir"))?;
+        }
         Ok(published)
     }
 

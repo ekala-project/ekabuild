@@ -270,7 +270,7 @@ impl Session {
     async fn spool(
         &self,
         r: &mut (impl tokio::io::AsyncRead + Unpin + ?Sized),
-    ) -> OpResult<(std::fs::File, u64)> {
+    ) -> OpResult<(add::Spooled, u64)> {
         let id = self.daemon.next_spool_id();
         add::spool(r, &self.daemon.tmp_dir, id)
             .await

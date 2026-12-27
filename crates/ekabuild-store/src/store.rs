@@ -55,6 +55,8 @@ pub struct StoreConfig {
     /// Coexistence with C++ Nix; the default is `Auto` against the system
     /// state dir (see [`crate::coexist`]).
     pub coexist: Coexistence,
+    /// The flusher of deferred adds ([`crate::writebehind`]).
+    pub write_behind: crate::writebehind::WriteBehindConfig,
 }
 
 impl Default for StoreConfig {
@@ -70,6 +72,7 @@ impl Default for StoreConfig {
             ingest_inflight_cap: 256 << 20,
             sync_log: None,
             coexist: Coexistence::default(),
+            write_behind: crate::writebehind::WriteBehindConfig::default(),
         }
     }
 }
@@ -116,6 +119,12 @@ impl StoreConfig {
         self
     }
 
+    /// Sets the write-behind flusher's tunables.
+    pub fn with_write_behind(mut self, c: crate::writebehind::WriteBehindConfig) -> Self {
+        self.write_behind = c;
+        self
+    }
+
     /// Sets the ingest commit durability.
     pub fn with_ingest_durability(mut self, d: Durability) -> Self {
         self.ingest_durability = d;
@@ -149,7 +158,10 @@ pub struct Store {
     swept: parking_lot::Mutex<std::collections::HashSet<PathBuf>>,
     batch_seq: AtomicU64,
     /// `syncfs` group commit across concurrent commits.
-    syncfs: crate::syncfs::SyncFs,
+    syncfs: Arc<crate::syncfs::SyncFs>,
+    /// Deferred adds ([`crate::writebehind`]).
+    write_behind: crate::writebehind::WriteBehind,
+    write_behind_recovery: crate::writebehind::WriteBehindRecovery,
     /// Group commit of staged trees ([`Store::submit_staged`]).
     adopt_queue: crate::adopt::AdoptQueue,
     ingest_pool: Option<IngestPool>,
@@ -216,7 +228,15 @@ impl Store {
             0 => None,
             n => Some(IngestPool::new(n, config.ingest_inflight_cap)?),
         };
-        Ok(Self {
+        let syncfs = Arc::new(crate::syncfs::SyncFs::default());
+        let write_behind = crate::writebehind::WriteBehind::new(
+            Arc::clone(&db),
+            Arc::clone(&objects),
+            Arc::clone(&syncfs),
+            config.write_behind,
+            config.sync_log.clone(),
+        );
+        let mut store = Self {
             state_dir,
             db,
             objects,
@@ -225,14 +245,28 @@ impl Store {
             staging_cleaned,
             swept: parking_lot::Mutex::new(std::collections::HashSet::new()),
             batch_seq: AtomicU64::new(0),
-            syncfs: crate::syncfs::SyncFs::default(),
+            syncfs,
+            write_behind,
+            write_behind_recovery: Default::default(),
             adopt_queue: crate::adopt::AdoptQueue::default(),
             ingest_pool,
             root_hashes: crate::manifest::RootHashCache::default(),
             recovery,
             coexist,
             _lock: lock,
-        })
+        };
+        store.write_behind_recovery = store.recover_write_behind()?;
+        Ok(store)
+    }
+
+    /// What the open-time check of deferred adds found
+    /// ([`crate::writebehind`]).
+    pub fn write_behind_recovery(&self) -> &crate::writebehind::WriteBehindRecovery {
+        &self.write_behind_recovery
+    }
+
+    pub(crate) fn write_behind(&self) -> &crate::writebehind::WriteBehind {
+        &self.write_behind
     }
 
     /// The state directory.
@@ -383,6 +417,14 @@ impl Store {
     }
 }
 
+impl Drop for Store {
+    /// Flushes the deferred adds ([`crate::writebehind`]) before the store
+    /// lock is released.
+    fn drop(&mut self) {
+        self.write_behind.shutdown();
+    }
+}
+
 /// The result of [`Store::repair_from_cas`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CasRepair {
@@ -425,6 +467,70 @@ impl Store {
         }
     }
 
+    /// Re-registers the valid path `path` with new content, as a repairing
+    /// substitution whose NAR differs from the registered one does
+    /// upstream (`LocalStore::addToStore` with `repair`, then
+    /// `registerValidPath` → `updatePathInfo`, which takes the new
+    /// narHash, narSize, `ultimate`, signatures and content address; the
+    /// references and deriver are kept), e.g. a non-reproducible
+    /// input-addressed path (concern 202).
+    ///
+    /// `ingested` is the new content (checked by the caller), and `swap`
+    /// puts its tree in place under `store_dir`. The order is that of
+    /// [`commit_outputs`](Self::commit_outputs): the packs are synced,
+    /// `swap` runs, `syncfs`, then one durable write stores the object
+    /// rows and the new metadata and root node. A crash between the swap
+    /// and the write leaves the new tree registered with the old narHash
+    /// (as upstream, which also restores before it registers); the next
+    /// `--repair` fixes it.
+    pub fn replace_valid_content(
+        &self,
+        store_dir: &Path,
+        path: &StorePath,
+        ingested: crate::IngestedNar,
+        new_info: &ekabuild_core::UnkeyedValidPathInfo,
+        swap: impl FnOnce() -> Result<(), StoreError>,
+    ) -> Result<(), StoreError> {
+        self.check_writable_store_dir(store_dir)?;
+        self.write_behind().flush_completed()?;
+        let entries = self.objects().prepare_commit_set(ingested.commit_set())?;
+        swap()?;
+        let sfd = fsutil::open_dir(store_dir).map_err(StoreError::io("open", store_dir))?;
+        self.syncfs(sfd.as_fd())
+            .map_err(StoreError::io("syncfs", store_dir))?;
+        let root = root_from_node(ingested.root());
+        let nar = ingested.nar().clone();
+        let p = path.clone();
+        let info = new_info.clone();
+        let entries = self.db().write(Durability::Durable, move |t| {
+            let Some(rec) = t.path_info(&p)? else {
+                return Err(ekabuild_db::DbError::InvalidPath(p.to_string()));
+            };
+            index_db::insert_object_rows(t.conn(), &entries)?;
+            let mut i = rec.info.info.clone();
+            i.nar_hash = nar.hash.clone();
+            i.nar_size = nar.size;
+            i.ultimate = info.ultimate;
+            i.sigs = info.sigs.clone();
+            i.ca = info.ca.clone();
+            let mut np = ekabuild_db::NewPath::new(
+                ekabuild_core::ValidPathInfo {
+                    path: p.clone(),
+                    info: i,
+                },
+                PathState::Materialised,
+            );
+            np.root = Some(root);
+            np.drv_outputs = t.derivation_outputs(&p)?;
+            t.replace_path(&np)?;
+            index_db::clear_failure(t.conn(), p.base_name())?;
+            Ok(entries)
+        })?;
+        self.objects().mark_committed(&entries);
+        drop(ingested);
+        Ok(())
+    }
+
     /// CAS-first repair (`--repair`): if the path's content in the CAS
     /// verifies (every object, and the rendered NAR against the registered
     /// narHash), rewrites its tree under `store_dir` from the CAS, without
@@ -462,6 +568,7 @@ impl Store {
             batch.fd(),
             &mut report,
             None,
+            true,
         )?;
         if let Some(reason) = staged.failures.get(&0) {
             return Err(StoreError::Other(format!("repairing '{path}': {reason}")));
@@ -576,6 +683,7 @@ impl Store {
             store_dir,
             store_fd.as_fd(),
             &mut report,
+            true,
         );
         let ok = matches!(&published, Ok(p) if !p.is_empty());
         if !ok {

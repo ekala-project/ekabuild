@@ -150,6 +150,12 @@ impl<'a> ReadTx<'a> {
             .collect())
     }
 
+    /// Whether every one of `paths` (distinct) is valid, without reading
+    /// them back.
+    pub fn all_valid(&self, paths: &[StorePath]) -> Result<bool, DbError> {
+        Ok(ops::count_in_state(self.conn, paths, PathState::Materialised)? == paths.len())
+    }
+
     /// The subset of `paths` that is registered in any state.
     pub fn query_registered(&self, paths: &[StorePath]) -> Result<BTreeSet<StorePath>, DbError> {
         Ok(self.query_states(paths)?.into_keys().collect())
@@ -357,7 +363,12 @@ impl Db {
         apply_migrations(&mut wconn, &sets)?;
 
         let hook = match &opts.sync_log {
-            None => None,
+            None => {
+                // Checkpoints run on their own connection and thread
+                // (`Checkpointer`), not inside the writer's commits.
+                wconn.pragma_update(None, "wal_autocheckpoint", 0)?;
+                None
+            }
             Some(note) => {
                 wconn.pragma_update(None, "wal_autocheckpoint", 0)?;
                 let page_size: i64 = wconn.query_row("pragma page_size", [], |r| r.get(0))?;
@@ -381,9 +392,13 @@ impl Db {
         let (tx, rx) = mpsc::sync_channel::<Request>(opts.queue_capacity.max(1));
         let c2 = Arc::clone(&counters);
         let max_group = opts.max_group.max(1);
+        let checkpointer = match &hook {
+            Some(_) => None,
+            None => Some(Checkpointer::start(open_writer(&path, opts.busy_timeout)?)?),
+        };
         let writer = std::thread::Builder::new()
             .name("ekabuild-db-writer".into())
-            .spawn(move || writer_loop(wconn, rx, max_group, &c2, hook))
+            .spawn(move || writer_loop(wconn, rx, max_group, &c2, hook, checkpointer))
             .map_err(|e| DbError::Io {
                 path: path.clone(),
                 source: e,
@@ -584,6 +599,11 @@ impl Db {
         self.read(|r| r.query_valid(paths))
     }
 
+    /// [`ReadTx::all_valid`].
+    pub fn all_valid(&self, paths: &[StorePath]) -> Result<bool, DbError> {
+        self.read(|r| r.all_valid(paths))
+    }
+
     pub fn references(&self, path: &StorePath) -> Result<BTreeSet<StorePath>, DbError> {
         self.read(|r| r.references(path))
     }
@@ -695,12 +715,92 @@ impl SyncHook {
     }
 }
 
+/// SQLite's automatic checkpoint (`wal_autocheckpoint`, every 1000 WAL
+/// pages) runs inside the `COMMIT` that crosses the threshold, on the
+/// writer thread: two fsyncs and the copy of the WAL into the DB file,
+/// a few milliseconds that every queued write waits for. Without the
+/// power-loss hook the writer turns it off and asks this thread instead,
+/// which runs the same `PASSIVE` checkpoint on its own connection (a
+/// passive checkpoint never blocks the writer; SQLite allows one
+/// concurrent checkpointer). Durability is unchanged: a checkpoint only
+/// copies committed frames, syncing the WAL first and the DB after.
+struct Checkpointer {
+    shared: Arc<(Mutex<CheckpointState>, Condvar)>,
+    thread: Option<JoinHandle<()>>,
+    /// Commits since the last request.
+    commits: u32,
+}
+
+#[derive(Default)]
+struct CheckpointState {
+    requested: bool,
+    stop: bool,
+}
+
+/// Committed groups between checkpoint requests.
+const CHECKPOINT_EVERY_COMMITS: u32 = 16;
+
+impl Checkpointer {
+    fn start(conn: Connection) -> Result<Self, DbError> {
+        let shared: Arc<(Mutex<CheckpointState>, Condvar)> = Arc::default();
+        let s = Arc::clone(&shared);
+        let thread = std::thread::Builder::new()
+            .name("ekabuild-db-checkpoint".into())
+            .spawn(move || {
+                loop {
+                    {
+                        let (m, cv) = &*s;
+                        let mut st = m.lock();
+                        while !st.requested && !st.stop {
+                            cv.wait(&mut st);
+                        }
+                        if st.stop {
+                            return;
+                        }
+                        st.requested = false;
+                    }
+                    // Best effort, as an automatic checkpoint is.
+                    let _ = conn.query_row("pragma wal_checkpoint(passive)", [], |_| Ok(()));
+                }
+            })
+            .map_err(|e| DbError::Setup(format!("starting the checkpoint thread: {e}")))?;
+        Ok(Self {
+            shared,
+            thread: Some(thread),
+            commits: 0,
+        })
+    }
+
+    /// After a committed group of `batches`.
+    fn committed(&mut self, batches: usize) {
+        self.commits += 1 + (batches as u32) / 16;
+        if self.commits >= CHECKPOINT_EVERY_COMMITS {
+            self.commits = 0;
+            let (m, cv) = &*self.shared;
+            m.lock().requested = true;
+            cv.notify_one();
+        }
+    }
+}
+
+impl Drop for Checkpointer {
+    fn drop(&mut self) {
+        let (m, cv) = &*self.shared;
+        m.lock().stop = true;
+        cv.notify_one();
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
 fn writer_loop(
     mut conn: Connection,
     rx: mpsc::Receiver<Request>,
     max_group: usize,
     counters: &Counters,
     mut hook: Option<SyncHook>,
+    mut checkpointer: Option<Checkpointer>,
 ) {
     let mut carry: Option<Request> = None;
     loop {
@@ -708,7 +808,12 @@ fn writer_loop(
             Some(r) => r,
             None => match rx.recv() {
                 Ok(r) => r,
-                Err(_) => return,
+                Err(_) => {
+                    // Its connection closes before the writer's, which
+                    // then checkpoints and removes the WAL as the last.
+                    drop(checkpointer.take());
+                    return;
+                }
             },
         };
         let mut group: Vec<(Durability, Job)> = Vec::new();
@@ -735,9 +840,13 @@ fn writer_loop(
             }
         }
         let durable = group.iter().any(|(d, _)| *d == Durability::Durable);
+        let batches = group.len();
         commit_group(&mut conn, group, counters, &mut |c| {
             if let Some(h) = &mut hook {
                 h.after_commit(c, durable);
+            }
+            if let Some(cp) = &mut checkpointer {
+                cp.committed(batches);
             }
         });
     }

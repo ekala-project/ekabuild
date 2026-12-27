@@ -18,6 +18,7 @@ use crate::index_db::{clear_failure, insert_object_rows};
 use crate::objects::{CommitSet, IngestLease};
 use crate::pipeline::{HashTee, ParSink, SeqSink, SinkStats, TreeSink};
 use crate::store::{Store, node_from_root, root_from_node};
+use crate::writebehind::WriteBehindTicket;
 
 /// What to ingest a NAR as ([`Store::add_nar`]).
 #[derive(Debug, Clone)]
@@ -104,6 +105,11 @@ pub struct IngestedNar {
 }
 
 impl IngestedNar {
+    /// The uncommitted objects the content needs.
+    pub(crate) fn commit_set(&self) -> &CommitSet {
+        &self.set
+    }
+
     /// The root node of the content.
     pub fn root(&self) -> &Node {
         &self.root
@@ -341,16 +347,76 @@ impl Store {
         &self,
         items: Vec<(IngestedNar, Registration)>,
     ) -> Result<Vec<Result<AddOutcome, StoreError>>, StoreError> {
+        self.register_batch_inner(items, None, false)
+    }
+
+    /// [`register_ingested`](Self::register_ingested) for a **deferred**
+    /// add ([`crate::writebehind`]): the packs are not synced, the write is
+    /// relaxed, and the same transaction records the path as unsynced
+    /// (with `store_dir`, where it is about to be materialised with
+    /// [`materialise_deferred`](Self::materialise_deferred)). Drop the
+    /// returned ticket once the path is materialised or its registration
+    /// rolled back; the write-behind flusher then makes it durable. With
+    /// no ticket (a store dir that is not UTF-8) the registration was
+    /// synchronous, as [`register_ingested`](Self::register_ingested).
+    pub fn register_ingested_deferred(
+        &self,
+        ingested: IngestedNar,
+        reg: &Registration,
+        store_dir: &Path,
+    ) -> Result<(AddOutcome, Option<WriteBehindTicket>), StoreError> {
+        let Some(mut ticket) = self.write_behind().begin(reg.path.base_name(), store_dir)? else {
+            return Ok((self.register_ingested(ingested, reg)?, None));
+        };
+        ticket.set_bytes(ingested.nar.size);
+        let mut out =
+            self.register_batch_inner(vec![(ingested, reg.clone())], Some(&ticket), false)?;
+        let outcome = out
+            .pop()
+            .unwrap_or_else(|| Err(StoreError::Other("internal: empty batch result".into())))?;
+        Ok((outcome, Some(ticket)))
+    }
+
+    /// With `valid`, each path registered is also made valid in the same
+    /// write (its tree is already published: [`Store::add_deferred`]).
+    pub(crate) fn register_batch_inner(
+        &self,
+        items: Vec<(IngestedNar, Registration)>,
+        deferred: Option<&WriteBehindTicket>,
+        valid: bool,
+    ) -> Result<Vec<Result<AddOutcome, StoreError>>, StoreError> {
         if items.is_empty() {
             return Ok(Vec::new());
         }
         // Steps 1-2 of the ordering contract: every uncommitted object these
         // paths need is now durable in the packs (one sync for the batch).
+        // A deferred add leaves that to the write-behind flusher; its
+        // `unsynced_paths` row, in the same transaction, makes the open-time
+        // check verify it after a crash.
         let mut all = CommitSet::new();
         for (ing, _) in &items {
             all.extend_from(&ing.set);
         }
-        let entries = self.objects().prepare_commit_set(&all)?;
+        let entries = match deferred {
+            None => self.objects().prepare_commit_set(&all)?,
+            Some(_) => self.objects().pending_entries(&all),
+        };
+        let durability = match deferred {
+            None => self.config().ingest_durability,
+            Some(_) => Durability::Relaxed,
+        };
+        let initial = if valid {
+            PathState::Materialised
+        } else {
+            PathState::CasOnly
+        };
+        let unsynced = deferred.map(|t| {
+            (
+                t.base_name().to_owned(),
+                t.store_dir_str().to_owned(),
+                t.seq() as i64,
+            )
+        });
         let mut rows = Vec::with_capacity(items.len());
         let mut kept = Vec::with_capacity(items.len());
         for (ingested, reg) in items {
@@ -371,11 +437,20 @@ impl Store {
             kept.push((root, nar, stats, lease));
         }
         // Step 3: object rows and path rows in one batch.
-        let (entries, outcomes) = self.db().write(self.config().ingest_durability, move |t| {
+        let (entries, outcomes) = self.db().write(durability, move |t| {
             insert_object_rows(t.conn(), &entries)?;
+            if let Some((name, dir, seq)) = &unsynced {
+                t.conn()
+                    .prepare_cached(
+                        "insert or replace into unsynced_paths (base_name, store_dir, seq) \
+                         values (?1, ?2, ?3)",
+                    )?
+                    .execute(rusqlite::params![name, dir, seq])?;
+            }
             let mut outcomes = Vec::with_capacity(rows.len());
             for (path, info, drv_outputs, db_root, actual) in &rows {
-                let outcome = register_row(t, path, info.clone(), drv_outputs, db_root, actual)?;
+                let outcome =
+                    register_row(t, path, info.clone(), drv_outputs, db_root, actual, initial)?;
                 if outcome.is_ok() {
                     clear_failure(t.conn(), path.base_name())?;
                 }
@@ -467,6 +542,9 @@ impl Store {
         realisations: Vec<Realisation>,
     ) -> Result<(), StoreError> {
         self.check_writable_store_dir(store_dir)?;
+        // No output becomes durably valid before a deferred add it may
+        // refer to (`crate::writebehind`).
+        self.write_behind().flush_completed()?;
         // Paths without content must already be valid.
         for o in outs.iter().filter(|o| o.content.is_none()) {
             match self.path_record(&o.info.path)? {
@@ -635,6 +713,7 @@ fn register_row(
     drv_outputs: &BTreeMap<String, StorePath>,
     db_root: &ekabuild_db::RootNode,
     actual: &NarDigest,
+    initial: PathState,
 ) -> Result<Result<Registered, StoreError>, ekabuild_db::DbError> {
     let existing = t.path_info(path)?;
     let new_row = |mut info: UnkeyedValidPathInfo| {
@@ -645,7 +724,7 @@ fn register_row(
                 path: path.clone(),
                 info,
             },
-            PathState::CasOnly,
+            initial,
         );
         np.root = Some(db_root.clone());
         np.drv_outputs = drv_outputs.clone();
@@ -666,7 +745,11 @@ fn register_row(
                 hash: rec.info.info.nar_hash.clone(),
                 size: rec.info.info.nar_size,
             };
-            match check(path, &registered, actual) {
+            let ok = check(path, &registered, actual);
+            if ok.is_ok() && initial == PathState::Materialised && rec.state != initial {
+                t.set_state(path, initial)?;
+            }
+            match ok {
                 Err(e) => Err(e),
                 Ok(()) => match &rec.root {
                     Some(r) => node_from_root(r).map(Registered::Present),

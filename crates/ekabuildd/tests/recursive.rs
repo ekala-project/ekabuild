@@ -505,7 +505,9 @@ async fn sandboxed_recursive_nix_sees_added_paths() {
     else {
         panic!()
     };
-    std::fs::write(ctl.join("go"), format!("{}\n", sd.display(&foo))).unwrap();
+    // Atomically: the builder spins on the file's existence, then reads it.
+    std::fs::write(ctl.join("go.tmp"), format!("{}\n", sd.display(&foo))).unwrap();
+    std::fs::rename(ctl.join("go.tmp"), ctl.join("go")).unwrap();
     drop(r);
     let results = build.await.unwrap().unwrap();
     assert!(

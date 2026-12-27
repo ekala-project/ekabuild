@@ -8,7 +8,9 @@
 //! derivation outputs), and only then is the path registered and
 //! materialised. A path is temp-rooted in its session before it is
 //! registered, and a registration whose materialisation fails is rolled
-//! back. Only flat dumps of unknown size (`AddToStore` with a flat method,
+//! back. Single adds are made durable behind the reply, a window of them
+//! at a time (`ekabuild_store::writebehind`), unless `fsync-store-paths`
+//! is set. Only flat dumps of unknown size (`AddToStore` with a flat method,
 //! and protocol < 1.25 flat dumps wrapped in a NAR) are spooled first: the
 //! NAR of a file starts with its size.
 //!
@@ -394,16 +396,56 @@ pub(crate) async fn spool<R: AsyncRead + Unpin + ?Sized>(
     r: &mut R,
     dir: &Path,
     id: u64,
-) -> io::Result<(File, u64)> {
+) -> io::Result<(Spooled, u64)> {
+    use tokio::io::AsyncReadExt as _;
+    let mut reader = AsyncBufReader::with_capacity(256 * 1024, r);
+    // Small payloads (a `.drv`, a text file) stay in memory: an evaluation
+    // sends thousands of them, one at a time.
+    let mut head = Vec::new();
+    (&mut reader)
+        .take(MEM_SPOOL + 1)
+        .read_to_end(&mut head)
+        .await?;
+    if head.len() as u64 <= MEM_SPOOL {
+        let n = head.len() as u64;
+        return Ok((Spooled::Mem(Cursor::new(head)), n));
+    }
     let file = anon_file(dir, id)?;
     let mut writer = tokio::fs::File::from_std(file.try_clone()?);
-    let mut reader = AsyncBufReader::with_capacity(256 * 1024, r);
-    let n = tokio::io::copy_buf(&mut reader, &mut writer).await?;
+    writer.write_all(&head).await?;
+    let n = head.len() as u64 + tokio::io::copy_buf(&mut reader, &mut writer).await?;
     writer.flush().await?;
     drop(writer);
     let mut file = file;
     file.seek(SeekFrom::Start(0))?;
-    Ok((file, n))
+    Ok((Spooled::File(file), n))
+}
+
+/// Largest payload [`spool`] keeps in memory.
+const MEM_SPOOL: u64 = 1 << 20;
+
+/// A spooled payload ([`spool`]): in memory or in an unlinked file.
+pub(crate) enum Spooled {
+    Mem(Cursor<Vec<u8>>),
+    File(File),
+}
+
+impl Read for Spooled {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Spooled::Mem(c) => c.read(buf),
+            Spooled::File(f) => f.read(buf),
+        }
+    }
+}
+
+impl Seek for Spooled {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        match self {
+            Spooled::Mem(c) => c.seek(pos),
+            Spooled::File(f) => f.seek(pos),
+        }
+    }
 }
 
 /// A read-write file under `dir` that is already unlinked.
@@ -545,12 +587,26 @@ pub(crate) fn prepare_add_unchecked(
 
 /// References must be valid (upstream: `queryValidPathId` throws).
 pub(crate) fn check_references(daemon: &Daemon, info: &ValidPathInfo) -> Result<(), OpError> {
-    for r in &info.info.references {
-        if *r != info.path && !daemon.is_valid(r)? {
-            return Err(daemon.invalid_path(r));
-        }
+    let refs: Vec<StorePath> = info
+        .info
+        .references
+        .iter()
+        .filter(|r| **r != info.path)
+        .cloned()
+        .collect();
+    if refs.is_empty() {
+        return Ok(());
     }
-    Ok(())
+    // One count for all of them (a `.drv` can have hundreds); which one is
+    // invalid only on failure.
+    if daemon.store.db().all_valid(&refs).map_err(op_err)? {
+        return Ok(());
+    }
+    let valid = daemon.valid_subset(&refs)?;
+    match refs.iter().find(|r| !valid.contains(*r)) {
+        Some(r) => Err(daemon.invalid_path(r)),
+        None => Ok(()),
+    }
 }
 
 /// `addToStore(info, nar)`: ingests a NAR from `reader`, verifies it
@@ -809,21 +865,27 @@ pub(crate) fn add_dump(
     optimise: bool,
 ) -> Result<ValidPathInfo, OpError> {
     let mut reader = BufReader::with_capacity(256 * 1024, reader);
+    let mut drv_text = None;
     let (ing, streamed) = match (dump, method) {
         (Dump::Nar, ContentAddressMethod::NixArchive | ContentAddressMethod::Git) => (
             daemon.store.ingest_nar(&mut reader, None).map_err(op_err)?,
             None,
         ),
         (Dump::Flat(size), ContentAddressMethod::Flat | ContentAddressMethod::Text) => {
-            // Hash the file while it is ingested.
+            // Hash the file while it is ingested; keep a `.drv`'s text for
+            // its invariant check (not read back from the CAS).
             let mut tee = HashingReader {
                 inner: &mut reader,
                 hasher: Some(Hasher::new(algo)),
+                keep: (name.ends_with(ekabuild_core::derivation::DRV_EXTENSION)
+                    && size <= KEEP_DRV_TEXT)
+                    .then(|| Vec::with_capacity(size as usize)),
             };
             let ing = daemon
                 .store
-                .ingest_nar(flat_nar(&mut tee, size), None)
+                .ingest_nar(flat_nar(&mut tee, size), Some(size))
                 .map_err(op_err)?;
+            drv_text = tee.keep.take();
             (ing, tee.hasher.take().map(Hasher::finish))
         }
         (Dump::Nar, _) => return Err(OpError::new("a flat dump must not be a NAR")),
@@ -843,7 +905,9 @@ pub(crate) fn add_dump(
     let mut info = ca_info(daemon, name, method, hash, references)?;
     roots.add(&info.path);
     let _guard = daemon.path_lock(&info.path);
-    if let Some(rec) = daemon.valid_record(&info.path)? {
+    if daemon.is_valid(&info.path)?
+        && let Some(rec) = daemon.valid_record(&info.path)?
+    {
         return Ok(rec.info);
     }
     // `addToStoreFromDump`: `autoGC()` before the path is written.
@@ -851,13 +915,17 @@ pub(crate) fn add_dump(
     check_references(daemon, &info)?;
     info.info.nar_hash = ing.nar().hash.clone();
     info.info.nar_size = ing.nar().size;
-    finish_add(daemon, &info, ing, optimise)
+    finish_add_text(daemon, &info, ing, optimise, drv_text)
 }
 
-/// Hashes what passes through.
+/// Largest `.drv` whose text an add keeps for its invariant check.
+const KEEP_DRV_TEXT: u64 = 16 << 20;
+
+/// Hashes (and optionally keeps) what passes through.
 struct HashingReader<R> {
     inner: R,
     hasher: Option<Hasher>,
+    keep: Option<Vec<u8>>,
 }
 
 impl<R: Read> Read for HashingReader<R> {
@@ -865,6 +933,9 @@ impl<R: Read> Read for HashingReader<R> {
         let n = self.inner.read(buf)?;
         if let Some(h) = &mut self.hasher {
             h.update(&buf[..n]);
+        }
+        if let Some(k) = &mut self.keep {
+            k.extend_from_slice(&buf[..n]);
         }
         Ok(n)
     }
@@ -954,9 +1025,18 @@ fn drv_outputs_pending(
         return Ok((BTreeMap::new(), Vec::new()));
     }
     let text = drv_text(daemon, path, root)?;
-    crate::build_ops::check_drv_invariants(daemon, path, &text, pending)?;
-    let outs = parse_drv_outputs(daemon, path, &text)?;
+    let outs = drv_outputs_of_text(daemon, path, &text, pending)?;
     Ok((outs, text))
+}
+
+/// [`drv_outputs_pending`] of a `.drv` whose text the caller has.
+fn drv_outputs_of_text(
+    daemon: &Daemon,
+    path: &StorePath,
+    text: &[u8],
+    pending: &std::collections::HashMap<StorePath, Vec<u8>>,
+) -> Result<BTreeMap<String, StorePath>, OpError> {
+    crate::build_ops::check_drv_invariants(daemon, path, text, pending)
 }
 
 /// Registers verified, ingested content as `info.path` (with its
@@ -972,25 +1052,85 @@ pub(crate) fn finish_add(
     ing: IngestedNar,
     optimise: bool,
 ) -> Result<ValidPathInfo, OpError> {
+    finish_add_text(daemon, info, ing, optimise, None)
+}
+
+/// [`finish_add`], with the text of a `.drv` if the caller kept it.
+fn finish_add_text(
+    daemon: &Daemon,
+    info: &ValidPathInfo,
+    ing: IngestedNar,
+    optimise: bool,
+    drv_text: Option<Vec<u8>>,
+) -> Result<ValidPathInfo, OpError> {
     let path = &info.path;
     let p = daemon.print(path);
+    let wb = write_behind(daemon);
+    let outputs = || match &drv_text {
+        Some(text) if path.is_derivation() => {
+            drv_outputs_of_text(daemon, path, text, &std::collections::HashMap::new())
+        }
+        _ => drv_outputs(daemon, path, ing.root()),
+    };
+    let stage = || {
+        daemon
+            .store
+            .stage_deferred(path, ing.root(), &daemon.store_dir_path)
+            .map_err(|e| store_err(daemon, path, e))
+    };
     let reg = Registration {
         path: path.clone(),
         info: Some(info.info.clone()),
-        drv_outputs: drv_outputs(daemon, path, ing.root())?,
+        drv_outputs: outputs()?,
     };
-    daemon
-        .store
-        .register_ingested(ing, &reg)
-        .map_err(|e| store_err(daemon, path, e))?;
-    if let Err(e) = materialise(daemon, path) {
+    // Write-behind (`ekabuild_store::writebehind`): the add is
+    // crash-consistent when it returns and durable after the flusher's
+    // next window; `fsync-store-paths` makes it durable first.
+    let staged = if wb { stage()? } else { None };
+    let ticket = if wb {
+        // One step when nothing is in the way (the common case).
+        let ing = match staged {
+            Some(st) => match daemon
+                .store
+                .commit_deferred(st, ing, &reg)
+                .map_err(|e| store_err(daemon, path, e))?
+            {
+                Ok((_, ticket)) => {
+                    drop(ticket);
+                    crate::optimise::auto_optimise_path(daemon, optimise, path);
+                    return daemon.query_path_info(path);
+                }
+                Err(ing) => ing,
+            },
+            None => ing,
+        };
+        daemon
+            .store
+            .register_ingested_deferred(ing, &reg, &daemon.store_dir_path)
+            .map_err(|e| store_err(daemon, path, e))?
+            .1
+    } else {
+        daemon
+            .store
+            .register_ingested(ing, &reg)
+            .map_err(|e| store_err(daemon, path, e))?;
+        None
+    };
+    if let Err(e) = materialise_as(daemon, path, ticket.is_some()) {
         if let Err(r) = daemon.store.unregister_cas_only(path) {
             eprintln!("warning: rolling back the registration of '{p}': {r}");
         }
         return Err(e);
     }
+    drop(ticket);
     crate::optimise::auto_optimise_path(daemon, optimise, path);
     daemon.query_path_info(path)
+}
+
+/// Whether single adds are committed by the write-behind flusher rather
+/// than synchronously (`fsync-store-paths`, `sync-before-registering`).
+fn write_behind(daemon: &Daemon) -> bool {
+    !(daemon.settings.fsync_store_paths || daemon.settings.sync_before_registering)
 }
 
 /// Materialises a registered path. Something already in the store dir
@@ -998,12 +1138,22 @@ pub(crate) fn finish_add(
 /// lock): as upstream's `addToStore`, it is deleted and the path written
 /// again.
 fn materialise(daemon: &Daemon, path: &StorePath) -> Result<(), OpError> {
+    materialise_as(daemon, path, false)
+}
+
+/// [`materialise`], for a deferred add with `deferred`.
+fn materialise_as(daemon: &Daemon, path: &StorePath, deferred: bool) -> Result<(), OpError> {
     let p = daemon.print(path);
     let run = || {
-        daemon
-            .store
-            .materialise(std::slice::from_ref(path), &daemon.store_dir_path)
-            .map_err(|e| store_err(daemon, path, e))
+        let paths = std::slice::from_ref(path);
+        if deferred {
+            daemon
+                .store
+                .materialise_deferred(paths, &daemon.store_dir_path)
+        } else {
+            daemon.store.materialise(paths, &daemon.store_dir_path)
+        }
+        .map_err(|e| store_err(daemon, path, e))
     };
     let report = run()?;
     let Some(f) = report.failed.first() else {

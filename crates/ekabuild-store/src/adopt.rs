@@ -414,6 +414,7 @@ impl Store {
             store_fd.as_fd(),
             &mut mreport,
             Some(&sizes),
+            true,
             &mut check,
         )?;
         report.files = mreport.files;
@@ -538,6 +539,7 @@ impl Store {
             tmp.fd(),
             &mut mreport,
             Some(&[item.info.info.nar_size]),
+            true,
         )?;
         if let Some(reason) = staged.failures.get(&0) {
             return Err(StoreError::Other(format!(
@@ -570,6 +572,9 @@ impl Store {
     /// mismatch ([`AdoptFailure::NarMismatch`]): its staging is dropped and
     /// nothing is registered. All items must be staged in one store dir.
     pub fn commit_staged(&self, staged: Vec<StagedTree>) -> Result<AdoptReport, StoreError> {
+        // No path becomes durably valid before a deferred add it may refer
+        // to (`crate::writebehind`).
+        self.write_behind().flush_completed()?;
         let mut report = AdoptReport::default();
         let Some(store_dir) = staged.first().map(|s| s.store_dir.clone()) else {
             return Ok(report);

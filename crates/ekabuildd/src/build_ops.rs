@@ -935,7 +935,7 @@ pub(crate) fn check_drv_invariants(
     path: &StorePath,
     text: &[u8],
     pending: &std::collections::HashMap<StorePath, Vec<u8>>,
-) -> Result<(), OpError> {
+) -> Result<std::collections::BTreeMap<String, StorePath>, OpError> {
     let sd = d.store_dir();
     let parse = |p: &StorePath, text: &[u8]| {
         let name = ekabuild_core::derivation::name_from_path(p).map_err(op_err)?;
@@ -959,8 +959,21 @@ pub(crate) fn check_drv_invariants(
     };
     masker
         .check_invariants_at(&drv, path)
-        .map(|_| ())
-        .map_err(|e| OpError::new(e.to_string()))
+        .map_err(|e| OpError::new(e.to_string()))?;
+    // Its hash as an input of later derivations (an evaluation adds them
+    // inputs first), from the input hashes just computed: saves reading
+    // and parsing it again from the store. A `.drv`'s path fixes its text,
+    // so the entry is right even if this add fails.
+    if let Ok(h) = masker.hash_input(&drv) {
+        d.masked_cache.insert(path.clone(), h);
+    }
+    let mut outs = std::collections::BTreeMap::new();
+    for (name, o) in &drv.outputs {
+        if let Some(p) = o.path(sd, &drv.name, name).map_err(op_err)? {
+            outs.insert(name.clone(), p);
+        }
+    }
+    Ok(outs)
 }
 
 // ---------------------------------------------------------------------

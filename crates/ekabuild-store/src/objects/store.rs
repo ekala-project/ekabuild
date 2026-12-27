@@ -829,23 +829,28 @@ impl ObjectStore {
     /// uncommitted object the caller depends on, the caller's transaction
     /// is self-contained even if a concurrent one fails.
     pub fn prepare_commit_set(&self, set: &CommitSet) -> Result<Vec<ObjectEntry>, ObjectError> {
-        let entries: Vec<ObjectEntry> = {
-            let pending = self.pending.read();
-            let mut seen = std::collections::HashSet::with_capacity(set.keys.len());
-            set.keys
-                .iter()
-                .filter(|k| seen.insert(**k))
-                .filter_map(|k| {
-                    pending.get(k).map(|p| ObjectEntry {
-                        kind: k.kind,
-                        digest: k.digest,
-                        location: p.loc,
-                    })
-                })
-                .collect()
-        };
+        let entries = self.pending_entries(set);
         self.sync()?;
         Ok(entries)
+    }
+
+    /// The entries of the objects in `set` that are still pending, **not**
+    /// synced: for a deferred add ([`crate::writebehind`]), whose pack
+    /// bytes the write-behind flusher syncs later.
+    pub(crate) fn pending_entries(&self, set: &CommitSet) -> Vec<ObjectEntry> {
+        let pending = self.pending.read();
+        let mut seen = std::collections::HashSet::with_capacity(set.keys.len());
+        set.keys
+            .iter()
+            .filter(|k| seen.insert(**k))
+            .filter_map(|k| {
+                pending.get(k).map(|p| ObjectEntry {
+                    kind: k.kind,
+                    digest: k.digest,
+                    location: p.loc,
+                })
+            })
+            .collect()
     }
 
     /// Drops committed rows from the pending set. Call only after they are

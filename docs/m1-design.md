@@ -47,6 +47,17 @@
   3. commit index rows plus path rows in one transaction.
 
   Orphaned pack bytes are allowed and get reclaimed by compaction (see below).
+- **Write-behind for single adds (concern 203, `ekabuild-store::writebehind`).** A serial client's `AddToStore` (an evaluation sends thousands) is *deferred*: the reply comes once the add is crash-consistent, and a background flusher makes it durable with the others of its window (50 ms, or 2048 paths, or 256 MiB): one pack `fdatasync`, one `syncfs` per store dir, then the paths' `unsynced_paths` rows are deleted (a relaxed write after the syncs). Per add, in order:
+  1. pack bytes written, not synced;
+  2. tree staged and published by `rename` (no `syncfs`);
+  3. one relaxed transaction (`synchronous=NORMAL`, as upstream's default): object rows, the path row (valid) and its `unsynced_paths` row.
+
+  Rules that keep the invariants:
+  - every durable commit that can make a path valid (`materialise`, `commit_outputs`, `commit_staged`, `replace_valid_content`) first flushes the deferred adds completed before it, so a durable path never refers to one a power loss can still take away;
+  - the WAL is a prefix of its commits, so a registration survives a power loss only together with its `unsynced_paths` row (until the flush that synced its data deleted it);
+  - on open, after the pack check below, every path with such a row is checked: valid only if its CAS content renders to its narHash **and** its tree hashes to it. A damaged or missing tree is written again from the CAS; lost CAS content makes the path invalid ("registered, no content"), and every valid path referring to an invalid one is made invalid too (re-materialised if its own content is intact). Then trees and packs are synced and the rows deleted.
+
+  **Guarantee**, against upstream's (`fsync-store-paths = false` and `synchronous = normal` by default: neither tree nor registration is synced when an add returns, and after a power loss a registration may survive without its files): a process crash loses nothing acknowledged; a power loss can lose the adds not yet covered by a WAL sync (a durable commit or a checkpoint; upstream likewise loses its WAL tail), but never leaves a valid path without its exact tree, its CAS content, or a valid closure. `fsync-store-paths` (or `sync-before-registering`) restores the synchronous commit per add. The power-loss loop (`tests/powerloss.rs`) runs deferred chains, damages their unsynced trees (`powerloss::simulate_power_loss`: removed, or a file cut) and checks every invariant after the open-time check.
 
 ## CAS reclamation (pack compaction)
 
@@ -99,5 +110,5 @@ The CAS is a **second copy** of the store's content, kept so closures and paths 
   - `realisations`
   - `schema_migrations`
   - The object-index tables are added by ekabuild-store in phase 2 as a migration.
-- **Concurrency:** one writer thread with group commit (a batch per transaction; durability set per batch), WAL, `temp_store=memory`, and a reader connection pool.
+- **Concurrency:** one writer thread with group commit (a batch per transaction; durability set per batch), WAL, `temp_store=memory`, and a reader connection pool. WAL checkpoints run on their own connection and thread (`PASSIVE`, requested every 16 commits), not inside the writer's `COMMIT` as `wal_autocheckpoint` would (a few ms every ~60 small commits that every queued write waited for; concern 203). With the power-loss hook (`sync_log`) the writer still checkpoints itself, noting the WAL first.
 - **`nixdb` (read-only).** Opens Nix's `db.sqlite` with `mode=ro` and the same VFS Nix uses (never `immutable=1`), using short read transactions. It iterates `ValidPaths`/`Refs`/`DerivationOutputs`/`Realisations`. Import copies metadata only; content is ingested from the filesystem by ekabuild-store.

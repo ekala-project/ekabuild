@@ -547,3 +547,58 @@ async fn repair_substitutes_corrupted_paths() {
         "{log}"
     );
 }
+
+/// A repairing substitution whose NAR differs from the registered one (a
+/// non-reproducible input-addressed path, concern 202): as upstream
+/// (`LocalStore::addToStore` with repair, then `updatePathInfo`), the
+/// path takes the substitute's contents and is re-registered with its
+/// narHash and narSize; its CAS copy follows, so a later check of the
+/// contents finds nothing wrong.
+#[tokio::test(flavor = "multi_thread")]
+async fn repair_reregisters_a_substitute_with_other_contents() {
+    let (old, new) = (Cache::new(), Cache::new());
+    let d = Daemon::start(&["--force-trusted"], "");
+    let sd = d.store_dir.clone();
+    old.init(&sd);
+    new.init(&sd);
+    let p = path("nondet", 31);
+    let (n1, n2) = (
+        file_nar(b"built on monday", false),
+        file_nar(b"built on tuesday!", false),
+    );
+    old.publish(&sd, info(&p, &n1, &[]), &n1, true, Compression::None);
+    new.publish(&sd, info(&p, &n2, &[]), &n2, true, Compression::None);
+    let mut c = d.connect().await;
+    c.call(&use_cache(&old, &[])).await.unwrap();
+    c.call(&Request::EnsurePath(p.clone())).await.unwrap();
+    let file = d.root().join("store").join(p.base_name());
+    assert_eq!(std::fs::read(&file).unwrap(), b"built on monday");
+
+    corrupt_cas_packs(&d);
+    corrupt_file(&d, &p, "", b"bad");
+    c.call(&use_cache(&new, &[])).await.unwrap();
+    let (log, r) = c
+        .call_logged(&Request::BuildPaths(BuildPathsRequest {
+            paths: vec![DerivedPath::Opaque(p.clone())],
+            mode: BuildMode::Repair,
+        }))
+        .await;
+    r.unwrap_or_else(|e| panic!("{e:?}\n{log}"));
+    assert_eq!(std::fs::read(&file).unwrap(), b"built on tuesday!");
+    let Response::PathInfo(Some(got)) = c.call(&Request::QueryPathInfo(p.clone())).await.unwrap()
+    else {
+        panic!("not valid")
+    };
+    assert_eq!(got.nar_hash, sha256(&n2));
+    assert_eq!(got.nar_size, n2.len() as u64);
+    // The tree, the registration and the CAS agree.
+    let (log, r) = c
+        .call_logged(&Request::VerifyStore(
+            ekabuild_wire::daemon::VerifyStoreRequest {
+                check_contents: true,
+                repair: false,
+            },
+        ))
+        .await;
+    assert!(matches!(r.unwrap(), Response::Bool(false)), "{log}");
+}

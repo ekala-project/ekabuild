@@ -254,6 +254,26 @@ pub(crate) fn query_states(
     Ok(out)
 }
 
+/// How many of `paths` (distinct) are in state `state`.
+pub(crate) fn count_in_state(
+    conn: &Connection,
+    paths: &[StorePath],
+    state: PathState,
+) -> Result<usize, DbError> {
+    let mut n = 0usize;
+    for chunk in paths.chunks(CHUNK) {
+        let placeholders = vec!["?"; chunk.len()].join(",");
+        let mut stmt = conn.prepare_cached(&format!(
+            "select count(*) from paths where state = {} and base_name in ({placeholders})",
+            state.as_i64()
+        ))?;
+        let names = chunk.iter().map(|p| p.base_name());
+        let c: i64 = stmt.query_row(rusqlite::params_from_iter(names), |r| r.get(0))?;
+        n += c as usize;
+    }
+    Ok(n)
+}
+
 pub(crate) fn query_path_from_hash_part(
     conn: &Connection,
     hash_part: &str,

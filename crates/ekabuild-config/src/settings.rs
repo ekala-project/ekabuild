@@ -761,6 +761,13 @@ pub struct DaemonSettings {
     pub build_poll_interval: u32,
     /// `keep-failed` (default `false`).
     pub keep_failed: bool,
+    /// `fsync-store-paths` (default `false`): every add is made durable
+    /// before it returns, instead of by ekabuild's write-behind flusher
+    /// (upstream: the path is fsynced before it is registered).
+    pub fsync_store_paths: bool,
+    /// `sync-before-registering` (default `false`): as
+    /// `fsync-store-paths` for ekabuild.
+    pub sync_before_registering: bool,
     /// `keep-going` (default `false`).
     pub keep_going: bool,
     /// `fallback` (default `false`).
@@ -919,6 +926,8 @@ impl DaemonSettings {
             timeout: 0,
             build_poll_interval: 5,
             keep_failed: false,
+            fsync_store_paths: false,
+            sync_before_registering: false,
             keep_going: false,
             fallback: false,
             substitute: true,
@@ -1021,6 +1030,8 @@ impl DaemonSettings {
             "timeout" => self.timeout = parse_int(n, value)?,
             "build-poll-interval" => self.build_poll_interval = parse_int(n, value)?,
             "keep-failed" => self.keep_failed = b(value)?,
+            "fsync-store-paths" => self.fsync_store_paths = b(value)?,
+            "sync-before-registering" => self.sync_before_registering = b(value)?,
             "keep-going" => self.keep_going = b(value)?,
             "fallback" => self.fallback = b(value)?,
             "substitute" => self.substitute = b(value)?,

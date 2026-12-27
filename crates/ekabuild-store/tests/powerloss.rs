@@ -4,6 +4,9 @@
 //! group commits of chains), cut packs and the WAL back to random lengths at or
 //! above their durable extents, reopen and check every invariant. Also the
 //! open-time recovery of index rows that point past the end of a pack.
+//! Deferred adds (write-behind, `ekabuild_store::writebehind`) run in the
+//! loop too: their unsynced trees are damaged by the simulation and the
+//! open-time check must restore every invariant.
 
 // Test-only file: helpers outside `#[test]` fns may unwrap too.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -99,7 +102,15 @@ fn parked_file(dir: &Path, seed: u64) -> PathBuf {
 /// its durable extent), says so, and waits to be killed; otherwise it runs
 /// until killed.
 fn child_main(dir: &Path, seed: u64, park_after: Option<u64>) {
-    let store = Store::open(dir.join("state"), config(dir)).unwrap();
+    // A parked child keeps its last deferred adds unsynced (no window
+    // passes); the others flush them every 50 ms, mid-run.
+    let mut cfg = config(dir);
+    if park_after.is_some() {
+        cfg = cfg.with_write_behind(
+            ekabuild_store::WriteBehindConfig::default().with_window(Duration::from_secs(3600)),
+        );
+    }
+    let store = Store::open(dir.join("state"), cfg).unwrap();
     // A second store, the "cache" that CAS substitutions copy records from.
     let cache = Store::open(
         dir.join(format!("cache-{seed}")),
@@ -144,6 +155,7 @@ fn child_main(dir: &Path, seed: u64, park_after: Option<u64>) {
         if n.is_multiple_of(3) {
             queued_chain(&store, &cache, &src, &target, n);
         }
+        deferred_chain(&store, &src, &target, n);
         done += 1;
         fs::write(progress_file(dir, seed), done.to_string()).unwrap();
         if park_after.is_some_and(|k| done >= k) {
@@ -183,6 +195,47 @@ fn batch_chain(store: &Store, src: &Path, target: &Path, n: u64) {
     }
     let r = store.materialise(&paths, target).unwrap();
     assert!(r.failed.is_empty(), "{:?}", r.failed);
+}
+
+/// First of the path numbers of deferred adds ([`deferred_chain`]).
+const DEFERRED_BASE: u64 = 2_000_000_000;
+
+/// Deferred adds (`ekabuild_store::writebehind`, a serial client's
+/// `AddToStore`): two paths, the second referring to the first, one in
+/// one step and one in two; valid at once, durable only after a flush.
+fn deferred_chain(store: &Store, src: &Path, target: &Path, n: u64) {
+    let mut prev: Option<StorePath> = None;
+    for k in 0..2u64 {
+        let m = DEFERRED_BASE + n * 10 + k;
+        let root = src.join(m.to_string());
+        build(&root, (n * 10 + k) % 100_000 + 29);
+        let nar = ekabuild_nar::dump_path(&root, Vec::new()).unwrap();
+        let p = sp(m);
+        let mut info = UnkeyedValidPathInfo::new(UnkeyedValidPathInfo::dummy_hash());
+        info.references.extend(prev.clone());
+        let ing = store.ingest_nar(&nar[..], None).unwrap();
+        let reg = Registration::new(p.clone(), Some(info));
+        if k == 0 {
+            let (_, ticket) = store.add_deferred(ing, &reg, target).unwrap().ok().unwrap();
+            drop(ticket);
+        } else {
+            let (_, ticket) = store.register_ingested_deferred(ing, &reg, target).unwrap();
+            let r = store
+                .materialise_deferred(std::slice::from_ref(&p), target)
+                .unwrap();
+            assert!(r.failed.is_empty(), "{:?}", r.failed);
+            drop(ticket);
+        }
+        prev = Some(p);
+    }
+}
+
+/// Whether `p` is a path of [`deferred_chain`].
+fn is_deferred(p: &StorePath) -> bool {
+    p.name()
+        .strip_prefix('p')
+        .and_then(|n| n.parse::<u64>().ok())
+        .is_some_and(|n| n >= DEFERRED_BASE)
 }
 
 /// The cold tier under crashes: a GC by liveness (row, then tree), then
@@ -385,6 +438,7 @@ fn power_loss_loop() {
     let mut rng = Rng(0xfeed);
     let (mut cut_packs, mut cut_wal, mut max_paths, mut cas_adopted) = (0, 0, 0, 0);
     let mut queued_adopted = 0;
+    let (mut trees_damaged, mut wb_rematerialised, mut wb_lost, mut deferred_valid) = (0, 0, 0, 0);
     for iter in 0..12u64 {
         // Kill points are chosen by progress, not wall-clock time, so the
         // loop does the same under load: even iterations are killed at a
@@ -434,7 +488,29 @@ fn power_loss_loop() {
 
         let store = Store::open(dir.join("state"), config(&dir)).unwrap();
         let rec = store.recovery_on_open();
-        assert!(!rec.repaired(), "iteration {iter}: {rec:?}");
+        // Only deferred adds may lose pack bytes their index rows point
+        // at: every other commit syncs the packs first.
+        assert!(
+            rec.paths_reset.iter().all(is_deferred),
+            "iteration {iter}: {rec:?}"
+        );
+        let wb = store.write_behind_recovery().clone();
+        assert!(
+            wb.invalidated
+                .iter()
+                .chain(&wb.rematerialised)
+                .all(is_deferred),
+            "iteration {iter}: {wb:?}"
+        );
+        trees_damaged += r.trees_damaged;
+        wb_rematerialised += wb.rematerialised.len();
+        wb_lost += rec.paths_reset.len() + wb.invalidated.len();
+        deferred_valid += store
+            .materialised_paths()
+            .unwrap()
+            .iter()
+            .filter(|p| is_deferred(p))
+            .count();
         let c = check_invariants(&store, Some(&dir.join("store"))).unwrap();
         assert!(c.is_clean(), "iteration {iter}: {:?}", c.problems);
         max_paths = max_paths.max(c.paths_rendered);
@@ -454,12 +530,15 @@ fn power_loss_loop() {
             .count();
         eprintln!(
             "power-loss iteration {iter}: {} paths, {} objects, {} materialised; \
-             packs cut {:?}, WAL {:?}",
+             packs cut {:?}, WAL {:?}; unsynced trees {} (damaged {}), \
+             write-behind {wb:?}",
             c.paths_rendered,
             c.objects_read,
             c.materialised_checked,
             r.packs.iter().map(|t| t.lost()).collect::<Vec<_>>(),
             r.wal.as_ref().map(|w| (w.len, w.durable, w.new_len)),
+            r.unsynced_trees,
+            r.trees_damaged,
         );
     }
     assert!(max_paths > 0, "the child never committed a path");
@@ -472,6 +551,12 @@ fn power_loss_loop() {
         "the child never adopted a chain in a queued group commit"
     );
     assert!(cut_packs > 0, "no pack was ever cut");
+    assert!(deferred_valid > 0, "no deferred add ever survived");
+    assert!(trees_damaged > 0, "no unsynced tree was ever damaged");
+    assert!(
+        wb_rematerialised + wb_lost > 0,
+        "the open-time check of deferred adds never repaired anything"
+    );
     let _ = cut_wal;
     let _ = make_tree_writable(&dir);
 }

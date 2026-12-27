@@ -64,6 +64,7 @@ mod syncfs;
 pub mod testutil;
 pub mod tmpdir;
 mod verify;
+pub mod writebehind;
 
 pub use adopt::{AdoptFailure, AdoptOutcome, AdoptPath, AdoptReport, AdoptTicket, StagedTree};
 pub use coexist::{Coexistence, NixCoexist, StoreMode};
@@ -85,3 +86,4 @@ pub use store::CasRepair;
 pub use store::{Store, StoreConfig};
 pub use tmpdir::StoreTmpDir;
 pub use verify::dump_digest;
+pub use writebehind::{DeferredStage, WriteBehindConfig, WriteBehindRecovery, WriteBehindTicket};

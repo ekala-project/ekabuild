@@ -7,7 +7,7 @@
 - **An evaluation re-uploads every source tree on every run.** The client sends the full NAR whether or not the daemon has it: a 212 MB nixpkgs checkout via `builtins.path` costs 212 MB on the socket each time, and a NixOS eval re-sends 600 source paths (41.5 MB) on a warm store. Only `.drv`s are skipped when already valid (the client asks `IsValidPath` first).
 - **Most of what is re-sent is already in the store, verbatim.** 591 of the NixOS eval's 613 non-`.drv` paths are files or directories of the nixpkgs tree being evaluated; the largest remaining path (an 18.3 MB filtered `source`) is a union of unchanged nixpkgs subtrees (`nixos/modules` 15.4 MB, `nixos/doc`, most of `lib/`). A nixpkgs bump changes 4% of the tree.
 - **A tree upload by root would send 4.3% of the NAR for a nixpkgs bump** (9.1 MB instead of 212 MB: 7.1 MB of zstd blobs plus a 2.1 MB `DirRef` manifest). This meets §7's internal exit (≤ 10%).
-- **Over today's worker protocol, ekabuildd is slower than the C++ daemon on a cold eval**: 19.8 s against 3.2 s (best runs) for a NixOS eval of 4,554 adds, because every add is a durable commit (≈ 1 `fsync`, 1 `fdatasync` and 2 `syncfs` per path). §7's other exit ("cold upload ≥ 4× faster than the C++ daemon") is far off; that is group-commit work (concern 96, ESL §4.3), not WP15's.
+- **Over today's worker protocol, ekabuildd was slower than the C++ daemon on a cold eval**: 19.8 s against 3.2 s (best runs) for a NixOS eval of 4,554 adds, because every add was a durable commit (≈ 1 `fsync`, 1 `fdatasync` and 2 `syncfs` per path). **Fixed after WP15 (concern 203, [below](#write-behind-for-single-adds-concern-203))**: single adds are now made durable behind the reply, a window at a time; the cold NixOS eval takes 3.6–3.8 s against 2.4–2.9 s for C++ (medians, 1.3–1.5×; was 15.8 s on the same runs). §7's other exit ("cold upload ≥ 4× faster than the C++ daemon") still needs a protocol change.
 - **The `(root → narHash)` cache works and is cheap**, but it saves little for unmodified clients: when the bytes arrive, the SHA-256 is computed in the same pass as the ingest anyway. It does remove the second walk of Git-hashed (and `nar:sha512`, …) adds: 1.46 s → 2 µs for the nixpkgs tree's `git:sha1` in-process, and ~0.5 s off the wall time of a re-add under a new name. Its real job is to make a tree upload by root possible: the daemon's narHash of a known root goes from a 0.7 s render to a 2 µs lookup.
 
 ## The benchmark
@@ -82,7 +82,7 @@ The client alone, for tree A: `nix-store --dump` 0.36 s, `nix-hash --type sha256
 Reading:
 - **Unchanged re-add (`src-same`)**: ekabuildd 1.1 s against 2.0 s for C++. It writes nothing (all objects deduplicate, the path is valid) and the in-process ingest of an unchanged nixpkgs is 0.34 s (below). What remains is the client's NAR walk (~0.4 s), the 212 MB over the pipe and the ingest's SHA-256 + BLAKE3. **No daemon change removes the transfer and the client's walk; only a protocol change does.**
 - **Cold adds (`src-cold`, `src-bump`, `git-cold`)**: ekabuildd writes every new tree twice (CAS packs, then the materialised store dir) and syncs it; the C++ daemon writes once and does not sync. A known trade-off (Decision 3, durability), large here because the trees are 92k entries.
-- **NixOS eval (`nixos-cold`)**: 6.2× slower than C++. An `strace` of one run counted 4,132 `fsync`, 3,810 `fdatasync` and 7,866 `syncfs` for 4,554 adds (11 s of the run in `syncfs` alone, traced): every serial `AddToStore` is a durable registration plus a two-`syncfs` materialisation. This is the per-path commit cost of concern 96, and the case ESL §4.3 estimated at "10–50 s for a cold NixOS eval" if done per `.drv`; measured here, ~17 s. It is the largest cost ekabuildd adds to an eval today, and the first thing to fix before §7's "≥ 4× faster" exit can be met.
+- **NixOS eval (`nixos-cold`)**: 6.2× slower than C++. An `strace` of one run counted 4,132 `fsync`, 3,810 `fdatasync` and 7,866 `syncfs` for 4,554 adds (11 s of the run in `syncfs` alone, traced): every serial `AddToStore` is a durable registration plus a two-`syncfs` materialisation. This is the per-path commit cost of concern 96, and the case ESL §4.3 estimated at "10–50 s for a cold NixOS eval" if done per `.drv`; measured here, ~17 s. It is the largest cost ekabuildd adds to an eval today, and the first thing to fix before §7's "≥ 4× faster" exit can be met. *(Before concern 203's fix; see below.)*
 - **`git-rename`**: ~0.5 s faster with the cache (minima 3.54 against 4.02, medians 4.43 against 5.71): the second walk of the CAS for the Git hash is gone (below).
 
 ## The `(root → narHash)` cache
@@ -124,9 +124,38 @@ Only what the numbers support; the proposal itself is D5's and is not drafted he
 
 Caveats for any such claim: the estimate uses SHA-256 Merkle trees of the `directory.v1` shape and a 41-byte-per-entry manifest, not an implementation (that is WP17); bump sizes depend on what changed (16.6 MB of A → B's 34.3 MB is `hackage-packages.nix` alone, which byte deltas would shrink further); and the client's own cost (hashing every file with BLAKE3 as well as SHA-256) is not measured here. iets's figures ("212 MB → ~5 MB", `research/iets-inspiration.md` §4c) are of the same order as the 9.1 MB measured.
 
+## Write-behind for single adds (concern 203)
+
+*Run 2026-12-26 evening, same machine and client; other agents' jobs still running (load 2–7), so medians of 5 rounds, C++ and ekabuildd interleaved per round. `ekabuild` is the tree with the change, `base` the build just before it.*
+
+| `nixos-cold` (median / min) | C++ | ekabuildd | base |
+|---|---:|---:|---:|
+| run 1 (load ≈ 2–4) | 2.45 / 2.43 | **3.60 / 3.58** | 15.98 / 14.80 |
+| run 2 (load ≈ 4–7) | 2.90 / 2.36 | **3.81 / 3.54** | 15.79 / 15.53 |
+
+`nixos-warm`: 1.87 s against 1.61 s for C++ (base 2.17 s). The gate (≤ 1.5× C++, ≤ 4.8 s) holds in both runs.
+
+**What upstream guarantees per add.** `LocalStore::addToStore`/`addToStoreFromDump` (`nix:src/libstore/local-store.cc`) restore the tree and register it; `fsync-store-paths` defaults to `false` (no fsync of the tree) and the DB runs `pragma synchronous = normal` in WAL mode (`fsync-metadata` true), so a commit is not synced either. A process crash loses nothing; a power loss may lose the WAL tail and may also keep a registration whose files never reached the disk (nothing orders them).
+
+**What ekabuildd does now** (`ekabuild-store::writebehind`, docs/m1-design.md "Write-behind"): an `AddToStore`/`AddToStoreNar` (and the single-path commits of NAR substitution and remote import, which share `add::finish_add`) writes pack bytes, stages and publishes the tree, and commits **one** relaxed transaction (object rows, path row valid, an `unsynced_paths` row), then replies. A flusher syncs a window of them (50 ms, 2048 paths or 256 MiB): one pack `fdatasync`, one `syncfs`, then deletes their rows. Every durable commit that can make a path valid flushes the deferred adds first. On open, paths still listed are checked (CAS render and tree hash against the narHash) and repaired or invalidated with their referrers. So the crash guarantee is **above** upstream's: valid ⇒ exact tree and CAS content, closure intact, after a process crash or a power loss; only not-yet-synced adds can be lost, as upstream's WAL tail. `fsync-store-paths = true` (or `sync-before-registering`) restores the synchronous commit per add.
+
+**Where the time went**, per add before → after (in-process timers, one cold eval):
+- 2 `syncfs`, 1 pack `fdatasync`, 1 WAL `fsync` → none on the reply path (the flusher pays ~20 per second of adds);
+- two DB writes and a read (register cas-only, mark valid) → one write (`Store::add_deferred`);
+- SQLite's automatic checkpoint inside `COMMIT` (≈ 5–10 ms every ~60 adds, on the writer thread every add waits for) → a checkpointer thread on its own connection (ekabuild-db);
+- `IsValidPath` and the reference check read whole records (references parsed) → a state count (`all_valid`), one query per add;
+- a `.drv` was read back from the CAS and parsed twice, and its masked hash computed again when used as an input → its text is kept from the dump, parsed once, its input hash cached;
+- flat dumps of known size went through the parallel ingest pipeline (two thread spawns per add) and were spooled to a file on disk → sequential ingest, spooled in memory up to 1 MiB;
+- the single-path materialisation went through rayon (three pool hand-offs) → the calling thread;
+- the `--stdio` proxy copied through tokio's blocking pool (a hand-off per read and write) → two plain threads.
+
+What is left (≈ 0.3 ms per add over C++): zstd and BLAKE3 of every file, the CAS read-back that stages the tree, and the larger transaction (object rows, sampling and inventory triggers).
+
+Crash evidence: `ekabuild-store` `tests/powerloss.rs` `power_loss_loop` now runs deferred chains (one-step and two-step) in its child; `simulate_power_loss` removes or cuts the trees no `syncfs` covered (`trees.unsynced` note), cuts packs and the WAL as before, and every invariant (`check_invariants`: renders, objects, valid ⇒ exact tree, closure, cold tier) holds after the open-time check; one run (12 kills) had 24 unsynced trees listed, 6 damaged, 5 paths re-materialised by the open-time check. `tests/writebehind.rs` covers the flusher, close, flush-before-durable, damaged/missing trees, and lost content invalidating a referrer whose own content was durable.
+
 ## Follow-ups
 
-- Group commit for serial `AddToStore` (ESL §4.3; concern 96): the cold NixOS eval spends most of its time in per-path syncs.
+- ~~Group commit for serial `AddToStore`~~: done as write-behind (concern 203, below).
 - A persistent cache: the in-memory cache is empty after a restart. The `paths` table already holds `(root, narHash)` for every registered path, but has no index on the root columns; an index (a store migration, numbered in landing order) would make it a persistent lower tier. A `narHash → root` lookup (for "subpath of the tree whose narHash is H", iets-inspiration §4c) needs an index on `nar_hash` too.
 - Adoption's staging render (`ekabuild-store/src/adopt.rs`, WP11) could skip the render hash when the cache holds the manifest's root with the statement's narHash; left alone, because adoption is the place that verifies substituted content.
 - A flake app `bench-eval-upload` once `flake.nix` is free.

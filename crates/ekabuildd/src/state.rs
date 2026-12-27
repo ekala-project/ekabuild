@@ -208,8 +208,12 @@ impl Daemon {
             .filter(|r| r.state == PathState::Materialised))
     }
 
+    /// Whether `p` is valid (its state only, not its whole record).
     pub(crate) fn is_valid(&self, p: &StorePath) -> Result<bool, OpError> {
-        Ok(self.valid_record(p)?.is_some())
+        self.store
+            .db()
+            .all_valid(std::slice::from_ref(p))
+            .map_err(op_err)
     }
 
     /// `queryPathInfo`, failing with upstream's `InvalidPath` message.

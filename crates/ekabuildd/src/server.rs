@@ -966,6 +966,16 @@ async fn shared_server(args: &Args, paths: &NixPaths) -> Result<UnixStream, BoxE
 /// feature list (≥ 1.38) gains [`FEATURE_EKABUILD_FORCE_UNTRUSTED`] so the
 /// daemon distrusts the session, in place of upstream's in-process proxy.
 async fn forward_stdio(sock: UnixStream, untrusted: bool) -> Result<(), BoxError> {
+    if !untrusted {
+        // Nothing to rewrite: two plain threads copying with blocking
+        // reads and writes. Every request and reply of a serial client
+        // (an evaluation sends thousands) crosses this proxy; tokio's
+        // stdin and stdout go through its blocking pool, a hand-off per
+        // read and write.
+        let sock = sock.into_std()?;
+        sock.set_nonblocking(false)?;
+        return tokio::task::spawn_blocking(move || forward_stdio_threads(sock)).await?;
+    }
     let (mut from, mut to) = sock.into_split();
     let mut stdin = tokio::io::stdin();
     let mut stdout = tokio::io::stdout();
@@ -1027,6 +1037,57 @@ async fn forward_stdio(sock: UnixStream, untrusted: bool) -> Result<(), BoxError
         }
     }
     Ok(())
+}
+
+/// [`forward_stdio`]'s copy loop, on two threads: returns when standard
+/// input closes (an error if the daemon side closes first).
+fn forward_stdio_threads(sock: std::os::unix::net::UnixStream) -> Result<(), BoxError> {
+    use std::io::Write as _;
+    let mut down_sock = sock.try_clone()?;
+    let (tx, rx) = std::sync::mpsc::channel::<Result<bool, std::io::Error>>();
+    let tx_down = tx.clone();
+    std::thread::Builder::new()
+        .name("ekabuild-stdio-down".into())
+        .spawn(move || {
+            let mut out = std::io::stdout().lock();
+            let r = copy_flushing(&mut down_sock, &mut out).map(|()| false);
+            let _ = tx_down.send(r);
+        })?;
+    let mut up_sock = sock;
+    std::thread::Builder::new()
+        .name("ekabuild-stdio-up".into())
+        .spawn(move || {
+            let mut input = std::io::stdin().lock();
+            let r = std::io::copy(&mut input, &mut up_sock)
+                .and_then(|_| up_sock.flush())
+                .map(|()| true);
+            let _ = tx.send(r);
+        })?;
+    match rx.recv() {
+        Ok(Ok(true)) => Ok(()),
+        Ok(Ok(false)) => Err("unexpected EOF from daemon socket".into()),
+        Ok(Err(e)) => Err(e.into()),
+        Err(_) => Err("stdio forwarding threads stopped".into()),
+    }
+}
+
+/// Copies `from` to `to` until EOF, flushing after every read (`to` may
+/// buffer, as stdout does).
+fn copy_flushing(
+    from: &mut impl std::io::Read,
+    to: &mut impl std::io::Write,
+) -> std::io::Result<()> {
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = match from.read(&mut buf) {
+            Ok(0) => return Ok(()),
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        to.write_all(&buf[..n])?;
+        to.flush()?;
+    }
 }
 
 #[cfg(test)]

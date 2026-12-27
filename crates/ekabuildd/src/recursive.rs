@@ -725,7 +725,10 @@ impl OpHandler for RestrictedSession {
         .await
         .map_err(|e| OpError::new(format!("internal error: {e}")))?
         .map_err(op_err)?;
-        let mut spooled = Payload::from_reader(tokio::fs::File::from_std(file));
+        let mut spooled = match file {
+            crate::add::Spooled::Mem(c) => Payload::from_reader(c),
+            crate::add::Spooled::File(f) => Payload::from_reader(tokio::fs::File::from_std(f)),
+        };
         let info = self
             .inner
             .add_to_store(

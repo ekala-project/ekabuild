@@ -64,7 +64,7 @@ fn migrates_a_v5_db_to_v6() {
         db.checkpoint().unwrap();
     }
     let store = Store::open(&state, StoreConfig::isolated()).unwrap();
-    assert_eq!(version(&store), 6);
+    assert_eq!(version(&store), STORE_MIGRATIONS.last().unwrap().version);
     assert_eq!(STORE_MIGRATIONS[5].version, 6);
     assert_eq!(STORE_MIGRATIONS[5].name, "build-history");
     assert_eq!(store.build_history_len().unwrap(), 0);
@@ -74,7 +74,7 @@ fn migrates_a_v5_db_to_v6() {
     drop(store);
     // Reopening keeps the rows and does not migrate again.
     let store = Store::open(&state, StoreConfig::isolated()).unwrap();
-    assert_eq!(version(&store), 6);
+    assert_eq!(version(&store), STORE_MIGRATIONS.last().unwrap().version);
     assert_eq!(store.build_history_len().unwrap(), 1);
 }
 

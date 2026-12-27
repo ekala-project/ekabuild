@@ -378,24 +378,8 @@ impl NarIngest for RepairIngest {
             .valid_record(&self.info.path)
             .map_err(sink_err)?
             .ok_or_else(|| SinkError::from(format!("path '{shown}' is not valid")))?;
-        if verified.nar_hash != rec.info.info.nar_hash
-            || verified.nar_size != rec.info.info.nar_size
-        {
-            // Upstream re-registers the path with the substitute's
-            // metadata; ekabuild keeps the registration (concern 202).
-            return Err(format!(
-                "cannot repair '{shown}' from a substitute with different contents \
-                 (NAR hash '{}', registered '{}')",
-                verified
-                    .nar_hash
-                    .to_string_as(ekabuild_core::HashFormat::Nix32, true),
-                rec.info
-                    .info
-                    .nar_hash
-                    .to_string_as(ekabuild_core::HashFormat::Nix32, true)
-            )
-            .into());
-        }
+        let differs = verified.nar_hash != rec.info.info.nar_hash
+            || verified.nar_size != rec.info.info.nar_size;
         let x = tmp.path().join("x");
         let opts = ekabuild_build::register::CanonOptions {
             uid_range: None,
@@ -407,12 +391,54 @@ impl NarIngest for RepairIngest {
             &mut ekabuild_build::register::InodesSeen::new(),
         )
         .map_err(|e| SinkError::from(e.to_string()))?;
-        ekabuild_store::swap::swap_path_into_place(
-            &d.store_dir_path,
-            &x,
-            self.info.path.base_name(),
-        )
-        .map_err(|e| SinkError::from(format!("repairing '{shown}': {e}")))?;
+        let swap = || {
+            ekabuild_store::swap::swap_path_into_place(
+                &d.store_dir_path,
+                &x,
+                self.info.path.base_name(),
+            )
+            .map_err(|e| SinkError::from(format!("repairing '{shown}': {e}")))
+        };
+        if differs {
+            // A substitute with other contents (a non-reproducible
+            // input-addressed path): as upstream, the path is re-registered
+            // with the substitute's narHash, narSize, signatures and CA
+            // (`LocalStore::addToStore` with repair → `updatePathInfo`).
+            // Its CAS content is replaced too.
+            let reader = ekabuild_nar::DumpReader::new(
+                tmp.fd(),
+                b"x",
+                ekabuild_nar::DumpOptions {
+                    require_canonical: true,
+                },
+            )
+            .map_err(|e| SinkError::from(format!("reading the substitute of '{shown}': {e}")))?;
+            let ing = d
+                .store
+                .ingest_nar(reader, Some(verified.nar_size))
+                .map_err(|e| SinkError::from(format!("repairing '{shown}': {e}")))?;
+            if ing.nar().hash != verified.nar_hash || ing.nar().size != verified.nar_size {
+                return Err(format!(
+                    "the restored substitute of '{shown}' does not match its NAR hash"
+                )
+                .into());
+            }
+            d.store
+                .replace_valid_content(
+                    &d.store_dir_path,
+                    &self.info.path,
+                    ing,
+                    &self.info.info,
+                    || {
+                        swap()
+                            .map(drop)
+                            .map_err(|e| ekabuild_store::StoreError::Other(e.to_string()))
+                    },
+                )
+                .map_err(|e| SinkError::from(format!("repairing '{shown}': {e}")))?;
+        } else {
+            swap()?;
+        }
         tmp.remove()
             .map_err(|e| SinkError::from(format!("removing a temporary directory: {e}")))?;
         d.subst.note_substituted();
