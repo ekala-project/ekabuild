@@ -26,6 +26,54 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 
+/// A free UDP port on loopback for a daemon's `peer-listen`.
+///
+/// Not an ephemeral one: a port the kernel just handed out (`bind` to port
+/// 0) and released is free for the next ephemeral bind of any process
+/// until the daemon binds it, and iroh endpoints (other tests' daemons and
+/// dial-only connectors) bind several each, so under parallel tests the
+/// daemon could find it taken, or a peer dial reach another test's
+/// endpoint. Ports are picked below the kernel's ephemeral range
+/// (`ip_local_port_range`), and reserved across concurrent test processes
+/// by a lock on `$TMPDIR/ekabuild-test-ports/<port>`, held until this
+/// process exits (two processes did pick the same port without it).
+pub fn free_udp_port() -> u16 {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    static HELD: Mutex<Vec<std::fs::File>> = Mutex::new(Vec::new());
+    let low: u32 = std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
+        .ok()
+        .and_then(|s| s.split_whitespace().next()?.parse().ok())
+        .unwrap_or(32768);
+    let (base, span) = (10_000u32, low.saturating_sub(10_000).max(1));
+    let locks = std::env::temp_dir().join("ekabuild-test-ports");
+    std::fs::create_dir_all(&locks).unwrap();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .subsec_nanos();
+    let seed = std::process::id()
+        .wrapping_mul(2_654_435_761)
+        .wrapping_add(nanos);
+    for _ in 0..1000 {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let port = base + seed.wrapping_add(n.wrapping_mul(7919)) % span;
+        let port = u16::try_from(port).unwrap();
+        let Ok(f) = std::fs::File::create(locks.join(port.to_string())) else {
+            continue;
+        };
+        if f.try_lock().is_err() {
+            continue;
+        }
+        if std::net::UdpSocket::bind(("127.0.0.1", port)).is_ok() {
+            HELD.lock().unwrap().push(f);
+            return port;
+        }
+    }
+    panic!("no free UDP port below {low}");
+}
+
 /// A running daemon with its private directories.
 pub struct Daemon {
     pub child: Child,

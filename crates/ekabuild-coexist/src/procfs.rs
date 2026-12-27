@@ -91,11 +91,48 @@ fn parse_dev_ino(s: &str) -> Option<FileId> {
     Some(FileId { major, minor, ino })
 }
 
-/// Reads and parses `/proc/locks`.
+/// Reads of `/proc/locks` before [`read_proc_locks`] settles for the last.
+const PROC_LOCKS_READS: usize = 16;
+
+/// Reads and parses `/proc/locks`: a consistent snapshot, as far as the
+/// kernel allows.
+///
+/// The kernel (`fs/locks.c:locks_start`, a `seq_file`) holds the lock list
+/// only for one `read(2)`, which returns at most a page, and the next read
+/// resumes at the same *ordinal*: a lock taken or released meanwhile
+/// shifts the list, so a line is repeated or skipped (seen under parallel
+/// tests: our own lock listed twice). And `fs::read_to_string` starts
+/// with a 32-byte probe read, so even a short file took several reads.
+/// Each pass here reads in page-sized-or-larger chunks, and the listing is
+/// read again until two passes agree (ignoring the ordinals), at most
+/// [`PROC_LOCKS_READS`] times; under constant churn the last pass is
+/// returned.
 pub fn read_proc_locks() -> Result<Vec<LockEntry>> {
     let path = "/proc/locks";
-    let text = fs::read_to_string(path).map_err(|e| Error::io("read", path, e))?;
-    Ok(parse_proc_locks(&text))
+    let read = || -> Result<Vec<LockEntry>> {
+        use std::io::Read as _;
+        let mut f = fs::File::open(path).map_err(|e| Error::io("open", path, e))?;
+        let mut buf = Vec::with_capacity(64 << 10);
+        f.read_to_end(&mut buf)
+            .map_err(|e| Error::io("read", path, e))?;
+        Ok(parse_proc_locks(&String::from_utf8_lossy(&buf)))
+    };
+    let same = |a: &[LockEntry], b: &[LockEntry]| {
+        a.len() == b.len()
+            && a.iter().zip(b).all(|(x, y)| {
+                (x.blocked, &x.kind, x.exclusive, x.pid, x.file)
+                    == (y.blocked, &y.kind, y.exclusive, y.pid, y.file)
+            })
+    };
+    let mut prev = read()?;
+    for _ in 1..PROC_LOCKS_READS {
+        let next = read()?;
+        if same(&prev, &next) {
+            return Ok(next);
+        }
+        prev = next;
+    }
+    Ok(prev)
 }
 
 /// `__SO_ACCEPTCON` in the flags column: the socket is listening.

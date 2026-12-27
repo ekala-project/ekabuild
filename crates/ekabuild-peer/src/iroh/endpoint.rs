@@ -218,7 +218,14 @@ pub async fn bind(cfg: &EndpointConfig, accept: Option<AllowList>) -> Result<End
     if let Some(allow) = accept {
         b = b.alpns(vec![ALPN.to_vec()]).hooks(allow);
     }
-    b.bind().await.map_err(|e| {
+    b.bind().await.map_err(|err| {
+        // iroh's message alone ("Failed to bind sockets") hides the cause.
+        let mut e = err.to_string();
+        let mut src = std::error::Error::source(&err);
+        while let Some(s) = src {
+            e = format!("{e}: {s}");
+            src = s.source();
+        }
         let at: Vec<String> = cfg.listen.iter().map(ToString::to_string).collect();
         if at.is_empty() {
             format!("cannot start the peer endpoint: {e}")

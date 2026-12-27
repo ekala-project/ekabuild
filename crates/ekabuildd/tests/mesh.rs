@@ -27,7 +27,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use common::Client;
+use common::{Client, free_udp_port};
 use ekabuild_core::derivation::{
     Derivation, DerivationError, DerivationInputs, DerivationOutput, ExperimentalFeatures,
     MaskedHashCache, Masker,
@@ -131,10 +131,12 @@ impl Peer {
         }
         let child = cmd.spawn().unwrap();
         self.child = Some(child);
+        // Ready once the socket accepts a connection (it exists a moment
+        // before it listens).
         let t0 = Instant::now();
-        while !self.socket().exists() {
+        while std::os::unix::net::UnixStream::connect(self.socket()).is_err() {
             if let Some(st) = self.child.as_mut().unwrap().try_wait().unwrap() {
-                panic!("daemon exited: {st}");
+                panic!("daemon exited: {st}\n{}", self.log());
             }
             assert!(t0.elapsed() < Duration::from_secs(30), "no socket");
             std::thread::sleep(Duration::from_millis(20));
@@ -142,6 +144,18 @@ impl Peer {
     }
 
     async fn connect(&self) -> Client {
+        if let Err(e) = tokio::net::UnixStream::connect(self.socket()).await {
+            let alive = self.child.as_ref().is_some_and(|c| {
+                rustix::process::test_kill_process(
+                    rustix::process::Pid::from_raw(i32::try_from(c.id()).unwrap()).unwrap(),
+                )
+                .is_ok()
+            });
+            panic!(
+                "cannot connect to the daemon (alive: {alive}): {e}\n{}",
+                self.log()
+            );
+        }
         Client::handshake(
             &self.socket(),
             &WorkerVersion::latest(),
@@ -171,15 +185,6 @@ impl Drop for Peer {
     fn drop(&mut self) {
         self.stop();
     }
-}
-
-/// A free UDP port on loopback (for `peer-listen`).
-fn free_udp_port() -> u16 {
-    std::net::UdpSocket::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
 }
 
 /// An input-addressed derivation running `script` with `/bin/sh`.

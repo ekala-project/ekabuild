@@ -141,10 +141,33 @@ impl Cache {
     }
 }
 
-/// The holder's shared state. Deltas depend only on content, so one cache
-/// serves every daemon of the process (tests run several).
+/// The holder's delta records, one cache per daemon: a record is served
+/// only by a daemon that held both blobs when it was computed. (A cache
+/// shared by every daemon of the process let one test's holder answer for
+/// a base it never held.)
+pub(crate) struct DeltaCache(Mutex<Cache>);
+
+impl Default for DeltaCache {
+    fn default() -> Self {
+        Self(Mutex::new(Cache {
+            cap: CACHE_BYTES,
+            ..Cache::default()
+        }))
+    }
+}
+
+impl std::fmt::Debug for DeltaCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let c = self.0.lock();
+        f.debug_struct("DeltaCache")
+            .field("records", &c.map.len())
+            .field("bytes", &c.bytes)
+            .finish()
+    }
+}
+
+/// The holder's process-wide bounds (CPU and memory).
 struct Holder {
-    cache: Mutex<Cache>,
     slots: Semaphore,
     memory: Budget,
 }
@@ -152,10 +175,6 @@ struct Holder {
 fn holder() -> &'static Holder {
     static H: OnceLock<Holder> = OnceLock::new();
     H.get_or_init(|| Holder {
-        cache: Mutex::new(Cache {
-            cap: CACHE_BYTES,
-            ..Cache::default()
-        }),
         slots: Semaphore::new(COMPUTE_SLOTS),
         memory: Budget::new(HOLD_MEMORY),
     })
@@ -212,7 +231,7 @@ async fn record_for(
 ) -> Option<Arc<Vec<u8>>> {
     let h = holder();
     let key = (w.base, w.target, level);
-    if let Some(r) = h.cache.lock().get(&key) {
+    if let Some(r) = d.delta_cache.0.lock().get(&key) {
         stats.lock().cached += 1;
         return Some(r);
     }
@@ -249,7 +268,7 @@ async fn record_for(
         Ok(r) => {
             stats.lock().computed += 1;
             let r = Arc::new(r);
-            h.cache.lock().put(key, Arc::clone(&r));
+            d.delta_cache.0.lock().put(key, Arc::clone(&r));
             Some(r)
         }
         Err(e) => {

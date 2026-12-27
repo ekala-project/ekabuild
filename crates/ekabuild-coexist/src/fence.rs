@@ -260,16 +260,20 @@ mod tests {
             rustix::fs::flock(&f, FlockOperation::LockShared).unwrap();
             tx.send(()).unwrap();
         });
+        // The waiter shows up as a blocked entry (once its thread has run:
+        // polled, not a fixed sleep, as a loaded machine may take a while).
+        let t0 = Instant::now();
+        while !read_proc_locks()
+            .unwrap()
+            .iter()
+            .any(|l| l.file == fence.file_id() && l.blocked && !l.exclusive)
+        {
+            assert!(t0.elapsed() < Duration::from_secs(60), "no blocked waiter");
+            std::thread::sleep(Duration::from_millis(10));
+        }
         assert!(
-            rx.recv_timeout(Duration::from_millis(300)).is_err(),
+            rx.recv_timeout(Duration::from_millis(100)).is_err(),
             "LOCK_SH got through the fence"
-        );
-        // The waiter shows up as a blocked entry.
-        let locks = read_proc_locks().unwrap();
-        assert!(
-            locks
-                .iter()
-                .any(|l| l.file == fence.file_id() && l.blocked && !l.exclusive)
         );
         drop(fence);
         rx.recv_timeout(Duration::from_secs(10)).unwrap();

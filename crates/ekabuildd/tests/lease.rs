@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use common::Client;
+use common::{Client, free_udp_port};
 use data_encoding::BASE64URL_NOPAD;
 use ekabuild_core::derivation::{
     Derivation, DerivationError, DerivationInputs, DerivationOutput, ExperimentalFeatures,
@@ -224,14 +224,6 @@ impl Drop for Peer {
     fn drop(&mut self) {
         self.stop();
     }
-}
-
-fn free_udp_port() -> u16 {
-    std::net::UdpSocket::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
 }
 
 fn sandbox_shell() -> bool {

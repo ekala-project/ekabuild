@@ -285,19 +285,34 @@ async fn open_daemon_async_with(
 // ---------------------------------------------------------------------------
 
 /// Binds the daemon socket: parent directory created, stale socket
-/// removed, mode 0666 (`serveUnixSocket` with `socketMode = 0666`), or
+/// replaced, mode 0666 (`serveUnixSocket` with `socketMode = 0666`), or
 /// `mode` for a private socket.
+///
+/// The socket is bound and listening under a temporary name and renamed
+/// into place, so that it never exists without listening: `bind` creates
+/// the file before `listen`, and a client connecting in between (one that
+/// waits for the path to appear) got `ECONNREFUSED` (seen in tests under
+/// load). Upstream binds in place (`nix:src/libutil/unix/unix-domain-socket.cc`).
 fn bind_socket_mode(path: &Path, mode: u32) -> io::Result<std::os::unix::net::UnixListener> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    match std::fs::remove_file(path) {
+    let mut name = std::ffi::OsString::from(".");
+    name.push(path.file_name().unwrap_or_default());
+    name.push(format!(".tmp-{}", std::process::id()));
+    let tmp = path.with_file_name(name);
+    match std::fs::remove_file(&tmp) {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }
-    let l = via_short_path(path, |p| std::os::unix::net::UnixListener::bind(p))?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
+    let l = via_short_path(&tmp, |p| std::os::unix::net::UnixListener::bind(p))?;
+    let placed = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode))
+        .and_then(|()| std::fs::rename(&tmp, path));
+    if let Err(e) = placed {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
     Ok(l)
 }
 
@@ -352,6 +367,20 @@ async fn run_socket(
     }
     let daemon = open_daemon_async_with(args, paths, fence_fd, userns_fd, store_settings).await?;
 
+    // Everything else that listens (the HTTP cache, the peer endpoint) is
+    // up before the socket exists: a client that sees the socket (a test,
+    // a unit ordered after it) may use the daemon's peers at once, and a
+    // daemon that fails to start them leaves no socket that refuses
+    // connections.
+    let mut tasks = Vec::new();
+    if !args.stdio_server
+        && let Some(t) = crate::cache_http::start(&daemon).await?
+    {
+        tasks.push(t);
+    }
+    if !args.stdio_server {
+        crate::mesh::start(&daemon).await?;
+    }
     let mut owned_socket: Option<(PathBuf, (u64, u64))> = None;
     let std_listeners = if activated.is_empty() {
         // The `--stdio` server's socket is private: its sessions are
@@ -365,7 +394,6 @@ async fn run_socket(
         activated.into_iter().map(|(_, l)| l).collect()
     };
     let activity = Activity::new();
-    let mut tasks = Vec::new();
     for l in std_listeners {
         l.set_nonblocking(true)?;
         let listener = UnixListener::from_std(l)?;
@@ -383,14 +411,6 @@ async fn run_socket(
             force,
             Arc::clone(&activity),
         )));
-    }
-    if !args.stdio_server
-        && let Some(t) = crate::cache_http::start(&daemon).await?
-    {
-        tasks.push(t);
-    }
-    if !args.stdio_server {
-        crate::mesh::start(&daemon).await?;
     }
     eprintln!(
         "ekabuildd {} (nix {NIX_VERSION}) listening on '{}'",

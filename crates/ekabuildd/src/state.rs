@@ -45,6 +45,8 @@ pub(crate) struct Daemon {
     me: std::sync::OnceLock<std::sync::Weak<Daemon>>,
     /// Peers over iroh (`docs/m6-design.md`, WP1).
     pub(crate) mesh: crate::mesh::Mesh,
+    /// Delta records this daemon computed as a holder (M6c WP8).
+    pub(crate) delta_cache: crate::peer_delta::DeltaCache,
     /// Where build uids come from (`build-uid-broker`, M7a); set at
     /// startup, [`ekabuild_build::local::SingleUid`] when unset.
     pub(crate) uid_broker: std::sync::OnceLock<Arc<dyn ekabuild_build::local::UidBroker>>,
@@ -130,6 +132,7 @@ impl Daemon {
             auto_gc: crate::autogc::AutoGc::default(),
             me: std::sync::OnceLock::new(),
             mesh,
+            delta_cache: crate::peer_delta::DeltaCache::default(),
             uid_broker: std::sync::OnceLock::new(),
             path_locks: Arc::default(),
             spool_seq: AtomicU64::new(0),
