@@ -10,7 +10,10 @@
 //!   `Refused{restarted}`; without the setting the feature is not offered;
 //! - end to end: two orchestrator daemons build on B at once through
 //!   `ekabuild://` machines; each reserves, one queues behind the other,
-//!   and both builds succeed (needs `EKABUILD_SANDBOX_SHELL`).
+//!   and both builds succeed (needs `EKABUILD_SANDBOX_SHELL`);
+//! - late binding: one orchestrator, two builders: a job reserves on
+//!   both, runs on the one that grants first, and its reservation on the
+//!   other is cancelled (concern 225).
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -527,4 +530,123 @@ async fn two_orchestrators_share_a_builder() {
         );
     }
     assert!(log.contains("queued at 1"), "nobody queued:\n{log}");
+}
+
+/// Late binding (`docs/m7-design.md` §5.2, concern 225): an orchestrator
+/// with two equal builders (`peer-reservations = on`, one slot each)
+/// reserves a job on both; the builder busy with a local build (local
+/// clients keep strict priority) queues the reservation, the idle one
+/// grants it, the job binds there, and the queued reservation is
+/// cancelled at once (not left to expire: the ttl is 60 s). Run twice,
+/// with each builder busy in turn, so either can be the one that grants.
+#[tokio::test(flavor = "multi_thread")]
+async fn late_binding_runs_where_the_first_grant_comes_from() {
+    if std::env::var_os("EKABUILD_SANDBOX_SHELL").is_none_or(|v| v.is_empty()) {
+        eprintln!("skipping: EKABUILD_SANDBOX_SHELL is not set (no /bin/sh in the sandbox)");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut o = Peer::new(&dir.path().join("o"));
+    let mut bs = [
+        Peer::new(&dir.path().join("b1")),
+        Peer::new(&dir.path().join("b2")),
+    ];
+    let o_id = o.id();
+    let ids = [bs[0].id(), bs[1].id()];
+    let ports = [free_udp_port(), free_udp_port()];
+    let watcher = SecretKey::generate();
+    let w_id = watcher.public().to_string();
+    for (b, port) in bs.iter_mut().zip(ports) {
+        b.start(&format!(
+            "peer-listen = 127.0.0.1:{port}\npeer-allow = {o_id}=build {w_id}=build\n\
+             max-jobs = 1\nbuilders =\nsystem = x86_64-linux\npeer-reservations = on\n"
+        ));
+    }
+    let machines: Vec<String> = ids.iter().map(|id| format!("ekabuild://{id}")).collect();
+    o.start(&format!(
+        "max-jobs = 0\nbuilders = {m0}?addr=127.0.0.1:{p0} x86_64-linux - 1 ; \
+         {m1}?addr=127.0.0.1:{p1} x86_64-linux - 1\n\
+         builder-trust = {m0}=trusted-unsigned {m1}=trusted-unsigned\n\
+         peer-reservations = on\npeer-reserve-ttl = 60\n",
+        m0 = machines[0],
+        m1 = machines[1],
+        p0 = ports[0],
+        p1 = ports[1],
+    ));
+    let w = IrohConnector::new(EndpointConfig::dial_only(watcher));
+    let real = |p: &Peer, path: &StorePath| {
+        p.dir
+            .join("root")
+            .join(StoreDir::default().display(path).trim_start_matches('/'))
+    };
+    let mut oc = o.connect().await;
+    for busy in [0usize, 1] {
+        let free = 1 - busy;
+        let (mut ws, _wx) = session(&w, &target(&ids[busy], ports[busy])).await;
+        // A local build holds the busy builder's only slot.
+        let mut bc = bs[busy].connect().await;
+        let spin = "i=0; while [ $i -lt 6000000 ]; do i=$((i+1)); done";
+        let hold = derivation(
+            &format!("hold-{busy}"),
+            &format!("{spin}; echo held > $out"),
+        );
+        let local = tokio::spawn(async move { build(&mut bc, &hold).await });
+        let t0 = Instant::now();
+        while status(&mut ws, None, 0).await.free != 0 {
+            assert!(
+                t0.elapsed() < Duration::from_secs(60),
+                "the local build never started"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let job = derivation(&format!("late-{busy}"), "echo late > $out");
+        let out = build(&mut oc, &job).await;
+        assert!(
+            real(&bs[free], &out).exists() && !real(&bs[busy], &out).exists(),
+            "built on the busy builder\n{}",
+            o.log()
+        );
+        assert!(!local.is_finished(), "the local build ended first: no race");
+        // The busy builder had queued it, and it was cancelled, not left
+        // to expire.
+        let short = &o_id[..10];
+        assert!(
+            bs[busy]
+                .log()
+                .lines()
+                .any(|l| l.contains(&format!("reserve from {short}: queued"))),
+            "no reservation on the busy builder:\n{}",
+            bs[busy].log()
+        );
+        let t0 = Instant::now();
+        loop {
+            let r = status(&mut ws, None, 0).await;
+            let left = r
+                .shares
+                .iter()
+                .find(|s| s.orchestrator == o_id)
+                .map_or(0, |s| s.queued + s.granted + s.bound);
+            if left == 0 {
+                break;
+            }
+            assert!(
+                t0.elapsed() < Duration::from_secs(10),
+                "the other reservation was not released: {r:?}\n{}\n{}",
+                bs[busy].log(),
+                o.log()
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let log = o.log();
+        assert!(
+            log.lines().any(|l| l.contains("late binding")
+                && l.contains("late-")
+                && l.contains(&format!(
+                    "bound to the first grant, from '{}",
+                    machines[free]
+                ))),
+            "{log}"
+        );
+        local.await.unwrap();
+    }
 }

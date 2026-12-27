@@ -893,6 +893,117 @@ impl ExecutorSet {
         (scored, sampled.then_some((path, bytes)))
     }
 
+    /// Late binding (`docs/m7-design.md` §5.2, M7d; concern 225): the
+    /// machines a job reserves on, `chosen` ([`Self::decide`]'s pick)
+    /// first, when [`PlaceConfig::late_binding`] is on and the best two
+    /// reservation-capable remotes among `cands` near-tie
+    /// ([`reservation_targets`](super::reserve::reservation_targets)).
+    /// Empty otherwise: the job is placed on `chosen` alone.
+    pub(crate) fn late_targets(
+        &self,
+        job: &PlaceJob<'_>,
+        cands: &[usize],
+        chosen: usize,
+    ) -> Vec<usize> {
+        if !self.config.late_binding || cands.len() < 2 {
+            return Vec::new();
+        }
+        let capable: Vec<usize> = cands
+            .iter()
+            .copied()
+            .filter(|&i| {
+                self.member(i)
+                    .is_some_and(|m| m.exec.remote().is_some_and(|r| r.reserves()))
+            })
+            .collect();
+        if capable.len() < 2 || !capable.contains(&chosen) {
+            return Vec::new();
+        }
+        let (scored, _) = self.score(job, &capable);
+        let costs: Vec<f64> = scored.iter().map(|s| s.cost.total()).collect();
+        let mut targets: Vec<usize> = super::reserve::reservation_targets(&costs)
+            .into_iter()
+            .map(|k| capable[k])
+            .collect();
+        if targets.len() < 2 || !targets.contains(&chosen) {
+            return Vec::new();
+        }
+        targets.sort_by_key(|&i| i != chosen);
+        targets
+    }
+
+    /// Reserve a slot for `shape` on every one of `targets` and bind the
+    /// job to the first grant (Sparrow late binding,
+    /// [`LateBinding`](super::reserve::LateBinding)): the winner and its
+    /// held grant. The other reservations are cancelled, queued or
+    /// granted. `None` when every target refused or was lost: place as
+    /// without reservations.
+    pub(crate) async fn late_bind(
+        &self,
+        drv: &str,
+        targets: &[usize],
+        shape: &JobShape,
+    ) -> Option<(usize, HeldReservation)> {
+        use futures::StreamExt;
+        let mut racing = futures::stream::FuturesUnordered::new();
+        for &i in targets {
+            let Some(exec) = self.get(i) else { continue };
+            let Some(f) = exec.remote().map(|r| r.reserve(shape)) else {
+                continue;
+            };
+            racing.push(async move { (i, exec, f.await) });
+        }
+        let mut binding = super::reserve::LateBinding::new(Vec::new());
+        while let Some((i, exec, r)) = racing.next().await {
+            let token = match r {
+                Ok(Some(t)) => t,
+                Ok(None) => {
+                    tracing::debug!(
+                        target: "ekabuild::place",
+                        "late binding {drv}: '{}' refused the reservation",
+                        exec.id().0
+                    );
+                    continue;
+                }
+                Err(l) => {
+                    tracing::debug!(
+                        target: "ekabuild::place",
+                        "late binding {drv}: reserving on '{}': {}",
+                        exec.id().0,
+                        l.reason
+                    );
+                    continue;
+                }
+            };
+            binding.add(i, token);
+            let super::reserve::Granted::Bind { builder, token, .. } = binding.granted(&i, token)
+            else {
+                continue;
+            };
+            // The other targets' futures are dropped below: each cancels
+            // its reservation, queued or granted meanwhile.
+            let others: Vec<String> = targets
+                .iter()
+                .filter(|&&t| t != builder)
+                .filter_map(|&t| self.get(t).map(|e| e.id().0))
+                .collect();
+            tracing::info!(
+                target: "ekabuild::place",
+                "late binding {drv}: bound to the first grant, from '{}'; cancelled on {}",
+                exec.id().0,
+                others.join(", ")
+            );
+            return Some((
+                builder,
+                HeldReservation {
+                    exec,
+                    token: Some(token),
+                },
+            ));
+        }
+        None
+    }
+
     /// Re-evaluation of a job waiting (tentatively) on `current` (§3.3
     /// step 3): whether it should be placed again. Only when `current` is
     /// no longer a candidate, or another candidate can start it *now*
@@ -1106,6 +1217,36 @@ impl ExecutorSet {
                 self.holders.forget(p);
             }
             Err(MaterialiseError::Lost(lost))
+        }
+    }
+}
+
+/// A granted reservation a job holds before its build binds it
+/// ([`ExecutorSet::late_bind`]): cancelled on drop unless
+/// [`taken`](Self::take) for the build.
+pub(crate) struct HeldReservation {
+    exec: Arc<dyn Executor>,
+    token: Option<crate::executor::ReservationToken>,
+}
+
+impl HeldReservation {
+    /// The executor the grant is on.
+    pub(crate) fn exec(&self) -> &Arc<dyn Executor> {
+        &self.exec
+    }
+
+    /// The token, for the build to bind (no cancel on drop then).
+    pub(crate) fn take(&mut self) -> Option<crate::executor::ReservationToken> {
+        self.token.take()
+    }
+}
+
+impl Drop for HeldReservation {
+    fn drop(&mut self) {
+        if let Some(t) = self.token.take()
+            && let Some(r) = self.exec.remote()
+        {
+            r.cancel_reservation(t);
         }
     }
 }

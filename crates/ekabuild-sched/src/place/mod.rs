@@ -34,4 +34,4 @@ pub use machine::{Health, MachineSpec};
 pub use plan::{StagePath, StageSource, StagingPlan};
 pub use queue::{Load, QueueEntry, ReadyQueue};
 pub use set::{ExecutorSet, Remotes};
-pub(crate) use set::{MaterialiseError, PlaceJob};
+pub(crate) use set::{HeldReservation, MaterialiseError, PlaceJob};

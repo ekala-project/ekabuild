@@ -1063,14 +1063,17 @@ impl Mesh3 {
 
 /// The machine of `status` whose id starts with `line`'s URI.
 fn machine<'a>(status: &'a serde_json::Value, line: &str) -> &'a serde_json::Value {
-    let uri = line.split_whitespace().next().unwrap();
-    let node = uri.split('?').next().unwrap();
+    find_machine(status, line).unwrap_or_else(|| panic!("no machine {line} in {status}"))
+}
+
+/// [`machine`], or `None` while `status` does not list it.
+fn find_machine<'a>(status: &'a serde_json::Value, line: &str) -> Option<&'a serde_json::Value> {
+    let uri = line.split_whitespace().next()?;
+    let node = uri.split('?').next()?;
     status["machines"]
-        .as_array()
-        .unwrap()
+        .as_array()?
         .iter()
-        .find(|m| m["id"].as_str().unwrap().starts_with(node))
-        .unwrap_or_else(|| panic!("no machine {node} in {status}"))
+        .find(|m| m["id"].as_str().is_some_and(|id| id.starts_with(node)))
 }
 
 /// A derivation running `script`, requiring `features`, with `inputs`
@@ -1354,7 +1357,25 @@ async fn refused_grant_falls_back_to_a_relay() {
         "{r:?}\n{}",
         m.home.log()
     );
-    let st = m.status(|v| v["homeLink"]["relayFallbacks"] == 1);
+    // Wait for a status written after stage 2 finished on A (concern 217).
+    // The fallback is counted when the grant is refused, before the relay;
+    // the relayed paths and bytes as the relay runs. A file written in
+    // between (every 2 s) already shows `relayFallbacks: 1`, so waiting for
+    // that alone could read relay counters that had not landed yet.
+    let a_line = m.a_line.clone();
+    let st = m.status(move |v| {
+        v["homeLink"]["relayFallbacks"] == 1
+            && find_machine(v, &a_line).is_some_and(|a| {
+                a["running"].as_array().is_some_and(|r| r.is_empty())
+                    && a["builds"].as_array().is_some_and(|b| {
+                        b.iter().any(|b| {
+                            b["derivation"]
+                                .as_str()
+                                .is_some_and(|d| d.ends_with("stage2-refused.drv"))
+                        })
+                    })
+            })
+    });
     let ma = machine(&st, &m.a_line);
     assert_eq!(ma["transfer"]["peerPaths"], 0, "{st}");
     assert_eq!(ma["transfer"]["peerFallbacks"], 1, "{st}");

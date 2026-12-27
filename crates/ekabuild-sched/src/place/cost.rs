@@ -52,6 +52,12 @@ pub struct PlaceConfig {
     /// `speculative` and its knobs (`docs/m7-design.md` §6, M7e). `Off`
     /// (the default until M7e's exit) never starts a second run.
     pub hedge: super::hedge::HedgeConfig,
+    /// Late binding (`peer-reservations`, `docs/m7-design.md` §5.2, M7d):
+    /// a job whose best two reservation-capable remotes near-tie
+    /// ([`super::reserve::reservation_targets`]) reserves on both and runs
+    /// where the first grant comes from. Off (the default): one machine
+    /// per job, as before.
+    pub late_binding: bool,
 }
 
 /// `keep-intermediates` (`docs/m5-design.md` §4.2).
@@ -128,6 +134,7 @@ impl Default for PlaceConfig {
             chunk_affinity: true,
             estimates: super::estimate::Estimates::Off,
             hedge: super::hedge::HedgeConfig::default(),
+            late_binding: false,
         }
     }
 }

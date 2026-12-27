@@ -290,7 +290,11 @@ impl RemoteBuilders {
         });
         let set = Arc::new(
             ExecutorSet::new(local)
-                .with_config(place_config(&daemon.settings.remote))
+                .with_config(PlaceConfig {
+                    // Late binding with reservations (M7d, concern 225).
+                    late_binding: daemon.settings.peer.reservations,
+                    ..place_config(&daemon.settings.remote)
+                })
                 .with_import_sink(sink),
         );
         let use_substitutes = other_bool(daemon, "builders-use-substitutes");

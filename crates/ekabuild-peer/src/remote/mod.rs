@@ -1275,6 +1275,33 @@ macro_rules! remote_executor_impl {
             fn chunk_samples(&self) -> Option<&ekabuild_sched::place::ChunkSamples> {
                 self.machine.0.peer.chunk_samples()
             }
+
+            fn reserves(&self) -> bool {
+                super::reserve::late_binding_capable(&self.machine.0)
+            }
+
+            fn reserve(
+                &self,
+                shape: &ekabuild_sched::executor::JobShape,
+            ) -> futures::future::BoxFuture<
+                'static,
+                Result<
+                    Option<ekabuild_sched::executor::ReservationToken>,
+                    ekabuild_sched::executor::Lost,
+                >,
+            > {
+                if !super::reserve::late_binding_capable(&self.machine.0) {
+                    return Box::pin(async { Ok(None) });
+                }
+                Box::pin(super::reserve::reserve_until_granted(
+                    std::sync::Arc::clone(&self.machine.0),
+                    shape.clone(),
+                ))
+            }
+
+            fn cancel_reservation(&self, token: ekabuild_sched::executor::ReservationToken) {
+                super::reserve::cancel(&self.machine.0, token);
+            }
         }
     };
 }

@@ -170,6 +170,10 @@ pub struct BuildJob {
     /// elsewhere (`docs/m7-design.md` §6): it must not write the build's
     /// log file, which belongs to the first run.
     pub speculative: bool,
+    /// A reservation the executor granted for this job before it was
+    /// placed there (late binding, `docs/m7-design.md` §5.2): the remote
+    /// binds the build to it instead of reserving anew. `None` otherwise.
+    pub reservation: Option<ReservationToken>,
 }
 
 /// A structured `@nix` log line or activity (`LogJson` in the design);
@@ -507,4 +511,32 @@ pub trait RemoteExecutor: Send + Sync {
     fn chunk_samples(&self) -> Option<&crate::place::ChunkSamples> {
         None
     }
+
+    /// Whether the remote may take slot reservations for late binding
+    /// (`peer-reservations`, `docs/m7-design.md` §5.2, M7d; concern 225).
+    /// `false` (the default): the job is placed on one machine as before.
+    fn reserves(&self) -> bool {
+        false
+    }
+
+    /// Reserve a slot for a job of `shape` on the remote and wait until it
+    /// is granted, without binding it: the grant's token, or `None` when
+    /// the remote refused (or does not take reservations). Dropping the
+    /// future before it resolves cancels a queued reservation.
+    fn reserve(
+        &self,
+        shape: &JobShape,
+    ) -> BoxFuture<'static, Result<Option<ReservationToken>, Lost>> {
+        let _ = shape;
+        Box::pin(async { Ok(None) })
+    }
+
+    /// Give back a granted reservation the job did not bind (best effort,
+    /// in the background).
+    fn cancel_reservation(&self, token: ReservationToken) {
+        let _ = token;
+    }
 }
+
+/// A slot reservation granted by a remote (`ekabuild-reserve-1`).
+pub type ReservationToken = crate::place::reserve::Token;

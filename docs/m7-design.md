@@ -186,12 +186,13 @@ The remaining costs are **around** the deltas, so M7c is "transfer v3", with no 
 
 ### 5.2 Reservations and late binding (OR §6 phase (c), §7.1)
 
-- **New negotiated feature `ekabuild-reserve-1`** (ops `0x6b30`–`0x6b32`, same framing as `ekabuild-peer-1`):
-  - `Reserve{job shape (system, features, cpus, mem, est), orchestrator node, ttl}` → `Granted{token, expires}` | `Queued{position, eta}` | `Refused{reason}`;
-  - `Cancel{token}`;
-  - `ReserveStatus`.
-- A `BuildDerivation` carries its token. An unused grant expires after `ttl` (default 10 s).
-- **Late binding (Sparrow, OR §2.2):** an orchestrator reserves on its best two candidates, binds the first grant and cancels the other. Only jobs whose `T` near-ties within 10% do this; others reserve on one candidate.
+- **New negotiated feature `ekabuild-reserve-1`** (ops `0x6b40`–`0x6b43`, same framing as `ekabuild-peer-1`; `0x6b30`–`0x6b32` went to `ekabuild-trees-1`, concern 224):
+  - `ReserveSlot{job shape (system, features, cpus, mem, est), orchestrator node, ttl}` → `Granted{token, expires}` | `Queued{position, eta}` | `Refused{reason}`;
+  - `ReserveCancel{token}`;
+  - `ReserveStatus{token?, wait}` (long-polls a queued reservation, and keeps it queued; plus the per-orchestrator shares);
+  - `ReserveBind{token}`: the worker protocol's `BuildDerivation` has no room for a token, so a token is bound to the **session** and consumed by its next `BuildDerivation`/`BuildPathsWithResults`/`BuildPaths` (released when that build ends or the session closes). Binding a queued reservation binds it when granted (no grant-to-bind round trip: the single-candidate case).
+- An unused grant expires after `ttl` (default 10 s).
+- **Late binding (Sparrow, OR §2.2):** an orchestrator reserves on its best two candidates, binds the first grant and cancels the other. Only jobs whose `T` near-ties within 10% do this; others reserve on one candidate. As built (concern 225): with `peer-reservations = on`, `ExecutorSet::late_targets`/`late_bind` reserve on the two near-tied `ekabuild://` builders, the build binds the first grant with `ReserveBind` after staging, and the other reservation is cancelled.
 - **Builder-side policy** (replaces Decision 6's FIFO plus cap when on):
   - weighted fair queueing across orchestrator node ids, over dominant resource share (DRF on slots and memory);
   - weights from `peer-share = <node>=<weight>`;

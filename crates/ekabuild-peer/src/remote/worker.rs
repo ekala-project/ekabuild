@@ -148,7 +148,26 @@ pub(super) async fn build(
                 eta_ms as f64 / 1000.0
             );
         };
-        match super::reserve::acquire(c, job, core.settings.reserve_ttl, queued).await {
+        // Late binding: placement already holds a grant here; bind it,
+        // or reserve anew if it is gone (expired while inputs moved).
+        let pre = match job.reservation {
+            Some(t) => match super::reserve::bind_granted(c, t).await {
+                Ok(super::reserve::Reserved::Unreserved(why)) => {
+                    tracing::info!(
+                        "the grant for '{drv_shown}' on '{}' is gone ({why}); reserving again",
+                        core.uri
+                    );
+                    None
+                }
+                r => Some(r),
+            },
+            None => None,
+        };
+        let r = match pre {
+            Some(r) => r,
+            None => super::reserve::acquire(c, job, core.settings.reserve_ttl, queued).await,
+        };
+        match r {
             Ok(super::reserve::Reserved::Bound(t)) => {
                 tracing::debug!(
                     "'{drv_shown}' bound to reservation {:x}/{} on '{}'",

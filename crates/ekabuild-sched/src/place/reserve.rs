@@ -785,6 +785,11 @@ impl<B: Clone + PartialEq> LateBinding<B> {
         }
     }
 
+    /// A reservation made after the others (its token came later).
+    pub fn add(&mut self, builder: B, token: Token) {
+        self.pending.push((builder, token));
+    }
+
     /// A grant for `token` on `builder` arrived. The first one binds and
     /// the rest are returned for cancelling; later ones are returned
     /// themselves (cancel them too).

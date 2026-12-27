@@ -1815,7 +1815,11 @@ async fn build_node(
         }
         // Placement and admission; re-evaluated when the interested
         // requests change and, with a choice, on every tick.
+        // A grant late binding holds for this attempt (cancelled when the
+        // job is placed again, or when the attempt ends unbound).
+        let mut held: Option<crate::place::HeldReservation> = None;
         let (idx, grant) = 'admit: loop {
+            let _ = held.take();
             if multi {
                 // Inputs whose every holder was lost (a staging source
                 // gone, `docs/m6-design.md` §4.2): their producers are
@@ -1865,7 +1869,30 @@ async fn build_node(
                 seq: ticket.seq(),
                 waiting_in: None,
             };
-            let idx = set.decide(&pj, &cands, true);
+            let mut idx = set.decide(&pj, &cands, true);
+            // Late binding (`peer-reservations`, M7d): reserve on the best
+            // two near-tied machines and run where the first grant comes
+            // from; the other reservation is cancelled.
+            let targets = if p.nested {
+                Vec::new()
+            } else {
+                set.late_targets(&pj, &cands, idx)
+            };
+            if !targets.is_empty() {
+                let bound = tokio::select! {
+                    b = set.late_bind(&shown, &targets, &shape) => b,
+                    r = policy.changed() => {
+                        if r.is_ok() {
+                            continue 'admit;
+                        }
+                        set.late_bind(&shown, &targets, &shape).await
+                    }
+                };
+                if let Some((winner, h)) = bound {
+                    idx = winner;
+                    held = Some(h);
+                }
+            }
             let Some(exec) = set.get(idx) else {
                 return Err("internal error: placement chose no executor".to_owned());
             };
@@ -1981,7 +2008,12 @@ async fn build_node(
             path_locks: crate::locks::PathLocks::new(Arc::clone(&inner.locks)),
             staging,
             speculative: false,
+            reservation: held
+                .as_mut()
+                .filter(|h| set.index_of(&h.exec().id()) == Some(idx))
+                .and_then(|h| h.take()),
         };
+        drop(held);
         let mut tail = Tail::default();
         let started = tokio::time::Instant::now();
         let (idx, exec, res, started) = if hedgeable {
@@ -2385,6 +2417,7 @@ async fn run_hedged(
     let _head = expected.map(|e| book.running(started, e));
     let mut hedge_job = job.clone();
     hedge_job.speculative = true;
+    hedge_job.reservation = None;
     let mut primary = Some(Box::pin(monitor::run(
         inner,
         r.exec.as_ref(),
