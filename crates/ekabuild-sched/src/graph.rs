@@ -609,6 +609,11 @@ impl NodeCx {
     pub(crate) fn warn(&self, msg: &str) {
         self.graph.state.lock().warn(self.id, msg);
     }
+
+    /// `printError` for every request interested in this node.
+    pub(crate) fn error(&self, msg: &str) {
+        self.graph.state.lock().log_error(self.id, msg);
+    }
 }
 
 /// Run `f` on the state, then flush policy changes and abort cancelled

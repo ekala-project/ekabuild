@@ -31,12 +31,48 @@ pub enum ConfigWarning {
         /// Its last value.
         value: String,
     },
+    /// The [`LoadProfile::System`] profile skipped a user configuration
+    /// file that exists (ekabuild; docs/concerns.md #2).
+    IgnoredUserFile(PathBuf),
 }
 
 impl std::fmt::Display for ConfigWarning {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::UnknownSetting { name, .. } => write!(f, "unknown setting '{name}'"),
+            Self::IgnoredUserFile(p) => write!(
+                f,
+                "ignoring user configuration file '{}' (configuration profile 'system')",
+                p.display()
+            ),
+        }
+    }
+}
+
+/// Which configuration sources a daemon reads (`ekabuildd
+/// --config-profile`; docs/concerns.md #2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LoadProfile {
+    /// Exactly upstream's `nix-daemon`: `$NIX_CONF_DIR/nix.conf`, the user
+    /// files ([`NixPaths::user_conf_files`]: `NIX_USER_CONF_FILES`, else
+    /// `$XDG_CONFIG_HOME/nix/nix.conf` or `~/.config/nix/nix.conf`, and
+    /// `$XDG_CONFIG_DIRS/nix/nix.conf`), then `NIX_CONFIG`. The default.
+    #[default]
+    Upstream,
+    /// A system service: `$NIX_CONF_DIR/nix.conf` and `NIX_CONFIG` only.
+    /// The dotfiles of the daemon's user (root's, for a root daemon) do not
+    /// silently change daemon-wide policy; user files that exist are
+    /// reported as [`ConfigWarning::IgnoredUserFile`].
+    System,
+}
+
+impl LoadProfile {
+    /// Parses `upstream` or `system`.
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "upstream" => Some(Self::Upstream),
+            "system" => Some(Self::System),
+            _ => None,
         }
     }
 }
@@ -64,6 +100,22 @@ impl LoadOptions {
         Self {
             is_root,
             user_files: true,
+        }
+    }
+
+    /// The [`LoadProfile::System`] sources: no user files.
+    pub fn system(is_root: bool) -> Self {
+        Self {
+            is_root,
+            user_files: false,
+        }
+    }
+
+    /// The options of `profile`.
+    pub fn for_profile(profile: LoadProfile, is_root: bool) -> Self {
+        match profile {
+            LoadProfile::Upstream => Self::upstream(is_root),
+            LoadProfile::System => Self::system(is_root),
         }
     }
 }
@@ -152,15 +204,22 @@ pub fn load_daemon_config(
 ) -> Result<LoadedConfig, ConfigError> {
     let mut loader = ConfigLoader::new(DaemonSettings::new(opts.is_root, &paths.conf_dir));
     loader.apply_file(&paths.nix_conf_file())?;
-    if opts.user_files {
-        for f in paths.user_conf_files.iter().rev() {
+    let mut ignored = Vec::new();
+    for f in paths.user_conf_files.iter().rev() {
+        if opts.user_files {
             loader.apply_file(f)?;
+        } else if f.is_file() {
+            ignored.push(ConfigWarning::IgnoredUserFile(f.clone()));
         }
     }
     if let Some(cfg) = &paths.nix_config {
         loader.apply(cfg, Path::new("NIX_CONFIG"))?;
     }
-    Ok(loader.finish())
+    let mut loaded = loader.finish();
+    ignored.reverse();
+    ignored.append(&mut loaded.warnings);
+    loaded.warnings = ignored;
+    Ok(loaded)
 }
 
 #[cfg(test)]
@@ -234,17 +293,83 @@ mod tests {
             }
         );
 
-        let l = load_daemon_config(
-            &p,
-            LoadOptions {
-                is_root: true,
-                user_files: false,
-            },
-        )
-        .unwrap();
+        let l =
+            load_daemon_config(&p, LoadOptions::for_profile(LoadProfile::System, true)).unwrap();
         assert_eq!(l.settings.cores, 3);
         assert!(!l.settings.keep_going);
         assert_eq!(l.settings.build_users_group, "nixbld");
+        // `NIX_CONFIG` still applies; the skipped user files are reported
+        // (in priority order), before the unknown settings.
+        assert_eq!(l.settings.max_jobs, 7);
+        assert_eq!(
+            l.warnings
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            [
+                format!(
+                    "ignoring user configuration file '{}' (configuration profile 'system')",
+                    u1.display()
+                ),
+                format!(
+                    "ignoring user configuration file '{}' (configuration profile 'system')",
+                    u2.display()
+                ),
+                "unknown setting 'frobnicate'".into(),
+                "unknown setting 'zzz-unknown'".into(),
+            ]
+        );
+    }
+
+    /// A root daemon with upstream's profile reads root's dotfiles
+    /// (`~/.config/nix/nix.conf` via `HOME`, and `XDG_CONFIG_DIRS`); the
+    /// system profile reads neither.
+    #[test]
+    fn system_profile_ignores_dotfiles() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("root");
+        std::fs::create_dir_all(home.join(".config/nix")).unwrap();
+        std::fs::write(
+            home.join(".config/nix/nix.conf"),
+            "require-sigs = false
+",
+        )
+        .unwrap();
+        let xdg = dir.path().join("xdg");
+        std::fs::create_dir_all(xdg.join("nix")).unwrap();
+        std::fs::write(
+            xdg.join("nix/nix.conf"),
+            "trusted-users = mallory
+",
+        )
+        .unwrap();
+        let etc = dir.path().join("etc");
+        std::fs::create_dir(&etc).unwrap();
+        std::fs::write(
+            etc.join("nix.conf"),
+            "sandbox = true
+",
+        )
+        .unwrap();
+        let p = paths(&[
+            ("NIX_CONF_DIR", etc.to_str().unwrap()),
+            ("HOME", home.to_str().unwrap()),
+            ("XDG_CONFIG_DIRS", xdg.to_str().unwrap()),
+        ]);
+        let up = load_daemon_config(&p, LoadOptions::upstream(true)).unwrap();
+        assert!(!up.settings.require_sigs);
+        assert_eq!(up.settings.trusted_users, ["mallory"]);
+        assert!(up.warnings.is_empty());
+        let sys = load_daemon_config(&p, LoadOptions::system(true)).unwrap();
+        assert!(sys.settings.require_sigs);
+        assert_eq!(sys.settings.trusted_users, ["root"]);
+        assert_eq!(sys.warnings.len(), 2);
+        assert!(
+            matches!(&sys.warnings[0], ConfigWarning::IgnoredUserFile(f) if f.starts_with(&home))
+        );
+        assert_eq!(LoadProfile::parse("system"), Some(LoadProfile::System));
+        assert_eq!(LoadProfile::parse("upstream"), Some(LoadProfile::Upstream));
+        assert_eq!(LoadProfile::parse("user"), None);
     }
 
     #[test]

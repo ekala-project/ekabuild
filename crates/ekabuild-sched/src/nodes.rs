@@ -593,6 +593,64 @@ fn known_outputs<I>(inner: &Inner, drv: &Derivation<I>) -> BTreeSet<StorePath> {
         .unwrap_or_default()
 }
 
+/// `DerivationGoal::repairClosure` (`derivation-goal.cc:384-470`): our
+/// output is good; repair the other paths of its closure that are
+/// corrupted or missing, by rebuilding the derivation (of the input
+/// closure) that produced each, once, all outputs, in repair mode, or else
+/// by a repairing substitution.
+async fn repair_closure(
+    inner: &Arc<Inner>,
+    cx: &NodeCx,
+    drv_path: &StorePath,
+    drv: &Derivation,
+    path: &StorePath,
+    profile: &Profile,
+) -> Result<(), String> {
+    let sd = inner.store_dir();
+    let mut own: Vec<StorePath> = known_outputs(inner, drv).into_iter().collect();
+    own.push(path.clone());
+    let bad = inner.store.closure_to_repair(drv_path, path, own).await?;
+    if bad.is_empty() {
+        return Ok(());
+    }
+    let me = Parent::Node(cx.id);
+    let mut deps = Vec::new();
+    let mut rebuild = BTreeSet::new();
+    for (p, deriver) in bad {
+        cx.error(&format!(
+            "found corrupted or missing path '{}' in the output closure of '{}'",
+            sd.display(&p),
+            sd.display(drv_path)
+        ));
+        match deriver {
+            Some(d) => {
+                rebuild.insert(d);
+            }
+            None => deps.push(path_dep(inner, me, p, true, profile.subst.clone(), None)),
+        }
+    }
+    for d in rebuild {
+        deps.push(goal_dep(
+            inner,
+            me,
+            SingleDerivedPath::Opaque(d),
+            OutputsSpec::All,
+            profile.clone(),
+        ));
+    }
+    let joined = join(deps, profile.keep_going).await;
+    if let Some(e) = joined.error {
+        return Err(e);
+    }
+    if joined.nr_failed() > 0 || joined.results.iter().any(Option::is_none) {
+        return Err(format!(
+            "some paths in the output closure of derivation '{}' could not be repaired",
+            sd.display(drv_path)
+        ));
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------
 // Path node
 
@@ -927,10 +985,10 @@ async fn output_node(
                 BuildMode::Normal => {
                     return Ok(success(BuildSuccessStatus::Substituted, built_one(p)));
                 }
-                // `repairClosure` (repairing the rest of the output
-                // closure) is not implemented yet: concern.
                 BuildMode::Repair => {
-                    return Ok(success(BuildSuccessStatus::AlreadyValid, built_one(p)));
+                    return repair_closure(&inner, &cx, &drv_path, &drv, p, &profile)
+                        .await
+                        .map(|()| success(BuildSuccessStatus::AlreadyValid, built_one(p)));
                 }
                 BuildMode::Check => {}
             }

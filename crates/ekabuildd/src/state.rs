@@ -38,6 +38,11 @@ pub(crate) struct Daemon {
     pub(crate) builds: std::sync::OnceLock<crate::build_ops::Builds>,
     /// Background CAS compaction after deleting GCs.
     pub(crate) compactor: Arc<crate::compactor::Compactor>,
+    /// Automatic GC (`min-free`/`max-free`).
+    pub(crate) auto_gc: crate::autogc::AutoGc,
+    /// This daemon, once shared ([`Daemon::builds`] sets it): for work
+    /// that outlives a borrowed `&Daemon` (the auto-GC's compaction).
+    me: std::sync::OnceLock<std::sync::Weak<Daemon>>,
     /// Peers over iroh (`docs/m6-design.md`, WP1).
     pub(crate) mesh: crate::mesh::Mesh,
     /// Where build uids come from (`build-uid-broker`, M7a); set at
@@ -122,6 +127,8 @@ impl Daemon {
             masked_cache: ekabuild_core::derivation::MaskedHashCache::default(),
             builds: std::sync::OnceLock::new(),
             compactor: Arc::default(),
+            auto_gc: crate::autogc::AutoGc::default(),
+            me: std::sync::OnceLock::new(),
             mesh,
             uid_broker: std::sync::OnceLock::new(),
             path_locks: Arc::default(),
@@ -132,7 +139,13 @@ impl Daemon {
     /// The scheduler and executor. Initialised by [`crate::build_ops::init`]
     /// right after the daemon is created.
     pub(crate) fn builds(self: &Arc<Self>) -> &crate::build_ops::Builds {
+        let _ = self.me.set(Arc::downgrade(self));
         self.builds.get_or_init(|| crate::build_ops::init(self))
+    }
+
+    /// This daemon as an `Arc`, once [`builds`](Self::builds) ran.
+    pub(crate) fn arc(&self) -> Option<Arc<Daemon>> {
+        self.me.get().and_then(std::sync::Weak::upgrade)
     }
 
     pub(crate) fn store_dir(&self) -> &StoreDir {

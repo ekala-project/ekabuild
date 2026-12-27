@@ -28,6 +28,7 @@ use ekabuild_core::{
 };
 use ekabuild_gc::TempRootSession;
 use ekabuild_nar::{Event, NarReader};
+use ekabuild_store::manifest::RootHashKind;
 use ekabuild_store::{IngestedNar, Registration, Store, StoreError};
 use ekabuild_wire::daemon::{OpError, OpResult};
 use ekacas::Node;
@@ -224,7 +225,9 @@ impl io::Write for HashWriter {
 }
 
 /// The hash of ingested content under a content-addressing method, read
-/// back from the CAS. `nar` is the NAR's SHA-256, reused for `nar:sha256`.
+/// back from the CAS. `nar` is the NAR's SHA-256, reused for `nar:sha256`;
+/// the walks for other NAR hashes and for Git hashes go through the
+/// store's `(root → hash)` cache ([`ekabuild_store::manifest::RootHashCache`]).
 pub(crate) fn content_hash(
     store: &Store,
     node: &Node,
@@ -233,7 +236,18 @@ pub(crate) fn content_hash(
     algo: HashAlgo,
     shown: &str,
 ) -> Result<Hash, OpError> {
-    match method {
+    // A tree hashed before (another name, a re-add) is not walked again.
+    let kind = match method {
+        ContentAddressMethod::NixArchive if algo != HashAlgo::Sha256 => {
+            Some(RootHashKind::Nar(algo))
+        }
+        ContentAddressMethod::Git => Some(RootHashKind::Git(algo)),
+        _ => None,
+    };
+    if let Some(h) = kind.and_then(|k| store.cached_root_hash(node, k)) {
+        return Ok(h);
+    }
+    let hash = match method {
         ContentAddressMethod::NixArchive if algo == HashAlgo::Sha256 => Ok(nar.clone()),
         ContentAddressMethod::NixArchive => {
             let w = store
@@ -253,7 +267,12 @@ pub(crate) fn content_hash(
             ))),
         },
         ContentAddressMethod::Git => git_hash(store, node, algo),
+    }?;
+    if let Some(k) = kind {
+        // Computed just now by walking the verified CAS tree.
+        store.note_root_hash(node, k, hash.clone());
     }
+    Ok(hash)
 }
 
 /// [`content_hash`] for `nar`, `flat` and `text` with every occurrence of
@@ -519,6 +538,8 @@ pub(crate) fn prepare_add_unchecked(
     if daemon.is_valid(&info.path)? {
         return Ok(Prepared::Valid);
     }
+    // `LocalStore::addToStore`: `autoGC()` before the path is written.
+    crate::autogc::auto_gc_sync(daemon);
     Ok(Prepared::Go(guard))
 }
 
@@ -628,6 +649,7 @@ impl AddBatch {
         if daemon.is_valid(&info.path)? {
             return Ok(());
         }
+        crate::autogc::auto_gc_sync(daemon);
         for r in &info.info.references {
             if *r != info.path && !self.names.contains(r) && !daemon.is_valid(r)? {
                 return Err(daemon.invalid_path(r));
@@ -824,6 +846,8 @@ pub(crate) fn add_dump(
     if let Some(rec) = daemon.valid_record(&info.path)? {
         return Ok(rec.info);
     }
+    // `addToStoreFromDump`: `autoGC()` before the path is written.
+    crate::autogc::auto_gc_sync(daemon);
     check_references(daemon, &info)?;
     info.info.nar_hash = ing.nar().hash.clone();
     info.info.nar_size = ing.nar().size;
@@ -1068,6 +1092,94 @@ mod tests {
         let store = Store::open(dir.path(), ekabuild_store::StoreConfig::isolated()).unwrap();
         let ing = store.ingest_nar(nar, None).unwrap();
         git_hash(&store, ing.root(), HashAlgo::Sha1).unwrap()
+    }
+
+    /// The NAR of a directory holding one `len`-byte file.
+    fn big_nar(len: usize) -> Vec<u8> {
+        let mut w = NarWriter::new(Vec::new()).unwrap();
+        w.directory().unwrap();
+        w.entry(b"f").unwrap();
+        w.file(false, len as u64).unwrap();
+        w.write_all(&vec![7u8; len]).unwrap();
+        w.end_directory().unwrap();
+        w.finish().unwrap()
+    }
+
+    /// A Git or `nar:sha512` hash of a tree is computed once, then served
+    /// by the store's `(root -> hash)` cache; the walk gives the same.
+    #[test]
+    fn content_hashes_are_cached_per_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), ekabuild_store::StoreConfig::isolated()).unwrap();
+        let ing = store.ingest_nar(&big_nar(400 * 1024)[..], None).unwrap();
+        let (root, nar) = (ing.root().clone(), ing.nar().hash.clone());
+        for (method, algo, kind) in [
+            (
+                ContentAddressMethod::Git,
+                HashAlgo::Sha1,
+                RootHashKind::Git(HashAlgo::Sha1),
+            ),
+            (
+                ContentAddressMethod::NixArchive,
+                HashAlgo::Sha512,
+                RootHashKind::Nar(HashAlgo::Sha512),
+            ),
+        ] {
+            assert_eq!(store.cached_root_hash(&root, kind), None);
+            let first = content_hash(&store, &root, &nar, method, algo, "t").unwrap();
+            assert_eq!(store.cached_root_hash(&root, kind), Some(first.clone()));
+            let hits = store.root_hash_stats().hits;
+            let again = content_hash(&store, &root, &nar, method, algo, "t").unwrap();
+            assert_eq!(again, first);
+            assert_eq!(store.root_hash_stats().hits, hits + 1);
+        }
+        assert_eq!(
+            content_hash(
+                &store,
+                &root,
+                &nar,
+                ContentAddressMethod::Git,
+                HashAlgo::Sha1,
+                "t"
+            )
+            .unwrap(),
+            git_hash(&store, &root, HashAlgo::Sha1).unwrap()
+        );
+    }
+
+    /// WP15 measurement (`docs/m7f-eval-results.md`): the Git hash of a
+    /// real tree, walked and then from the cache.
+    ///
+    /// `EKABUILD_BENCH_TREE=<dir> cargo test --release -p ekabuildd --
+    /// --ignored --nocapture git_hash_cache_timing`
+    #[test]
+    #[ignore]
+    fn git_hash_cache_timing() {
+        let Some(tree) = std::env::var_os("EKABUILD_BENCH_TREE") else {
+            return;
+        };
+        let nar = ekabuild_nar::dump_path(Path::new(&tree), Vec::new()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), ekabuild_store::StoreConfig::default()).unwrap();
+        let ing = store.ingest_nar(&nar[..], Some(nar.len() as u64)).unwrap();
+        let (root, h) = (ing.root().clone(), ing.nar().hash.clone());
+        for label in ["walk", "cache"] {
+            let t = std::time::Instant::now();
+            let g = content_hash(
+                &store,
+                &root,
+                &h,
+                ContentAddressMethod::Git,
+                HashAlgo::Sha1,
+                "t",
+            )
+            .unwrap();
+            println!(
+                "git:sha1 {label}: {:.3} ms ({})",
+                t.elapsed().as_secs_f64() * 1e3,
+                g.to_string_as(HashFormat::Base16, false)
+            );
+        }
     }
 
     #[test]

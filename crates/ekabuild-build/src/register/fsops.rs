@@ -69,7 +69,7 @@ fn errno(what: &str, e: rustix::io::Errno) -> RegisterError {
 /// Restores the NAR read from `r` as entry `name` of `parent` (upstream
 /// `RestoreSink`). Files get 0644/0755 and directories 0755; the caller
 /// canonicalises afterwards. Reads exactly the NAR.
-pub(crate) fn restore_nar<R: Read>(
+pub fn restore_nar<R: Read>(
     r: R,
     parent: BorrowedFd<'_>,
     name: &[u8],

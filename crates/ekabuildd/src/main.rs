@@ -11,6 +11,7 @@
 //! One tokio process, one task per connection; see `docs/m2a-design.md`.
 
 mod add;
+mod autogc;
 mod build_ops;
 mod cache_deltas;
 mod cache_http;

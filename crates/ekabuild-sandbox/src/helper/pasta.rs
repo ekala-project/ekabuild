@@ -90,3 +90,14 @@ pub(super) fn stop(pids: &[i32]) {
         }
     }
 }
+
+/// [`PastaSpec::block_private`]: the egress rules, in our network
+/// namespace after `pasta` configured it.
+pub(super) fn block_private() -> Result<(), String> {
+    let dns: std::net::Ipv4Addr = crate::pasta::DNS_FORWARD
+        .parse()
+        .map_err(|e| format!("DNS_FORWARD: {e}"))?;
+    super::netlink::block_private(dns)
+        .map(drop)
+        .map_err(|e| format!("adding the egress rules of the build's network namespace: {e}"))
+}

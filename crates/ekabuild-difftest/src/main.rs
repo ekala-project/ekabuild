@@ -11,6 +11,7 @@
 //!                   [--attr NAME]... [--substituters URIS]
 //!                   [--trusted-public-keys KEYS] [--max-jobs N] [--cores N]
 //!                   [--check-mismatches] [--cache-hashes]
+//!                   [--ekabuild-option NAME=VALUE]...
 //!                   [--nix-bin DIR] [--ekabuildd PATH] [--work DIR] [--keep]
 //!                   [--json FILE]
 //! ```
@@ -66,6 +67,8 @@ logical store dir /nix/store; inputs are substituted, the sample is built):
   --cores N             default 4
   --check-mismatches    rebuild differing outputs with the C++ daemon (--check)
   --cache-hashes        also show the first substituter's narHash
+  --ekabuild-option NAME=VALUE  a nix.conf line for ekabuildd only (repeatable),
+                        e.g. fod-network=pasta
 ";
 
 const CACHE_NIXOS_ORG_KEY: &str = "cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=";
@@ -96,6 +99,7 @@ struct Args {
     cores: Option<u32>,
     check_mismatches: bool,
     cache_hashes: bool,
+    ekabuild_options: Vec<String>,
 }
 
 fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, Error> {
@@ -142,6 +146,13 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, Error> {
             }
             "--check-mismatches" => a.check_mismatches = true,
             "--cache-hashes" => a.cache_hashes = true,
+            "--ekabuild-option" => {
+                let v = value(&arg)?;
+                if !v.contains('=') || v.contains('\n') {
+                    return Err(Error::new("'--ekabuild-option' needs NAME=VALUE"));
+                }
+                a.ekabuild_options.push(v);
+            }
             "-h" | "--help" => a.help = true,
             other => return Err(Error::new(format!("unrecognised argument '{other}'"))),
         }
@@ -194,6 +205,7 @@ fn run_sample(args: Args) -> Result<ExitCode, Error> {
         cores: args.cores.unwrap_or(4),
         check_mismatches: args.check_mismatches,
         cache_hashes: args.cache_hashes,
+        ekabuild_options: args.ekabuild_options,
         keep: args.keep,
     };
     let tools = Tools {

@@ -139,6 +139,21 @@ fn default_system_features() -> BTreeSet<String> {
 }
 
 /// A helper binary: `$<env>`, else next to this executable, else `PATH`.
+/// `ssl-cert-file`'s default when neither the setting nor
+/// `NIX_SSL_CERT_FILE`/`SSL_CERT_FILE` names one: the first accessible
+/// system bundle (`nix:src/libstore/filetransfer.cc`,
+/// `getDefaultSSLCertFile`). Without it `builtin:fetchurl` (stdenv's
+/// bootstrap sources) had no TLS roots under a cleared environment.
+fn default_ssl_cert_file() -> Option<PathBuf> {
+    [
+        "/etc/ssl/certs/ca-certificates.crt",
+        "/nix/var/nix/profiles/default/etc/ssl/certs/ca-bundle.crt",
+    ]
+    .into_iter()
+    .map(PathBuf::from)
+    .find(|p| std::fs::metadata(p).is_ok())
+}
+
 fn helper_binary(env: &str, name: &str) -> PathBuf {
     if let Some(p) = std::env::var_os(env).filter(|v| !v.is_empty()) {
         return PathBuf::from(p);
@@ -304,35 +319,55 @@ fn probe_sandbox(
 }
 
 /// `fod-network` and `pasta-path` (Decision 27, M7b WP6): the `pasta` for
-/// fixed-output builds, if found. Loud when `fod-network = pasta` cannot
-/// work here: each such build then warns and shares the host's network
-/// (or fails with `sandbox-fallback = false`); peers' fixed-output builds
-/// are refused.
+/// fixed-output builds, if found. Loud when `pasta` (the default since
+/// 2026-12-26, or `fod-network = pasta`) cannot work here: unset, builds
+/// share the host's network; set to `pasta`, each such build warns and
+/// shares the host's network (or fails with `sandbox-fallback = false`);
+/// peers' fixed-output builds are refused either way.
 fn probe_pasta(s: &DaemonSettings, sandbox: bool) -> Option<PathBuf> {
-    let pasta = ekabuild_sandbox::pasta::find(other(s, "pasta-path"));
+    let mut pasta = ekabuild_sandbox::pasta::find(other(s, "pasta-path"));
     let wanted = other(s, "fod-network").map(str::trim);
+    if pasta.is_some() && !ekabuild_sandbox::pasta::tun_available() {
+        if wanted != Some("host") {
+            eprintln!("warning: pasta was found, but /dev/net/tun is missing; it cannot run here");
+        }
+        pasta = None;
+    }
     if let Some(v) = wanted
         && FodNetwork::parse(v).is_none()
     {
         eprintln!(
-            "warning: invalid 'fod-network' value '{v}' (expected 'host' or 'pasta'); using 'host'"
+            "warning: invalid 'fod-network' value '{v}' (expected 'host' or 'pasta'); using the \
+             default (pasta if found, else the host's network)"
         );
     }
-    match (&pasta, wanted == Some("pasta")) {
-        (Some(p), _) => tracing::info!("fod-network: pasta at {}", p.display()),
-        (None, true) => eprintln!(
+    let host = wanted == Some("host");
+    let explicit = wanted == Some("pasta");
+    let at = || {
+        other(s, "pasta-path")
+            .map(|p| format!(" at '{}'", p.trim()))
+            .unwrap_or_default()
+    };
+    match &pasta {
+        Some(p) => tracing::info!("fod-network: pasta at {}", p.display()),
+        None if explicit => eprintln!(
             "warning: 'fod-network = pasta', but pasta (from passt) was not found{}: fixed-output \
              builds will share the host's network ('sandbox-fallback = false': fail), and peers' \
              fixed-output builds are refused",
-            other(s, "pasta-path")
-                .map(|p| format!(" at '{}'", p.trim()))
-                .unwrap_or_default()
+            at()
         ),
-        (None, false) => {
+        None if host => {
             tracing::info!("fod-network: pasta not found; peers' fixed-output builds are refused")
         }
+        None => eprintln!(
+            "warning: pasta (from passt) was not found{}: fixed-output builds share the host's \
+             network (the default 'fod-network' gives them their own, Decision 27), and peers' \
+             fixed-output builds are refused. Install passt or set 'pasta-path', or set \
+             'fod-network = host' to silence this warning",
+            at()
+        ),
     }
-    if wanted == Some("pasta") && !sandbox {
+    if explicit && !sandbox {
         eprintln!(
             "warning: 'fod-network = pasta' needs the namespace sandbox, which is unavailable"
         );
@@ -594,6 +629,41 @@ fn blocking<T: Send + 'static>(
     })
 }
 
+/// `Worker::pathContentsGood`: valid, present in the store dir and hashing
+/// to its registered narHash. Blocking.
+fn contents_good(d: &Daemon, p: &StorePath) -> Result<bool, String> {
+    let Some(rec) = d.valid_record(p).map_err(|e| e.msg)? else {
+        return Ok(false);
+    };
+    let fs = d.store_dir_path.join(p.base_name());
+    Ok(match ekabuild_store::dump_digest(&fs) {
+        Ok(got) => got.hash == rec.info.info.nar_hash,
+        Err(_) => false,
+    })
+}
+
+/// `computeFSClosure` of a valid path over the registered references.
+/// Blocking.
+fn fs_closure(d: &Daemon, p: &StorePath) -> Result<BTreeSet<StorePath>, String> {
+    let mut seen = BTreeSet::new();
+    let mut todo = vec![p.clone()];
+    while let Some(q) = todo.pop() {
+        if !seen.insert(q.clone()) {
+            continue;
+        }
+        if let Some(rec) = d.valid_record(&q).map_err(|e| e.msg)? {
+            todo.extend(
+                rec.info
+                    .info
+                    .references
+                    .into_iter()
+                    .filter(|r| !seen.contains(r)),
+            );
+        }
+    }
+    Ok(seen)
+}
+
 /// `readDerivation` of a valid `.drv`, with every experimental feature
 /// allowed in parsing (the client's are not known here; upstream parses
 /// with the worker's settings, which include a trusted client's).
@@ -614,15 +684,40 @@ impl StoreView for View {
 
     fn contents_good(&self, path: &StorePath) -> BoxFuture<'static, StoreResult<bool>> {
         let p = path.clone();
+        blocking(&self.daemon, move |d| contents_good(d, &p))
+    }
+
+    fn closure_to_repair(
+        &self,
+        drv_path: &StorePath,
+        path: &StorePath,
+        exclude: Vec<StorePath>,
+    ) -> BoxFuture<'static, StoreResult<ekabuild_sched::store::ToRepair>> {
+        let (drv_path, path) = (drv_path.clone(), path.clone());
         blocking(&self.daemon, move |d| {
-            let Some(rec) = d.valid_record(&p).map_err(|e| e.msg)? else {
-                return Ok(false);
-            };
-            let fs = d.store_dir_path.join(p.base_name());
-            Ok(match ekabuild_store::dump_digest(&fs) {
-                Ok(got) => got.hash == rec.info.info.nar_hash,
-                Err(_) => false,
-            })
+            let exclude: BTreeSet<StorePath> = exclude.into_iter().collect();
+            // The derivations of the input closure, by the outputs they
+            // produce.
+            let mut outputs_to_drv = BTreeMap::new();
+            if d.is_valid(&drv_path).map_err(|e| e.msg)? {
+                for i in fs_closure(d, &drv_path)? {
+                    if i.is_derivation() {
+                        let outs = crate::session::output_map(d, &i).map_err(|e| e.msg)?;
+                        for o in outs.into_values().flatten() {
+                            outputs_to_drv.insert(o, i.clone());
+                        }
+                    }
+                }
+            }
+            let mut bad = Vec::new();
+            for p in fs_closure(d, &path)? {
+                if exclude.contains(&p) || contents_good(d, &p)? {
+                    continue;
+                }
+                let drv = outputs_to_drv.get(&p).cloned();
+                bad.push((p, drv));
+            }
+            Ok(bad)
         })
     }
 
@@ -884,19 +979,25 @@ impl Substitute for DaemonSubst {
     fn substitute(
         &self,
         path: &StorePath,
-        _repair: bool,
+        repair: bool,
         ca: Option<&ekabuild_core::ContentAddress>,
     ) -> BoxFuture<'static, Result<SubstOutcome, SubstFailure>> {
         let cx = self.cx.clone();
         let p = path.clone();
         let ca = ca.cloned();
         Box::pin(async move {
-            let r = tokio::task::spawn_blocking(move || cx.substitute_ca(&p, ca))
-                .await
-                .map_err(|e| SubstFailure {
-                    status: BuildFailureStatus::MiscFailure,
-                    msg: format!("internal error: {e}"),
-                })?;
+            let r = tokio::task::spawn_blocking(move || {
+                if repair {
+                    cx.substitute_repair(&p, ca)
+                } else {
+                    cx.substitute_ca(&p, ca)
+                }
+            })
+            .await
+            .map_err(|e| SubstFailure {
+                status: BuildFailureStatus::MiscFailure,
+                msg: format!("internal error: {e}"),
+            })?;
             match r {
                 Ok(ekabuild_core::BuildSuccessStatus::AlreadyValid) => {
                     Ok(SubstOutcome::AlreadyValid)
@@ -1039,7 +1140,8 @@ fn job_settings(cx: &RequestCx<'_>) -> JobSettings {
                 .filter(|v| !v.is_empty())
                 .map(PathBuf::from)
                 .or_else(|| std::env::var_os("NIX_SSL_CERT_FILE").map(PathBuf::from))
-                .or_else(|| std::env::var_os("SSL_CERT_FILE").map(PathBuf::from)),
+                .or_else(|| std::env::var_os("SSL_CERT_FILE").map(PathBuf::from))
+                .or_else(default_ssl_cert_file),
             user_agent_suffix: other(s, "user-agent-suffix").unwrap_or("").to_owned(),
             connect_timeout_secs: s.connect_timeout,
             stalled_download_timeout_secs: num("stalled-download-timeout").unwrap_or(0),
@@ -1512,7 +1614,29 @@ pub(crate) async fn run(
     let mut handle = builds.scheduler.submit(req);
     let mut acts = Activities::new(&op.logger, mode, cx.daemon.store_dir()).await;
     let mut result = Err("internal error: the request ended without a result".to_owned());
-    while let Some(ev) = handle.next_event().await {
+    // `Worker::run`: give the store a chance to collect garbage every 10
+    // seconds while the request runs (`min-free`, `crate::autogc`).
+    let mut auto_gc = tokio::time::interval(std::time::Duration::from_secs(10));
+    auto_gc.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        let ev = tokio::select! {
+            ev = handle.next_event() => ev,
+            _ = auto_gc.tick() => {
+                let (d, s) = (Arc::clone(cx.daemon), Arc::clone(cx.settings));
+                let started =
+                    tokio::task::spawn_blocking(move || crate::autogc::auto_gc_async(&d, &s)).await;
+                if let Ok(Some(max_freed)) = started {
+                    op.logger
+                        .log(
+                            Verbosity::Info,
+                            &format!("running auto-GC to free {max_freed} bytes"),
+                        )
+                        .await;
+                }
+                continue;
+            }
+        };
+        let Some(ev) = ev else { break };
         match ev {
             RequestEvent::Build { drv_path, event } => acts.event(drv_path, event).await,
             RequestEvent::Warning(w) => op.logger.warn(&w).await,

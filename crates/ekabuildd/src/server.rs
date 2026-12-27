@@ -113,7 +113,10 @@ fn open_daemon(
 ) -> Result<Daemon, BoxError> {
     let adopted = fence_fd.is_some();
     let is_root = rustix::process::geteuid().is_root();
-    let mut loaded = load_daemon_config(&paths, LoadOptions::upstream(is_root))?;
+    let mut loaded = load_daemon_config(
+        &paths,
+        LoadOptions::for_profile(args.config_profile, is_root),
+    )?;
     for w in &loaded.warnings {
         eprintln!("warning: {w}");
     }
@@ -909,6 +912,11 @@ async fn shared_server(args: &Args, paths: &NixPaths) -> Result<UnixStream, BoxE
             CoexistenceArg::Guest => "guest",
             CoexistenceArg::Owner => "owner",
             CoexistenceArg::Isolated => "isolated",
+        })
+        .arg("--config-profile")
+        .arg(match args.config_profile {
+            ekabuild_config::LoadProfile::Upstream => "upstream",
+            ekabuild_config::LoadProfile::System => "system",
         });
     for (k, v) in &args.options {
         cmd.args(["--option", k, v]);

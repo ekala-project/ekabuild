@@ -248,22 +248,16 @@ impl DaemonSink {
         }
         true
     }
-}
 
-impl NarSink for DaemonSink {
-    fn is_valid(&self, path: &StorePath) -> Result<bool, SinkError> {
-        self.daemon.is_valid(path).map_err(sink_err)
-    }
-
-    fn begin(&self, info: &ValidPathInfo) -> Result<Option<Box<dyn NarIngest>>, SinkError> {
-        // The references are checked at the commit: the substituter
-        // downloads while it substitutes them.
-        let guard =
-            match add::prepare_add_unchecked(&self.daemon, &self.roots, info).map_err(sink_err)? {
-                Prepared::Valid => return Ok(None),
-                Prepared::Go(g) => g,
-            };
+    /// Starts ingesting `info.path`'s NAR on its own thread, holding its
+    /// path lock.
+    fn start_ingest(
+        &self,
+        info: &ValidPathInfo,
+        guard: PathGuard,
+    ) -> Result<Option<Box<dyn NarIngest>>, SinkError> {
         let (tx, rx) = mpsc::channel::<io::Result<Vec<u8>>>(8);
+
         let d = Arc::clone(&self.daemon);
         let size = info.info.nar_size;
         let ingest = std::thread::Builder::new()
@@ -281,6 +275,172 @@ impl NarSink for DaemonSink {
             _guard: guard,
             optimise: self.optimise,
         })))
+    }
+}
+
+/// The store for a **repairing** substitution of one valid path
+/// (`StoreObjectSubstitutionGoal` with `Repair`, `copyStorePath(…,
+/// repair)` into `LocalStore::addToStore`): the path counts as invalid, so
+/// the substituter downloads it again; its NAR is restored into a locked
+/// temporary directory in the store dir (as upstream's `addToStore` with
+/// `repair`), canonicalised, and swapped with the old tree atomically
+/// ([`ekabuild_store::swap`]), once the pipeline verified it and its
+/// narHash equals the registered one. The CAS is not involved (its copy
+/// may be what is broken). NARs only (no CAS substitution, no cold tier);
+/// every other path (its references) goes to the session's ordinary sink.
+struct RepairSink {
+    inner: DaemonSink,
+    target: StorePath,
+}
+
+impl NarSink for RepairSink {
+    fn is_valid(&self, path: &StorePath) -> Result<bool, SinkError> {
+        if *path == self.target {
+            return Ok(false);
+        }
+        self.inner.is_valid(path)
+    }
+
+    fn begin(&self, info: &ValidPathInfo) -> Result<Option<Box<dyn NarIngest>>, SinkError> {
+        if info.path != self.target {
+            return self.inner.begin(info);
+        }
+        let d = &self.inner.daemon;
+        self.inner.roots.add(&info.path);
+        let guard = d.path_lock(&info.path);
+        if !d.is_valid(&info.path).map_err(sink_err)? {
+            // Invalidated meanwhile: an ordinary substitution.
+            drop(guard);
+            return self.inner.begin(info);
+        }
+        let tmp = ekabuild_store::tmpdir::StoreTmpDir::new(&d.store_dir_path)
+            .map_err(|e| SinkError::from(format!("creating a temporary directory: {e}")))?;
+        let (tx, rx) = mpsc::channel::<io::Result<Vec<u8>>>(8);
+        let restore = std::thread::Builder::new()
+            .name("subst-repair".into())
+            .spawn(move || {
+                ekabuild_build::register::restore_nar(ChanReader::new(rx), tmp.fd(), b"x")
+                    .map(|()| tmp)
+                    .map_err(|e| e.to_string())
+            })?;
+        Ok(Some(Box::new(RepairIngest {
+            daemon: Arc::clone(d),
+            info: info.clone(),
+            tx: Some(tx),
+            restore: Some(restore),
+            _guard: guard,
+        })))
+    }
+}
+
+/// One repairing substitution's NAR, restored while it arrives.
+struct RepairIngest {
+    daemon: Arc<Daemon>,
+    info: ValidPathInfo,
+    tx: Option<mpsc::Sender<io::Result<Vec<u8>>>>,
+    restore: Option<JoinHandle<Result<ekabuild_store::tmpdir::StoreTmpDir, String>>>,
+    _guard: PathGuard,
+}
+
+impl RepairIngest {
+    fn join(&mut self) -> Result<ekabuild_store::tmpdir::StoreTmpDir, SinkError> {
+        self.tx = None;
+        match self.restore.take() {
+            None => Err("internal error: restore already finished".into()),
+            Some(h) => match h.join() {
+                Ok(r) => r.map_err(Into::into),
+                Err(_) => Err("internal error: the restore thread panicked".into()),
+            },
+        }
+    }
+}
+
+impl NarIngest for RepairIngest {
+    fn write(&mut self, data: &[u8]) -> Result<(), SinkError> {
+        let sent = match &self.tx {
+            Some(tx) => tx.blocking_send(Ok(data.to_vec())).is_ok(),
+            None => false,
+        };
+        if sent {
+            return Ok(());
+        }
+        match self.join() {
+            Err(e) => Err(e),
+            Ok(_) => Err("NAR has trailing data".into()),
+        }
+    }
+
+    fn commit(mut self: Box<Self>, verified: &VerifiedNar) -> Result<(), SinkError> {
+        let tmp = self.join()?;
+        let d = &self.daemon;
+        let shown = d.print(&self.info.path);
+        let rec = d
+            .valid_record(&self.info.path)
+            .map_err(sink_err)?
+            .ok_or_else(|| SinkError::from(format!("path '{shown}' is not valid")))?;
+        if verified.nar_hash != rec.info.info.nar_hash
+            || verified.nar_size != rec.info.info.nar_size
+        {
+            // Upstream re-registers the path with the substitute's
+            // metadata; ekabuild keeps the registration (concern 202).
+            return Err(format!(
+                "cannot repair '{shown}' from a substitute with different contents \
+                 (NAR hash '{}', registered '{}')",
+                verified
+                    .nar_hash
+                    .to_string_as(ekabuild_core::HashFormat::Nix32, true),
+                rec.info
+                    .info
+                    .nar_hash
+                    .to_string_as(ekabuild_core::HashFormat::Nix32, true)
+            )
+            .into());
+        }
+        let x = tmp.path().join("x");
+        let opts = ekabuild_build::register::CanonOptions {
+            uid_range: None,
+            ignored_acls: ekabuild_build::register::default_ignored_acls(),
+        };
+        ekabuild_build::register::canonicalise_path_meta_data(
+            &x,
+            &opts,
+            &mut ekabuild_build::register::InodesSeen::new(),
+        )
+        .map_err(|e| SinkError::from(e.to_string()))?;
+        ekabuild_store::swap::swap_path_into_place(
+            &d.store_dir_path,
+            &x,
+            self.info.path.base_name(),
+        )
+        .map_err(|e| SinkError::from(format!("repairing '{shown}': {e}")))?;
+        tmp.remove()
+            .map_err(|e| SinkError::from(format!("removing a temporary directory: {e}")))?;
+        d.subst.note_substituted();
+        Ok(())
+    }
+
+    fn abort(mut self: Box<Self>, reason: &SubstError) {
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.blocking_send(Err(io::Error::other(reason.to_string())));
+        }
+        let _ = self.join();
+    }
+}
+
+impl NarSink for DaemonSink {
+    fn is_valid(&self, path: &StorePath) -> Result<bool, SinkError> {
+        self.daemon.is_valid(path).map_err(sink_err)
+    }
+
+    fn begin(&self, info: &ValidPathInfo) -> Result<Option<Box<dyn NarIngest>>, SinkError> {
+        // The references are checked at the commit: the substituter
+        // downloads while it substitutes them.
+        let guard =
+            match add::prepare_add_unchecked(&self.daemon, &self.roots, info).map_err(sink_err)? {
+                Prepared::Valid => return Ok(None),
+                Prepared::Go(g) => g,
+            };
+        self.start_ingest(info, guard)
     }
 
     fn as_cas_sink(self: Arc<Self>) -> Option<Arc<dyn CasSink>> {
@@ -683,6 +843,64 @@ impl SubstCx {
 
     fn no_substituters(&self, p: &StorePath) -> (BuildFailureStatus, String) {
         failure(&SubstError::NoSubstituters(self.daemon.print(p)))
+    }
+
+    /// A repairing substitution of `path` (`bmRepair`,
+    /// `makeStoreObjectSubstitutionGoal(path, Repair)`): a valid path is
+    /// rewritten from the CAS if its content there verifies (ekabuild's
+    /// CAS-first repair, as `VerifyStore`), else substituted again and its
+    /// tree replaced ([`RepairSink`]); an invalid one is substituted as
+    /// usual. Blocking.
+    pub(crate) fn substitute_repair(
+        &self,
+        path: &StorePath,
+        ca: Option<ContentAddress>,
+    ) -> Realised {
+        self.roots.add(path);
+        match self.daemon.is_valid(path) {
+            Ok(true) => {}
+            Ok(false) => return self.substitute_ca(path, ca),
+            Err(e) => return Err((BuildFailureStatus::MiscFailure, e.msg)),
+        }
+        {
+            let _guard = self.daemon.path_lock(path);
+            match self
+                .daemon
+                .store
+                .repair_from_cas(&self.daemon.store_dir_path, path)
+            {
+                Ok(ekabuild_store::CasRepair::Repaired) => {
+                    return Ok(BuildSuccessStatus::Substituted);
+                }
+                Ok(ekabuild_store::CasRepair::NoContent) => {}
+                Ok(ekabuild_store::CasRepair::Corrupt(why)) => tracing::debug!(
+                    "cannot repair '{}' from the CAS: {why}",
+                    self.daemon.print(path)
+                ),
+                Err(e) => {
+                    tracing::debug!("repairing '{}' from the CAS: {e}", self.daemon.print(path))
+                }
+            }
+        }
+        let Some(sub) = &self.sub else {
+            return Err(self.no_substituters(path));
+        };
+        let sink: Arc<dyn NarSink> = Arc::new(RepairSink {
+            inner: DaemonSink {
+                daemon: Arc::clone(&self.daemon),
+                roots: Arc::clone(&self.roots),
+                optimise: crate::optimise::auto_optimise(&self.settings),
+                cas: false,
+                cold: false,
+            },
+            target: path.clone(),
+        });
+        match capture(&self.log, || {
+            self.rt.block_on(sub.substitute_ca(path, ca, sink))
+        }) {
+            Ok(_) => Ok(BuildSuccessStatus::Substituted),
+            Err(e) => Err(failure(&e)),
+        }
     }
 
     /// Substitutes `path` (and its missing references). Blocking.

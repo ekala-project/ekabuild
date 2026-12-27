@@ -19,13 +19,15 @@
 //!   rebuilds its deriver. ekabuild first rewrites the tree from the CAS
 //!   ([`ekabuild_store::Store::repair_from_cas`], which checks the CAS
 //!   content against the registered narHash before writing it), and only
-//!   when that is impossible asks the scheduler to repair the path
-//!   (substitution, as `bmRepair`).
+//!   when that is impossible does what upstream does ([`repair_path`]):
+//!   a repairing substitution, else a rebuild of the valid deriver in
+//!   repair mode, else `cannot repair path '…'`. Every repair replaces the
+//!   tree by an atomic swap: the path never becomes invalid (concern 64).
 
 use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
-use ekabuild_core::{DerivedPath, HashFormat, StorePath};
+use ekabuild_core::{DerivedPath, HashFormat, OutputsSpec, StorePath};
 use ekabuild_db::{Durability, PathState};
 use ekabuild_store::CasRepair;
 use ekabuild_wire::daemon::{OpContext, OpError, OpResult, Verbosity, VerifyStoreRequest};
@@ -60,8 +62,11 @@ impl Out<'_> {
 #[derive(Default)]
 struct Pass {
     errors: bool,
-    /// Paths the CAS could not repair.
-    to_repair: Vec<StorePath>,
+    /// Paths the CAS could not repair, and whether upstream reports a
+    /// failure to repair it as an error (`path '…' was modified!`,
+    /// `logError`) rather than a warning (a missing path with valid
+    /// referrers, `logWarning`).
+    to_repair: Vec<(StorePath, bool)>,
 }
 
 /// Holds `<state>/gc.lock` shared (upstream `FdLock(fdGCLock, ltRead,
@@ -148,7 +153,7 @@ fn verify_path(
         if repair {
             match repair_from_cas(d, path, out) {
                 Ok(true) => {}
-                Ok(false) => pass.to_repair.push(path.clone()),
+                Ok(false) => pass.to_repair.push((path.clone(), false)),
                 Err(e) => {
                     out.warn(e.msg);
                     pass.errors = true;
@@ -258,7 +263,7 @@ fn verify(
                 if repair {
                     match repair_from_cas(d, p, &out) {
                         Ok(true) => {}
-                        Ok(false) => pass.to_repair.push(p.clone()),
+                        Ok(false) => pass.to_repair.push((p.clone(), true)),
                         Err(e) => {
                             out.error(e.msg);
                             pass.errors = true;
@@ -279,6 +284,52 @@ fn verify(
         }
     }
     Ok(pass)
+}
+
+/// Whether every result of a build request succeeded.
+async fn run_ok(rcx: &RequestCx<'_>, cx: &OpContext, target: DerivedPath) -> bool {
+    let targets = build_ops::path_targets(&[target]);
+    match build_ops::run(rcx, cx, targets, ekabuild_sched::BuildMode::Repair).await {
+        Ok(results) => !results.iter().any(|r| match r {
+            None => true,
+            Some(r) => matches!(
+                r.outcome,
+                ekabuild_core::build_result::BuildOutcome::Failure(_)
+            ),
+        }),
+        Err(e) => {
+            cx.logger.warn(&e.msg).await;
+            false
+        }
+    }
+}
+
+/// `Worker::repairPath` (`nix:src/libstore/build/entry-points.cc`), after
+/// the CAS: substitute the path again (`bmRepair`); if that fails and its
+/// deriver is valid, rebuild the deriver's outputs in repair mode (whose
+/// failure the build reports itself, as upstream, without failing the
+/// verification); otherwise `cannot repair path '…'`.
+pub(crate) async fn repair_path(
+    rcx: &RequestCx<'_>,
+    cx: &OpContext,
+    p: &StorePath,
+) -> Result<(), String> {
+    let d = rcx.daemon;
+    if run_ok(rcx, cx, DerivedPath::Opaque(p.clone())).await {
+        return Ok(());
+    }
+    let deriver = d
+        .valid_record(p)
+        .ok()
+        .flatten()
+        .and_then(|r| r.info.info.deriver);
+    match deriver {
+        Some(drv) if d.is_valid(&drv).unwrap_or(false) => {
+            let _ = run_ok(rcx, cx, DerivedPath::built(drv, OutputsSpec::All)).await;
+            Ok(())
+        }
+        _ => Err(format!("cannot repair path '{}'", d.print(p))),
+    }
 }
 
 /// `VerifyStore` (op 35). Returns upstream's `errors`.
@@ -302,26 +353,14 @@ pub(crate) async fn serve(
         .await
         .map_err(|e| OpError::new(format!("internal error: {e}")))??;
     let mut errors = pass.errors;
-    // What the CAS could not repair: substitute it again (`bmRepair`).
-    for p in pass.to_repair {
-        let target = build_ops::path_targets(&[DerivedPath::Opaque(p.clone())]);
-        let failed = match build_ops::run(rcx, cx, target, ekabuild_sched::BuildMode::Repair).await
-        {
-            Ok(results) => results.iter().flatten().any(|r| {
-                matches!(
-                    r.outcome,
-                    ekabuild_core::build_result::BuildOutcome::Failure(_)
-                )
-            }),
-            Err(e) => {
-                cx.logger.warn(&e.msg).await;
-                true
+    // What the CAS could not repair: `Worker::repairPath`.
+    for (p, as_error) in pass.to_repair {
+        if let Err(msg) = repair_path(rcx, cx, &p).await {
+            if as_error && rcx.daemon.is_valid(&p).unwrap_or(false) {
+                cx.logger.log_error_info(Verbosity::Error, &msg).await;
+            } else {
+                cx.logger.warn(&msg).await;
             }
-        };
-        if failed {
-            cx.logger
-                .warn(&format!("cannot repair path '{}'", rcx.daemon.print(&p)))
-                .await;
             errors = true;
         }
     }

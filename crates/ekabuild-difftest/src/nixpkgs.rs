@@ -69,6 +69,9 @@ pub struct SampleConfig {
     pub check_mismatches: bool,
     /// Ask the first substituter for each output's narHash.
     pub cache_hashes: bool,
+    /// `NAME=VALUE` lines added to ekabuildd's `nix.conf` only (e.g.
+    /// `fod-network=pasta`, Decision 27's validation).
+    pub ekabuild_options: Vec<String>,
     /// Keep the stores.
     pub keep: bool,
 }
@@ -296,7 +299,8 @@ impl SampleRun {
     fn env(&self, tools: &Tools) -> Vec<(String, String)> {
         let s = |p: PathBuf| p.to_string_lossy().into_owned();
         let home = self.root.join("home");
-        vec![
+        let mut env = crate::backend::log_env();
+        env.extend([
             ("PATH".into(), s(tools.nix_bin.clone())),
             ("HOME".into(), s(home.clone())),
             ("XDG_CONFIG_HOME".into(), s(home.join(".config"))),
@@ -315,15 +319,16 @@ impl SampleRun {
                 "EKABUILD_STATE_DIR".into(),
                 s(self.root.join("state/ekabuild")),
             ),
-        ]
+        ]);
+        env
     }
 
-    fn create(&self, cfg: &SampleConfig) -> Result<(), Error> {
+    fn create(&self, backend: Backend, cfg: &SampleConfig) -> Result<(), Error> {
         for d in ["etc", "home", "tmp", "state", "chroot"] {
             let p = self.root.join(d);
             std::fs::create_dir_all(&p).map_err(|e| io(&p, e))?;
         }
-        let conf = format!(
+        let mut conf = format!(
             "build-users-group =\n\
              sandbox = true\n\
              sandbox-fallback = false\n\
@@ -341,6 +346,13 @@ impl SampleRun {
             cfg.max_jobs,
             cfg.cores
         );
+        if backend != Backend::Cpp {
+            for o in &cfg.ekabuild_options {
+                if let Some((k, v)) = o.split_once('=') {
+                    conf.push_str(&format!("{} = {}\n", k.trim(), v.trim()));
+                }
+            }
+        }
         let p = self.root.join("etc/nix.conf");
         std::fs::write(&p, conf).map_err(|e| io(&p, e))
     }
@@ -769,7 +781,7 @@ pub fn run_sample(tools: &Tools, cfg: &SampleConfig, work: &Path) -> Result<Samp
     let mut known = BTreeSet::new();
     for (backend, run) in &runs {
         run.remove();
-        run.create(cfg)?;
+        run.create(*backend, cfg)?;
         let daemon = run.start(*backend, tools)?;
         let (names, k) = eval_names(run, tools, cfg)?;
         known = k;

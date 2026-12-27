@@ -15,6 +15,10 @@ use futures::future::BoxFuture;
 /// thrown inside a goal (the whole operation fails).
 pub type StoreResult<T> = Result<T, String>;
 
+/// Paths to repair, each with the derivation that outputs it
+/// ([`StoreView::closure_to_repair`]).
+pub type ToRepair = Vec<(StorePath, Option<StorePath>)>;
+
 /// Sampled chunks of paths ([`StoreView::path_samples`]).
 pub type PathSamples = Vec<(StorePath, Arc<[crate::place::ChunkSample]>)>;
 
@@ -28,6 +32,21 @@ pub trait StoreView: Send + Sync + 'static {
     /// contents still hash to the registered NAR hash.
     fn contents_good(&self, path: &StorePath) -> BoxFuture<'static, StoreResult<bool>> {
         self.is_valid(path)
+    }
+
+    /// `DerivationGoal::repairClosure`'s check: the paths of the closure
+    /// of the valid `path` (without `exclude`, the derivation's own
+    /// outputs) whose contents are not good ([`contents_good`](Self::contents_good)),
+    /// each with the derivation of `drv_path`'s closure (if it is valid)
+    /// that outputs it, if any. The default finds none.
+    fn closure_to_repair(
+        &self,
+        drv_path: &StorePath,
+        path: &StorePath,
+        exclude: Vec<StorePath>,
+    ) -> BoxFuture<'static, StoreResult<ToRepair>> {
+        let _ = (drv_path, path, exclude);
+        Box::pin(futures::future::ready(Ok(Vec::new())))
     }
 
     /// `readDerivation` of a valid `.drv`.

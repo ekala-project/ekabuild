@@ -247,6 +247,11 @@ pub(crate) fn compact_options(s: &ekabuild_config::DaemonSettings) -> CompactOpt
         .with_retention_period(std::time::Duration::from_secs(s.cas_retention_period))
         .with_retention_max_bytes(s.cas_retention_max_size)
         .with_min_dead_percent(s.cas_compaction_dead_percent)
+        // Objects of abandoned ingests and pushes (concern 80).
+        .with_pending_expiry(
+            (s.cas_pending_expiry > 0)
+                .then(|| std::time::Duration::from_secs(s.cas_pending_expiry)),
+        )
         // A GC reply should not wait long behind a running substitution.
         .with_lease_timeout(std::time::Duration::from_secs(10))
 }

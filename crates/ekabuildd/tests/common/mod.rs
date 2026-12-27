@@ -36,6 +36,11 @@ pub struct Daemon {
 
 impl Daemon {
     pub fn start(flags: &[&str], conf: &str) -> Self {
+        Self::start_env(flags, conf, &[])
+    }
+
+    /// [`start`](Self::start) with extra environment variables.
+    pub fn start_env(flags: &[&str], conf: &str, env: &[(&str, &std::ffi::OsStr)]) -> Self {
         let dir = ekabuild_store::testutil::TestDir::new().unwrap();
         let root = dir.path().canonicalize().unwrap();
         for d in ["store", "var/nix", "var/log/nix/drvs", "etc"] {
@@ -56,6 +61,7 @@ impl Daemon {
             .env("NIX_CONF_DIR", root.join("etc"))
             .env("NIX_USER_CONF_FILES", "")
             .env("NIX_DAEMON_SOCKET_PATH", &socket)
+            .envs(env.iter().copied())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::inherit());
@@ -331,4 +337,48 @@ pub fn set_options(overrides: &[(&str, &str)]) -> Request {
             .collect(),
         ..ClientSettings::default()
     })
+}
+
+/// Overwrites every record of every CAS pack (keeping the pack headers
+/// and sizes), so that no path can be repaired from the CAS.
+#[allow(dead_code)]
+pub fn corrupt_cas_packs(d: &Daemon) {
+    fn walk(dir: &std::path::Path, out: &mut Vec<PathBuf>) {
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                walk(&p, out);
+            } else if p.parent().is_some_and(|d| d.ends_with("packs")) {
+                out.push(p);
+            }
+        }
+    }
+    let mut packs = Vec::new();
+    walk(&d.root().join("var/nix/ekabuild"), &mut packs);
+    assert!(!packs.is_empty(), "no CAS packs");
+    for p in packs {
+        let len = std::fs::metadata(&p).unwrap().len();
+        let header = ekabuild_store::objects::PACK_HEADER_LEN.min(len);
+        let mut f = std::fs::OpenOptions::new().write(true).open(&p).unwrap();
+        use std::io::{Seek as _, SeekFrom, Write as _};
+        f.seek(SeekFrom::Start(header)).unwrap();
+        f.write_all(&vec![0xa5; usize::try_from(len - header).unwrap()])
+            .unwrap();
+    }
+}
+
+/// Replaces the contents of the store file `<store>/<p>[/rel]` by
+/// `bytes`, keeping its mode (the parent directory is made writable for
+/// the moment).
+#[allow(dead_code)]
+pub fn corrupt_file(d: &Daemon, p: &StorePath, rel: &str, bytes: &[u8]) {
+    use std::os::unix::fs::PermissionsExt;
+    let mut f = d.root().join("store").join(p.base_name());
+    if !rel.is_empty() {
+        f = f.join(rel);
+    }
+    let mode = std::fs::metadata(&f).unwrap().permissions().mode();
+    std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644)).unwrap();
+    std::fs::write(&f, bytes).unwrap();
+    std::fs::set_permissions(&f, std::fs::Permissions::from_mode(mode)).unwrap();
 }

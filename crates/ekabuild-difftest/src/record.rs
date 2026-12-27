@@ -214,6 +214,10 @@ pub fn strip_remote_prefix(msg: &str) -> &str {
         .map_or(msg, |(_, tail)| tail)
 }
 
+/// Part of ekabuild-build's refusal of a peer's fixed-output build
+/// without `pasta` (`local.rs`, `fod_pasta`).
+const PASTA_REFUSAL: &str = "'fod-network = pasta' needs pasta (from passt)";
+
 /// [`compare`], where `remote` says the candidate built every probe on
 /// another machine and imported the outputs (the peer difftest,
 /// `docs/m6-design.md` §9.3). Then, as for upstream's build hook:
@@ -224,7 +228,11 @@ pub fn strip_remote_prefix(msg: &str) -> &str {
 ///   [`strip_remote_prefix`];
 /// - a probe whose client settings a remote build does not see (anything
 ///   but [`REMOTE_SETTINGS`]: the builder uses its own, e.g.
-///   `sandbox-build-dir`) is [`Verdict::Unsupported`].
+///   `sandbox-build-dir`) is [`Verdict::Unsupported`];
+/// - a fixed-output probe the peer refused because it cannot run `pasta`
+///   (peers' FODs require it, concern 196; Nix's build sandbox has no
+///   `/dev/net/tun`) is [`Verdict::Unsupported`]: upstream has no such
+///   refusal to compare with.
 pub fn compare_with(
     meta: &ProbeMeta,
     reference: &ProbeRecord,
@@ -240,6 +248,15 @@ pub fn compare_with(
         return Verdict::Unsupported;
     }
     if candidate.is_unsupported() {
+        return Verdict::Unsupported;
+    }
+    if remote
+        && candidate.results.iter().any(|r| {
+            r.error_msg
+                .as_deref()
+                .is_some_and(|e| e.contains(PASTA_REFUSAL))
+        })
+    {
         return Verdict::Unsupported;
     }
     let mut d = Vec::new();

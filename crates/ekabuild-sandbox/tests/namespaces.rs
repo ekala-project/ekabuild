@@ -674,9 +674,13 @@ fn landlock_denies_reads_outside_the_allowed_set() {
 /// To be independent of the machine's network, the test runs itself again
 /// inside an outer `pasta` namespace (the "host" of the sandbox) with a
 /// fixed address, `10.77.0.2/24` via `10.77.0.1`; the outer `pasta` maps
-/// that gateway to the real host's loopback, where the "internet" server
+/// `198.51.100.1` to the real host's loopback, where the "internet" server
 /// listens. The host's loopback service is a listener on the outer
-/// namespace's `0.0.0.0`.
+/// namespace's `0.0.0.0`. With [`PastaSpec::block_private`] (peers'
+/// builds, concern 196) the LAN, link-local and unique-local destinations
+/// are refused while the "internet" stays reachable.
+///
+/// [`PastaSpec::block_private`]: ekabuild_sandbox::pasta::PastaSpec::block_private
 #[test]
 fn fixed_output_derivations_under_pasta() {
     const INNER: &str = "EKABUILD_TEST_PASTA_INNER";
@@ -713,7 +717,10 @@ fn fixed_output_derivations_under_pasta() {
     let out = Command::new(&pasta)
         .args(["--config-net", "--quiet", "-a", "10.77.0.2", "-n", "24"])
         .args(["-g", "10.77.0.1", "-t", "none", "-u", "none", "-T", "none"])
-        .args(["-U", "none", "--"])
+        // "The internet" (this process's loopback) at a public-looking
+        // address, so that the egress rules of peers' builds let it
+        // through.
+        .args(["-U", "none", "--map-host-loopback", "198.51.100.1", "--"])
         .arg(std::env::current_exe().unwrap())
         .args([
             "fixed_output_derivations_under_pasta",
@@ -752,14 +759,14 @@ fn pasta_inner(pasta: &Path, port: u16) {
     });
     let script = format!(
         r#"
-        if exec 3<>/dev/tcp/10.77.0.1/{port}; then
+        if exec 3<>/dev/tcp/198.51.100.1/{port}; then
           printf 'GET / HTTP/1.0\r\n\r\n' >&3
           while IFS= read -r l; do body=$l; done <&3
           echo "http=$body"
         else
           echo "http=failed"
         fi
-        for to in 127.0.0.1/{q} 10.77.0.1/{q} 10.77.0.2/{q}; do
+        for to in 127.0.0.1/{q} 198.51.100.1/{q} 10.77.0.2/{q}; do
           (exec 3<>/dev/tcp/$to) 2>/dev/null && echo "$to=open" || echo "$to=closed"
         done
         echo "ifaces=$(tail -n +3 /proc/net/dev | wc -l)"
@@ -774,13 +781,14 @@ fn pasta_inner(pasta: &Path, port: u16) {
     if let Isolation::Namespaces(ns) = &mut spec.isolation {
         ns.pasta = Some(ekabuild_sandbox::pasta::PastaSpec {
             path: pasta.to_owned(),
+            block_private: false,
         });
     }
     let out = run(&spec);
     let output = ok(&out);
     let f = fields(&output);
     assert_eq!(f["http"], "hello-from-the-network", "{output}");
-    for to in ["127.0.0.1", "10.77.0.1", "10.77.0.2"] {
+    for to in ["127.0.0.1", "198.51.100.1", "10.77.0.2"] {
         assert_eq!(f[&format!("{to}/{q}")], "closed", "{output}");
     }
     assert!(!reached.load(Ordering::SeqCst), "{output}");
@@ -789,6 +797,45 @@ fn pasta_inner(pasta: &Path, port: u16) {
     assert_eq!(f["loopback-resolver"], "no", "{output}");
     // `pasta` is gone with the build, and not counted as a straggler.
     assert_eq!(out.report.stragglers_killed, 0, "{:?}", out.report);
+
+    // A peer's or lease's FOD (concern 196): the internet yes; the LAN
+    // (on-link and RFC 1918), link-local addresses (cloud metadata) and
+    // unique-local IPv6 are refused by the egress rules (`EACCES`).
+    let script = format!(
+        r#"
+        if exec 3<>/dev/tcp/198.51.100.1/{port}; then
+          printf 'GET / HTTP/1.0\r\n\r\n' >&3
+          while IFS= read -r l; do body=$l; done <&3
+          echo "http=$body"
+        else
+          echo "http=failed"
+        fi
+        for to in 10.77.0.1/{q} 10.77.0.9/{q} 192.168.1.1/80 169.254.169.254/80 fd00::1/80; do
+          e=$( (exec 3<>/dev/tcp/$to) 2>&1 ) && e=": open"
+          echo "$to=${{e##*: }}"
+        done
+    "#
+    );
+    let mut spec = sb.spec(&script, false);
+    if let Isolation::Namespaces(ns) = &mut spec.isolation {
+        ns.pasta = Some(ekabuild_sandbox::pasta::PastaSpec {
+            path: pasta.to_owned(),
+            block_private: true,
+        });
+    }
+    let output = ok(&run(&spec));
+    let f = fields(&output);
+    assert_eq!(f["http"], "hello-from-the-network", "{output}");
+    for to in [
+        format!("10.77.0.1/{q}"),
+        format!("10.77.0.9/{q}"),
+        "192.168.1.1/80".into(),
+        "169.254.169.254/80".into(),
+        "fd00::1/80".into(),
+    ] {
+        assert_eq!(f[&to], "Permission denied", "{to}: {output}");
+    }
+    assert!(!reached.load(Ordering::SeqCst), "{output}");
 
     // Without pasta, the same FOD shares this ("host") namespace, so the
     // loopback service is reachable: the check above is meaningful.

@@ -463,3 +463,87 @@ async fn untrusted_clients_use_trusted_substituters_only() {
     };
     assert_eq!(m.unknown, [q].into());
 }
+
+fn verify_repair() -> Request {
+    Request::VerifyStore(ekabuild_wire::daemon::VerifyStoreRequest {
+        check_contents: true,
+        repair: true,
+    })
+}
+
+/// `--repair` by substitution (upstream `repair.sh` with a binary cache):
+/// once the CAS cannot repair a path (its packs are corrupt), `nix-store
+/// --verify --check-contents --repair` substitutes it again, and so does
+/// a `BuildPaths` in repair mode (`nix-store -r --repair`, `nix build
+/// --repair`); a single file and a directory, each replaced atomically.
+#[tokio::test(flavor = "multi_thread")]
+async fn repair_substitutes_corrupted_paths() {
+    let cache = Cache::new();
+    let d = Daemon::start(&["--force-trusted"], "");
+    let sd = d.store_dir.clone();
+    cache.init(&sd);
+    let (f, t) = (path("file", 21), path("tree", 22));
+    let (nf, nt) = (file_nar(b"good contents", false), dir_nar());
+    cache.publish(&sd, info(&f, &nf, &[]), &nf, true, Compression::None);
+    cache.publish(&sd, info(&t, &nt, &[]), &nt, true, Compression::None);
+    let mut c = d.connect().await;
+    c.call(&use_cache(&cache, &[])).await.unwrap();
+    c.call(&Request::BuildPaths(BuildPathsRequest {
+        paths: vec![
+            DerivedPath::Opaque(f.clone()),
+            DerivedPath::Opaque(t.clone()),
+        ],
+        mode: BuildMode::Normal,
+    }))
+    .await
+    .unwrap();
+    assert!(c.is_valid(&f).await && c.is_valid(&t).await);
+    let read = |p: &StorePath, rel: &str| {
+        let mut x = d.root().join("store").join(p.base_name());
+        if !rel.is_empty() {
+            x = x.join(rel);
+        }
+        std::fs::read(x).unwrap()
+    };
+
+    corrupt_cas_packs(&d);
+    corrupt_file(&d, &f, "", b"bad");
+    corrupt_file(&d, &t, "bin/hello", b"#!no\n");
+    let (log, r) = c.call_logged(&verify_repair()).await;
+    // Repaired: no errors.
+    assert!(matches!(r.unwrap(), Response::Bool(false)), "{log}");
+    assert!(log.contains("was modified! expected hash"), "{log}");
+    assert!(log.contains("cannot repair"), "the CAS was used: {log}");
+    assert_eq!(read(&f, ""), b"good contents", "{log}");
+    assert_eq!(read(&t, "bin/hello"), b"#!sh\n", "{log}");
+    let (log, r) = c
+        .call_logged(&Request::VerifyStore(
+            ekabuild_wire::daemon::VerifyStoreRequest {
+                check_contents: true,
+                repair: false,
+            },
+        ))
+        .await;
+    assert!(matches!(r.unwrap(), Response::Bool(false)), "{log}");
+
+    // `BuildPaths` in repair mode substitutes again too.
+    corrupt_file(&d, &f, "", b"bad again");
+    c.call(&Request::BuildPaths(BuildPathsRequest {
+        paths: vec![DerivedPath::Opaque(f.clone())],
+        mode: BuildMode::Repair,
+    }))
+    .await
+    .unwrap();
+    assert_eq!(read(&f, ""), b"good contents");
+    assert!(c.is_valid(&f).await);
+
+    // Without substituters (and a broken CAS), nothing can repair it.
+    corrupt_file(&d, &f, "", b"bad");
+    c.call(&set_options(&[("substituters", "")])).await.unwrap();
+    let (log, r) = c.call_logged(&verify_repair()).await;
+    assert!(matches!(r.unwrap(), Response::Bool(true)), "{log}");
+    assert!(
+        log.contains(&format!("cannot repair path '{}'", sd.display(&f))),
+        "{log}"
+    );
+}

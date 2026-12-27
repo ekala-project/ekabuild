@@ -243,6 +243,9 @@ pub static KNOWN_SETTINGS: &[SettingInfo] = &[
     o("cas-prefer-chunked", &[], false),
     o("cas-fetch-connections", &[], false),
     o("cas-min-free", &[], false),
+    // ekabuild's own: how long CAS objects written by an abandoned ingest
+    // or push stay pending (docs/concerns.md #80). Daemon-wide.
+    o("cas-pending-expiry", &[], false),
     // ekabuild's own: the opt-in HTTP cache endpoint (docs/m4-design.md
     // §5.5, WP6). Daemon-wide.
     o("cas-serve-listen", &[], false),
@@ -251,7 +254,8 @@ pub static KNOWN_SETTINGS: &[SettingInfo] = &[
     // ekabuild: `memory.max` of each build's cgroup (with `use-cgroups`).
     o("build-memory-max", &[], false),
     // ekabuild's own: the network of fixed-output and impure builds
-    // (Decision 27, docs/m7-design.md M7b WP6): `host` or `pasta`, and where
+    // (Decision 27, docs/m7-design.md M7b WP6): `host` or `pasta` (unset:
+    // `pasta` when found, else `host` with a startup warning), and where
     // `pasta` is (named as Lix's). Daemon-wide, so no client can change them.
     o("fod-network", &[], false),
     o("pasta-path", &[], false),
@@ -781,6 +785,9 @@ pub struct DaemonSettings {
     pub min_free: u64,
     /// `max-free` in bytes (default `i64::MAX`).
     pub max_free: u64,
+    /// `min-free-check-interval` in seconds (default 5): how often the
+    /// free space is checked for automatic GC.
+    pub min_free_check_interval: u64,
     /// `narinfo-cache-negative-ttl` (default 3600).
     pub narinfo_cache_negative_ttl: u32,
     /// `narinfo-cache-positive-ttl` (default 30 days).
@@ -837,6 +844,14 @@ pub struct DaemonSettings {
     /// NARs instead of object by object. Suffixes as for `min-free`.
     /// Daemon-wide.
     pub cas_min_free: u64,
+    /// `cas-pending-expiry` (ekabuild; default 1h): CAS objects written but
+    /// never committed (an aborted push, a failed substitution or build
+    /// output check) stop being pending after this long, unless an ingest
+    /// that started before their last use is still running; their pack
+    /// bytes are then reclaimed by the next compaction. A number of
+    /// seconds, or with an `s`, `m`, `h`, `d` or `w` suffix; 0 never
+    /// expires them. Daemon-wide.
+    pub cas_pending_expiry: u64,
     /// `cas-serve-listen` (ekabuild; default empty: off): `HOST:PORT` on
     /// which ekabuildd serves its store as an ekacas cache v1 over HTTP
     /// (narinfos, manifests, packs by range, NARs), so that other machines
@@ -916,6 +931,7 @@ impl DaemonSettings {
             keep_derivations: true,
             min_free: 0,
             max_free: i64::MAX as u64,
+            min_free_check_interval: 5,
             narinfo_cache_negative_ttl: 3600,
             narinfo_cache_positive_ttl: 30 * 24 * 3600,
             narinfo_cache_meta_ttl: 7 * 24 * 3600,
@@ -932,6 +948,7 @@ impl DaemonSettings {
             cas_prefer_chunked: true,
             cas_fetch_connections: 32,
             cas_min_free: 1 << 30,
+            cas_pending_expiry: 3600,
             cas_serve_listen: String::new(),
             cas_serve_secret_key_file: String::new(),
             cas_serve_push_token_file: String::new(),
@@ -1016,6 +1033,7 @@ impl DaemonSettings {
             "keep-derivations" => self.keep_derivations = b(value)?,
             "min-free" => self.min_free = parse_int(n, value)?,
             "max-free" => self.max_free = parse_int(n, value)?,
+            "min-free-check-interval" => self.min_free_check_interval = parse_int(n, value)?,
             "narinfo-cache-negative-ttl" => self.narinfo_cache_negative_ttl = parse_int(n, value)?,
             "narinfo-cache-positive-ttl" => self.narinfo_cache_positive_ttl = parse_int(n, value)?,
             "narinfo-cache-meta-ttl" => self.narinfo_cache_meta_ttl = parse_int(n, value)?,
@@ -1042,6 +1060,7 @@ impl DaemonSettings {
                     .ok_or_else(|| ValueError::Int(n.to_owned(), value.to_owned()))?;
             }
             "cas-min-free" => self.cas_min_free = parse_int(n, value)?,
+            "cas-pending-expiry" => self.cas_pending_expiry = parse_duration(n, value)?,
             "cas-serve-listen" => self.cas_serve_listen = value.trim().to_owned(),
             "cas-serve-secret-key-file" => self.cas_serve_secret_key_file = value.trim().to_owned(),
             "cas-serve-push-token-file" => self.cas_serve_push_token_file = value.trim().to_owned(),
@@ -1360,6 +1379,10 @@ mod tests {
         assert_eq!(d.min_free, 1 << 30);
         d.set("max-free", "3k").unwrap();
         assert_eq!(d.max_free, 3072);
+        assert_eq!(d.min_free_check_interval, 5);
+        d.set("min-free-check-interval", "1").unwrap();
+        assert_eq!(d.min_free_check_interval, 1);
+        assert!(d.set("min-free-check-interval", "-1").is_err());
         d.set("max-silent-time", "-5").unwrap();
         assert_eq!(d.max_silent_time, -5);
         for bad in ["-1", "1X", "", "+1", " 1", "99999999999999999999999T"] {
@@ -1422,6 +1445,12 @@ mod tests {
         d.set("cas-min-free", "0").unwrap();
         assert_eq!(d.cas_min_free, 0);
         assert!(d.set("cas-min-free", "lots").is_err());
+        assert_eq!(d.cas_pending_expiry, 3600);
+        d.set("cas-pending-expiry", "2d").unwrap();
+        assert_eq!(d.cas_pending_expiry, 2 * 24 * 3600);
+        d.set("cas-pending-expiry", "0").unwrap();
+        assert_eq!(d.cas_pending_expiry, 0);
+        assert!(d.set("cas-pending-expiry", "soon").is_err());
         assert!(d.cas_serve_listen.is_empty() && d.cas_serve_push_token_file.is_empty());
         d.set("cas-serve-listen", " 127.0.0.1:8081 ").unwrap();
         d.set("cas-serve-push-token-file", "/etc/ekabuild/push-token")
@@ -1438,6 +1467,7 @@ mod tests {
             ("cas-prefer-chunked", Scope::Other),
             ("cas-fetch-connections", Scope::Other),
             ("cas-min-free", Scope::Other),
+            ("cas-pending-expiry", Scope::Other),
             ("cas-serve-listen", Scope::Other),
             ("cas-serve-secret-key-file", Scope::Other),
             ("cas-serve-push-token-file", Scope::Other),

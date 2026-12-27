@@ -59,6 +59,7 @@ pub mod recovery;
 mod render;
 pub mod samples;
 mod store;
+pub mod swap;
 mod syncfs;
 pub mod testutil;
 pub mod tmpdir;

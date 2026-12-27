@@ -25,7 +25,16 @@
 //!   owns too.
 //!
 //! Nothing is forwarded *into* the namespace (`-t none -u none`). The LAN
-//! and the host's other addresses stay reachable (concern 196).
+//! and the host's other addresses stay reachable for the daemon's own
+//! builds; for peers' and leases' builds ([`PastaSpec::block_private`])
+//! stage 1 adds `prohibit` routing rules for private, link-local and
+//! on-link (LAN) destinations (concern 196). `pasta` itself has no egress
+//! filter, and nftables would need the `nft` tool or a netlink encoder of
+//! its rule bytecode; routing rules are enough since the builder holds no
+//! capability over the namespace and cannot remove them. Still reachable
+//! there: the host's public addresses other than the one `pasta` copied,
+//! and anything behind the default route (the internet, and a private
+//! network routed through a public gateway address, e.g. NAT64).
 //!
 //! **Mechanics.** Stage 1 spawns a launcher (`ekabuild-sandbox
 //! --pasta-launch PASTA ARGS…`) while still in the host's namespaces, then
@@ -52,6 +61,15 @@ pub const DNS_FORWARD: &str = "169.254.1.1";
 pub struct PastaSpec {
     /// The `pasta` executable (absolute).
     pub path: PathBuf,
+    /// Peers' and leases' builds (`FodNetwork::PastaRequired`, concern
+    /// 196): once `pasta` has configured the namespace, stage 1 adds
+    /// policy-routing `prohibit` rules for loopback, private (RFC 1918),
+    /// shared (RFC 6598), link-local, unique-local and multicast
+    /// destinations and for every on-link prefix `pasta` copied from the
+    /// host (its LAN), except [`DNS_FORWARD`]. A `connect` there fails
+    /// with `EACCES`.
+    #[serde(default)]
+    pub block_private: bool,
 }
 
 /// The `pasta` to use: the `pasta-path` setting if set, else the daemon's
@@ -73,6 +91,14 @@ pub fn find(setting: Option<&str>) -> Option<PathBuf> {
             .find(|p| is_executable(p))?,
     };
     (candidate.is_absolute() && is_executable(&candidate)).then_some(candidate)
+}
+
+/// Whether `pasta` can create its tap device here: it opens
+/// `/dev/net/tun`, which containers and Nix's own build sandbox often
+/// lack (pasta then exits with "Failed to open() /dev/net/tun").
+pub fn tun_available() -> bool {
+    use std::os::unix::fs::FileTypeExt;
+    std::fs::metadata("/dev/net/tun").is_ok_and(|m| m.file_type().is_char_device())
 }
 
 fn is_executable(p: &Path) -> bool {

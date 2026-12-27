@@ -76,9 +76,10 @@ pub use ca::{ca_hash, is_flat};
 pub use canon::{CanonOptions, InodesSeen, canonicalise_path_meta_data, default_ignored_acls};
 pub use checks::{check_ca_output, check_outputs};
 pub use error::{BuildError, RegisterError, magenta, path_fmt};
+pub use fsops::restore_nar;
 pub use scan::{PathRefScanner, RefScanner};
 
-use fsops::{StoreTempDir, delete_path, exists, move_path, restore_nar};
+use fsops::{StoreTempDir, delete_path, exists, move_path};
 use rewrite::RewritingReader;
 
 /// Upstream `BuildMode`.
@@ -387,9 +388,25 @@ impl Ctx<'_, '_> {
     }
 }
 
-/// `replaceValidPath`: move the old tree aside, the new one in, delete the
-/// old one; on failure put the old one back.
+/// `replaceValidPath`, without upstream's window in which the valid path
+/// is missing (docs/concerns.md #64): the new tree (canonical, on the store
+/// dir's mount) is exchanged with the old one atomically
+/// ([`ekabuild_store::swap`]). Where the file system cannot exchange two
+/// paths, upstream's way: move the old tree aside, the new one in, delete
+/// the old one; on failure put the old one back.
 fn replace_valid_path(dest: &Path, tmp: &Path, real_store_dir: &Path) -> Result<(), RegisterError> {
+    let name = std::str::from_utf8(fsops::file_name(dest)?)
+        .map_err(|_| RegisterError::Other(format!("bad store path '{}'", dest.display())))?;
+    match ekabuild_store::swap::swap_path_into_place(real_store_dir, tmp, name) {
+        Ok(_) => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {}
+        Err(e) => {
+            return Err(RegisterError::sys(
+                format_args!("replacing {} with {}", dest.display(), tmp.display()),
+                e,
+            ));
+        }
+    }
     let aside = StoreTempDir::new(real_store_dir)?;
     let old = aside.path().join("old");
     let had_old = exists(dest);

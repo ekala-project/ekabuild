@@ -519,3 +519,44 @@ async fn delete_specific_compacts_only_when_enough_is_dead() {
     let line = await_compaction(&d).await;
     assert!(line.contains("CAS compaction:"), "{line}");
 }
+
+/// Automatic GC (`min-free`/`max-free`, upstream `gc-auto.sh` through the
+/// daemon): with free space faked by `_NIX_TEST_FREE_SPACE_FILE` above
+/// `min-free`, adding a path collects nothing; once it drops below,
+/// the next add first collects garbage, up to `max-free` minus the free
+/// space; and once a GC left the free space where it is, no new GC runs
+/// (97% rule).
+#[tokio::test(flavor = "multi_thread")]
+async fn auto_gc_on_low_free_space() {
+    let fake = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(fake.path(), "1100\n").unwrap();
+    let d = Daemon::start_env(
+        &["--force-trusted"],
+        "min-free = 1K\nmax-free = 2K\nmin-free-check-interval = 0\n",
+        &[("_NIX_TEST_FREE_SPACE_FILE", fake.path().as_os_str())],
+    );
+    let mut c = d.connect().await;
+    let garbage: Vec<StorePath> = {
+        let mut v = Vec::new();
+        for i in 0..3 {
+            v.push(add_text(&mut c, &format!("garbage{i}"), &"g".repeat(1000 + i), &[]).await);
+        }
+        v
+    };
+    drop(c);
+    let alive = |d: &Daemon| garbage.iter().filter(|p| on_disk(d, p)).count();
+    let mut c = d.connect().await;
+    let _ = add_text(&mut c, "before", "enough space", &[]).await;
+    assert_eq!(alive(&d), 3, "no GC with enough free space");
+
+    // Out of space: the next add collects garbage first.
+    std::fs::write(fake.path(), "100\n").unwrap();
+    let _ = add_text(&mut c, "after", "low on space", &[]).await;
+    let left = alive(&d);
+    assert!(left < 3, "the auto-GC deleted nothing");
+    // `maxFreed` = max-free − free = 1948 bytes: not all of it.
+    assert!(left >= 1, "the auto-GC deleted more than maxFreed needed");
+    // Still at 100 bytes free, which the GC left: no second GC.
+    let _ = add_text(&mut c, "again", "still low", &[]).await;
+    assert_eq!(alive(&d), left);
+}

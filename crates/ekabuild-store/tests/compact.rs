@@ -512,3 +512,77 @@ fn cancellation() {
     assert!(t > 0);
     assert_eq!(line, r.summary());
 }
+
+/// Concern 80: pending objects of an abandoned ingest (a dropped
+/// `IngestedNar`, e.g. after a failed narHash check) keep their pack
+/// unsealed until they expire; then compaction reclaims it. Objects a
+/// running ingest wrote or found are never expired, however old.
+#[test]
+fn abandoned_pending_objects_expire() {
+    let tmp = ekabuild_store::testutil::TestDir::new().unwrap();
+    let store = Store::open(tmp.path().join("state"), config()).unwrap();
+    let objects = store.objects();
+    // Abandoned: ingested, never registered.
+    let abandoned = store.ingest_nar(&nar(1, 1)[..], None).unwrap();
+    drop(abandoned);
+    let pending = objects.pending_len();
+    assert!(pending > 0);
+    // Too recent for a one-hour expiry: kept, and its packs stay unsealed.
+    let r = store
+        .compact_objects(&no_retention().with_pending_expiry(Some(Duration::from_secs(3600))))
+        .unwrap();
+    assert_eq!(r.pending_expired, 0);
+    assert_eq!(objects.pending_len(), pending);
+    assert!(r.packs_compacted.is_empty(), "{r:?}");
+    let bytes = pack_bytes(&store);
+    assert!(bytes > 0);
+
+    // A running ingest protects what it wrote, and what it found pending.
+    let running = store.ingest_nar(&nar(2, 1)[..], None).unwrap();
+    let own = objects.pending_len() - pending;
+    assert!(own > 0);
+    std::thread::sleep(Duration::from_millis(5));
+    // Expired now: only the abandoned objects the running ingest did not
+    // share (`nar(2, 1)` deduplicates against most of `nar(1, 1)`).
+    let r = store
+        .compact_objects(
+            &no_retention()
+                .with_pending_expiry(Some(Duration::ZERO))
+                .with_lease_timeout(Duration::from_millis(20)),
+        )
+        .unwrap();
+    // Skipped (an older ingest runs), but the expiry happened.
+    assert!(r.skipped.is_some(), "{r:?}");
+    assert!(r.pending_expired > 0, "{r:?}");
+    assert!(
+        objects.pending_len() >= own,
+        "a running ingest's objects expired"
+    );
+    store
+        .register_ingested(
+            running,
+            &ekabuild_store::Registration::new(
+                sp(2),
+                Some(UnkeyedValidPathInfo::new(UnkeyedValidPathInfo::dummy_hash())),
+            ),
+        )
+        .unwrap();
+    assert_renders(&store, &BTreeMap::from([(sp(2), nar(2, 1))]));
+
+    // Everything else of the abandoned ingest expires; its pack bytes are
+    // reclaimed and the registered path still renders.
+    let r = store
+        .compact_objects(&no_retention().with_pending_expiry(Some(Duration::ZERO)))
+        .unwrap();
+    assert_eq!(objects.pending_len(), 0, "{r:?}");
+    assert!(!r.packs_compacted.is_empty(), "{r:?}");
+    assert!(r.reclaimed_bytes > 0, "{r:?}");
+    assert_renders(&store, &BTreeMap::from([(sp(2), nar(2, 1))]));
+
+    // A later ingest of the expired content just writes it again.
+    add(&store, &sp(1), &nar(1, 1));
+    assert_renders(
+        &store,
+        &BTreeMap::from([(sp(1), nar(1, 1)), (sp(2), nar(2, 1))]),
+    );
+}

@@ -195,10 +195,14 @@ pub struct JobSettings {
 /// The `fod-network` setting (Decision 27; `docs/m7-design.md` M7b WP6).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum FodNetwork {
-    /// `host`: the host's network namespace, as upstream. The default
-    /// until the nixpkgs difftest sample is green with `pasta`.
-    #[default]
+    /// `host`: the host's network namespace, as upstream.
     Host,
+    /// The default (setting unset): `pasta` when the daemon found it at
+    /// startup, else the host's network (the daemon warned once at
+    /// startup). The default since the nixpkgs fixed-output sample was
+    /// green with `pasta` (Decision 27, 2026-12-26).
+    #[default]
+    Auto,
     /// `pasta`: an own network namespace connected by rootless `pasta`
     /// ([`ekabuild_sandbox::pasta`]). Without `pasta`, the host's
     /// network with a warning per build, or a failure with
@@ -206,7 +210,9 @@ pub enum FodNetwork {
     Pasta,
     /// `pasta` or a refusal, whatever `sandbox-fallback` says, and never
     /// without the namespace sandbox: builds requested by peers and
-    /// leases (`docs/m6-design.md` §8.4).
+    /// leases (`docs/m6-design.md` §8.4). Their builder cannot reach
+    /// private, link-local or shared address ranges either
+    /// ([`ekabuild_sandbox::pasta::PastaSpec::block_private`]).
     PastaRequired,
 }
 
@@ -521,6 +527,15 @@ fn is_valid(store: &Store, p: &StorePath) -> Result<bool, String> {
         .is_some_and(|r| r.state == PathState::Materialised))
 }
 
+/// `Worker::pathContentsGood` of a valid path: its tree at `real` hashes
+/// to its registered narHash.
+fn contents_good(store: &Store, real: &Path, p: &StorePath) -> Result<bool, String> {
+    let Some(rec) = store.path_record(p).map_err(|e| e.to_string())? else {
+        return Ok(false);
+    };
+    Ok(ekabuild_store::dump_digest(real).is_ok_and(|got| got.hash == rec.info.info.nar_hash))
+}
+
 /// The closure of `paths` over references (`computeFSClosure`).
 fn closure(
     store: &Store,
@@ -593,8 +608,10 @@ struct Prepared {
 
 /// `pasta` for a fixed-output or impure build in the namespace sandbox,
 /// per `fod-network`; `None` shares the host's network namespace. Without
-/// a usable `pasta`: a loud warning and the host's network (Decision 27's
-/// fallback), or an error for peers' builds and `sandbox-fallback = false`.
+/// a usable `pasta`: the host's network when `fod-network` is unset (the
+/// daemon warned at startup); for `fod-network = pasta` a loud warning
+/// per build and the host's network (Decision 27's fallback), or an error
+/// with `sandbox-fallback = false`; always an error for peers' builds.
 fn fod_pasta(
     c: &LocalConfig,
     settings: &JobSettings,
@@ -607,7 +624,11 @@ fn fod_pasta(
     if let Some(path) = &c.pasta {
         return Ok(Some(ekabuild_sandbox::pasta::PastaSpec {
             path: path.clone(),
+            block_private: settings.fod_network == FodNetwork::PastaRequired,
         }));
+    }
+    if settings.fod_network == FodNetwork::Auto {
+        return Ok(None);
     }
     if settings.fod_network == FodNetwork::PastaRequired || !settings.sandbox_fallback {
         return Err(misc(format!(
@@ -738,14 +759,22 @@ fn prepare(
         let valid = is_valid(store, p).map_err(misc)?;
         let real = c.real_store_dir.join(p.base_name());
         let present = std::fs::symlink_metadata(&real).is_ok();
-        let mut status = if valid {
+        // `checkPathValidity` with `checkHash` in repair mode: a valid
+        // output whose contents no longer hash to its narHash is corrupt
+        // (rebuilt at a scratch path, then swapped in; never deleted).
+        let corrupt_valid = valid
+            && job.mode == SchedMode::Repair
+            && !contents_good(store, &real, p).map_err(misc)?;
+        let mut status = if corrupt_valid {
+            PathStatus::Corrupt
+        } else if valid {
             PathStatus::Valid
         } else if present {
             PathStatus::Corrupt
         } else {
             PathStatus::Absent
         };
-        if status == PathStatus::Corrupt {
+        if status == PathStatus::Corrupt && !valid {
             tracing::debug!("removing invalid path '{}'", sd.display(p));
             store
                 .remove_invalid_path(&c.real_store_dir, p)
@@ -762,7 +791,7 @@ fn prepare(
         initial.insert(
             name.clone(),
             InitialOutput {
-                known: Some((p.clone(), valid)),
+                known: Some((p.clone(), valid && !corrupt_valid)),
             },
         );
     }

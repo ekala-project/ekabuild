@@ -169,6 +169,12 @@ pub struct CompactOptions {
     /// the mark, during it and between batches; a batch in progress is
     /// finished first. Stopping is as safe as a crash, only tidier.
     pub cancel: Option<Arc<AtomicBool>>,
+    /// Before choosing the sealed packs, expire pending objects unused for
+    /// this long that no running ingest can commit
+    /// ([`ObjectStore::expire_pending`], `cas-pending-expiry`), so that the
+    /// packs of abandoned ingests and pushes can be compacted. `None`
+    /// (the default) keeps every pending object.
+    pub pending_expiry: Option<Duration>,
 }
 
 impl fmt::Debug for CompactOptions {
@@ -182,6 +188,7 @@ impl fmt::Debug for CompactOptions {
             .field("now", &self.now)
             .field("progress", &self.progress.is_some())
             .field("cancel", &self.cancel)
+            .field("pending_expiry", &self.pending_expiry)
             .finish()
     }
 }
@@ -197,6 +204,7 @@ impl Default for CompactOptions {
             now: None,
             progress: None,
             cancel: None,
+            pending_expiry: None,
         }
     }
 }
@@ -241,6 +249,12 @@ impl CompactOptions {
     /// Sets the progress callback.
     pub fn with_progress(mut self, hook: CompactHook) -> Self {
         self.progress = Some(hook);
+        self
+    }
+
+    /// Sets [`CompactOptions::pending_expiry`].
+    pub fn with_pending_expiry(mut self, d: Option<Duration>) -> Self {
+        self.pending_expiry = d;
         self
     }
 
@@ -309,6 +323,8 @@ pub struct CompactReport {
     pub dead_bytes_left: u64,
     /// Batches abandoned because ingest revived one of their objects.
     pub batches_retried: u64,
+    /// Pending objects expired ([`CompactOptions::pending_expiry`]).
+    pub pending_expired: u64,
     /// Time spent computing liveness.
     pub mark_time: Duration,
     /// Total time.
@@ -335,7 +351,14 @@ impl CompactReport {
             self.retained_roots,
             mib(self.dead_bytes_left),
             self.elapsed.as_secs_f64(),
-        )
+        ) + &if self.pending_expired > 0 {
+            format!(
+                "; {} abandoned pending objects expired",
+                self.pending_expired
+            )
+        } else {
+            String::new()
+        }
     }
 }
 
@@ -528,6 +551,14 @@ impl Store {
         let objects = self.objects();
         let tracking = objects.begin_tracking();
         let mut report = CompactReport::default();
+        // Abandoned pending objects first, so that their packs can be
+        // sealed (also when the run is then skipped: running ingests'
+        // objects never expire).
+        if let Some(age) = opts.pending_expiry
+            && !opts.dry_run
+        {
+            report.pending_expired = objects.expire_pending(age) as u64;
+        }
         if !tracking.wait_for_older_ingests(opts.lease_timeout) {
             report.skipped = Some(format!(
                 "ingests that started earlier did not finish within {:?}",

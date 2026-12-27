@@ -336,6 +336,87 @@ fn repair_from_cas() {
     make_tree_writable(tmp.path()).unwrap();
 }
 
+/// Concern 64: a repair never makes the path invalid or its tree absent
+/// or partial. A reader polls the DB state and the tree (its `refs` file
+/// and `lib/data`, which only the repair puts back) while the path is
+/// corrupted and repaired from the CAS again and again.
+#[test]
+fn repair_has_no_invalid_window() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    let tmp = ekabuild_store::testutil::TestDir::new().unwrap();
+    let sd = tmp.path().join("store");
+    fs::create_dir(&sd).unwrap();
+    let store = Arc::new(open(tmp.path()));
+    let p = sp(11, "window");
+    make_output(&sd, &p, 11, &[]);
+    let ing = store.ingest_in_place(&sd, &p, None).unwrap();
+    store
+        .commit_outputs(
+            &sd,
+            vec![OutputCommit {
+                info: info(&p, &[]),
+                content: Some(ing),
+            }],
+            vec![],
+        )
+        .unwrap();
+    let root = sd.join(p.base_name());
+    let want = pseudo(30_000 + 11 % 7 * 10_000, 11);
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let reads = Arc::new(AtomicU64::new(0));
+    let reader = {
+        let want = want.clone();
+        let (store, p, root, stop, reads) = (
+            Arc::clone(&store),
+            p.clone(),
+            root.clone(),
+            Arc::clone(&stop),
+            Arc::clone(&reads),
+        );
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                let state = store.path_record(&p).unwrap().unwrap().state;
+                assert_eq!(state, PathState::Materialised, "the path became invalid");
+                // The tree is always there and readable: either the
+                // corrupted one (data rewritten) or the repaired one.
+                let refs = fs::read(root.join("refs"));
+                assert!(refs.is_ok(), "the tree was missing: {refs:?}");
+                let data = fs::read(root.join("lib/data")).expect("lib/data missing");
+                assert!(data == want || data == b"garbage", "a partial tree");
+                reads.fetch_add(1, Ordering::Relaxed);
+            }
+        })
+    };
+    for _ in 0..30 {
+        let f = root.join("lib/data");
+        make_tree_writable(&root).unwrap();
+        // Replaced by a rename, so the reader never sees the corruption
+        // itself half-written.
+        let t = root.join("lib/.tmp");
+        fs::write(&t, b"garbage").unwrap();
+        fs::rename(&t, &f).unwrap();
+        canonicalise(&root);
+        assert_eq!(store.repair_from_cas(&sd, &p).unwrap(), CasRepair::Repaired);
+        assert_eq!(fs::read(&f).unwrap(), want);
+    }
+    stop.store(true, Ordering::Relaxed);
+    reader.join().unwrap();
+    assert!(reads.load(Ordering::Relaxed) > 0);
+    // No staging or replaced tree is left behind.
+    let names: Vec<String> = fs::read_dir(&sd)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(names, [p.base_name().to_owned()], "{names:?}");
+    let c = check_invariants(&store, Some(&sd)).unwrap();
+    assert!(c.is_clean(), "{:?}", c.problems);
+    drop(store);
+    make_tree_writable(tmp.path()).unwrap();
+}
+
 // --- crash and power loss ---------------------------------------------------
 
 const CHILD_ENV: &str = "EKABUILD_STORE_INPLACE_CHILD";

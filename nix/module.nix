@@ -791,6 +791,10 @@ in
                 (lib.getExe' cfg.package "ekabuildd")
                 "--coexistence"
                 cfg.coexistence
+                # nix.conf and NIX_CONFIG only: no dotfiles of the daemon
+                # user change daemon policy (docs/concerns.md #2).
+                "--config-profile"
+                "system"
               ]
               ++ cfg.extraArgs
             );
@@ -883,8 +887,9 @@ in
             #   device cgroup allow-list and denies /dev/kvm (and /dev/ptmx
             #   for build PTYs) to the daemon and its builds.
             ProtectClock = false;
-            # - PrivateNetwork: fixed-output derivations use the host network
-            #   (fod-network = host, Decision 27).
+            # - PrivateNetwork: fixed-output derivations reach the host's
+            #   network through pasta from the daemon's network namespace
+            #   (fod-network, Decision 27), or share it (fod-network = host).
             PrivateNetwork = false;
             # - MemoryDenyWriteExecute, SystemCallFilter,
             #   SystemCallArchitectures, RestrictAddressFamilies,

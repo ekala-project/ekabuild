@@ -119,6 +119,16 @@ impl IngestedNar {
         self.stats.files
     }
 
+    /// Objects this ingest wrote (not already in the CAS).
+    pub fn new_objects(&self) -> u64 {
+        self.stats.new_objects
+    }
+
+    /// Pack bytes this ingest wrote (compressed).
+    pub fn new_bytes(&self) -> u64 {
+        self.stats.new_bytes
+    }
+
     /// Fails with [`StoreError::NarMismatch`] unless the NAR is `expected`.
     pub fn verify(&self, path: &StorePath, expected: &NarDigest) -> Result<(), StoreError> {
         check(path, expected, &self.nar)
@@ -282,9 +292,12 @@ impl Store {
             }
         };
         drop(active);
+        let nar = NarDigest { hash, size };
+        // Both computed here over the bytes just parsed and verified.
+        self.note_root_nar(&root, &nar);
         Ok(IngestedNar {
             root,
-            nar: NarDigest { hash, size },
+            nar,
             stats,
             set,
             lease,

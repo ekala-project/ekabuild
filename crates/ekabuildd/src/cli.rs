@@ -19,6 +19,9 @@ Usage: ekabuildd [OPTIONS]
                           with --stdio also daemon, unix://PATH)
   --coexistence MODE      auto, guest, owner or isolated (default: auto)
   --option NAME VALUE     set a configuration setting (overrides nix.conf)
+  --config-profile P      upstream (default: nix.conf, the user's nix.conf
+                          files, NIX_CONFIG, as nix-daemon) or system
+                          (nix.conf and NIX_CONFIG only)
   --version               print the Nix version this daemon implements
   --peer-id               print this daemon's peer node id (creating its key)
   --rotate-peer-key       replace the peer node key; print the new node id
@@ -58,6 +61,8 @@ pub(crate) struct Args {
     pub(crate) coexistence: CoexistenceArg,
     /// `--option NAME VALUE`, in order (applied over `nix.conf`).
     pub(crate) options: Vec<(String, String)>,
+    /// `--config-profile` (ekabuild; docs/concerns.md #2).
+    pub(crate) config_profile: ekabuild_config::LoadProfile,
     /// Internal: the shared server of `--stdio` sessions on a relocated
     /// store (spawned by the first one; exits when idle).
     pub(crate) stdio_server: bool,
@@ -92,6 +97,13 @@ impl Args {
                     a.options.push((name, v));
                 }
                 "--stdio-server" => a.stdio_server = true,
+                "--config-profile" => {
+                    let v = value("--config-profile")?;
+                    a.config_profile =
+                        ekabuild_config::LoadProfile::parse(&v).ok_or_else(|| {
+                            format!("invalid --config-profile '{v}' (want upstream or system)")
+                        })?;
+                }
                 "--coexistence" => {
                     a.coexistence = match value("--coexistence")?.as_str() {
                         "auto" => CoexistenceArg::Auto,
@@ -149,6 +161,17 @@ mod tests {
         assert!(parse(&["--frobnicate"]).is_err());
         assert!(parse(&["--stdio", "--socket-path", "/x"]).is_err());
         assert!(parse(&["--coexistence", "maybe"]).is_err());
+        assert_eq!(
+            parse(&[]).unwrap().config_profile,
+            ekabuild_config::LoadProfile::Upstream
+        );
+        assert_eq!(
+            parse(&["--config-profile", "system"])
+                .unwrap()
+                .config_profile,
+            ekabuild_config::LoadProfile::System
+        );
+        assert!(parse(&["--config-profile", "home"]).is_err());
         let a = parse(&[
             "--stdio", "--option", "builders", "", "--option", "cores", "2",
         ])

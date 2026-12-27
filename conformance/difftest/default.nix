@@ -153,9 +153,19 @@ let
       };
     };
 
-    # A fixed-output build shares the host network (`fod-network = host`,
-    # Decision 27) and gets the host's resolver files; its output is fixed,
-    # so the view goes to the log, which is compared.
+    # A fixed-output build's network, by behaviour. The C++ daemon shares
+    # the host's network namespace; ekabuildd gives the build its own,
+    # connected by pasta (`fod-network`'s default since Decision 27's
+    # validation on 2026-12-26: lo and one tap with the host's addresses
+    # instead of every host interface), so interface lists differ by
+    # design and are not compared. Compared: what a fetcher relies on.
+    # `lo` is up and its closed ports refuse (the build's own loopback
+    # under pasta, the host's otherwise), and the resolver named in
+    # /etc/resolv.conf accepts TCP on port 53 (under pasta a loopback
+    # resolver is replaced by pasta's forwarder to it). Inside a Nix build
+    # sandbox there is neither a resolv.conf nor a route; both report
+    # "none". Real fetches are compared by the nixpkgs FOD sample
+    # (`nixpkgs-fod-sample.nix`).
     sandbox-fod-network = probe {
       drv = mk {
         name = "difftest-sandbox-fod-network";
@@ -163,7 +173,24 @@ let
         outputHashAlgo = "sha256";
         outputHash = builtins.hashString "sha256" fixedContents;
         script = ''
-          echo "interfaces: $(tail -n +3 /proc/net/dev | cut -d: -f1 | tr -d ' ' | sort | tr '\n' ' ')"
+          lo=no
+          while IFS=: read -r i _; do [[ ''${i// /} == lo ]] && lo=yes; done < /proc/net/dev
+          echo "lo: $lo"
+          e=$( (exec 3<>/dev/tcp/127.0.0.1/1) 2>&1 ) || true
+          echo "127.0.0.1/1: ''${e##*: }"
+          ns=none
+          if [[ -e /etc/resolv.conf ]]; then
+            while read -r k v _; do
+              [[ $k == nameserver && $ns == none ]] && ns=$v
+            done < /etc/resolv.conf
+          fi
+          if [[ $ns == none ]]; then
+            echo "resolver: none"
+          elif (exec 3<>"/dev/tcp/$ns/53") 2>/dev/null; then
+            echo "resolver: accepts tcp/53"
+          else
+            echo "resolver: refuses tcp/53"
+          fi
           echo "/etc: $(ls -1A /etc | tr '\n' ' ')"
           echo "hostname: $(cat /proc/sys/kernel/hostname)"
           echo "fixed output" > "$out"

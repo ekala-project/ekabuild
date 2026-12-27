@@ -163,6 +163,13 @@ fn supervise_spec(
         Some(l) => l.start()?,
         None => Vec::new(),
     };
+    if let crate::Isolation::Namespaces(ns) = &spec.isolation
+        && ns.pasta.as_ref().is_some_and(|p| p.block_private)
+        && let Err(e) = pasta::block_private()
+    {
+        pasta::stop(&pasta_pids);
+        return Err(e);
+    }
     let result = run_builder(spec, slot, control, early_input, lifeline_input, lifeline);
     pasta::stop(&pasta_pids);
     let mut report = result?;

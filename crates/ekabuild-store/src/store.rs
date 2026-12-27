@@ -153,6 +153,8 @@ pub struct Store {
     /// Group commit of staged trees ([`Store::submit_staged`]).
     adopt_queue: crate::adopt::AdoptQueue,
     ingest_pool: Option<IngestPool>,
+    /// The `(root → narHash)` cache ([`crate::manifest::RootHashCache`]).
+    root_hashes: crate::manifest::RootHashCache,
     recovery: RecoveryReport,
     coexist: CoexistState,
     _lock: OwnedFd,
@@ -226,6 +228,7 @@ impl Store {
             syncfs: crate::syncfs::SyncFs::default(),
             adopt_queue: crate::adopt::AdoptQueue::default(),
             ingest_pool,
+            root_hashes: crate::manifest::RootHashCache::default(),
             recovery,
             coexist,
             _lock: lock,
@@ -299,6 +302,10 @@ impl Store {
 
     pub(crate) fn objects_arc(&self) -> &Arc<ObjectStore> {
         &self.objects
+    }
+
+    pub(crate) fn root_hashes(&self) -> &crate::manifest::RootHashCache {
+        &self.root_hashes
     }
 
     pub(crate) fn ingest_pool(&self) -> Option<&IngestPool> {
@@ -424,12 +431,14 @@ impl Store {
     /// rebuilding or substituting. Upstream cannot do this; it always
     /// rebuilds or re-substitutes (`replaceValidPath`).
     ///
-    /// The path is marked cas-only (durably) before its old tree is moved
-    /// into a locked temporary directory in the store dir
-    /// ([`crate::tmpdir`]), and materialised again only after the new tree
-    /// is published and synced, so it is never valid without a tree. A
-    /// crash in between leaves it cas-only and the old tree in an unlocked
-    /// temporary directory, which the next GC removes.
+    /// **No invalid window** (docs/concerns.md #64): the new tree is
+    /// staged in a locked temporary directory in the store dir, made
+    /// canonical and synced, then exchanged with the old tree atomically
+    /// ([`crate::swap`]); the path stays materialised (valid) in the DB
+    /// throughout, and every reader sees the old tree or the new one. A
+    /// path that was not valid (cas-only) is marked materialised once its
+    /// tree is in place. On a file system without `RENAME_EXCHANGE` it
+    /// falls back to [`repair_from_cas_aside`](Self::repair_from_cas_aside).
     pub fn repair_from_cas(
         &self,
         store_dir: &Path,
@@ -439,8 +448,56 @@ impl Store {
         let rec = self
             .path_record(path)?
             .ok_or_else(|| StoreError::NotRegistered(path.to_string()))?;
+        let node = match self.verified_cas_root(path, &rec)? {
+            Ok(n) => n,
+            Err(no) => return Ok(no),
+        };
+        let was_valid = rec.state == PathState::Materialised;
+        let store_fd = fsutil::open_dir(store_dir).map_err(StoreError::io("open", store_dir))?;
+        let batch = crate::tmpdir::StoreTmpDir::new(store_dir)
+            .map_err(StoreError::io("create a staging directory in", store_dir))?;
+        let mut report = MaterialiseReport::default();
+        let staged = self.stage_in(
+            &[(path.clone(), node.clone())],
+            batch.fd(),
+            &mut report,
+            None,
+        )?;
+        if let Some(reason) = staged.failures.get(&0) {
+            return Err(StoreError::Other(format!("repairing '{path}': {reason}")));
+        }
+        let name = path.base_name();
+        match crate::swap::swap_into_place(store_fd.as_fd(), batch.fd(), name, name, &|fd| {
+            self.syncfs(fd)
+        }) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
+                drop(batch);
+                return self.repair_from_cas_aside(store_dir, path, &rec, node);
+            }
+            Err(e) => return Err(StoreError::io("replace", store_dir.join(name))(e)),
+        }
+        batch
+            .remove()
+            .map_err(StoreError::io("remove a staging directory in", store_dir))?;
+        if !was_valid {
+            let p = path.clone();
+            self.db.write(Durability::Durable, move |t| {
+                t.set_state(&p, PathState::Materialised)
+            })?;
+        }
+        Ok(CasRepair::Repaired)
+    }
+
+    /// The root of `path`'s content in the CAS if it verifies against the
+    /// registered narHash; otherwise why the CAS cannot repair it.
+    fn verified_cas_root(
+        &self,
+        path: &StorePath,
+        rec: &PathRecord,
+    ) -> Result<Result<Node, CasRepair>, StoreError> {
         let Some(root) = &rec.root else {
-            return Ok(CasRepair::NoContent);
+            return Ok(Err(CasRepair::NoContent));
         };
         let want = NarDigest {
             hash: rec.info.info.nar_hash.clone(),
@@ -449,15 +506,31 @@ impl Store {
         match self.nar_digest(path) {
             Ok(got) if got == want => {}
             Ok(got) => {
-                return Ok(CasRepair::Corrupt(format!(
+                return Ok(Err(CasRepair::Corrupt(format!(
                     "CAS content of '{path}' has {got}, registered {want}"
-                )));
+                ))));
             }
-            Err(e) => return Ok(CasRepair::Corrupt(e.to_string())),
+            Err(e) => return Ok(Err(CasRepair::Corrupt(e.to_string()))),
         }
-        let node = node_from_root(root)?;
-        let was_valid = rec.state == PathState::Materialised;
+        Ok(Ok(node_from_root(root)?))
+    }
 
+    /// The fallback of [`repair_from_cas`](Self::repair_from_cas) where the
+    /// store dir's file system cannot exchange two paths: the path is
+    /// marked cas-only (durably) before its old tree is moved into a
+    /// locked temporary directory in the store dir ([`crate::tmpdir`]),
+    /// and materialised again only after the new tree is published and
+    /// synced, so it is never valid without a tree (but briefly invalid).
+    /// A crash in between leaves it cas-only and the old tree in an
+    /// unlocked temporary directory, which the next GC removes.
+    fn repair_from_cas_aside(
+        &self,
+        store_dir: &Path,
+        path: &StorePath,
+        rec: &PathRecord,
+        node: Node,
+    ) -> Result<CasRepair, StoreError> {
+        let was_valid = rec.state == PathState::Materialised;
         let store_fd = fsutil::open_dir(store_dir).map_err(StoreError::io("open", store_dir))?;
         let aside = crate::tmpdir::StoreTmpDir::new(store_dir)
             .map_err(StoreError::io("create a temporary directory in", store_dir))?;

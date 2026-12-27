@@ -110,8 +110,12 @@ impl StoreOptions {
 pub struct ObjectStore {
     packs: Packs,
     index: Arc<dyn ObjectIndex>,
-    /// Written but not yet committed to the index.
-    pending: RwLock<HashMap<ObjectKey, ObjectLocation>>,
+    /// Written but not yet committed to the index, with when each was
+    /// last written or found by a dedup check or read
+    /// ([`expire_pending`](Self::expire_pending)).
+    pending: RwLock<HashMap<ObjectKey, Pending>>,
+    /// The time base of [`Pending::touched`] and lease start times.
+    clock: std::time::Instant,
     /// Bumped by every [`mark_committed`](Self::mark_committed), i.e. every
     /// time objects may have entered the index.
     generation: AtomicU64,
@@ -153,6 +157,7 @@ impl ObjectStore {
             )?,
             index,
             pending: RwLock::new(HashMap::new()),
+            clock: std::time::Instant::now(),
             generation: AtomicU64::new(0),
             gate: RwLock::new(()),
             touched: Mutex::new(None),
@@ -179,13 +184,56 @@ impl ObjectStore {
     /// before it computes liveness, because their dedup hits on committed
     /// objects were not tracked.
     pub fn ingest_lease(&self) -> IngestLease {
+        let started = self.now_ms();
         let mut st = self.leases.state.lock();
         let epoch = st.epoch;
         *st.active.entry(epoch).or_insert(0) += 1;
+        *st.starts.entry(started).or_insert(0) += 1;
         IngestLease {
             leases: Arc::clone(&self.leases),
             epoch,
+            started,
         }
+    }
+
+    /// Milliseconds since the store was opened.
+    fn now_ms(&self) -> u64 {
+        u64::try_from(self.clock.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    /// The location of `key` if it is pending, marking it used now (see
+    /// [`expire_pending`](Self::expire_pending)).
+    fn pending_hit(&self, key: &ObjectKey) -> Option<ObjectLocation> {
+        let pending = self.pending.read();
+        let p = pending.get(key)?;
+        p.touched.fetch_max(self.now_ms(), AtomicOrdering::Relaxed);
+        Some(p.loc)
+    }
+
+    /// Stops tracking pending objects that nothing can still commit
+    /// (docs/concerns.md #80): those last written, found or read at least
+    /// `max_age` ago **and** before the oldest running ingest
+    /// ([`IngestLease`]) started. Every ingest holds a lease from its
+    /// first dedup check until its commit, and a dedup hit on a pending
+    /// object marks it used, so an object some running ingest relies on is
+    /// never expired. What remains are objects of abandoned ingests (a
+    /// dropped `IngestedNar` after a failed check) and of pushes never
+    /// followed by a path commit; their records become unreferenced pack
+    /// bytes, and their packs can be sealed and compacted. A later ingest
+    /// of the same object simply writes it again. Returns how many expired.
+    pub fn expire_pending(&self, max_age: std::time::Duration) -> usize {
+        let max_age = u64::try_from(max_age.as_millis()).unwrap_or(u64::MAX);
+        let now = self.now_ms();
+        let oldest = self.leases.state.lock().starts.keys().next().copied();
+        let mut pending = self.pending.write();
+        let before = pending.len();
+        pending.retain(|_, p| {
+            let t = p.touched.load(AtomicOrdering::Relaxed);
+            let old = now.saturating_sub(t) >= max_age;
+            let unleased = oldest.is_none_or(|o| t < o);
+            !(old && unleased)
+        });
+        before - pending.len()
     }
 
     /// Starts tracking dedup hits and begins a new lease epoch. Tracking
@@ -212,7 +260,7 @@ impl ObjectStore {
     /// the id of the next new pack.
     pub(crate) fn unsealed_packs(&self) -> (HashSet<u32>, Option<(u32, u64)>, u32) {
         let w = self.packs.writer();
-        let pending: HashSet<u32> = self.pending.read().values().map(|l| l.pack).collect();
+        let pending: HashSet<u32> = self.pending.read().values().map(|p| p.loc.pack).collect();
         (pending, w.active_extent(), w.next_id())
     }
 
@@ -222,7 +270,7 @@ impl ObjectStore {
     /// row can be added to it any more.
     pub(crate) fn retire_active(&self, id: u32, len: u64) -> bool {
         let mut w = self.packs.writer();
-        if self.pending.read().values().any(|l| l.pack == id) {
+        if self.pending.read().values().any(|p| p.loc.pack == id) {
             return false;
         }
         w.retire_active(id, len)
@@ -239,8 +287,8 @@ impl ObjectStore {
     }
 
     fn locate(&self, key: &ObjectKey) -> Result<Option<ObjectLocation>, ObjectError> {
-        if let Some(loc) = self.pending.read().get(key) {
-            return Ok(Some(*loc));
+        if let Some(loc) = self.pending_hit(key) {
+            return Ok(Some(loc));
         }
         Ok(self.index.lookup(key)?)
     }
@@ -250,7 +298,7 @@ impl ObjectStore {
     pub fn contains(&self, digest: Digest, kind: ObjectKind) -> Result<bool, ObjectError> {
         let key = ObjectKey { kind, digest };
         let _gate = self.gate.read();
-        if self.pending.read().contains_key(&key) {
+        if self.pending_hit(&key).is_some() {
             return Ok(true);
         }
         let found = self.index.lookup(&key)?.is_some();
@@ -291,7 +339,7 @@ impl ObjectStore {
     /// or absent (as of [`generation`](Self::generation) `generation`).
     pub(crate) fn precheck(&self, key: &ObjectKey) -> Result<Precheck, ObjectError> {
         let generation = self.generation.load(AtomicOrdering::Acquire);
-        if self.pending.read().contains_key(key) {
+        if self.pending_hit(key).is_some() {
             return Ok(Precheck::Pending);
         }
         let _gate = self.gate.read();
@@ -317,7 +365,7 @@ impl ObjectStore {
         rec: &EncodedRecord,
         track: Option<&mut CommitSet>,
     ) -> Result<Option<u64>, ObjectError> {
-        if self.pending.read().contains_key(&key) {
+        if self.pending_hit(&key).is_some() {
             if let Some(t) = track {
                 t.keys.push(key);
             }
@@ -336,11 +384,13 @@ impl ObjectStore {
     /// Finishes a write whose [`precheck`](Self::precheck) found the object
     /// already stored (or that repeats an earlier write of the same
     /// pipeline): like [`put_raw`](Self::put_raw) at this point, tracks the
-    /// key if it is still pending. (An object leaves the pending set only by
-    /// being committed, so if it is not pending now it is in the index.)
+    /// key if it is still pending. (An object leaves the pending set by
+    /// being committed, so if it is not pending now it is in the index, or
+    /// by [`expire_pending`](Self::expire_pending), which never expires an
+    /// object found after the caller's [`IngestLease`] started.)
     pub(crate) fn apply_existing(&self, key: ObjectKey, track: Option<&mut CommitSet>) {
         if let Some(t) = track
-            && self.pending.read().contains_key(&key)
+            && self.pending_hit(&key).is_some()
         {
             t.keys.push(key);
         }
@@ -371,11 +421,12 @@ impl ObjectStore {
         }
         // Re-check under the writer lock: a concurrent ingest of the same
         // content may have just written it.
-        if self.pending.read().contains_key(&key) {
+        if self.pending_hit(&key).is_some() {
             return Ok(None);
         }
         let loc = writer.append(rec)?;
-        self.pending.write().insert(key, loc);
+        let touched = AtomicU64::new(self.now_ms());
+        self.pending.write().insert(key, Pending { loc, touched });
         Ok(Some(rec.bytes.len() as u64))
     }
 
@@ -757,10 +808,10 @@ impl ObjectStore {
             .pending
             .read()
             .iter()
-            .map(|(k, l)| ObjectEntry {
+            .map(|(k, p)| ObjectEntry {
                 kind: k.kind,
                 digest: k.digest,
-                location: *l,
+                location: p.loc,
             })
             .collect();
         self.sync()?;
@@ -785,10 +836,10 @@ impl ObjectStore {
                 .iter()
                 .filter(|k| seen.insert(**k))
                 .filter_map(|k| {
-                    pending.get(k).map(|l| ObjectEntry {
+                    pending.get(k).map(|p| ObjectEntry {
                         kind: k.kind,
                         digest: k.digest,
-                        location: *l,
+                        location: p.loc,
                     })
                 })
                 .collect()
@@ -803,7 +854,7 @@ impl ObjectStore {
         let mut pending = self.pending.write();
         self.generation.fetch_add(1, AtomicOrdering::AcqRel);
         for e in entries {
-            if pending.get(&e.key()) == Some(&e.location) {
+            if pending.get(&e.key()).map(|p| p.loc) == Some(e.location) {
                 pending.remove(&e.key());
             }
         }
@@ -840,6 +891,14 @@ pub(crate) fn prepare_record(
     encode_record(kind, digest, codec, raw_len, stored, check).ok_or_else(too_large)
 }
 
+/// A written, uncommitted object.
+#[derive(Debug)]
+struct Pending {
+    loc: ObjectLocation,
+    /// [`ObjectStore::now_ms`] when it was last written, found or read.
+    touched: AtomicU64,
+}
+
 /// In-flight ingests, by the lease epoch they started in.
 #[derive(Debug, Default)]
 struct Leases {
@@ -851,6 +910,8 @@ struct Leases {
 struct LeaseState {
     epoch: u64,
     active: BTreeMap<u64, usize>,
+    /// Start times ([`ObjectStore::now_ms`]) of the active leases.
+    starts: BTreeMap<u64, usize>,
 }
 
 /// One in-flight ingest ([`ObjectStore::ingest_lease`]); released on drop.
@@ -858,11 +919,18 @@ struct LeaseState {
 pub struct IngestLease {
     leases: Arc<Leases>,
     epoch: u64,
+    started: u64,
 }
 
 impl Drop for IngestLease {
     fn drop(&mut self) {
         let mut st = self.leases.state.lock();
+        if let Some(n) = st.starts.get_mut(&self.started) {
+            *n -= 1;
+            if *n == 0 {
+                st.starts.remove(&self.started);
+            }
+        }
         if let Some(n) = st.active.get_mut(&self.epoch) {
             *n -= 1;
             if *n == 0 {

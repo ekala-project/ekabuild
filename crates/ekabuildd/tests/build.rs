@@ -733,3 +733,92 @@ async fn concurrent_floating_ca_builds_of_the_same_output() {
         );
     }
 }
+
+/// `--repair` by rebuilding (upstream `repair.sh`): with a broken CAS and
+/// no substituters, `nix-store --verify --check-contents --repair`
+/// rebuilds a corrupted output's deriver in repair mode, a repairing build
+/// of a valid output repairs the rest of its closure (`repairClosure`),
+/// and without a valid deriver the path cannot be repaired.
+#[tokio::test(flavor = "multi_thread")]
+async fn repair_rebuilds_from_the_deriver() {
+    let d = Daemon::start(&["--force-trusted"], "sandbox = false\n");
+    let mut c = d.connect().await;
+    let mut drvs = Drvs::new(d.store_dir.clone());
+    let dep = drvs.make("dep", &["out"], "echo dep > $out", &[]);
+    let dep = drvs.add(&mut c, dep).await;
+    let top = drvs.make("top", &["out"], "echo $dep0 > $out", &[&dep]);
+    let top = drvs.add(&mut c, top).await;
+    let (r, _, _) = build(&mut c, vec![all(&top)], BuildMode::Normal).await;
+    assert!(
+        matches!(r[0].result.outcome, BuildOutcome::Success(_)),
+        "{r:?}"
+    );
+    let dep_out = drvs.out(&dep, "out");
+    let top_out = drvs.out(&top, "out");
+    assert_eq!(read_file(&d, &dep_out), "dep\n");
+
+    corrupt_cas_packs(&d);
+    let verify = |repair| {
+        Request::VerifyStore(ekabuild_wire::daemon::VerifyStoreRequest {
+            check_contents: true,
+            repair,
+        })
+    };
+    // `nix-store --verify --check-contents --repair`: the deriver is
+    // rebuilt in repair mode.
+    corrupt_file(&d, &dep_out, "", b"bad\n");
+    let (log, r) = c.call_logged(&verify(true)).await;
+    assert!(matches!(r.unwrap(), Response::Bool(false)), "{log}");
+    assert!(log.contains("was modified!"), "{log}");
+    assert_eq!(read_file(&d, &dep_out), "dep\n", "{log}");
+    let mode = std::fs::metadata(PathBuf::from(d.store_dir.display(&dep_out)))
+        .unwrap()
+        .permissions();
+    assert!(std::os::unix::fs::PermissionsExt::mode(&mode) & 0o222 == 0);
+    let (log, r) = c.call_logged(&verify(false)).await;
+    assert!(matches!(r.unwrap(), Response::Bool(false)), "{log}");
+
+    // A repairing build of `top`, whose output is fine: `repairClosure`
+    // rebuilds `dep`, which its output refers to.
+    corrupt_file(&d, &dep_out, "", b"bad\n");
+    let (r, _, texts) = build(&mut c, vec![all(&top)], BuildMode::Repair).await;
+    assert!(
+        matches!(r[0].result.outcome, BuildOutcome::Success(_)),
+        "{r:?}"
+    );
+    assert_eq!(read_file(&d, &dep_out), "dep\n", "{texts:?}");
+    assert_eq!(
+        read_file(&d, &top_out),
+        format!("{}\n", d.store_dir.display(&dep_out))
+    );
+
+    // Without a valid deriver: `cannot repair path`.
+    drop(c);
+    let mut c = d.connect().await;
+    let Response::Gc(_) = c
+        .call(&Request::CollectGarbage(ekabuild_wire::daemon::GcOptions {
+            action: ekabuild_wire::worker::GcAction::DeleteSpecific,
+            paths: ekabuild_wire::daemon::GcPaths::Specific {
+                paths: [top.clone(), dep.clone()].into(),
+                delete_referrers: false,
+            },
+            ignore_liveness: false,
+            max_freed: u64::MAX,
+        }))
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert!(!c.is_valid(&dep).await);
+    corrupt_file(&d, &dep_out, "", b"bad\n");
+    let (log, r) = c.call_logged(&verify(true)).await;
+    assert!(matches!(r.unwrap(), Response::Bool(true)), "{log}");
+    assert!(
+        log.contains(&format!(
+            "cannot repair path '{}'",
+            d.store_dir.display(&dep_out)
+        )),
+        "{log}"
+    );
+}

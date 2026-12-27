@@ -11,8 +11,9 @@
   # Upstream's `SANDBOX_SHELL`: the default `sandbox-paths` entry
   # `/bin/sh=<this>` (overridable at run time with EKABUILD_SANDBOX_SHELL).
   busybox-sandbox-shell,
-  # `pasta` for `fod-network = pasta` (Decision 27): the default
-  # `pasta-path` (overridable at run time with EKABUILD_PASTA).
+  # `pasta` for fixed-output builds (`fod-network`, Decision 27; pasta is
+  # its default): the default `pasta-path` (overridable at run time with
+  # EKABUILD_PASTA).
   passt,
 }:
 

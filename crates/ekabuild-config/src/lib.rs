@@ -29,7 +29,8 @@ pub use client::{
     ClientOptions, IgnoreReason, IgnoredOverride, SessionSettings, apply_client_options,
 };
 pub use load::{
-    ConfigError, ConfigLoader, ConfigWarning, LoadOptions, LoadedConfig, load_daemon_config,
+    ConfigError, ConfigLoader, ConfigWarning, LoadOptions, LoadProfile, LoadedConfig,
+    load_daemon_config,
 };
 pub use machines::{
     BuilderPolicy, LoadedMachines, Machine, MachineKind, MachineTrust, MachinesCache,
