@@ -47,7 +47,9 @@
 # - Runtime roots (concern 36, D2): `rootsDaemon.enable` runs upstream's
 #   `nix store roots-daemon` as root (socket-activated) and sets
 #   `use-roots-daemon`, since an unprivileged daemon cannot read other
-#   users' `/proc/<pid>` links. No root code of ekabuild's own.
+#   users' `/proc/<pid>` links. `rootsDaemon.permanentRoots` swaps in
+#   ekabuild's own `ekabuild-roots` (also every permanent root, resolved as
+#   root; concern 221), off by default pending sign-off (Decision 23).
 #
 # Usage from the flake: `imports = [ ekabuild.nixosModules.default ];`
 # (which sets `package`).
@@ -265,6 +267,22 @@ in
         so the GC sees runtime roots (open files, environments, mappings) of
         every user's processes, which the unprivileged daemon cannot read
         in `/proc` (concern 36, docs/m7-design.md D2).
+      '';
+    };
+
+    rootsDaemon.permanentRoots = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = ''
+        Serve the roots socket with ekabuild's own `ekabuild-roots` instead
+        of upstream's `nix store roots-daemon`: the same protocol, plus the
+        store path every permanent root names (`gcroots/`, `profiles/`, and
+        indirect roots such as `/root/result` or links in 0700 homes),
+        resolved as root, with an end marker; sets
+        `roots-daemon-permanent-roots`. Without it the unprivileged daemon
+        refuses to delete garbage while any potential root is unreadable to
+        it (concern 221). A small root-run reader of ekabuild's own: pending
+        sign-off against Decision 23, so off by default.
       '';
     };
 
@@ -710,6 +728,9 @@ in
           build-subgid-range = lib.mkIf subuid (lib.mkDefault idRange);
           build-userns-socket = lib.mkIf subuid (lib.mkDefault usernsSocket);
           use-roots-daemon = lib.mkIf cfg.rootsDaemon.enable (lib.mkDefault true);
+          roots-daemon-permanent-roots = lib.mkIf (cfg.rootsDaemon.enable && cfg.rootsDaemon.permanentRoots) (
+            lib.mkDefault true
+          );
         };
 
         networking.firewall.allowedUDPPorts = lib.mkIf cfg.peer.openFirewall listenPorts;
@@ -772,6 +793,10 @@ in
             cfg.stateDir
           ];
           restartTriggers = [ nixConf ];
+          # A changed unit is restarted, not stopped then started: the fd
+          # store (`FileDescriptorStorePreserve=restart`) keeps the fence
+          # across a restart only.
+          stopIfChanged = lib.mkIf usesFdStore false;
           # A peer endpoint must listen before any client connects, so a
           # peering daemon starts at boot instead of on socket activation.
           wantedBy = lib.mkIf peering [ "multi-user.target" ];
@@ -830,14 +855,20 @@ in
             # The build user namespace (`buildUsers = "subuid"`) is kept
             # the same way (`FDNAME=ekabuild-userns`).
             FileDescriptorStoreMax = lib.mkIf usesFdStore 8;
-            FileDescriptorStorePreserve = lib.mkIf usesFdStore "yes";
+            # `restart`: kept across restarts (`systemctl restart`, and
+            # `Restart=on-failure` after a crash), released when the unit is
+            # stopped, so stopping ekabuild (e.g. switching back to the C++
+            # daemon) also drops the fence (concern 222). A switch that
+            # changes the unit restarts it (`stopIfChanged = false` below)
+            # instead of stop-then-start, keeping the fence held throughout.
+            FileDescriptorStorePreserve = lib.mkIf usesFdStore "restart";
             NotifyAccess = lib.mkIf usesFdStore "main";
 
             # --- Hardening, compatible with the unprivileged sandbox ---
             # Filesystem view: everything read-only except what the daemon
             # owns, as one mount (see `writableRoot`). ReadWritePaths cannot
             # undo nix.readOnlyStore's ro bind mount; `storeRwView` does
-            # (privilege-model.md §2.3, concern 213).
+            # (privilege-model.md §2.3, concern 219).
             ProtectSystem = "strict";
             ReadWritePaths =
               (if writableRoot == "/" then writableDirs else [ writableRoot ])
@@ -847,7 +878,7 @@ in
               ++ lib.optional storeRwView cfg.storeDir;
             # ReadWritePaths= cannot make a read-only mount writable: bind
             # ekabuild-store-rw's writable view over the store in the
-            # unit's namespace only (concern 213, `vm-owner`).
+            # unit's namespace only (concern 219, `vm-owner`).
             BindPaths = lib.mkIf storeRwView [ "${storeRwDir}:${cfg.storeDir}" ];
             # read-only, not yes: indirect GC roots and sandbox-paths may
             # live under /home (privilege-model.md §2.4).
@@ -987,7 +1018,9 @@ in
 
       (lib.mkIf cfg.rootsDaemon.enable {
         # Upstream's roots daemon (`nix store roots-daemon`), as root, only
-        # for the daemon user. Socket-activated like nix-daemon.socket.
+        # for the daemon user. Socket-activated like nix-daemon.socket. With
+        # `permanentRoots`, ekabuild's `ekabuild-roots` (same protocol, plus
+        # permanent roots; concern 221).
         systemd.sockets.ekabuild-roots = {
           description = "Nix GC roots daemon socket for ekabuild";
           wantedBy = [ "sockets.target" ];
@@ -1011,16 +1044,28 @@ in
             NIX_REMOTE = "";
           };
           serviceConfig = {
-            ExecStart = lib.escapeShellArgs [
-              (lib.getExe' cfg.rootsDaemon.package "nix")
-              "--extra-experimental-features"
-              "nix-command local-overlay-store"
-              "store"
-              "roots-daemon"
-              "--store"
-              "local"
-            ];
-            # Reads every process's /proc/<pid>/{exe,cwd,fd,maps,environ}.
+            ExecStart =
+              if cfg.rootsDaemon.permanentRoots then
+                lib.escapeShellArgs [
+                  (lib.getExe' cfg.package "ekabuild-roots")
+                  "--store-dir"
+                  cfg.storeDir
+                  "--state-dir"
+                  cfg.stateDir
+                ]
+              else
+                lib.escapeShellArgs [
+                  (lib.getExe' cfg.rootsDaemon.package "nix")
+                  "--extra-experimental-features"
+                  "nix-command local-overlay-store"
+                  "store"
+                  "roots-daemon"
+                  "--store"
+                  "local"
+                ];
+            # Reads every process's /proc/<pid>/{exe,cwd,fd,maps,environ};
+            # `ekabuild-roots` also reads root links anywhere (lstat and
+            # readlink only), hence CAP_DAC_READ_SEARCH.
             CapabilityBoundingSet = [
               "CAP_SYS_PTRACE"
               "CAP_DAC_READ_SEARCH"
@@ -1063,7 +1108,7 @@ in
         # fence then blocks) re-owns the store dir to root:<build-users-group>
         # 1775 in its constructor, before it waits for big-lock; as a member
         # of that group the daemon user can still create entries
-        # (concern 214, `vm-owner`).
+        # (concern 220, `vm-owner`).
         # (NixOS's nix module creates `nixbld` and defaults the setting to
         # it without always defining it in nix.settings.)
         users.users.${cfg.user}.extraGroups =
@@ -1073,7 +1118,7 @@ in
           lib.optional (g != "") g;
         # The nix package's tmpfiles.d (still installed with nix.enable)
         # set /nix/var/nix/builds to root 0755 on every switch: build
-        # elsewhere (concern 214).
+        # elsewhere (concern 220).
         services.ekabuild.settings.build-dir = lib.mkDefault "${cfg.stateDir}/ekabuild-builds";
         systemd.tmpfiles.rules = [ "d ${cfg.stateDir}/ekabuild-builds 0755 ${cfg.user} ${cfg.group} 7d" ];
         # Socket handover (coexistence.md §7.3): unit -> /dev/null.

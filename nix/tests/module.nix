@@ -208,9 +208,33 @@ testers.runNixOSTest {
         owner.fail(f"flock -n -x {big_lock} true")
         owner.succeed("test \"$(systemctl show -P NFileDescriptorStore ekabuild.service)\" = 1")
 
-    with subtest("owner: the fence outlives the daemon"):
-        owner.succeed("systemctl stop ekabuild.service")
-        # FileDescriptorStorePreserve=yes: C++ Nix stays fenced out.
+    def fence_pids():
+        # Pids /proc/locks shows for big-lock: the process that took the
+        # lock, even after its fd moved through the fd store.
+        ino = owner.succeed(f"stat -c %i {big_lock}").strip()
+        return {l.split()[4] for l in owner.succeed("cat /proc/locks").splitlines()
+                if l.split()[5].endswith(f":{ino}")}
+
+    with subtest("owner: a crash keeps the fence (automatic restart)"):
+        before = fence_pids()
+        old = owner.succeed("systemctl show -P MainPID ekabuild.service").strip()
+        owner.succeed("systemctl kill -s KILL ekabuild.service")
+        owner.wait_until_succeeds(
+            f"test \"$(systemctl show -P MainPID ekabuild.service)\" != {old} && "
+            "test \"$(systemctl show -P MainPID ekabuild.service)\" != 0", timeout=60)
+        owner.succeed(f"{env} nix path-info {q}")
+        # The same open file description: the lock was never dropped.
+        assert fence_pids() == before, (fence_pids(), before)
+        owner.fail(f"flock -n -x {big_lock} true")
+
+    with subtest("owner: stopping the daemon releases the fence (concern 222)"):
+        owner.succeed("systemctl stop ekabuild.socket ekabuild.service")
+        # FileDescriptorStorePreserve=restart: the fd store goes with a stop,
+        # so a returning C++ daemon is not blocked (no manual step).
+        owner.succeed("test \"$(systemctl show -P NFileDescriptorStore ekabuild.service)\" = 0")
+        owner.succeed(f"flock -n -x {big_lock} true")
+        owner.succeed("systemctl start ekabuild.socket")
+        owner.succeed(f"{env} nix path-info {q}")
         owner.fail(f"flock -n -x {big_lock} true")
   '';
 }

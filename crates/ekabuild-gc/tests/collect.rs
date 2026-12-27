@@ -560,3 +560,159 @@ mod props {
         }
     }
 }
+
+/// Whether this process bypasses permission checks (root): then a 0700
+/// directory is readable and the unreadable-root tests prove nothing.
+fn bypasses_permissions() -> bool {
+    let t = tempfile::tempdir().expect("tempdir");
+    let d = t.path().join("closed");
+    std::fs::create_dir(&d).expect("mkdir");
+    std::os::unix::fs::symlink("x", d.join("l")).expect("symlink");
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+    let ok = std::fs::symlink_metadata(d.join("l")).is_ok();
+    std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+    ok
+}
+
+/// An indirect root whose link sits in a directory the GC cannot search
+/// (`/root/result`, a 0700 home; concern 221): a deleting GC deletes
+/// nothing and names the root; the read-only actions still answer.
+#[test]
+fn unreadable_indirect_root_fails_closed() {
+    use std::os::unix::fs::PermissionsExt;
+    if bypasses_permissions() {
+        eprintln!("skipped: running with permission bypass (root)");
+        return;
+    }
+    let (env, store, [r, a, b, c, d]) = chain();
+    let home = env.tmp.path().join("home");
+    std::fs::create_dir_all(&home).expect("mkdir");
+    std::os::unix::fs::symlink(full(&c), home.join("result")).expect("symlink");
+    env.layout
+        .add_indirect_root(&home.join("result"))
+        .expect("indirect root");
+    // A dangling indirect root is still removed, as upstream does.
+    env.layout
+        .add_indirect_root(&env.tmp.path().join("gone/result"))
+        .expect("indirect root");
+    std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+
+    let err = gc(&env, &store, whole(GcAction::DeleteDead)).expect_err("must refuse");
+    let msg = err.to_string();
+    assert!(
+        matches!(err, GcError::UnreadableRoots(ref v) if v.len() == 1),
+        "{msg}"
+    );
+    assert!(
+        msg.starts_with(&format!(
+            "cannot read potential root '{}' (from '",
+            home.join("result").display()
+        )),
+        "{msg}"
+    );
+    assert!(msg.contains("refusing to delete garbage"), "{msg}");
+    assert_eq!(store.valid_set().len(), 5, "nothing deleted");
+    let err = gc(
+        &env,
+        &store,
+        specific(GcAction::DeleteSpecific, &[&d], false),
+    )
+    .expect_err("must refuse");
+    assert!(matches!(err, GcError::UnreadableRoots(_)), "{err}");
+    assert!(store.is_valid(&d));
+
+    // Read-only actions answer (with a warning): c looks dead.
+    let dead = gc(&env, &store, whole(GcAction::ReturnDead)).expect("gc");
+    assert_eq!(dead.paths, set(&[&c, &d]));
+    let live = gc(&env, &store, whole(GcAction::ReturnLive)).expect("gc");
+    assert_eq!(live.paths, set(&[&r, &a, &b]));
+    // FindRoots too.
+    let roots = GarbageCollector::new(&store, &env.layout, &env.registry, env.settings.clone())
+        .find_roots(false)
+        .expect("roots");
+    assert!(roots.contains_key(&r) && !roots.contains_key(&c));
+    // The dangling auto link was removed by the walk.
+    let auto: Vec<_> = std::fs::read_dir(env.layout.auto_roots_dir())
+        .expect("auto")
+        .collect();
+    assert_eq!(auto.len(), 1, "{auto:?}");
+
+    // Readable again: c is rooted, d is deleted.
+    std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let res = gc(&env, &store, whole(GcAction::DeleteDead)).expect("gc");
+    assert_eq!(res.paths, set(&[&d]));
+    assert!(store.is_valid(&c));
+}
+
+/// An unreadable directory under `gcroots/` also fails closed.
+#[test]
+fn unreadable_gcroots_dir_fails_closed() {
+    use std::os::unix::fs::PermissionsExt;
+    if bypasses_permissions() {
+        eprintln!("skipped: running with permission bypass (root)");
+        return;
+    }
+    let (env, store, [_, _, _, c, _]) = chain();
+    let dir = env.layout.gcroots_dir().join("per-user/alice");
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    std::os::unix::fs::symlink(full(&c), dir.join("c")).expect("symlink");
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+    let err = gc(&env, &store, whole(GcAction::DeleteDead)).expect_err("must refuse");
+    assert!(
+        err.to_string()
+            .starts_with(&format!("cannot read potential root '{}': ", dir.display())),
+        "{err}"
+    );
+    assert_eq!(store.valid_set().len(), 5);
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+}
+
+/// With `ekabuild-roots` (roots daemon with permanent roots), what the
+/// daemon cannot read is covered by its complete reply; an incomplete reply
+/// is an error.
+#[test]
+fn roots_daemon_with_permanent_roots_covers_unreadable() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixListener;
+    if bypasses_permissions() {
+        eprintln!("skipped: running with permission bypass (root)");
+        return;
+    }
+    let (mut env, store, [_, _, _, c, d]) = chain();
+    let home = env.tmp.path().join("home");
+    std::fs::create_dir_all(&home).expect("mkdir");
+    std::os::unix::fs::symlink(full(&c), home.join("result")).expect("symlink");
+    env.layout
+        .add_indirect_root(&home.join("result"))
+        .expect("indirect root");
+    std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+
+    let sock = env.tmp.path().join("roots.sock");
+    env.layout.runtime_roots = ekabuild_gc::RuntimeRoots::RootsDaemonWithPermanent(sock.clone());
+    let serve = |reply: String| {
+        let listener = UnixListener::bind(&sock).expect("bind");
+        std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().expect("accept");
+            s.write_all(reply.as_bytes()).expect("write");
+        })
+    };
+    // Without the end marker: refused, nothing deleted.
+    let t = serve(format!("{}\0", full(&c)));
+    let err = gc(&env, &store, whole(GcAction::DeleteDead)).expect_err("incomplete");
+    t.join().expect("join");
+    assert!(err.to_string().contains("incomplete reply"), "{err}");
+    assert_eq!(store.valid_set().len(), 5);
+    std::fs::remove_file(&sock).expect("rm");
+    // Complete: c is kept (the helper resolved it), d goes.
+    let t = serve(format!(
+        "{}\0/nix/store/{}\0",
+        full(&c),
+        ekabuild_gc::roots::COMPLETE_SENTINEL
+    ));
+    let res = gc(&env, &store, whole(GcAction::DeleteDead)).expect("gc");
+    t.join().expect("join");
+    assert_eq!(res.paths, set(&[&d]));
+    assert!(store.is_valid(&c));
+    std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+}

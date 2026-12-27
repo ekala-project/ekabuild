@@ -11,6 +11,8 @@
 //! ekabuild-store-check last-compaction --state DIR
 //! ekabuild-store-check forget --state DIR --paths FILE...
 //! ekabuild-store-check crash-loop N --state DIR --store-dir DIR --paths FILE... [--max-delay-ms MS] [--power-loss]
+//! ekabuild-store-check import-nix-db [--nix-state DIR] [--state DIR] [--jobs N] [--batch N] [--accept-failures] [--no-systemd]
+//! ekabuild-store-check export-validity --to DIR [--state DIR] [--nix-db PATH]
 //! ```
 //!
 //! Common options: `--nix-db PATH` (default `/nix/var/nix/db/db.sqlite`,
@@ -43,7 +45,24 @@
 //! loses its content (root node). For measuring compaction.
 //!
 //! Safety: the tool never writes under `/nix`; `--state` and `--store-dir`
-//! are refused there.
+//! are refused there. Two exceptions serve owner mode on the real store
+//! (docs/release-readiness.md §4):
+//!
+//! - `import-nix-db`, the owner-mode takeover (concern 210): opens the
+//!   daemon's state (`--state`, default `<nix-state>/ekabuild`) in **owner**
+//!   mode against `--nix-state` (default `/nix/var/nix`), so it holds the
+//!   `big-lock` fence and the state lock exactly as ekabuildd would, then
+//!   adopts every path valid in Nix's `db.sqlite` in place
+//!   (`Store::takeover_import`: no copy, signatures, CA fields and
+//!   realisations kept; resumable). Run it as the daemon's user (the owner
+//!   of the state dir), with the daemon stopped. Never writes `db.sqlite`.
+//! - `export-validity`, for the rollback to C++ Nix (concern 211): reads the
+//!   daemon's DB read-only (the daemon may run) and writes, under `--to`,
+//!   `validity.dump` for `nix-store --load-db` (only the paths C++ Nix's
+//!   `db.sqlite` lacks or has with other contents: `--load-db` resets
+//!   signatures and CA fields of every path it lists) and `cache/`, a
+//!   narinfo-only binary cache with every valid path's signatures and CA,
+//!   for `nix store copy-sigs --all -s file://<to>/cache`.
 
 use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::io::Write as _;
@@ -54,14 +73,15 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use ekabuild_coexist::{DetectOptions, NixStateDir, Requested};
-use ekabuild_core::{StoreDir, StorePath};
+use ekabuild_core::{HashFormat, StoreDir, StorePath, ValidPathInfo};
 use ekabuild_db::nixdb::{NixDb, NixDbOptions};
 use ekabuild_store::check::check_invariants;
 use ekabuild_store::objects::list_packs;
 use ekabuild_store::powerloss::simulate_power_loss;
 use ekabuild_store::{
-    Coexistence, CompactOptions, ImportOptions, ImportProgress, NarDigest, NixCoexist, Store,
-    StoreConfig, dump_digest, read_cas_substitution, read_last_compaction, remove_tree,
+    Coexistence, CompactOptions, INCOMPLETE_MARKER, ImportOptions, ImportProgress, NarDigest,
+    NixCoexist, Store, StoreConfig, TakeoverOptions, dump_digest, read_cas_substitution,
+    read_last_compaction, remove_tree,
 };
 use parking_lot::Mutex;
 use rayon::prelude::*;
@@ -96,6 +116,10 @@ struct Args {
     retention_period: Option<u64>,
     retention_max_size: Option<u64>,
     dead_percent: Option<u8>,
+    batch: Option<usize>,
+    accept_failures: bool,
+    to: Option<PathBuf>,
+    nix_db_set: bool,
 }
 
 fn parse_args(mut it: impl Iterator<Item = String>) -> Res<Args> {
@@ -114,7 +138,13 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Res<Args> {
             "--closure" => a.closure.push(val()?),
             "--state" => a.state = Some(val()?.into()),
             "--store-dir" => a.store_dir = Some(val()?.into()),
-            "--nix-db" => a.nix_db = val()?.into(),
+            "--nix-db" => {
+                a.nix_db = val()?.into();
+                a.nix_db_set = true;
+            }
+            "--batch" => a.batch = Some(num(&val()?)?),
+            "--accept-failures" => a.accept_failures = true,
+            "--to" => a.to = Some(val()?.into()),
             "--nix-store" => a.nix_store = val()?.into(),
             "--jobs" => a.jobs = Some(num(&val()?)?),
             "--out" => a.out = Some(val()?.into()),
@@ -1123,11 +1153,297 @@ fn cmd_crash_loop(a: &Args) -> Res<bool> {
     Ok(true)
 }
 
+// ---------------------------------------------------------------------------
+// Owner mode on the real store: takeover import and rollback export.
+
+/// Refuses to write the daemon's state as anyone but its owner: files
+/// created as root would lock the unprivileged daemon out.
+fn check_state_owner(state: &Path) -> Res<()> {
+    use std::os::unix::fs::MetadataExt as _;
+    let mut p = state;
+    let meta = loop {
+        match std::fs::metadata(p) {
+            Ok(m) => break m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                p = p
+                    .parent()
+                    .ok_or_else(|| format!("{}: {e}", state.display()))?;
+            }
+            Err(e) => return Err(format!("{}: {e}", p.display())),
+        }
+    };
+    let me = rustix::process::geteuid().as_raw();
+    if meta.uid() != me {
+        return Err(format!(
+            "'{}' belongs to uid {}, not to this process (uid {me}): run as the daemon's \
+             user, e.g. 'runuser -u ekabuild -- ekabuild-store-check ...'",
+            p.display(),
+            meta.uid()
+        ));
+    }
+    Ok(())
+}
+
+fn cmd_import_nix_db(a: &Args) -> Res<bool> {
+    let nix_state = a
+        .nix_state
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("/nix/var/nix"));
+    let state = a
+        .state
+        .clone()
+        .unwrap_or_else(|| nix_state.join("ekabuild"));
+    let nix_db = if a.nix_db_set {
+        a.nix_db.clone()
+    } else {
+        nix_state.join("db/db.sqlite")
+    };
+    check_state_owner(&state)?;
+    let detect = DetectOptions {
+        systemd: !a.no_systemd,
+        ..DetectOptions::default()
+    };
+    // The daemon's own coexistence rules: owner mode, the fence held.
+    let mut cfg = StoreConfig::default().with_coexist(Coexistence::Nix(
+        NixCoexist::new(NixStateDir::new(&nix_state), Requested::Owner)
+            .with_store_dir(&a.nix_store)
+            .with_detect(detect),
+    ));
+    if let Some(n) = a.ingest_threads {
+        cfg = cfg.with_ingest_threads(n);
+    }
+    let store = Store::open(&state, cfg).map_err(|e| {
+        format!(
+            "opening '{}' in owner mode: {e} (stop nix-daemon and ekabuildd first)",
+            state.display()
+        )
+    })?;
+    eprintln!("store mode: {}", store.mode());
+    for w in store.coexist_warnings() {
+        eprintln!("  warning: {w}");
+    }
+    let nix = {
+        let sd = a.nix_store.to_str().ok_or("--nix-store must be UTF-8")?;
+        NixDb::open(
+            &nix_db,
+            NixDbOptions {
+                store_dir: StoreDir::new(sd),
+                ..NixDbOptions::default()
+            },
+        )
+        .map_err(|e| format!("opening {}: {e}", nix_db.display()))?
+    };
+    let total = nix.path_count().map_err(|e| e.to_string())?;
+    let progress = Arc::new(ImportProgress::default());
+    let start = Instant::now();
+    let ticker = {
+        let p = Arc::clone(&progress);
+        Ticker::new(Duration::from_secs(15), move || {
+            let b = p.nar_bytes.load(Ordering::Relaxed);
+            format!(
+                "  {}/{total} paths adopted or failed, {} failed, {:.2} GiB, {:.0} MiB/s",
+                p.done.load(Ordering::Relaxed),
+                p.failed.load(Ordering::Relaxed),
+                gib(b),
+                b as f64 / (1 << 20) as f64 / start.elapsed().as_secs_f64()
+            )
+        })
+    };
+    let mut opts = TakeoverOptions {
+        accept_failures: a.accept_failures,
+        progress: Some(progress),
+        ..TakeoverOptions::default()
+    };
+    if let Some(j) = a.jobs {
+        opts.jobs = j;
+    }
+    if let Some(b) = a.batch {
+        opts.batch = b;
+    }
+    let r = store
+        .takeover_import(&nix, &a.nix_store, &opts)
+        .map_err(|e| e.to_string())?;
+    drop(ticker);
+    let secs = r.elapsed.as_secs_f64();
+    println!(
+        "import-nix-db: {} valid in Nix's DB, {} already valid, {} adopted in place, {} failed, \
+         {} realisations; {:.2} GiB NAR read, {} new objects, {:.2} GiB new pack bytes; \
+         {:.1} s, {:.0} MiB/s",
+        r.nix_paths,
+        r.already_valid,
+        r.adopted,
+        r.failed.len(),
+        r.realisations,
+        gib(r.nar_bytes),
+        r.new_objects,
+        gib(r.new_bytes),
+        secs,
+        r.nar_bytes as f64 / (1 << 20) as f64 / secs.max(1e-9)
+    );
+    for f in &r.failed {
+        println!(
+            "FAILED {}\t{}\texpected {}\tgot {}",
+            f.path,
+            f.reason,
+            f.expected.as_ref().map_or("-".into(), |d| d.to_string()),
+            f.actual.as_ref().map_or("-".into(), |d| d.to_string())
+        );
+    }
+    if !r.complete {
+        eprintln!(
+            "the import is incomplete: '{}' stays, so ekabuildd refuses deleting GCs; fix the \
+             failed paths and rerun, or rerun with --accept-failures (their trees are then \
+             collected by the next GC)",
+            state.join(INCOMPLETE_MARKER).display()
+        );
+    }
+    print_stats(&store)?;
+    Ok(r.failed.is_empty())
+}
+
+/// `makeValidityRegistration(…, showDerivers, showHash)`
+/// (`nix:src/libstore/store-api.cc`): what `nix-store --load-db` reads.
+fn validity_registration(sd: &StoreDir, info: &ValidPathInfo) -> String {
+    let i = &info.info;
+    let mut s = format!(
+        "{}\n{}\n{}\n{}\n{}\n",
+        sd.display(&info.path),
+        i.nar_hash.to_string_as(HashFormat::Base16, false),
+        i.nar_size,
+        i.deriver
+            .as_ref()
+            .map(|d| sd.display(d))
+            .unwrap_or_default(),
+        i.references.len()
+    );
+    for r in &i.references {
+        s.push_str(&sd.display(r));
+        s.push('\n');
+    }
+    s
+}
+
+/// A narinfo with no NAR behind it: enough for `nix store copy-sigs`
+/// (which compares narHash, narSize and references, then takes `Sig:`).
+fn metadata_narinfo(sd: &StoreDir, info: &ValidPathInfo) -> String {
+    let i = &info.info;
+    let refs: Vec<String> = i.references.iter().map(|r| r.to_string()).collect();
+    let mut s = format!(
+        "StorePath: {}\nURL: nar/{}.nar\nCompression: none\nNarHash: {}\nNarSize: {}\nReferences: {}\n",
+        sd.display(&info.path),
+        info.path.hash_part(),
+        i.nar_hash.to_string_as(HashFormat::Nix32, true),
+        i.nar_size,
+        refs.join(" ")
+    );
+    if let Some(d) = &i.deriver {
+        s.push_str(&format!("Deriver: {d}\n"));
+    }
+    for sig in &i.sigs {
+        s.push_str(&format!("Sig: {sig}\n"));
+    }
+    if let Some(ca) = &i.ca {
+        s.push_str(&format!("CA: {ca}\n"));
+    }
+    s
+}
+
+fn cmd_export_validity(a: &Args) -> Res<bool> {
+    let state = a
+        .state
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("/nix/var/nix/ekabuild"));
+    let to = a.to.clone().ok_or("--to is required")?;
+    let sd = StoreDir::new(a.nix_store.to_str().ok_or("--nix-store must be UTF-8")?);
+    let db = ekabuild_db::Db::open_read_only(state.join("db/ekabuild.sqlite"), 1)
+        .map_err(|e| format!("opening the daemon's DB in '{}': {e}", state.display()))?;
+    let infos: Vec<ValidPathInfo> = db
+        .read(|r| {
+            let names: Vec<String> = {
+                let mut stmt = r
+                    .conn()
+                    .prepare("select base_name from paths where state = 1 order by base_name")?;
+                let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+                rows.collect::<Result<_, _>>()?
+            };
+            let mut out = Vec::with_capacity(names.len());
+            for n in names {
+                let p =
+                    StorePath::from_base_name(&n).map_err(|e| ekabuild_db::DbError::Corrupt {
+                        table: "paths",
+                        key: n.clone(),
+                        reason: e.to_string(),
+                    })?;
+                if let Some(rec) = r.path_info(&p)? {
+                    out.push(rec.info);
+                }
+            }
+            Ok(out)
+        })
+        .map_err(|e| e.to_string())?;
+    // What C++ Nix's DB already has unchanged keeps its row (and with it
+    // its signatures and CA): `--load-db` would reset them.
+    let mut unchanged: HashSet<StorePath> = HashSet::new();
+    if a.nix_db.exists() {
+        let nix = open_nix(a)?;
+        let paths: Vec<StorePath> = infos.iter().map(|i| i.path.clone()).collect();
+        let by_path: std::collections::HashMap<&StorePath, &ValidPathInfo> =
+            infos.iter().map(|i| (&i.path, i)).collect();
+        for chunk in paths.chunks(1000) {
+            for row in nix.paths_by_name(chunk).map_err(|e| e.to_string())? {
+                let (n, e) = (&row.info.info, &by_path[&row.info.path].info);
+                if n.nar_hash == e.nar_hash
+                    && n.nar_size == e.nar_size
+                    && n.references == e.references
+                {
+                    unchanged.insert(row.info.path.clone());
+                }
+            }
+        }
+    }
+    let cache = to.join("cache");
+    std::fs::create_dir_all(&cache).map_err(|e| format!("{}: {e}", cache.display()))?;
+    std::fs::write(
+        cache.join("nix-cache-info"),
+        format!(
+            "StoreDir: {}\nWantMassQuery: 0\nPriority: 90\n",
+            sd.as_str()
+        ),
+    )
+    .map_err(|e| format!("{}: {e}", cache.display()))?;
+    let mut dump = String::new();
+    let (mut listed, mut narinfos) = (0u64, 0u64);
+    for info in &infos {
+        if !unchanged.contains(&info.path) {
+            dump.push_str(&validity_registration(&sd, info));
+            listed += 1;
+        }
+        if !info.info.sigs.is_empty() || info.info.ca.is_some() {
+            let f = cache.join(format!("{}.narinfo", info.path.hash_part()));
+            std::fs::write(&f, metadata_narinfo(&sd, info))
+                .map_err(|e| format!("{}: {e}", f.display()))?;
+            narinfos += 1;
+        }
+    }
+    let f = to.join("validity.dump");
+    std::fs::write(&f, dump).map_err(|e| format!("{}: {e}", f.display()))?;
+    println!(
+        "export-validity: {} valid paths; {listed} in '{}' for nix-store --load-db \
+         ({} unchanged in C++ Nix's DB keep their row); {narinfos} narinfos with signatures \
+         or CA in '{}' for nix store copy-sigs",
+        infos.len(),
+        f.display(),
+        unchanged.len(),
+        cache.display()
+    );
+    Ok(true)
+}
+
 fn main() -> ExitCode {
     let mut it = std::env::args().skip(1);
     let Some(cmd) = it.next() else {
         eprintln!(
-            "usage: ekabuild-store-check <dump-verify|import|render-verify|materialise|check|stats|compact|last-compaction|forget|crash-loop> ..."
+            "usage: ekabuild-store-check <dump-verify|import|render-verify|materialise|check|stats|compact|last-compaction|forget|crash-loop|import-nix-db|export-validity> ..."
         );
         return ExitCode::from(2);
     };
@@ -1153,6 +1469,8 @@ fn main() -> ExitCode {
         "forget" => cmd_forget(&args),
         "crash-loop" => cmd_crash_loop(&args),
         "crash-child" => cmd_crash_child(&args),
+        "import-nix-db" => cmd_import_nix_db(&args),
+        "export-validity" => cmd_export_validity(&args),
         other => Err(format!("unknown command {other}")),
     };
     match res {
@@ -1162,5 +1480,58 @@ fn main() -> ExitCode {
             eprintln!("error: {e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use ekabuild_core::{ContentAddress, Hash, HashAlgo, Signature, UnkeyedValidPathInfo};
+
+    fn info() -> ValidPathInfo {
+        let p = |s: &str| StorePath::from_base_name(s).unwrap();
+        let mut i = UnkeyedValidPathInfo::new(Hash::compute(HashAlgo::Sha256, b"nar"));
+        i.nar_size = 120;
+        i.deriver = Some(p("7rjj86a15146cq1d3qy068lml7n8ykzm-a.drv"));
+        i.references = [
+            p("0rjj86a15146cq1d3qy068lml7n8ykzm-b"),
+            p("1rjj86a15146cq1d3qy068lml7n8ykzm-a"),
+        ]
+        .into();
+        i.sigs = [Signature::parse("k-1:c2lnYg==").unwrap()].into();
+        i.ca = Some(
+            ContentAddress::parse(
+                "fixed:r:sha256:1b8m03r63zqhnjf7l5wnldhh7c134ap5vpj0850ymkq1iyzicy5s",
+            )
+            .unwrap(),
+        );
+        ValidPathInfo {
+            path: p("1rjj86a15146cq1d3qy068lml7n8ykzm-a"),
+            info: i,
+        }
+    }
+
+    #[test]
+    fn load_db_format() {
+        let sd = StoreDir::default();
+        let i = info();
+        assert_eq!(
+            validity_registration(&sd, &i),
+            format!(
+                "/nix/store/1rjj86a15146cq1d3qy068lml7n8ykzm-a\n{}\n120\n\
+                 /nix/store/7rjj86a15146cq1d3qy068lml7n8ykzm-a.drv\n2\n\
+                 /nix/store/0rjj86a15146cq1d3qy068lml7n8ykzm-b\n\
+                 /nix/store/1rjj86a15146cq1d3qy068lml7n8ykzm-a\n",
+                i.info.nar_hash.to_string_as(HashFormat::Base16, false)
+            )
+        );
+    }
+
+    #[test]
+    fn narinfo_has_sigs_and_ca() {
+        let n = metadata_narinfo(&StoreDir::default(), &info());
+        assert!(n.starts_with("StorePath: /nix/store/1rjj86a15146cq1d3qy068lml7n8ykzm-a\nURL: nar/1rjj86a15146cq1d3qy068lml7n8ykzm.nar\nCompression: none\nNarHash: sha256:"), "{n}");
+        assert!(n.contains("\nNarSize: 120\nReferences: 0rjj86a15146cq1d3qy068lml7n8ykzm-b 1rjj86a15146cq1d3qy068lml7n8ykzm-a\nDeriver: 7rjj86a15146cq1d3qy068lml7n8ykzm-a.drv\nSig: k-1:c2lnYg==\nCA: fixed:r:sha256:"), "{n}");
     }
 }

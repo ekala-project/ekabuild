@@ -472,6 +472,9 @@ pub struct ImportOptions {
     pub durability: Durability,
     /// Also import `BuildTraceV3` realisations.
     pub realisations: bool,
+    /// Import `ValidPaths` (as `cas-only` rows). Off for the owner-mode
+    /// takeover, which registers paths itself, as valid, in place.
+    pub paths: bool,
 }
 
 impl Default for ImportOptions {
@@ -480,6 +483,7 @@ impl Default for ImportOptions {
             page_size: 5000,
             durability: Durability::Relaxed,
             realisations: true,
+            paths: true,
         }
     }
 }
@@ -531,6 +535,9 @@ pub fn import(nix: &NixDb, db: &Db, opts: &ImportOptions) -> Result<ImportReport
     let source = nix.source("ValidPaths");
     let page = opts.page_size.max(1);
     loop {
+        if !opts.paths {
+            break;
+        }
         let src = source.clone();
         let after = db.read(move |r| r.watermark(&src))?;
         let mut batch = nix.paths_after(after, page)?;

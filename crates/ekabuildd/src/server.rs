@@ -258,7 +258,8 @@ fn cold_hint(store: &Store, s: &ekabuild_config::DaemonSettings) {
 /// Owner mode: hand the fence fd to systemd's fd store (`FDSTORE=1`,
 /// `FDNAME=ekabuild-fence`), so the open file description, and with it the
 /// `flock`, outlives this process across restarts and crashes
-/// (`FileDescriptorStorePreserve=yes`). Sending it again after adopting it
+/// (`FileDescriptorStorePreserve=restart`; a stop releases it, concern 222).
+/// Sending it again after adopting it
 /// is harmless (systemd drops a duplicate of a stored fd). Otherwise, an
 /// adopted fence that is not held any more is removed from the store
 /// (`FDSTOREREMOVE=1`), or systemd would keep C++ Nix fenced out.

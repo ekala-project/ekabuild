@@ -308,6 +308,11 @@ pub static KNOWN_SETTINGS: &[SettingInfo] = &[
     // instead of `/proc`, which an unprivileged daemon cannot fully read
     // (concern 36, M7a D2).
     o("use-roots-daemon", &[], false),
+    // ekabuild's own: with `use-roots-daemon`, the roots daemon is
+    // `ekabuild-roots`, which also serves every permanent root's target
+    // (resolved as root) and marks a complete reply, so potential roots
+    // the daemon cannot read do not stop a deleting GC (concern 221).
+    o("roots-daemon-permanent-roots", &[], false),
 ];
 
 /// Look up a setting by canonical name or alias (exact match, no `extra-`).

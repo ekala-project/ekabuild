@@ -245,7 +245,7 @@ Then keep monitoring in owner mode:
 - **owner** (ekabuild owns; after takeover, §7.1). All of these hold:
   - (a) nix-daemon units masked or inactive;
   - (b) no foreign `big-lock` holders;
-  - (c) ekabuild holds **`big-lock` `LOCK_EX`** for its lifetime. This is the fence. Park the fd in systemd's fd store (`FileDescriptorStoreMax=`, `FileDescriptorStorePreserve=yes`) so the open file description, and with it the `flock`, survives ekabuild restarts and crashes ([DOC] systemd.service, flock(2): locks belong to the open file description) [INF];
+  - (c) ekabuild holds **`big-lock` `LOCK_EX`** for its lifetime. This is the fence. Park the fd in systemd's fd store (`FileDescriptorStoreMax=`, `FileDescriptorStorePreserve=restart`, so a stop releases it: concern 222) so the open file description, and with it the `flock`, survives ekabuild restarts and crashes ([DOC] systemd.service, flock(2): locks belong to the open file description) [INF];
   - (d) `store = daemon` in `nix.conf`;
   - (e) the C++ GC timers are masked.
 - **Takeover from a running nix-daemon is a separate, explicit, one-way command**, not an automatic mode switch.
@@ -419,7 +419,7 @@ let cfg = config.services.ekabuild; in {
         serviceConfig = {
           ExecStart = "${cfg.package}/bin/ekabuild daemon --mode ${cfg.mode}";
           FileDescriptorStoreMax = 8;            # parks the big-lock fence fd
-          FileDescriptorStorePreserve = "yes";   # survives restarts (systemd >= 254)
+          FileDescriptorStorePreserve = "restart"; # survives restarts, released by a stop (concern 222)
           KillMode = "mixed";
         };
       };

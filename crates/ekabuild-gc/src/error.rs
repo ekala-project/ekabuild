@@ -42,6 +42,11 @@ pub enum GcError {
     /// The store backend failed.
     #[error(transparent)]
     Store(BoxError),
+    /// A deleting GC found potential roots it cannot read (concern 221):
+    /// it deletes nothing rather than the paths they may protect. Upstream
+    /// runs as root and only logs `cannot read potential root`.
+    #[error("{}", unreadable_message(.0))]
+    UnreadableRoots(Vec<crate::roots::UnreadableRoot>),
     /// Deleting a path failed (and `ignore_delete_failure` is off).
     #[error("deleting '{path}': {source}")]
     Delete {
@@ -49,6 +54,22 @@ pub enum GcError {
         #[source]
         source: BoxError,
     },
+}
+
+fn unreadable_message(v: &[crate::roots::UnreadableRoot]) -> String {
+    let mut m = match v.first() {
+        Some(u) => format!("cannot read potential root {u}"),
+        None => "cannot read potential roots".to_owned(),
+    };
+    if v.len() > 1 {
+        m.push_str(&format!(" (and {} more)", v.len() - 1));
+    }
+    m.push_str(
+        "; refusing to delete garbage, since the paths such a root protects would be \
+         deleted (make it readable by the daemon's user, remove it, or serve indirect \
+         roots from the root-run roots daemon)",
+    );
+    m
 }
 
 impl GcError {

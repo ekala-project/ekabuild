@@ -354,6 +354,22 @@ pub(crate) fn collect_garbage(
              the Nix daemon owning this store collects garbage",
         )
     })?;
+    // An owner-mode takeover import that has not finished (concern 210):
+    // a deleting GC would delete every store entry not imported yet.
+    if matches!(
+        opts.action,
+        WireAction::DeleteDead | WireAction::DeleteSpecific
+    ) && ekabuild_store::takeover_incomplete(d.store.state_dir())
+    {
+        return Err(OpError::new(format!(
+            "refusing to delete garbage: the takeover import from Nix's database has not \
+             finished ('{}' exists); run 'ekabuild-store-check import-nix-db' to completion",
+            d.store
+                .state_dir()
+                .join(ekabuild_store::INCOMPLETE_MARKER)
+                .display()
+        )));
+    }
     let action = match opts.action {
         WireAction::ReturnLive => GcAction::ReturnLive,
         WireAction::ReturnDead => GcAction::ReturnDead,

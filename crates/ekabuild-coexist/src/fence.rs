@@ -15,7 +15,9 @@
 //! the lock persists as long as any fd referring to that description is
 //! open. To keep the fence across ekabuild restarts and crashes:
 //!
-//! 1. Unit: `FileDescriptorStoreMax=8` and `FileDescriptorStorePreserve=yes`.
+//! 1. Unit: `FileDescriptorStoreMax=8` and `FileDescriptorStorePreserve=restart`
+//!    (kept across restarts and crash restarts, released by a stop, so a
+//!    rollback to C++ Nix needs no manual step; concern 222).
 //! 2. After [`Fence::acquire`], send the fd with
 //!    `sd_pid_notify_with_fds(0, 0, "FDSTORE=1\nFDNAME=nix-big-lock", &fd, 1)`
 //!    (borrow it via [`Fence::as_fd`]; the fence keeps owning its copy).

@@ -546,3 +546,189 @@ fn inplace_power_loss_loop() {
     assert!(max_valid > 0, "nothing was ever committed");
     let _ = make_tree_writable(&dir);
 }
+
+/// Owner-mode takeover (concern 210): every path valid in a (fake) Nix DB
+/// is adopted in place with its metadata, references first; a missing or
+/// modified tree fails with its referrers and keeps the incomplete marker;
+/// a rerun resumes.
+#[test]
+fn takeover_import_adopts_in_place() {
+    use ekabuild_core::HashFormat;
+    use ekabuild_store::{INCOMPLETE_MARKER, TakeoverOptions, takeover_incomplete};
+
+    let tmp = ekabuild_store::testutil::TestDir::new().unwrap();
+    let sd = tmp.path().join("store");
+    fs::create_dir(&sd).unwrap();
+    let sds = sd.to_str().unwrap().to_owned();
+    let (a, b, c, d, e, f) = (
+        sp(1, "a"),
+        sp(2, "b"),
+        sp(3, "c"),
+        sp(4, "missing"),
+        sp(5, "e"),
+        sp(6, "modified"),
+    );
+    let drv = sp(7, "c.drv");
+    make_output(&sd, &a, 1, &[]);
+    make_output(&sd, &b, 2, &[&a]);
+    make_output(&sd, &c, 3, &[&b]);
+    make_output(&sd, &e, 5, &[&d]);
+    make_output(&sd, &f, 6, &[]);
+    make_output(&sd, &drv, 7, &[]);
+    make_output(&sd, &d, 4, &[]);
+    let digest = |p: &StorePath| dump_digest(&sd.join(p.base_name())).unwrap();
+    // (path, refs, sigs, ca), referrers before references, as a Nix batch
+    // may insert them.
+    let rows: Vec<(&StorePath, Vec<&StorePath>, &str, Option<&str>)> = vec![
+        (&c, vec![&b], "", None),
+        (&b, vec![&a, &b], "k-1:c2lnYg==", None),
+        (
+            &a,
+            vec![],
+            "",
+            Some("fixed:r:sha256:1b8m03r63zqhnjf7l5wnldhh7c134ap5vpj0850ymkq1iyzicy5s"),
+        ),
+        (&e, vec![&d], "", None),
+        (&d, vec![], "", None),
+        (&f, vec![], "", None),
+        (&drv, vec![], "", None),
+    ];
+    let mut digests = std::collections::HashMap::new();
+    for (p, ..) in &rows {
+        digests.insert((*p).clone(), digest(p));
+    }
+    // Then the trees go wrong: d disappears, f changes.
+    make_tree_writable(&sd.join(d.base_name())).unwrap();
+    fs::remove_dir_all(sd.join(d.base_name())).unwrap();
+    make_tree_writable(&sd.join(f.base_name())).unwrap();
+    fs::remove_file(sd.join(f.base_name()).join("shared")).unwrap();
+    fs::write(sd.join(f.base_name()).join("shared"), b"changed").unwrap();
+    canonicalise(&sd.join(f.base_name()));
+
+    let nix_src = std::env::var_os("EKABUILD_NIX_SRC")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../nix"));
+    let schema = fs::read_to_string(nix_src.join("src/libstore/schema.sql"))
+        .expect("upstream Nix source (EKABUILD_NIX_SRC) with src/libstore/schema.sql");
+    let nixdb = tmp.path().join("db.sqlite");
+    {
+        let conn = rusqlite::Connection::open(&nixdb).unwrap();
+        let _: String = conn
+            .query_row("pragma journal_mode = wal", [], |r| r.get(0))
+            .unwrap();
+        conn.execute_batch(&schema).unwrap();
+        for (p, _, sigs, ca) in &rows {
+            let dg = &digests[*p];
+            conn.execute(
+                "insert into ValidPaths (path, hash, registrationTime, narSize, ultimate, sigs, ca) \
+                 values (?1, ?2, 1700000123, ?3, 1, ?4, ?5)",
+                rusqlite::params![
+                    format!("{sds}/{p}"),
+                    dg.hash.to_string_as(HashFormat::Base16, true),
+                    dg.size as i64,
+                    sigs,
+                    ca
+                ],
+            )
+            .unwrap();
+        }
+        for (p, refs, ..) in &rows {
+            for r in refs {
+                conn.execute(
+                    "insert into Refs (referrer, reference) values \
+                     ((select id from ValidPaths where path = ?1), \
+                      (select id from ValidPaths where path = ?2))",
+                    rusqlite::params![format!("{sds}/{p}"), format!("{sds}/{r}")],
+                )
+                .unwrap();
+            }
+        }
+        conn.execute(
+            "insert into DerivationOutputs (drv, id, path) values \
+             ((select id from ValidPaths where path = ?1), 'out', ?2)",
+            rusqlite::params![format!("{sds}/{drv}"), format!("{sds}/{c}")],
+        )
+        .unwrap();
+    }
+    let nix = ekabuild_db::nixdb::NixDb::open(
+        &nixdb,
+        ekabuild_db::nixdb::NixDbOptions {
+            store_dir: ekabuild_core::StoreDir::new(&sds),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let store = open(tmp.path());
+    let opts = TakeoverOptions {
+        jobs: 3,
+        batch: 2,
+        ..TakeoverOptions::default()
+    };
+    let r = store.takeover_import(&nix, &sd, &opts).unwrap();
+    assert_eq!(
+        (r.nix_paths, r.already_valid, r.adopted),
+        (7, 0, 4),
+        "{r:?}"
+    );
+    let failed: BTreeSet<StorePath> = r.failed.iter().map(|f| f.path.clone()).collect();
+    assert_eq!(
+        failed,
+        [d.clone(), e.clone(), f.clone()].into(),
+        "{:?}",
+        r.failed
+    );
+    assert!(!r.complete);
+    assert!(takeover_incomplete(store.state_dir()));
+
+    // Adopted: valid, materialised in place, with Nix's metadata.
+    for p in [&a, &b, &c, &drv] {
+        let rec = store.path_record(p).unwrap().unwrap();
+        assert_eq!(rec.state, PathState::Materialised, "{p}");
+        assert!(rec.root.is_some());
+        assert_eq!(rec.info.info.nar_hash, digests[p].hash);
+        assert_eq!(rec.info.info.registration_time, 1_700_000_123);
+        assert!(rec.info.info.ultimate);
+    }
+    let rb = store.path_record(&b).unwrap().unwrap().info.info;
+    assert_eq!(rb.references, [a.clone(), b.clone()].into());
+    assert_eq!(
+        rb.sigs.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+        vec!["k-1:c2lnYg==".to_owned()]
+    );
+    let ra = store.path_record(&a).unwrap().unwrap().info.info;
+    assert!(ra.ca.is_some(), "CA field kept");
+    let outs = store.db().read(|r| r.derivation_outputs(&drv)).unwrap();
+    assert_eq!(
+        outs.into_iter().collect::<Vec<_>>(),
+        vec![("out".to_owned(), c.clone())]
+    );
+    for p in [&d, &e, &f] {
+        assert!(
+            store
+                .path_record(p)
+                .unwrap()
+                .is_none_or(|r| r.state != PathState::Materialised),
+            "{p}"
+        );
+    }
+    let ck = check_invariants(&store, Some(&sd)).unwrap();
+    assert!(ck.problems.is_empty(), "{:?}", ck.problems);
+
+    // Fix the trees and resume: only what failed is done now.
+    make_output(&sd, &d, 4, &[]);
+    make_tree_writable(&sd.join(f.base_name())).unwrap();
+    fs::remove_file(sd.join(f.base_name()).join("shared")).unwrap();
+    fs::write(sd.join(f.base_name()).join("shared"), pseudo(20_000, 7)).unwrap();
+    canonicalise(&sd.join(f.base_name()));
+    let r = store.takeover_import(&nix, &sd, &opts).unwrap();
+    assert_eq!(
+        (r.already_valid, r.adopted, r.failed.len()),
+        (4, 3, 0),
+        "{r:?}"
+    );
+    assert!(r.complete);
+    assert!(!store.state_dir().join(INCOMPLETE_MARKER).exists());
+    let ck = check_invariants(&store, Some(&sd)).unwrap();
+    assert!(ck.problems.is_empty(), "{:?}", ck.problems);
+}

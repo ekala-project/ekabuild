@@ -345,7 +345,10 @@ impl<'a, S: GcStore + ?Sized> GarbageCollector<'a, S> {
     /// temp-roots files are left alone (no `gc.lock` is held).
     pub fn find_roots(&self, censor: bool) -> Result<Roots, GcError> {
         let mut roots = Roots::new();
-        self.layout
+        // Unreadable potential roots were logged; listing roots goes on, as
+        // upstream's `--print-roots` does.
+        let _unreadable = self
+            .layout
             .find_roots_no_temp(self.store, censor, &mut roots)?;
         if self.settings.interop.temproots_files {
             find_temp_roots(
@@ -414,8 +417,23 @@ impl<'a, S: GcStore + ?Sized> GarbageCollector<'a, S> {
         let mut root_map = Roots::new();
         if !options.ignore_liveness {
             // Upstream always censors inside the GC.
-            self.layout
+            let unreadable = self
+                .layout
                 .find_roots_no_temp(self.store, true, &mut root_map)?;
+            // Fail closed (concern 221): a root this process cannot read may
+            // protect anything, so a deleting GC deletes nothing. Upstream
+            // runs as root and only logs; the read-only actions go on with
+            // a warning (their answer may list protected paths as dead).
+            if !unreadable.is_empty() {
+                if deleting {
+                    return Err(GcError::UnreadableRoots(unreadable));
+                }
+                for u in &unreadable {
+                    warn!(
+                        "cannot read potential root {u}; paths it protects may be listed as dead"
+                    );
+                }
+            }
         }
         // Temp roots created before we took the lock; newer ones arrive via
         // the registry (sessions) or the socket.

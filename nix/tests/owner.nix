@@ -11,21 +11,27 @@
 # units masked, the socket taken over, `store = daemon`), switched to and
 # from with `switch-to-configuration test`, as `nixos-rebuild test` would.
 #
-# 1. C++ era: C++ builds a rooted and an unrooted path.
+# 1. C++ era: C++ builds a rooted and an unrooted path, one rooted from
+#    /root (an indirect root the daemon user cannot read, concern 221), and
+#    adds a content-addressed path.
 # 2. Takeover: stop nix-daemon, wait for no `big-lock` holder, `chown -R`
-#    the store and state to the daemon user, switch, import every
-#    C++-valid path (`nix copy --all` from the read-only local store:
-#    ekabuild ingests each and adopts the identical tree in place).
+#    the store and state to the daemon user, import every C++-valid path
+#    in place as the daemon user (`ekabuild-store-check import-nix-db`:
+#    db.sqlite read-only with its WAL, every tree ingested where it is,
+#    metadata kept; concern 210), switch.
 # 3. Owner era: local sandboxed builds; builds orchestrated on `builder`
 #    (a stock nix-daemon over ssh, signing; concern 170), imported into
 #    /nix/store by signature; the fence keeps `--store local` out; a GC
-#    through ekabuild keeps every root (the system, the C++ root) and
-#    deletes dead paths, including a C++-era one.
-# 4. Rollback: `nix-store --dump-db` through ekabuild, switch back (ekabuild
-#    stops, the fence is released, nix-daemon returns), `chown -R root`,
-#    `nix-store --load-db`, `nix-store --verify --check-contents`; C++'s
-#    `--print-dead` lists no rooted ekabuild path; C++ builds on an
-#    ekabuild output without rebuilding it; a C++ GC.
+#    through ekabuild keeps every root (the system, the C++ root, links in
+#    /root and in alice's 0700 home, resolved by the root-run
+#    `ekabuild-roots`) and deletes dead paths, including a C++-era one.
+# 4. Rollback: `ekabuild-store-check export-validity`, switch back
+#    (stopping ekabuild releases the fence, nix-daemon returns), `chown -R
+#    root`, `nix-store --load-db` of the paths C++ lacks, `nix store
+#    copy-sigs` (concern 211), `nix-store --verify --check-contents`; C++'s
+#    `--print-dead` lists no rooted ekabuild path; signatures and the C++
+#    path's CA field survive; C++ builds on an ekabuild output without
+#    rebuilding it; a C++ GC.
 # 5. Forward again: as 2, then `nix-store --verify --check-contents
 #    --repair` through ekabuild (paths the C++ GC removed are invalidated),
 #    and build again, locally and remotely.
@@ -114,7 +120,13 @@ testers.runNixOSTest {
           publicKey = rl.keys.hostSshPub;
         };
         programs.ssh.extraConfig = "ConnectTimeout 30";
-        environment.systemPackages = [ pkgs.jq pkgs.sqlite ];
+        environment.systemPackages = [
+          pkgs.jq
+          pkgs.sqlite
+          # `ekabuild-store-check` for the takeover import and the rollback
+          # export, in both configurations.
+          config.services.ekabuild.package
+        ];
         users.users.alice.isNormalUser = true;
 
         # The daemon user exists in both configurations, with a fixed id,
@@ -141,6 +153,12 @@ testers.runNixOSTest {
           services.ekabuild = {
             enable = true;
             coexistence = "owner";
+            # Runtime roots and every permanent root, resolved as root
+            # (`ekabuild-roots`, concern 221).
+            rootsDaemon = {
+              enable = true;
+              permanentRoots = true;
+            };
             machines = [ "ssh-ng://root@builder i686-linux ${sshKey} 1 1" ];
             useNixBuildMachines = false;
             builderKeys.builder = [ rl.keys.builderPub ];
@@ -197,18 +215,34 @@ testers.runNixOSTest {
           ino = home.succeed("stat -c %i /nix/var/nix/db/big-lock").strip()
           return [l for l in home.succeed("cat /proc/locks").splitlines() if l.split()[5].endswith(f":{ino}")]
 
+      def du(path):
+          return int(home.succeed(f"(du -sb {path} 2>/dev/null || echo 0) | cut -f1").split()[0])
+
       def takeover():
           # The rollback guide's takeover, step by step.
           home.succeed("systemctl stop nix-daemon.socket nix-daemon.service")
           home.wait_until_fails("pgrep -x nix-daemon", timeout=60)
           assert big_lock_holders() == [], big_lock_holders()
-          # `local?read-only=true` opens db.sqlite immutable, ignoring its
-          # WAL: checkpoint it first, or the newest C++ paths are missed.
-          home.succeed("sqlite3 /nix/var/nix/db/db.sqlite 'pragma wal_checkpoint(TRUNCATE)'")
-          home.succeed("test ! -s /nix/var/nix/db/db.sqlite-wal")
+          # No WAL checkpoint: the import reads db.sqlite with its WAL.
+          print("WAL: " + home.succeed("stat -c %s /nix/var/nix/db/db.sqlite-wal 2>/dev/null || echo none"))
           t0 = time.monotonic()
           home.succeed(rw_store("chown -R ekabuild:ekabuild /nix/store"), "chown -R ekabuild:ekabuild /nix/var/nix")
           print(f"chown -R of the store: {time.monotonic() - t0:.1f} s")
+          # Every C++-valid path adopted in place, as the daemon user, with
+          # the daemon's fence and owner rules (concern 210).
+          cas0 = du("/nix/var/nix/ekabuild/cas")
+          store_bytes = du("/nix/store")
+          t0 = time.monotonic()
+          out = must("runuser -u ekabuild -- ekabuild-store-check import-nix-db", timeout=1800)
+          dt = time.monotonic() - t0
+          print(out)
+          cas = du("/nix/var/nix/ekabuild/cas") - cas0
+          print(f"import-nix-db: {dt:.1f} s; extra disk {cas / 2**20:.1f} MiB in the CAS "
+                f"(store {store_bytes / 2**20:.1f} MiB, {100 * cas / max(store_bytes, 1):.0f}%)")
+          assert " 0 failed" in out, out
+          home.fail("test -e /nix/var/nix/ekabuild/takeover-import.incomplete")
+          # The fence was the tool's only while it ran.
+          assert big_lock_holders() == [], big_lock_holders()
           home.succeed(f"{SPEC}/bin/switch-to-configuration test >&2")
           print(home.succeed("systemctl show -p LoadState,ActiveState nix-daemon.socket nix-daemon.service"))
           home.fail("systemctl is-active nix-daemon.socket")
@@ -219,14 +253,12 @@ testers.runNixOSTest {
           pid = home.succeed("systemctl show -p MainPID --value ekabuild.service").strip()
           locks = big_lock_holders()
           assert any(l.split()[4] == pid and "WRITE" in l for l in locks), (pid, locks)
-          # Every C++-valid path, imported (ingested, the tree adopted).
-          t0 = time.monotonic()
-          must("nix copy --extra-experimental-features read-only-local-store --no-check-sigs --all --from 'local?read-only=true' --to daemon", timeout=1800)
+          # Every C++-valid path is valid through ekabuild.
           n = len(must("nix path-info --store daemon --all").split())
           cpp = len(must("nix path-info --extra-experimental-features read-only-local-store "
                          "--store 'local?read-only=true' --all").split())
           assert n >= cpp, (n, cpp)
-          print(f"import of {n} paths: {time.monotonic() - t0:.1f} s")
+          print(f"{n} paths valid through ekabuild, {cpp} in C++'s DB")
 
       def owner_checks(cpp_root):
           # `store = daemon`: root's nix goes through ekabuild.
@@ -237,7 +269,7 @@ testers.runNixOSTest {
           print(out)
           assert rc == 124, (rc, out)
           # (Its LocalStore re-owned the store dir to root:nixbld first;
-          # the daemon user is in nixbld, concern 214.)
+          # the daemon user is in nixbld, concern 220.)
           print(home.succeed("stat -c '%U:%G %a' /nix/store"))
           home.succeed("id -nG ekabuild | grep -qw nixbld")
 
@@ -246,16 +278,23 @@ testers.runNixOSTest {
       home.wait_for_unit("multi-user.target")
       builder.wait_for_unit("sshd")
       store_owner = home.succeed("stat -c %U:%G /nix/store").strip()
-      # Indirect roots where the unprivileged daemon can read them: links
-      # in an unreadable directory (e.g. /root, 0700 homes) are skipped
-      # ("cannot read potential root"), so their paths are collected
-      # (concern 215).
       home.succeed("mkdir -p -m 0755 /var/lib/owner-roots")
+      assert home.succeed("stat -c %a /root").strip() == "700"
+      assert home.succeed("stat -c %a /home/alice").strip() == "700"
 
       with subtest("C++ era: rooted and dead C++ paths"):
           cpp_rooted = build("cppRooted", root="/var/lib/owner-roots/cpp-rooted")
           cpp_dead = build("cppDead")
-          print(cpp_rooted, cpp_dead)
+          # Rooted only by a link in /root (0700): the unprivileged daemon
+          # cannot resolve it (concern 221).
+          cpp_root_home = build("cppRooted", extra="--argstr salt root-home", root="/root/result")
+          # A content-addressed path (`ca` in C++'s DB).
+          cpp_ca = must("echo ca > /tmp/ca && nix-store --add /tmp/ca").strip()
+          home.succeed(f"ln -s {cpp_ca} /nix/var/nix/gcroots/cpp-ca")
+          print(cpp_rooted, cpp_dead, cpp_root_home, cpp_ca)
+          ca_field = json.loads(must(f"nix path-info --json {cpp_ca}"))
+          ca_field = (ca_field[cpp_ca] if isinstance(ca_field, dict) else ca_field[0])["ca"]
+          assert ca_field, ca_field
 
       with subtest("takeover: chown, switch, import, fence"):
           takeover()
@@ -286,11 +325,18 @@ testers.runNixOSTest {
           # An untrusted user builds through the owner daemon too.
           alice_out = must("su alice -c 'nix-build /etc/owner-test/ekaRemote.nix --argstr salt alice --no-out-link'").strip()
           home.succeed(f"test -e {alice_out}/name")
+          # Rooted by links in 0700 homes, registered through ekabuild.
+          alice_rooted = must("su - alice -c 'nix-build /etc/owner-test/ekaLocal.nix --argstr salt alice-root -o /home/alice/result'").strip()
+          eka_root_home = build("ekaLocal", extra="--argstr salt root-home", root="/root/result-eka")
+          home.fail("runuser -u ekabuild -- test -e /root/result-eka")
 
       with subtest("owner era: GC keeps roots, deletes dead paths"):
           sys_before = must("nix-store -qR /run/current-system | wc -l").strip()
+          home.succeed("systemctl is-active ekabuild-roots.socket")
           must("nix-store --gc >&2")
-          for p in [cpp_rooted, eka_local, eka_remote, "/run/current-system/sw/bin/bash"]:
+          # Roots in /root and in a 0700 home survive (concern 221).
+          for p in [cpp_rooted, eka_local, eka_remote, cpp_root_home, alice_rooted,
+                    eka_root_home, "/run/current-system/sw/bin/bash"]:
               home.succeed(f"test -e {p}")
           for p in [cpp_dead, eka_dead, alice_out]:
               home.fail(f"test -e {p}")
@@ -302,16 +348,30 @@ testers.runNixOSTest {
           must("nix store ping --store daemon >&2")
           owner_checks(cpp_rooted)
 
-      with subtest("rollback: dump, switch back, chown, load-db, verify"):
-          must("nix-store --dump-db > /root/ekabuild-validity.dump")
-          dumped = int(home.succeed("grep -c '^/nix/store/' /root/ekabuild-validity.dump || true"))
+          # Without an answer from the root-run resolver, a deleting GC
+          # refuses rather than collect what /root/result protects (fail
+          # closed; the unit tests cover the unreadable-root rule itself).
+          home.succeed("systemctl stop ekabuild-roots.socket ekabuild-roots.service")
+          rc, out = home.execute("nix-store --gc 2>&1")
+          print(out)
+          assert rc != 0, out
+          home.succeed(f"test -e {cpp_root_home}")
+          home.succeed("systemctl start ekabuild-roots.socket")
+          must("nix-store --gc --print-dead >/dev/null")
+
+      with subtest("rollback: export, switch back, chown, load-db, copy-sigs, verify"):
+          t0 = time.monotonic()
+          export = "/nix/var/nix/ekabuild/rollback"
+          print(must(f"runuser -u ekabuild -- ekabuild-store-check export-validity --to {export}"))
+          dumped = int(home.succeed(f"grep -c '^/nix/store/' {export}/validity.dump || true"))
           print(f"dump: {dumped} lines naming paths")
-          home.succeed(f"grep -qx {eka_remote} /root/ekabuild-validity.dump")
-          # The fence fd outlives the daemon in systemd's fd store
-          # (FileDescriptorStorePreserve=yes): stop, then drop it, or
-          # big-lock stays held and the C++ daemon waits forever.
+          home.succeed(f"grep -qx {eka_remote} {export}/validity.dump")
+          # C++-era paths C++ still has unchanged are not re-registered
+          # (--load-db would reset their signatures and CA fields).
+          home.fail(f"grep -qx {cpp_ca} {export}/validity.dump")
+          # Stopping ekabuild releases the fence (fd store `restart`,
+          # concern 222): no manual step.
           home.succeed("systemctl stop ekabuild.socket ekabuild.service")
-          home.succeed("systemctl clean --what=fdstore ekabuild.service")
           assert big_lock_holders() == [], big_lock_holders()
           home.succeed(f"{BASE}/bin/switch-to-configuration test >&2")
           home.fail("systemctl is-active ekabuild.service")
@@ -320,13 +380,23 @@ testers.runNixOSTest {
               rw_store(f"chown -R root:root /nix/store && chown {store_owner} /nix/store && chmod 1775 /nix/store"),
               "chown -R root:root /nix/var/nix",
           )
-          home.succeed("nix-store --load-db < /root/ekabuild-validity.dump")
+          home.succeed(f"nix-store --load-db < {export}/validity.dump")
+          print(must(f"nix store copy-sigs --all -s file://{export}/cache 2>&1"))
+          print(f"rollback registration: {time.monotonic() - t0:.1f} s")
           out = must("nix-store --verify --check-contents 2>&1")
           print(out)
           assert "modified" not in out, out
+          # Signatures of ekabuild-era paths and C++'s CA field survive
+          # (concern 211).
+          def path_info(p):
+              i = json.loads(must(f"nix path-info --json {p}"))
+              return i[p] if isinstance(i, dict) else i[0]
+          sigs = path_info(eka_remote)["signatures"]
+          assert any(s.startswith("builder-1:") for s in sigs), sigs
+          assert path_info(cpp_ca)["ca"] == ca_field, path_info(cpp_ca)
           home.wait_for_unit("nix-daemon.socket")
           dead = must("nix-store --gc --print-dead 2>/dev/null").split()
-          for p in [cpp_rooted, eka_local, eka_remote]:
+          for p in [cpp_rooted, eka_local, eka_remote, cpp_root_home, alice_rooted, eka_root_home]:
               assert p not in dead, p
           for p in must("nix-store -qR /run/current-system").split():
               assert p not in dead, p

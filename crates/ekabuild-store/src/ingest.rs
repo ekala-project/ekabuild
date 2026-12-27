@@ -598,12 +598,25 @@ impl Store {
         outs: Vec<OutputCommit>,
         realisations: Vec<Realisation>,
     ) -> Result<(), StoreError> {
+        let outs = outs.into_iter().map(|o| (o, BTreeMap::new())).collect();
+        self.commit_outputs_with_drv_outputs(store_dir, outs, realisations)
+    }
+
+    /// [`commit_outputs`](Self::commit_outputs), with each path's derivation
+    /// outputs (`DerivationOutputs`, for a `.drv`), as the owner-mode
+    /// takeover registers C++ Nix's paths (`crate::takeover`).
+    pub fn commit_outputs_with_drv_outputs(
+        &self,
+        store_dir: &Path,
+        outs: Vec<(OutputCommit, BTreeMap<String, StorePath>)>,
+        realisations: Vec<Realisation>,
+    ) -> Result<(), StoreError> {
         self.check_writable_store_dir(store_dir)?;
         // No output becomes durably valid before a deferred add it may
         // refer to (`crate::writebehind`).
         self.write_behind().flush_completed()?;
         // Paths without content must already be valid.
-        for o in outs.iter().filter(|o| o.content.is_none()) {
+        for (o, _) in outs.iter().filter(|(o, _)| o.content.is_none()) {
             match self.path_record(&o.info.path)? {
                 Some(rec) if rec.state == PathState::Materialised => {}
                 _ => {
@@ -618,7 +631,7 @@ impl Store {
         let mut rows = Vec::with_capacity(outs.len());
         // Released after the commit, with the objects referenced.
         let mut leases = Vec::with_capacity(outs.len());
-        for o in outs {
+        for (o, drv_outputs) in outs {
             let OutputCommit { mut info, content } = o;
             let mut np_root = None;
             if let Some(ing) = content {
@@ -631,6 +644,7 @@ impl Store {
             }
             let mut np = NewPath::new(info, PathState::Materialised);
             np.root = np_root;
+            np.drv_outputs = drv_outputs;
             rows.push(np);
         }
         // Step 2: the in-place trees.

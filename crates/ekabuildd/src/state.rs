@@ -108,13 +108,15 @@ impl Daemon {
             .clone()
             .unwrap_or_else(|| PathBuf::from(paths.store_dir.as_str()));
         let mut gc_layout = GcLayout::new(paths.store_dir.clone(), &paths.state_dir);
-        if settings
-            .other
-            .get("use-roots-daemon")
-            .is_some_and(|v| v.trim() == "true")
-        {
-            gc_layout.runtime_roots =
-                ekabuild_gc::roots::RuntimeRoots::RootsDaemon(gc_layout.roots_daemon_socket_path());
+        let flag = |k: &str| settings.other.get(k).is_some_and(|v| v.trim() == "true");
+        if flag("use-roots-daemon") {
+            let socket = gc_layout.roots_daemon_socket_path();
+            // `ekabuild-roots` also resolves permanent roots (concern 221).
+            gc_layout.runtime_roots = if flag("roots-daemon-permanent-roots") {
+                ekabuild_gc::roots::RuntimeRoots::RootsDaemonWithPermanent(socket)
+            } else {
+                ekabuild_gc::roots::RuntimeRoots::RootsDaemon(socket)
+            };
         }
         let mesh = crate::mesh::Mesh::new(&paths, &settings.peer);
         Self {

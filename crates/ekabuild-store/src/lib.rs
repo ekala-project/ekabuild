@@ -61,6 +61,7 @@ pub mod samples;
 mod store;
 pub mod swap;
 mod syncfs;
+mod takeover;
 pub mod testutil;
 pub mod tmpdir;
 mod verify;
@@ -84,6 +85,7 @@ pub use read_only::{
 };
 pub use store::CasRepair;
 pub use store::{Store, StoreConfig};
+pub use takeover::{INCOMPLETE_MARKER, TakeoverOptions, TakeoverReport, takeover_incomplete};
 pub use tmpdir::StoreTmpDir;
 pub use verify::dump_digest;
 pub use writebehind::{DeferredStage, WriteBehindConfig, WriteBehindRecovery, WriteBehindTicket};

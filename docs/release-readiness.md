@@ -6,22 +6,25 @@ upgrade guarantees. Decision 36: after a passing **7-day VM soak** the user
 switches one dev machine for 30 days, with the rollback guide below, before
 shared machines are considered (D4 (b)).
 
-**Verdict (2026-12-27): not yet beyond VMs.** The tests and the procedure
-exist and pass in VMs (below), but the 7-day soak has not been run and the
-rehearsal found **must** items that block a dev machine (§6): the
-unprivileged GC collects paths whose indirect roots sit in unreadable
-directories such as `/root` or 0700 homes (concern 215), and owner-mode
-takeover has no import tool (`nix copy --all` through the socket, concern
-210). Rollback works but drops signatures and CA fields (`--dump-db`,
-concern 211). Four bugs that made owner mode unusable on a standard NixOS
-layout were fixed in this WP (concerns 212–214, 216 documented).
+**Verdict (2026-12-27): not yet beyond VMs, for the soak only.** The tests
+and the procedure exist and pass in VMs (below). The two **must** items the
+rehearsal found are closed: the unprivileged GC now fails closed on a
+potential root it cannot read (`/root/result`, 0700 homes; concern 221),
+and the optional root-run `ekabuild-roots` resolves such roots so GC works
+(awaiting sign-off against Decision 23, §6); the takeover has an import
+tool, `ekabuild-store-check import-nix-db`, which adopts C++'s store in place
+(concern 210). Of the **should** items, the fence is released by a stop
+(concern 222) and rollback keeps signatures and C++-era CA fields (concern
+211; ekabuild-era CA fields still need a Decision 12 call). What remains
+is the 7-day soak. Four bugs that made owner mode unusable on a standard
+NixOS layout were fixed in WP8 (concerns 218–220, 222).
 
 ## 1. What is proven, and by what
 
 | Claim | Evidence | Status |
 |---|---|---|
-| Owner mode on the machine's real `/nix/store` (ext4, NixOS read-only bind mount), takeover from the C++ daemon, fence, local sandboxed builds, remote builds orchestrated from the owner and imported by signature (concern 170), GC keeping the system and C++ roots | `vm-owner` (`nix/tests/owner.nix`) | pass, after the fixes of concerns 212–214 |
-| Rollback to the C++ daemon on the same store (`--dump-db` → `--load-db` → `--verify --check-contents`), C++ building on ekabuild outputs, C++ GC keeping ekabuild's rooted paths; forward again with `--verify --repair` invalidating paths C++ removed | `vm-owner` | pass (roots kept in a readable directory, concern 215) |
+| Owner mode on the machine's real `/nix/store` (ext4, NixOS read-only bind mount), takeover from the C++ daemon with the in-place import (`import-nix-db`), fence, local sandboxed builds, remote builds orchestrated from the owner and imported by signature (concern 170), GC keeping the system, C++ roots and roots in `/root` and a 0700 home (`ekabuild-roots`), and refusing to delete without the resolver | `vm-owner` (`nix/tests/owner.nix`) | pass (2026-12-27) |
+| Rollback to the C++ daemon on the same store (`export-validity` → `--load-db` + `copy-sigs` → `--verify --check-contents`), with no fd-store step, signatures and C++-era CA fields kept; C++ building on ekabuild outputs, C++ GC keeping ekabuild's rooted paths; forward again with `--verify --repair` invalidating paths C++ removed | `vm-owner`; fence released on stop, kept over a crash: `vm-module` | pass (2026-12-27) |
 | Upgrade across every store and DB migration (ekabuild-db v1, ekabuild-store v1→v7, ekabuild-lease v1) with populated stores from M2b, M3b and M6 releases; inventory journal; cold tier; store-check clean | `conformance/upgrade/run.sh` (`nix/tests/upgrade.nix`) | pass (§5) |
 | Long-run stability under work, faults and invariant checks | `nix run .#soak` (`nix/tests/soak.nix`, `conformance/soak/`) | harness validated by a short run (§3); **7-day run not started** |
 | Per-build subuids, AppArmor, roots daemon | `vm-uid-isolation` (M7a WP5) | pass (earlier WPs) |
@@ -31,9 +34,9 @@ layout were fixed in this WP (concerns 212–214, 216 documented).
 
 1. `subuid` in the module: done (M7a); the soak runs with it.
 2. Every **must** row of §3.1: closed except 36's privhelper part (runtime
-   roots go through upstream's `nix store roots-daemon`, D2 (a)) and the
-   **must** items this WP found (§6: 215 unreadable indirect roots, 210 no
-   import tool).
+   roots go through upstream's `nix store roots-daemon`, D2 (a)). The
+   **must** items WP8 found are closed (221 unreadable indirect roots: fail
+   closed, plus the candidate `ekabuild-roots`; 210: `import-nix-db`).
 3. Rollback rehearsed in a VM: **done** (`vm-owner`, §4).
 4. 7-day soak: harness ready (§3), run pending (the user starts it).
 5. Upgrade path: **done** (`upgrade`, §5), on a store populated by three old
@@ -130,6 +133,14 @@ RSS to mean anything. DB size grows with the generations' contents (not
 judged). Results: `~/soak-wp8/fixture1/` and `~/soak-wp8/smoke3/`
 (`report.md`, `summary.json`, `cycles.jsonl`, `metrics.jsonl`).
 
+After the blocker fixes (2026-12-27), `--smoke --hours 0.25` passed again:
+0.28 h, 62 cycles, 20 rollbacks, powercut, powercut-build and restart
+faults, 5 deep checks, 22 auto-GC runs, zero violations, failures or daemon
+error lines (`/tmp/soak-smoke-blockers`). The same day `conformance-ekabuild`
+gave 222 pass, 26 skip, 5 expected failures, matching
+`conformance/upstream/expectations.toml`, and `vm-owner`, `vm-module` and
+`vm-uid-isolation` passed.
+
 The harness also found its own bugs on the way (cache permissions, the
 relocated store's physical paths, trend verdicts from too few samples);
 no ekabuild defect showed up in the soak itself. The owner-mode defects came
@@ -152,29 +163,38 @@ Keep a root shell open throughout. Commands as root.
   # The daemon user in both configurations, with a fixed id.
   users.users.ekabuild = { isSystemUser = true; uid = 400; group = "ekabuild"; home = "/nix/var/nix/ekabuild"; };
   users.groups.ekabuild.gid = 400;
+  # `ekabuild-store-check` (takeover import, rollback export) in both.
+  environment.systemPackages = [ config.services.ekabuild.package ];
   specialisation.ekabuild.configuration = {
     services.ekabuild = {
       enable = true;
       coexistence = "owner";
       buildUsers = "subuid";
       settings = { trusted-users = [ "root" "@wheel" ]; build-users-group = ""; };
+      # Runtime roots, and (pending sign-off, Decision 23) every permanent
+      # root resolved as root by `ekabuild-roots`:
+      rootsDaemon = { enable = true; permanentRoots = true; };
     };
   };
   ```
-- **GC roots must be readable by the `ekabuild` user** (concern 215, a
-  blocker): `nix-store --gc` through ekabuild skips an indirect root it
-  cannot resolve (a `result` link in `/root` or in a 0700 home) and deletes
-  its paths. Until that is fixed, list `ls -l /nix/var/nix/gcroots/auto` and
-  move such links (or `nix-store --add-root` them) under a world-readable
-  directory, and do not run a GC through ekabuild otherwise.
-- The module handles three NixOS specifics (concerns 213, 214): a writable
+- **GC roots the `ekabuild` user cannot read** (concern 221): a `result`
+  link in `/root` or in a 0700 home is an indirect root the unprivileged
+  daemon cannot resolve. ekabuild fails closed: a deleting GC (`nix-store
+  --gc`, `--delete`, auto-GC) refuses with `cannot read potential root
+  '/root/result' (from '/nix/var/nix/gcroots/auto/…'): Permission denied;
+  refusing to delete garbage …`, while `--print-dead`/`--print-live` answer
+  with a warning. With `rootsDaemon.permanentRoots` the root-run
+  `ekabuild-roots` resolves every root and GC works; without it, move such
+  links under a readable directory or remove them before collecting.
+- The module handles three NixOS specifics (concerns 219, 220): a writable
   view of the read-only `/nix/store` bound into the daemon's namespace only
   (`ekabuild-store-rw.service`), the daemon user in `nixbld` (a root C++
   `LocalStore` re-owns the store dir before the fence stops it), and a build
   dir of its own (`/nix/var/nix/ekabuild-builds`).
 - Disk: the takeover ingests every path into ekabuild's CAS
-  (`/nix/var/nix/ekabuild/cas`), about the store's size again before
-  compression. Check `df` first.
+  (`/nix/var/nix/ekabuild/cas`) where it lies (no copy of the trees, no
+  NAR round trip); the CAS is compressed and deduplicated, measured at
+  about half of the store's size in the VM (§4.5). Check `df` first.
 
 ### 4.2 Takeover (C++ → ekabuild)
 
@@ -182,25 +202,30 @@ Keep a root shell open throughout. Commands as root.
 nixos-rebuild boot   # the specialisation exists in the current generation
 systemctl stop nix-daemon.socket nix-daemon.service
 pgrep -x nix-daemon && echo "wait: C++ workers still running"   # repeat until empty
-# The import reads db.sqlite immutable (no WAL): checkpoint it first, or the
-# newest C++ paths are silently missed.
-nix-shell -p sqlite --run "sqlite3 /nix/var/nix/db/db.sqlite 'pragma wal_checkpoint(TRUNCATE)'"
-test ! -s /nix/var/nix/db/db.sqlite-wal || echo "STOP: WAL not empty"
 # NixOS bind-mounts /nix/store read-only; chown in a private namespace:
 unshare -m sh -c 'mount -o remount,rw,bind /nix/store && chown -R ekabuild:ekabuild /nix/store'
 chown -R ekabuild:ekabuild /nix/var/nix
+# Import every C++-valid path in place, as the daemon user (concern 210):
+# db.sqlite is read read-only with its WAL (no checkpoint needed), every
+# tree is hashed and ingested into the CAS where it lies and registered
+# with C++'s metadata (signatures, CA, deriver, registration time,
+# realisations). It holds the fence and the state lock as ekabuildd does,
+# refuses while nix-daemon or ekabuildd runs, and is resumable: rerun it
+# after an interruption. Prints the paths it could not adopt.
+runuser -u ekabuild -- ekabuild-store-check import-nix-db
 /run/current-system/specialisation/ekabuild/bin/switch-to-configuration test
 nix store ping --store daemon
-# Import every C++-valid path: ekabuild ingests each and adopts the tree in
-# place (a tree that differs is deleted and rewritten).
-nix copy --extra-experimental-features read-only-local-store --no-check-sigs --all --from 'local?read-only=true' --to daemon
 nix path-info --store daemon --all | wc -l     # must equal the C++ count:
 nix path-info --extra-experimental-features read-only-local-store --store 'local?read-only=true' --all | wc -l
 ```
 
-**Do not run a GC before the import has finished.** A whole-store GC deletes
-every store entry ekabuild does not know (upstream semantics), and after
-the `chown` it can (§6, concern 210). Check that the fence holds:
+Until the import has finished, ekabuildd refuses deleting GCs
+(`<state>/ekabuild/takeover-import.incomplete` exists): a whole-store GC
+deletes every store entry ekabuild does not know (upstream semantics). If
+some paths fail (a tree that no longer matches C++'s narHash, a missing
+tree, and their referrers), fix them and rerun, or rerun with
+`--accept-failures` (their trees are then collected by the next GC).
+Check that the fence holds:
 `timeout 10 nix-store --store local --gc --print-dead` must time out
 ("waiting for the big Nix store lock"). `nixos-rebuild switch` into the
 specialisation (or making it the default) is the permanent form.
@@ -208,26 +233,34 @@ specialisation (or making it the default) is the permanent form.
 ### 4.3 Rollback (ekabuild → C++)
 
 ```sh
-nix-store --dump-db > /root/ekabuild-validity.dump        # through ekabuild
+# The daemon's validity, read-only (the daemon may still run): validity.dump
+# lists the paths C++'s db.sqlite lacks or has with other contents, cache/
+# holds every valid path's signatures and CA as narinfos.
+EXPORT=/nix/var/nix/ekabuild/rollback
+runuser -u ekabuild -- ekabuild-store-check export-validity --to $EXPORT
+# Stopping ekabuild releases the fence (fd store `restart`, concern 222).
 systemctl stop ekabuild.socket ekabuild.service
-# The fence fd outlives the daemon in systemd's fd store: drop it, or
-# big-lock stays held and nix-daemon waits for it forever.
-systemctl clean --what=fdstore ekabuild.service
 cat /proc/locks | grep ":$(stat -c %i /nix/var/nix/db/big-lock) " && echo "STOP: big-lock still held"
 /run/booted-system/bin/switch-to-configuration test        # or the base generation's
 unshare -m sh -c 'mount -o remount,rw,bind /nix/store && chown -R root:root /nix/store && chown root:nixbld /nix/store && chmod 1775 /nix/store'
 chown -R root:root /nix/var/nix
-nix-store --load-db < /root/ekabuild-validity.dump
+nix-store --load-db < $EXPORT/validity.dump
+nix store copy-sigs --all -s file://$EXPORT/cache        # signatures back (C++ writes them)
 nix-store --verify --check-contents          # "disappeared" lines for paths ekabuild GC'd are expected
 nix-store --gc --print-dead | grep -F -f <(nix-store -qR /run/current-system) && echo "STOP: system paths dead"
 systemctl start nix-daemon.socket
 ```
 
-Lost on the way (`--dump-db` format): signatures, `ca` fields and CA
-realisations of ekabuild-era paths. Re-sign with `nix store sign` if a
-substituter needs them; CA derivations rebuild or re-substitute. ekabuild's
-state (`/nix/var/nix/ekabuild`) stays; delete it only once the C++ daemon has
-run for a while.
+Kept: every path's signatures (C++-era paths keep their `db.sqlite` row,
+ekabuild-era ones get theirs back through `copy-sigs`) and the `ca` field
+and realisations of every C++-era path. Still lost: the `ca` field of
+ekabuild-era content-addressed paths and their realisations, since C++ Nix
+can only register those by copying the NAR again and Decision 12 keeps
+ekabuild from writing `db.sqlite` (concern 211); such paths need a
+signature (`nix store sign`) to be copied to a store that requires one, and
+CA derivations rebuild or re-substitute. ekabuild's state
+(`/nix/var/nix/ekabuild`) stays; delete it only once the C++ daemon has run
+for a while.
 
 ### 4.4 Forward again
 
@@ -237,24 +270,29 @@ As §4.2, then through ekabuild:
 nix-store --verify --check-contents --repair   # invalidates what C++ deleted, repairs changed trees
 ```
 
-`nix copy --all` then imports only what C++ added in between.
+The import (`import-nix-db`, §4.2) adopts only what C++ added in between;
+paths already valid in ekabuild are skipped.
 
 ### 4.5 Timing in the VM
 
-The VM's store: 627 paths (its NixOS closure plus the test's), ext4 root.
+The VM's store: 632 paths, 1.16 GiB of NAR (its NixOS closure plus the
+test's), ext4 root, 2 cores (run 2026-12-27).
 
 | Step | Time |
 |---|---|
-| `chown -R` of the store (private namespace) | 1.2 s |
-| import (`nix copy --all`, ingest + adopt in place) | 21.2 s |
-| owner era: local, remote and untrusted builds | 3.5 s |
-| GC through ekabuild, `--verify --check-contents`, restart with the fence kept | 13.5 s |
-| rollback: dump (3138 lines), stop, drop fd store, switch, `chown`, `--load-db`, `--verify --check-contents`, C++ build on an ekabuild output, C++ GC | 4.2 s |
-| forward again: `chown` 0.3 s, import of the 5 new paths 0.3 s, `--verify --repair`, builds, GC | 15.0 s |
+| `chown -R` of the store (private namespace) | 1.5 s |
+| import (`import-nix-db`: 632 paths adopted in place, 123 MiB/s) | 10.1 s (was 21.2 s with `nix copy --all`) |
+| owner era: local, remote and untrusted builds | 2.7 s |
+| GC through ekabuild (with `ekabuild-roots`), the fail-closed check, `--verify --check-contents`, restart with the fence kept | 13.3 s |
+| rollback: export (8 of 637 paths to `--load-db`, 8 narinfos), stop, switch, `chown`, `--load-db`, `copy-sigs`, `--verify --check-contents`, C++ build on an ekabuild output, C++ GC | 4.6 s (registration 1.3 s) |
+| forward again: `chown`, import of the 4 new paths 0.3 s, `--verify --repair`, builds, GC | 14.6 s |
 
-On a dev machine the import scales with the store's bytes (every NAR is read,
-hashed and ingested); plan for the store's size free in
-`/nix/var/nix/ekabuild/cas` and for a window with no builds.
+Extra disk of the import: 568.5 MiB of CAS packs for a 1,177.5 MiB store
+(48%: 83,919 objects, compressed and deduplicated); the trees are not
+copied, and nothing goes through the socket. On a dev machine the import
+scales with the store's bytes (every file is read once and hashed); plan
+for about half the store's size free in `/nix/var/nix/ekabuild/cas` and for
+a window with no builds. An interrupted import is rerun and resumes.
 
 ## 5. Upgrade guarantees
 
@@ -289,18 +327,19 @@ upgrade on a soaked store.
 
 | # | Concern | Why it blocks | Bar |
 |---|---|---|---|
-| 215 | **Unreadable indirect roots are skipped by the unprivileged GC**, so their paths are deleted (`/root/result`, 0700 homes). | Data loss on a desktop | must |
-| 210 | **No owner-mode import tool.** Takeover imports C++'s paths with `nix copy --all` through the socket (every NAR dumped, sent, hashed and ingested; hours and the store's size again in CAS on a big store). `ekabuild-store-check import` refuses `/nix`. Until the import ends, a whole-store GC deletes every unknown entry. | The dev-machine switch depends on it | must |
-| 216 | The fence fd outlives the daemon in the fd store; rollback must `systemctl clean --what=fdstore ekabuild.service` (in the guide). | Rollback hangs the C++ daemon if missed | should |
-| 211 | **Rollback loses signatures and CA fields** (`--dump-db` format) and needs `nix-store --load-db` as root; there is no `ekabuild export-validity` (coexistence.md §7.1). | Rollback fidelity | should |
 | — | The 7-day soak (§3). | Decision 36 | must |
+| 221 | **Sign-off: `ekabuild-roots`**, a root-run reader of permanent and runtime roots (module `rootsDaemon.permanentRoots`, off by default): a root helper of ekabuild's own, which Decision 23 defers. Without it the GC is safe (it fails closed) but refuses to delete while any `result` link sits in `/root` or a 0700 home. | GC usability on a desktop | decision |
+| 223 | A user can block every deleting GC with a root even root cannot read (a link in their FUSE mount). | GC availability | should |
+| 211 | The `ca` fields and realisations of ekabuild-era paths are still lost on rollback: registering them needs a NAR copy or writing `db.sqlite` (Decision 12 forbids). Signatures and C++-era fields are kept. | Rollback fidelity | should (decision) |
 | 36 | Runtime roots need upstream's `nix store roots-daemon` (module `rootsDaemon.enable`); the soak's relocated store does not run it. | GC safety on a desktop with long-running processes | should (enable it on the dev machine) |
 | 172 | iptables fault cases and `verified` pairs untested in VMs. | Peers only | should |
 | 9, 26/95, 39 | Operational (dropped log lines, narinfo cache in memory, late warnings). | Operability | should |
 
-Fixed by this WP: 212 (owner mode refused its own socket-activated listener
-as "foreign": it never started on `/nix/var/nix`), 213 (`ReadWritePaths`
-cannot make NixOS's read-only store writable), 214 (store dir and build dir
+Closed on 2026-12-27: 221 (fail closed, plus the candidate helper above),
+210 (`import-nix-db`), 222 (fd store released on stop) and 211's
+signatures. Fixed by WP8: 218 (owner mode refused its own socket-activated listener
+as "foreign": it never started on `/nix/var/nix`), 219 (`ReadWritePaths`
+cannot make NixOS's read-only store writable), 220 (store dir and build dir
 re-owned by C++ `LocalStore` and the nix package's tmpfiles). Concern 140
 (CLAUDE.md check) is fixed (`scripts/check.sh`), and 170 is covered by
 `vm-owner`.

@@ -297,3 +297,55 @@ fn roots_daemon_client() {
     assert_eq!(roots.len(), 2);
     assert_eq!(labels(&roots, &a), vec![CENSORED.to_owned()]);
 }
+
+/// What `ekabuild-roots` serves: every permanent root's store path,
+/// unchecked, stale links kept; an unreadable root is an error.
+#[test]
+fn permanent_roots_unchecked() {
+    let t = tempfile::tempdir().expect("tempdir");
+    let l = layout(&t.path().join("state"));
+    let (a, b) = (sp(1, "a"), sp(2, "b"));
+    fs::create_dir_all(l.auto_roots_dir()).expect("mkdir");
+    fs::create_dir_all(l.profiles_dir()).expect("mkdir");
+    symlink(full(&a), l.gcroots_dir().join("a")).expect("symlink");
+    let home = t.path().join("home");
+    fs::create_dir_all(&home).expect("mkdir");
+    symlink(full(&b), home.join("result")).expect("symlink");
+    l.add_indirect_root(&home.join("result")).expect("indirect");
+    l.add_indirect_root(&t.path().join("gone"))
+        .expect("indirect");
+    let roots = l.find_permanent_roots_unchecked().expect("roots");
+    assert_eq!(roots.keys().cloned().collect::<Vec<_>>(), vec![a, b]);
+    // The stale link is left for the daemon to remove.
+    assert_eq!(fs::read_dir(l.auto_roots_dir()).expect("auto").count(), 2);
+}
+
+#[test]
+fn roots_daemon_sentinel() {
+    use std::io::Write;
+    use std::os::unix::net::UnixListener;
+    let t = tempfile::tempdir().expect("tempdir");
+    let sock = t.path().join("roots.sock");
+    let a = sp(1, "a");
+    let ask = |reply: String, complete: bool| {
+        let _ = fs::remove_file(&sock);
+        let listener = UnixListener::bind(&sock).expect("bind");
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().expect("accept");
+            s.write_all(reply.as_bytes()).expect("write");
+        });
+        let r = ekabuild_gc::roots::request_roots(&sock, &StoreDir::default(), complete);
+        server.join().expect("join");
+        r
+    };
+    let sentinel = format!("/nix/store/{}", ekabuild_gc::roots::COMPLETE_SENTINEL);
+    let roots = ask(format!("{}\0{sentinel}\0", full(&a)), true).expect("complete");
+    assert_eq!(roots.keys().cloned().collect::<Vec<_>>(), vec![a.clone()]);
+    assert!(ask(format!("{}\0", full(&a)), true).is_err());
+    assert!(ask(format!("{sentinel}\0{}\0", full(&a)), true).is_err());
+    assert!(ask(String::new(), true).is_err());
+    // An error line from the helper is not a store path.
+    assert!(ask("error: ekabuild-roots: x\0".into(), true).is_err());
+    // Upstream's daemon (no sentinel) when completeness is not required.
+    assert_eq!(ask(format!("{}\0", full(&a)), false).expect("ok").len(), 1);
+}

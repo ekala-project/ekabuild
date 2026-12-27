@@ -4,6 +4,7 @@
 //! `addIndirectRoot` in `nix:src/libstore/gc.cc`, and
 //! `findRuntimeRootsUnchecked` in `nix:src/libstore/local-gc.cc`.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Read};
@@ -11,7 +12,7 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 
 use ekabuild_core::{Hash, HashAlgo, HashFormat, StoreDir, StorePath};
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use crate::error::{BoxError, Errno, GcError, errno_is};
 use crate::paths::{
@@ -41,8 +42,50 @@ pub enum RuntimeRoots {
     /// Ask an external roots daemon (`use-roots-daemon`,
     /// `<state>/gc-roots-socket/socket`): NUL-terminated paths until EOF.
     RootsDaemon(PathBuf),
+    /// Ask ekabuild's root-run roots daemon (`ekabuild-roots`), which
+    /// serves runtime roots *and* the targets of every permanent root
+    /// (`gcroots/`, `profiles/`, indirect roots), resolved as root, and
+    /// ends its reply with [`COMPLETE_SENTINEL`]. Same socket and protocol
+    /// as [`RuntimeRoots::RootsDaemon`]; a reply without the sentinel is an
+    /// error. Potential roots this process cannot read are then covered.
+    RootsDaemonWithPermanent(PathBuf),
     /// No runtime roots (tests, or a daemon without `/proc` access).
     Disabled,
+}
+
+/// The base name `ekabuild-roots` sends last, after a complete reply: a
+/// well-formed store path that is never valid, so upstream's
+/// `requestRuntimeRoots` (which filters by `isValidPath`) ignores it, and
+/// ekabuild tells a complete reply from one cut short by a crash (the
+/// protocol has no end marker of its own: EOF after any prefix looks
+/// complete).
+pub const COMPLETE_SENTINEL: &str = "00000000000000000000000000000000-ekabuild-roots-complete";
+
+/// A potential root the walk could not read for a reason other than
+/// "dangling" (`EACCES`/`EPERM`): a link in a directory the unprivileged
+/// daemon cannot search (`/root/result`, a 0700 home), or an unreadable
+/// directory under `gcroots/` or `profiles/`. Upstream (running as root)
+/// logs `cannot read potential root` and goes on; a deleting GC must not,
+/// since the paths it protects would be collected (concern 221).
+#[derive(Debug)]
+pub struct UnreadableRoot {
+    /// What could not be read (the indirect root's target, or the entry).
+    pub path: PathBuf,
+    /// The root entry the walk came from (`gcroots/auto/<h>` for an
+    /// indirect root; else the same as `path`).
+    pub link: PathBuf,
+    /// The error.
+    pub error: io::Error,
+}
+
+impl std::fmt::Display for UnreadableRoot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "'{}'", self.path.display())?;
+        if self.link != self.path {
+            write!(f, " (from '{}')", self.link.display())?;
+        }
+        write!(f, ": {}", self.error)
+    }
 }
 
 /// On-disk layout the GC reads. Every directory is injectable for tests.
@@ -104,21 +147,70 @@ impl GcLayout {
     /// Upstream `findRootsNoTemp`: `gcroots/` and `profiles/` (validity
     /// filtered, never censored), then runtime roots (validity filtered,
     /// censored if `censor`).
+    ///
+    /// Returns the potential roots that could not be read
+    /// ([`UnreadableRoot`]), each logged as upstream does (`cannot read
+    /// potential root`). A deleting GC must refuse to run if any is
+    /// returned. With [`RuntimeRoots::RootsDaemonWithPermanent`] the list
+    /// is empty: the root-run daemon resolved every permanent root (and its
+    /// reply was complete), so what this process could not read is
+    /// covered.
     pub fn find_roots_no_temp<V: PathValidity + ?Sized>(
         &self,
         store: &V,
         censor: bool,
         roots: &mut Roots,
-    ) -> Result<(), GcError> {
+    ) -> Result<Vec<UnreadableRoot>, GcError> {
         let store = &ByRef(store);
         let walker = Walker {
             store,
             store_dir: &self.store_dir,
             auto_dir: self.auto_roots_dir(),
+            remove_stale: true,
+            unreadable: RefCell::new(Vec::new()),
         };
         walker.find_roots(&self.gcroots_dir(), None, roots)?;
         walker.find_roots(&self.profiles_dir(), None, roots)?;
-        self.find_runtime_roots(store, censor, roots)
+        self.find_runtime_roots(store, censor, roots)?;
+        let unreadable = walker.unreadable.into_inner();
+        if matches!(
+            self.runtime_roots,
+            RuntimeRoots::RootsDaemonWithPermanent(_)
+        ) {
+            for u in &unreadable {
+                debug!("potential root {u} covered by the roots daemon");
+            }
+            return Ok(Vec::new());
+        }
+        Ok(unreadable)
+    }
+
+    /// The store paths every permanent root (`gcroots/`, `profiles/`,
+    /// indirect roots) names, **unchecked** (no validity filter) and
+    /// without removing stale links: what `ekabuild-roots` serves, as root.
+    /// Fails if any potential root cannot be read, naming it.
+    pub fn find_permanent_roots_unchecked(&self) -> Result<Roots, GcError> {
+        struct AllValid;
+        impl PathValidity for AllValid {
+            fn is_valid_path(&self, _: &StorePath) -> Result<bool, BoxError> {
+                Ok(true)
+            }
+        }
+        let walker = Walker {
+            store: &AllValid,
+            store_dir: &self.store_dir,
+            auto_dir: self.auto_roots_dir(),
+            remove_stale: false,
+            unreadable: RefCell::new(Vec::new()),
+        };
+        let mut roots = Roots::new();
+        walker.find_roots(&self.gcroots_dir(), None, &mut roots)?;
+        walker.find_roots(&self.profiles_dir(), None, &mut roots)?;
+        let unreadable = walker.unreadable.into_inner();
+        if !unreadable.is_empty() {
+            return Err(GcError::UnreadableRoots(unreadable));
+        }
+        Ok(roots)
     }
 
     /// Upstream `findRuntimeRoots`: unchecked runtime roots, filtered to valid
@@ -134,6 +226,9 @@ impl GcLayout {
                 find_runtime_roots_unchecked(proc_dir, &self.store_dir)?
             }
             RuntimeRoots::RootsDaemon(socket) => request_runtime_roots(socket, &self.store_dir)?,
+            RuntimeRoots::RootsDaemonWithPermanent(socket) => {
+                request_roots(socket, &self.store_dir, true)?
+            }
             RuntimeRoots::Disabled => Roots::new(),
         };
         for (path, links) in unchecked {
@@ -208,12 +303,32 @@ struct Walker<'a> {
     store: &'a dyn PathValidity,
     store_dir: &'a StoreDir,
     auto_dir: PathBuf,
+    /// Remove dangling `gcroots/auto` links (upstream); not in the
+    /// read-only `ekabuild-roots`.
+    remove_stale: bool,
+    /// Potential roots that could not be read (see [`UnreadableRoot`]).
+    unreadable: RefCell<Vec<UnreadableRoot>>,
 }
 
 /// Errors upstream treats as permanent and merely logs while finding roots.
 const PERMANENT: [Errno; 3] = [Errno::ACCESS, Errno::NOENT, Errno::NOTDIR];
 
+/// Of [`PERMANENT`], the errors that mean "exists but cannot be read", not
+/// "gone": the root may still protect paths. `EPERM` too (e.g. a FUSE or
+/// LSM refusal).
+const UNREADABLE: [Errno; 2] = [Errno::ACCESS, Errno::PERM];
+
 impl Walker<'_> {
+    /// Records an unreadable potential root and logs it as upstream does.
+    fn unreadable(&self, path: &Path, link: &Path, error: io::Error) {
+        info!("cannot read potential root '{}'", path.display());
+        self.unreadable.borrow_mut().push(UnreadableRoot {
+            path: path.to_path_buf(),
+            link: link.to_path_buf(),
+            error,
+        });
+    }
+
     fn found_root(&self, link: &Path, target: &str, roots: &mut Roots) -> Result<(), GcError> {
         // `toStorePath` throws `BadStorePath` for unparsable heads: ignored.
         let Some(path) = to_store_path(self.store_dir, target) else {
@@ -244,6 +359,10 @@ impl Walker<'_> {
     ) -> Result<(), GcError> {
         match self.find_roots_inner(path, file_type, roots) {
             Ok(()) => Ok(()),
+            Err(WalkError::Io(e)) if errno_is(&e, &UNREADABLE) => {
+                self.unreadable(path, path, e);
+                Ok(())
+            }
             Err(WalkError::Io(e)) if errno_is(&e, &PERMANENT) => {
                 info!("cannot read potential root '{}'", path.display());
                 Ok(())
@@ -288,7 +407,7 @@ impl Walker<'_> {
                 let target = abs_path(&target, parent);
                 match fs::symlink_metadata(&target) {
                     Err(e) if errno_is(&e, &[Errno::NOENT, Errno::NOTDIR]) => {
-                        if is_in_dir(path, &self.auto_dir) {
+                        if self.remove_stale && is_in_dir(path, &self.auto_dir) {
                             info!(
                                 "removing stale link from '{}' to '{}'",
                                 path.display(),
@@ -297,6 +416,9 @@ impl Walker<'_> {
                             let _ = fs::remove_file(path);
                         }
                     }
+                    // Not dangling, just unreadable (`/root/result` for the
+                    // unprivileged daemon): name the target, not the link.
+                    Err(e) if errno_is(&e, &UNREADABLE) => self.unreadable(&target, path, e),
                     Err(e) => return Err(e.into()),
                     Ok(m) => {
                         // One hop only: the target must itself be a symlink
@@ -304,7 +426,14 @@ impl Walker<'_> {
                         if !m.file_type().is_symlink() {
                             return Ok(());
                         }
-                        let target2 = fs::read_link(&target)?;
+                        let target2 = match fs::read_link(&target) {
+                            Ok(t) => t,
+                            Err(e) if errno_is(&e, &UNREADABLE) => {
+                                self.unreadable(&target, path, e);
+                                return Ok(());
+                            }
+                            Err(e) => return Err(e.into()),
+                        };
                         let target2 = target2.to_string_lossy();
                         if is_in_store(self.store_dir, &target2) {
                             self.found_root(&target, &target2, roots)?;
@@ -478,12 +607,25 @@ pub fn find_runtime_roots_unchecked(
 /// Upstream `requestRuntimeRoots`: read NUL-terminated store paths from the
 /// roots daemon until EOF; every label is [`CENSORED`].
 pub fn request_runtime_roots(socket: &Path, store_dir: &StoreDir) -> Result<Roots, GcError> {
+    request_roots(socket, store_dir, false)
+}
+
+/// [`request_runtime_roots`]; with `require_complete`, the reply must end
+/// with [`COMPLETE_SENTINEL`] (`ekabuild-roots`), or it is an error: a
+/// reply cut short would silently drop roots. The sentinel is never
+/// returned.
+pub fn request_roots(
+    socket: &Path,
+    store_dir: &StoreDir,
+    require_complete: bool,
+) -> Result<Roots, GcError> {
     let mut s =
         UnixStream::connect(socket).map_err(|e| GcError::io_path("connecting to", socket, e))?;
     let mut buf = Vec::new();
     s.read_to_end(&mut buf)
         .map_err(|e| GcError::io_path("reading from", socket, e))?;
     let mut roots = Roots::new();
+    let mut complete = false;
     // `readLine(true, '\0')`: a final unterminated line still counts; an empty
     // line ends the stream.
     for line in buf.split(|&b| b == 0) {
@@ -492,7 +634,27 @@ pub fn request_runtime_roots(socket: &Path, store_dir: &StoreDir) -> Result<Root
         }
         let line = String::from_utf8_lossy(line);
         let p = parse_store_path(store_dir, &line)?;
+        if p.base_name() == COMPLETE_SENTINEL {
+            complete = true;
+            continue;
+        }
+        // Anything after the sentinel means it was not the end.
+        complete = false;
         roots.entry(p).or_default().insert(CENSORED.to_owned());
+    }
+    if require_complete && !complete {
+        warn!(
+            "incomplete reply from the roots daemon at '{}'",
+            socket.display()
+        );
+        return Err(GcError::io_path(
+            "reading from",
+            socket,
+            io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "incomplete reply from the roots daemon (no end marker); refusing to trust it",
+            ),
+        ));
     }
     Ok(roots)
 }
