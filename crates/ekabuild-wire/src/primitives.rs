@@ -114,6 +114,14 @@ pub fn read_string<R: Read + ?Sized>(r: &mut R, max: u64) -> Result<String> {
     String::from_utf8(read_bytes(r, max)?).map_err(|_| WireError::InvalidUtf8)
 }
 
+/// Read a length-prefixed human-readable text (a log line, an error
+/// message, e.g. `BuildResult::errorMsg`, which carries the tail of a
+/// builder's log): upstream's `std::string` is bytes, so invalid UTF-8
+/// becomes U+FFFD instead of failing the connection.
+pub fn read_text<R: Read + ?Sized>(r: &mut R, max: u64) -> Result<String> {
+    Ok(String::from_utf8_lossy(&read_bytes(r, max)?).into_owned())
+}
+
 /// Write a length-prefixed, zero-padded byte string (`writeString`).
 pub fn write_bytes<W: Write + ?Sized>(w: &mut W, data: &[u8]) -> Result<()> {
     write_u64(w, data.len() as u64)?;

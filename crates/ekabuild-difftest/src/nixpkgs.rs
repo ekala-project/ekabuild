@@ -74,6 +74,17 @@ pub struct SampleConfig {
     pub ekabuild_options: Vec<String>,
     /// Keep the stores.
     pub keep: bool,
+    /// Chain mode (`--chain`, the stdenv bootstrap chain): build the whole
+    /// derivation closure of the sample, substituting only the outputs of
+    /// fixed-output derivations; compare every non-FOD derivation.
+    pub chain: bool,
+    /// Timeout of each phase (substitution, build, `--check`).
+    pub phase_timeout: Duration,
+    /// Chain mode: reuse a backend's store kept (`--keep`) by an earlier
+    /// run of the same chain in the same work directory; outputs valid
+    /// there count as built (their results are `AlreadyValid`, without
+    /// timings). For resuming after an interrupted run.
+    pub reuse: bool,
 }
 
 /// One built (or not) sample derivation on one backend.
@@ -91,6 +102,9 @@ pub struct SampleBuild {
     pub output_paths: BTreeMap<String, String>,
     /// Wall-clock seconds of the build (`stopTime - startTime`).
     pub seconds: i64,
+    /// Chain mode: the keys of the input derivations in the chain.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inputs: Vec<String>,
 }
 
 /// One backend's run.
@@ -106,6 +120,16 @@ pub struct SampleBackendReport {
     /// Seconds spent substituting the inputs and building the sample.
     pub substitute_seconds: f64,
     pub build_seconds: f64,
+    /// Chain mode: fixed-output derivations in the closure, and how many
+    /// of their outputs were substituted (the others were built).
+    #[serde(default)]
+    pub fods: usize,
+    #[serde(default)]
+    pub fods_substituted: usize,
+    /// Chain mode with `reuse`: derivations whose outputs were valid from
+    /// the earlier run (compared, not rebuilt).
+    #[serde(default)]
+    pub reused: usize,
 }
 
 /// The verdict for one attribute.
@@ -121,6 +145,11 @@ pub enum SampleVerdict {
         /// the build non-deterministic itself.
         cpp_check_nondeterministic: Option<bool>,
         known_non_reproducible: bool,
+        /// Chain mode: derivations in this one's input closure that differ
+        /// too (their outputs are inputs here, so the difference may be
+        /// inherited).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        differing_inputs: Vec<String>,
     },
     /// Only one backend built it, or neither did.
     Failed { cpp: String, ekabuild: String },
@@ -200,6 +229,7 @@ impl SampleReport {
                     outputs,
                     cpp_check_nondeterministic,
                     known_non_reproducible,
+                    differing_inputs,
                 } => {
                     s.push_str(&format!(
                         "DIFFERENT    {name}{}{}\n",
@@ -214,6 +244,26 @@ impl SampleReport {
                             ""
                         }
                     ));
+                    if !differing_inputs.is_empty() {
+                        // The differing inputs that differ on their own
+                        // (no differing inputs themselves).
+                        let roots: Vec<&str> = differing_inputs
+                            .iter()
+                            .filter(|d| {
+                                matches!(
+                                    self.verdicts.get(*d),
+                                    Some(SampleVerdict::Different { differing_inputs, .. })
+                                        if differing_inputs.is_empty()
+                                )
+                            })
+                            .map(String::as_str)
+                            .collect();
+                        s.push_str(&format!(
+                            "    {} differing inputs; first differing: {}\n",
+                            differing_inputs.len(),
+                            roots.join(", ")
+                        ));
+                    }
                     for o in outputs {
                         let h = |r: &SampleBackendReport| {
                             r.builds
@@ -263,6 +313,18 @@ impl SampleReport {
                      `allowSubstitutes = false`): {}\n",
                     r.input_failures.len(),
                     r.input_failures.join(", ")
+                ));
+            }
+            if r.reused > 0 {
+                s.push_str(&format!(
+                    "{who}: {} derivations reused from an earlier run (not rebuilt)\n",
+                    r.reused
+                ));
+            }
+            if r.fods > 0 {
+                s.push_str(&format!(
+                    "{who}: {} fixed-output derivations, {} substituted, the others built\n",
+                    r.fods, r.fods_substituted
                 ));
             }
             s.push_str(&format!(
@@ -472,8 +534,6 @@ fn eval_names(
     Ok((names, m.known_non_reproducible.into_iter().collect()))
 }
 
-const PHASE_TIMEOUT: Duration = Duration::from_secs(3 * 3600);
-
 async fn connect(run: &SampleRun, sd: &StoreDir, s: ClientSettings) -> Result<Client, Error> {
     let mut c = Client::connect(&run.socket(), sd).await?;
     if let Err(e) = c.set_options(s).await? {
@@ -526,6 +586,10 @@ fn run_one(
             .map_err(|e| Error::new(format!("'{d}': {e}")))?;
         parsed.insert(name.clone(), (p, drv));
     }
+    if cfg.chain {
+        let roots: Vec<StorePath> = parsed.values().map(|(p, _)| p.clone()).collect();
+        return run_chain(backend, run, cfg, &roots, report);
+    }
     let sampled: BTreeSet<StorePath> = parsed.values().map(|(p, _)| p.clone()).collect();
 
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -557,7 +621,7 @@ fn run_one(
         let t0 = Instant::now();
         let mut c = connect(run, &sd, settings(0, cfg.cores, true)).await?;
         let res = tokio::time::timeout(
-            PHASE_TIMEOUT,
+            cfg.phase_timeout,
             c.build_paths_with_results(targets, &mut Stderr::default()),
         )
         .await
@@ -612,7 +676,7 @@ fn run_one(
         let t0 = Instant::now();
         let mut c = connect(run, &sd, settings(cfg.max_jobs, cfg.cores, false)).await?;
         let res = tokio::time::timeout(
-            PHASE_TIMEOUT,
+            cfg.phase_timeout,
             c.build_paths_with_results(to_build, &mut Stderr::default()),
         )
         .await
@@ -680,6 +744,248 @@ fn run_one(
     Ok(report)
 }
 
+/// Reads and parses a derivation of the run's store.
+fn read_drv(run: &SampleRun, sd: &StoreDir, p: &StorePath) -> Result<Derivation, Error> {
+    let file = run.real_store().join(p.base_name());
+    let text = std::fs::read(&file).map_err(|e| io(&file, e))?;
+    let drv_name = name_from_path(p).map_err(|e| Error::new(e.to_string()))?;
+    Derivation::parse_aterm(sd, &text, drv_name, ExperimentalFeatures::ALL)
+        .map_err(|e| Error::new(format!("'{}': {e}", sd.display(p))))
+}
+
+/// The key of a chain derivation in the report: its drv base name.
+fn chain_key(p: &StorePath) -> String {
+    p.base_name().to_owned()
+}
+
+/// Chain mode (`--chain`) for one backend: the whole derivation closure of
+/// `roots` is built with substitution off, after substituting the outputs
+/// of its fixed-output derivations only (by output path, so that a missing
+/// one is not built here and nothing else is substituted). FODs that were
+/// not substituted are built with the chain (fetched, or built from the
+/// chain's own tools). Every derivation is a target of one
+/// `BuildPathsWithResults` (`keep-going`), so each gets its own result.
+fn run_chain(
+    backend: Backend,
+    run: &SampleRun,
+    cfg: &SampleConfig,
+    roots: &[StorePath],
+    mut report: SampleBackendReport,
+) -> Result<SampleBackendReport, Error> {
+    let sd = StoreDir::default();
+    // The closure, by input derivations.
+    let mut drvs: BTreeMap<StorePath, Derivation> = BTreeMap::new();
+    let mut todo: Vec<StorePath> = roots.to_vec();
+    while let Some(p) = todo.pop() {
+        if drvs.contains_key(&p) {
+            continue;
+        }
+        let drv = read_drv(run, &sd, &p)?;
+        todo.extend(drv.inputs.drvs.keys().cloned());
+        drvs.insert(p, drv);
+    }
+    let mut fod_outputs = Vec::new();
+    let mut fods = BTreeSet::new();
+    for (p, drv) in &drvs {
+        let fixed = drv
+            .drv_type()
+            .map_err(|e| Error::new(format!("'{}': {e}", sd.display(p))))?
+            .is_fixed();
+        if fixed {
+            fods.insert(p.clone());
+            for (oname, o) in &drv.outputs {
+                if let Ok(Some(op)) = o.path(&sd, &drv.name, oname) {
+                    fod_outputs.push(op);
+                }
+            }
+        }
+    }
+    report.fods = fods.len();
+    eprintln!(
+        "[{}] chain: {} derivations, {} fixed-output",
+        backend.name(),
+        drvs.len(),
+        fods.len()
+    );
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| Error::new(format!("tokio: {e}")))?;
+    rt.block_on(async {
+        eprintln!(
+            "[{}] substituting {} fixed outputs",
+            backend.name(),
+            fod_outputs.len()
+        );
+        let t0 = Instant::now();
+        let mut c = connect(run, &sd, settings(0, cfg.cores, true)).await?;
+        let targets: Vec<DerivedPath> = fod_outputs
+            .iter()
+            .cloned()
+            .map(DerivedPath::Opaque)
+            .collect();
+        let res = tokio::time::timeout(
+            cfg.phase_timeout,
+            c.build_paths_with_results(targets, &mut Stderr::default()),
+        )
+        .await
+        .map_err(|_| Error::new("substituting the fixed outputs timed out"))??;
+        report.substitute_seconds = t0.elapsed().as_secs_f64();
+        if let Err(e) = res {
+            report.input_failures.push(e);
+        }
+        for op in &fod_outputs {
+            if let Ok(Some(_)) = c.query_path_info(op).await? {
+                report.fods_substituted += 1;
+            } else {
+                report.input_failures.push(sd.display(op));
+            }
+        }
+
+        // Everything else is built; an output valid already is skipped.
+        let mut to_build = Vec::new();
+        for (p, drv) in &drvs {
+            if fods.contains(p) {
+                continue;
+            }
+            let mut valid = false;
+            for (oname, o) in &drv.outputs {
+                if let Ok(Some(op)) = o.path(&sd, &drv.name, oname)
+                    && let Ok(Some(_)) = c.query_path_info(&op).await?
+                {
+                    valid = true;
+                }
+            }
+            let skipped = valid && !cfg.reuse;
+            let build = SampleBuild {
+                drv_path: sd.display(p),
+                status: if skipped { "Skipped" } else { "Missing" }.into(),
+                inputs: drv
+                    .inputs
+                    .drvs
+                    .keys()
+                    .filter(|d| !fods.contains(*d))
+                    .map(chain_key)
+                    .collect(),
+                ..SampleBuild::default()
+            };
+            if !skipped {
+                to_build.push(p.clone());
+            }
+            report.builds.insert(chain_key(p), build);
+        }
+        // The FODs are targets too: the ones not substituted are built
+        // here (the others are already valid).
+        let targets: Vec<DerivedPath> = to_build
+            .iter()
+            .chain(&fods)
+            .map(|p| DerivedPath::built(p.clone(), OutputsSpec::All))
+            .collect();
+        eprintln!(
+            "[{}] building {} derivations ({} targets)",
+            backend.name(),
+            to_build.len(),
+            targets.len()
+        );
+        let t0 = Instant::now();
+        let mut c = connect(run, &sd, settings(cfg.max_jobs, cfg.cores, false)).await?;
+        let res = tokio::time::timeout(
+            cfg.phase_timeout,
+            c.build_paths_with_results(targets, &mut Stderr::default()),
+        )
+        .await
+        .map_err(|_| Error::new("building the chain timed out"))??;
+        report.build_seconds = t0.elapsed().as_secs_f64();
+        let results = match res {
+            Ok(r) => r,
+            Err(e) => {
+                for p in &to_build {
+                    if let Some(b) = report.builds.get_mut(&chain_key(p)) {
+                        b.error_msg = Some(e.clone());
+                    }
+                }
+                return Ok::<_, Error>(());
+            }
+        };
+        let mut by_drv: BTreeMap<String, ekabuild_core::build_result::KeyedBuildResult> =
+            BTreeMap::new();
+        for r in results {
+            by_drv.insert(r.path.render_with(&sd), r);
+        }
+        for p in &to_build {
+            let key = DerivedPath::built(p.clone(), OutputsSpec::All).render_with(&sd);
+            let Some(r) = by_drv.get(&key) else {
+                continue;
+            };
+            let rec = ResultRecord::new(r, &sd);
+            let Some(b) = report.builds.get_mut(&chain_key(p)) else {
+                continue;
+            };
+            b.status = rec.status.clone();
+            if cfg.reuse && b.status == "AlreadyValid" {
+                b.status = "Built".into();
+                report.reused += 1;
+            }
+            b.error_msg = rec.error_msg.clone();
+            b.seconds = r.result.timings.stop_time - r.result.timings.start_time;
+            for (o, out) in &rec.outputs {
+                let op = StorePath::from_base_name(&out.path)
+                    .map_err(|e| Error::new(format!("output '{}': {e}", out.path)))?;
+                b.output_paths.insert(o.clone(), sd.display(&op));
+                let info = c
+                    .query_path_info(&op)
+                    .await?
+                    .map_err(|e| Error::new(format!("QueryPathInfo: {e}")))?;
+                b.outputs
+                    .insert(o.clone(), info.as_ref().map(PathInfoRecord::new));
+            }
+        }
+        Ok(())
+    })?;
+    Ok(report)
+}
+
+/// Whether `key` (an attribute, or in chain mode a drv base name) is in
+/// the known non-reproducible list, which in chain mode may also name a
+/// derivation by its name (every derivation of that name).
+fn is_known(known: &BTreeSet<String>, key: &str) -> bool {
+    known.contains(key)
+        || key
+            .strip_suffix(".drv")
+            .and_then(|k| k.split_once('-'))
+            .is_some_and(|(_, name)| known.contains(name))
+}
+
+/// Chain mode: for each key, every other key in its input closure.
+fn input_closures(builds: &BTreeMap<String, SampleBuild>) -> BTreeMap<String, BTreeSet<String>> {
+    fn visit(
+        k: &str,
+        builds: &BTreeMap<String, SampleBuild>,
+        memo: &mut BTreeMap<String, BTreeSet<String>>,
+    ) -> BTreeSet<String> {
+        if let Some(c) = memo.get(k) {
+            return c.clone();
+        }
+        let mut c = BTreeSet::new();
+        for i in builds
+            .get(k)
+            .map(|b| b.inputs.as_slice())
+            .unwrap_or_default()
+        {
+            c.insert(i.clone());
+            c.extend(visit(i, builds, memo));
+        }
+        memo.insert(k.to_owned(), c.clone());
+        c
+    }
+    let mut memo = BTreeMap::new();
+    for k in builds.keys() {
+        visit(k, builds, &mut memo);
+    }
+    memo
+}
+
 /// `--check` builds of `drvs` with the C++ daemon on its own store: which
 /// ones it finds non-deterministic itself.
 fn cpp_check(
@@ -709,10 +1015,13 @@ fn cpp_check(
             targets.push(DerivedPath::built(p, OutputsSpec::All));
         }
         eprintln!("[cpp] --check of {} derivations", targets.len());
-        let res = c
-            .build_paths_with_results_mode(targets, BuildMode::Check, &mut Stderr::default())
-            .await?
-            .map_err(|e| Error::new(format!("--check: {e}")))?;
+        let res = tokio::time::timeout(
+            cfg.phase_timeout,
+            c.build_paths_with_results_mode(targets, BuildMode::Check, &mut Stderr::default()),
+        )
+        .await
+        .map_err(|_| Error::new("--check timed out"))??
+        .map_err(|e| Error::new(format!("--check: {e}")))?;
         let mut out = BTreeMap::new();
         for (name, d) in drvs {
             let key = sd
@@ -780,7 +1089,9 @@ pub fn run_sample(tools: &Tools, cfg: &SampleConfig, work: &Path) -> Result<Samp
     let mut reports = Vec::new();
     let mut known = BTreeSet::new();
     for (backend, run) in &runs {
-        run.remove();
+        if !(cfg.chain && cfg.reuse) {
+            run.remove();
+        }
         run.create(*backend, cfg)?;
         let daemon = run.start(*backend, tools)?;
         let (names, k) = eval_names(run, tools, cfg)?;
@@ -838,11 +1149,30 @@ pub fn run_sample(tools: &Tools, cfg: &SampleConfig, work: &Path) -> Result<Samp
                 SampleVerdict::Different {
                     outputs: differing,
                     cpp_check_nondeterministic: None,
-                    known_non_reproducible: known.contains(name),
+                    known_non_reproducible: is_known(&known, name),
+                    differing_inputs: Vec::new(),
                 }
             }
         };
         verdicts.insert(name.clone(), v);
+    }
+
+    if cfg.chain {
+        let closures = input_closures(&cpp.builds);
+        let differing: BTreeSet<String> = verdicts
+            .iter()
+            .filter(|(_, v)| matches!(v, SampleVerdict::Different { .. }))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for (k, v) in verdicts.iter_mut() {
+            if let SampleVerdict::Different {
+                differing_inputs, ..
+            } = v
+                && let Some(c) = closures.get(k)
+            {
+                *differing_inputs = c.intersection(&differing).cloned().collect();
+            }
+        }
     }
 
     if cfg.check_mismatches && !mismatched.is_empty() {
@@ -878,4 +1208,42 @@ pub fn run_sample(tools: &Tools, cfg: &SampleConfig, work: &Path) -> Result<Samp
         verdicts,
         cache_hashes,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn known_by_key_or_name() {
+        let known: BTreeSet<String> = ["moon-buggy".to_owned(), "gcc-14.3.0".to_owned()].into();
+        assert!(is_known(&known, "moon-buggy"));
+        assert!(is_known(
+            &known,
+            "0123456789abcdfghijklmnpqrsvwxyz-gcc-14.3.0.drv"
+        ));
+        assert!(!is_known(
+            &known,
+            "0123456789abcdfghijklmnpqrsvwxyz-gcc-wrapper-14.3.0.drv"
+        ));
+        assert!(!is_known(&known, "hello"));
+    }
+
+    #[test]
+    fn closures_are_transitive() {
+        let b = |inputs: &[&str]| SampleBuild {
+            inputs: inputs.iter().map(|s| (*s).to_owned()).collect(),
+            ..SampleBuild::default()
+        };
+        let builds = BTreeMap::from([
+            ("a".to_owned(), b(&[])),
+            ("b".to_owned(), b(&["a"])),
+            ("c".to_owned(), b(&["b"])),
+            ("d".to_owned(), b(&["a", "c"])),
+        ]);
+        let c = input_closures(&builds);
+        assert!(c["a"].is_empty());
+        assert_eq!(c["c"], BTreeSet::from(["a".to_owned(), "b".to_owned()]));
+        assert_eq!(c["d"].len(), 3);
+    }
 }

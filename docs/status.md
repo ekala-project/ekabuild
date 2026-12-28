@@ -68,7 +68,7 @@ and `ubuntu-apparmor` (the Ubuntu 24.04 cloud image under qemu).
 | Area | Result | Source |
 |---|---|---|
 | Upstream functional suite | ekabuild **222 pass / 26 skip / 5 xfail**, 0 unexpected (re-run after the late-binding change, 2026-12-27); control (C++) **227 / 26 / 0** | [expectations.toml](../conformance/upstream/expectations.toml), [release-readiness §3.1](release-readiness.md) |
-| Difftest vs C++ daemon | 19/19 probes identical with `sandbox = true`; nixpkgs sample 74 of 75 identical (the one difference is non-determinism in upstream); 54 of 58 FODs identical under `pasta`, and the other 4 fail with the same status; peer difftest 13/13, sandboxed 18/18 | roadmap M3, concerns 99, 201; [m6-results](m6-results.md) |
+| Difftest vs C++ daemon | 19/19 probes identical with `sandbox = true`; nixpkgs sample 74 of 75 identical and the stdenv bootstrap chain 459 of 460 (each one difference is non-determinism in upstream); 54 of 58 FODs identical under `pasta`, and the other 4 fail with the same status; peer difftest 13/13, sandboxed 18/18 | roadmap M3, concerns 99, 201; [m6-results](m6-results.md) |
 | M1 store core | 4,022 of 4,022 paths re-render byte-identical; 38 GiB of NAR stored in 13.7 GiB of CAS | [m1-results](m1-results.md) |
 | Update transfer, M4a (chunks) | stock / CAS: daily 1.54×, weekly 2.19×, system update 6.25× | [dedup-results § M4a](../research/experiments/dedup-results.md#m4a-transfer-update-delta-benchmark) |
 | Update transfer, M4b (deltas) | daily 4.85×, weekly 7.36×, system update 6.77× | [§ M4b](../research/experiments/dedup-results.md#m4b-transfer-byte-deltas-wp9) |
@@ -176,7 +176,7 @@ and 192.
 - 166: iroh relays are untested.
 - 179: leases do not refuse `__noChroot` builds and have no CPU accounting.
 - M7a exit items: 194 (rootless unit not booted in a test), 195 (Ubuntu 24.04 AppArmor CI; upstream suite with `subuid`), 200 (≤ 2% overhead on `bench` not measured).
-- 99: the stdenv bootstrap chain is not in the nixpkgs difftest.
+- 99: the nixpkgs difftest has 83 leaf packages, not the design's ~200 (the stdenv bootstrap chain is in: 459 of 460 identical, the one difference upstream's).
 - Upgrade test on a soaked store (release-readiness §5).
 
 **Nice** (M7 follow-ups, divergences, tooling):

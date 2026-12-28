@@ -520,6 +520,39 @@
             );
           meta.description = "The nixpkgs differential sample: the C++ daemon vs ekabuildd";
         };
+        # nix run .#difftest-stdenv -- [--check-mismatches] [--cache-hashes]
+        #   [--max-jobs N] [--cores N] [--keep] [--work DIR] [--json FILE]
+        # The stdenv bootstrap chain (concern 99; network for the fixed
+        # outputs, hours of CPU): conformance/difftest/nixpkgs-stdenv.nix
+        # with --chain, every derivation from the bootstrap tools to
+        # `stdenv` and `hello` built by both daemons in turn (only fixed
+        # outputs substituted). Defaults: max-jobs 2, cores 6.
+        difftest-stdenv = {
+          type = "app";
+          program =
+            let
+              system = pkgs.stdenv.hostPlatform.system;
+              ekabuild = self.packages.${system}.ekabuild;
+            in
+            pkgs.lib.getExe (
+              pkgs.writeShellApplication {
+                name = "ekabuild-difftest-stdenv";
+                text = ''
+                  exec ${pkgs.lib.getExe' ekabuild "ekabuild-difftest"} \
+                    --nixpkgs-sample ${./conformance/difftest/nixpkgs-stdenv.nix} \
+                    --chain \
+                    --max-jobs 2 \
+                    --cores 6 \
+                    --nixpkgs ${nixpkgs} \
+                    --sandbox-shell ${sandboxShellFor system}/bin/busybox \
+                    --nix-bin ${nix-upstream.packages.${system}.nix-cli}/bin \
+                    --ekabuildd "''${EKABUILDD:-${pkgs.lib.getExe' ekabuild "ekabuildd"}}" \
+                    "$@"
+                '';
+              }
+            );
+          meta.description = "The stdenv bootstrap chain, built by the C++ daemon and by ekabuildd";
+        };
         # nix run .#bench -- [--rounds N] [--work DIR] [--ekabuildd PATH] [--keep]
         # Local benchmark (no VM, no network): substitution from a file://
         # cache and small sandboxed builds, C++ daemon vs ekabuildd.

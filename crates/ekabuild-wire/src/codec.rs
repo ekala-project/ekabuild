@@ -96,6 +96,13 @@ impl WireContext {
         read_string(r, self.max_string_len)
     }
 
+    /// Read a human-readable text (lossy UTF-8, see
+    /// [`crate::primitives::read_text`]) limited by
+    /// [`WireContext::max_string_len`].
+    pub fn read_text<R: Read + ?Sized>(&self, r: &mut R) -> Result<String> {
+        crate::primitives::read_text(r, self.max_string_len)
+    }
+
     /// Encode `value` into a fresh buffer.
     pub fn encode_to_vec<T: WireEncode + ?Sized>(&self, value: &T) -> Result<Vec<u8>> {
         let mut out = Vec::new();

@@ -525,7 +525,8 @@ impl WireDecode for BuildResult {
     fn decode<R: Read + ?Sized>(ctx: &WireContext, r: &mut R) -> Result<Self> {
         let layout = build_result_layout(ctx)?;
         let status = BuildStatus::decode(ctx, r)?;
-        let msg = ctx.read_string(r)?;
+        // The tail of the builder's log: not necessarily UTF-8.
+        let msg = ctx.read_text(r)?;
         let mut timings = BuildTimings::default();
         let mut non_det = false;
         if layout.timings {

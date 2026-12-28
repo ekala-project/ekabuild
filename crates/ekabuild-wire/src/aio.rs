@@ -107,6 +107,14 @@ pub async fn read_string<R: AsyncRead + Unpin + ?Sized>(r: &mut R, max: u64) -> 
     String::from_utf8(read_bytes(r, max).await?).map_err(|_| WireError::InvalidUtf8)
 }
 
+/// Read a length-prefixed human-readable text (a log line, an error
+/// message): upstream's `std::string` is bytes, and a builder's output need
+/// not be UTF-8, so invalid sequences become U+FFFD instead of failing the
+/// connection.
+pub async fn read_text<R: AsyncRead + Unpin + ?Sized>(r: &mut R, max: u64) -> Result<String> {
+    Ok(String::from_utf8_lossy(&read_bytes(r, max).await?).into_owned())
+}
+
 /// Write `bytes` and flush.
 pub async fn write_all_flush<W: AsyncWrite + Unpin + ?Sized>(
     w: &mut W,

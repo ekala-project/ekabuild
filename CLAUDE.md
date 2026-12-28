@@ -94,6 +94,18 @@ nix run .#difftest -- --ekabuildd $PWD/target/debug/ekabuildd --probe trivial --
 nix build .#checks.x86_64-linux.difftest-control --builders '' -L   # in the sandbox
 ```
 
+Real nixpkgs (network; both daemons in turn on fresh relocated stores with logical
+`/nix/store`, `sandbox = true` without fallback): `nix run .#difftest-nixpkgs`
+(`conformance/difftest/nixpkgs-sample.nix`: inputs substituted, the sample built) and
+`nix run .#difftest-stdenv` (`nixpkgs-stdenv.nix` with `--chain`: the whole closure of
+`stdenv` and `hello`, from the bootstrap tools on, is built; only fixed outputs are
+substituted; every derivation is compared, differences list their differing inputs).
+The chain (616 derivations, 460 built, from the hex0 seed via mes/tinycc) takes
+about 1 h 45 min per daemon at its defaults `--max-jobs 2 --cores 6` and ~10 GB
+under `--work`; `--keep` then `--reuse` resumes an interrupted run on the kept stores. Add `--check-mismatches` (the C++ daemon rebuilds each
+difference with `--check`: upstream non-determinism vs ekabuild divergence) and
+`--cache-hashes` (cache.nixos.org's narHash). See concern 99.
+
 **NixOS module and VM tests** (`nix/module.nix`, `nixosModules.default`):
 `nix build .#checks.x86_64-linux.vm-module --builders '' -L` boots `services.ekabuild`
 (isolated, VM-local store) and drives it with the C++ client (needs KVM, about a minute).

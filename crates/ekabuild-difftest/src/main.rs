@@ -11,7 +11,8 @@
 //!                   [--attr NAME]... [--substituters URIS]
 //!                   [--trusted-public-keys KEYS] [--max-jobs N] [--cores N]
 //!                   [--check-mismatches] [--cache-hashes]
-//!                   [--ekabuild-option NAME=VALUE]...
+//!                   [--ekabuild-option NAME=VALUE]... [--chain]
+//!                   [--phase-timeout HOURS] [--reuse]
 //!                   [--nix-bin DIR] [--ekabuildd PATH] [--work DIR] [--keep]
 //!                   [--json FILE]
 //! ```
@@ -72,6 +73,14 @@ logical store dir /nix/store; inputs are substituted, the sample is built):
   --cache-hashes        also show the first substituter's narHash
   --ekabuild-option NAME=VALUE  a nix.conf line for ekabuildd only (repeatable),
                         e.g. fod-network=pasta
+  --chain               build the sample's whole derivation closure (the stdenv
+                        bootstrap chain, conformance/difftest/nixpkgs-stdenv.nix):
+                        only fixed outputs are substituted, every other
+                        derivation is built and compared
+  --phase-timeout HOURS each phase's timeout (default 3, with --chain 24)
+  --reuse               with --chain and --work: keep the stores of an earlier
+                        --keep run there and count their valid outputs as built
+                        (resumes an interrupted run)
 ";
 
 const CACHE_NIXOS_ORG_KEY: &str = "cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=";
@@ -104,6 +113,9 @@ struct Args {
     check_mismatches: bool,
     cache_hashes: bool,
     ekabuild_options: Vec<String>,
+    chain: bool,
+    reuse: bool,
+    phase_timeout: Option<u64>,
 }
 
 fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, Error> {
@@ -151,6 +163,15 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, Error> {
             }
             "--check-mismatches" => a.check_mismatches = true,
             "--cache-hashes" => a.cache_hashes = true,
+            "--chain" => a.chain = true,
+            "--reuse" => a.reuse = true,
+            "--phase-timeout" => {
+                a.phase_timeout = Some(
+                    value(&arg)?
+                        .parse()
+                        .map_err(|_| Error::new("'--phase-timeout' needs a number of hours"))?,
+                );
+            }
             "--ekabuild-option" => {
                 let v = value(&arg)?;
                 if !v.contains('=') || v.contains('\n') {
@@ -212,6 +233,13 @@ fn run_sample(args: Args) -> Result<ExitCode, Error> {
         cache_hashes: args.cache_hashes,
         ekabuild_options: args.ekabuild_options,
         keep: args.keep,
+        chain: args.chain,
+        reuse: args.reuse,
+        phase_timeout: std::time::Duration::from_secs(
+            3600 * args
+                .phase_timeout
+                .unwrap_or(if args.chain { 24 } else { 3 }),
+        ),
     };
     let tools = Tools {
         nix_bin: match args.nix_bin {

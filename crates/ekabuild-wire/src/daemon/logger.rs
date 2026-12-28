@@ -275,7 +275,7 @@ impl OpError {
             }
             let level = Verbosity::from_u64_clamped(aio::read_u32(r).await?.into());
             aio::read_bytes(r, max_string).await?;
-            let msg = aio::read_string(r, max_string).await?;
+            let msg = aio::read_text(r, max_string).await?;
             let no_pos = |n: u64| {
                 if n == 0 {
                     Ok(())
@@ -291,7 +291,7 @@ impl OpError {
             let mut traces = Vec::new();
             for _ in 0..n {
                 no_pos(aio::read_u64(r).await?)?;
-                traces.push(aio::read_string(r, max_string).await?);
+                traces.push(aio::read_text(r, max_string).await?);
             }
             Ok(Self {
                 level,
@@ -300,7 +300,7 @@ impl OpError {
                 status: 1,
             })
         } else {
-            let what = aio::read_string(r, max_string).await?;
+            let what = aio::read_text(r, max_string).await?;
             let status = aio::read_u32(r).await?;
             Ok(Self {
                 level: Verbosity::Error,
@@ -363,7 +363,7 @@ async fn read_fields<R: AsyncRead + Unpin + ?Sized>(r: &mut R, max: u64) -> Resu
     for _ in 0..n {
         match aio::read_u32(r).await? {
             0 => out.push(Field::Int(aio::read_u64(r).await?)),
-            1 => out.push(Field::String(aio::read_string(r, max).await?)),
+            1 => out.push(Field::String(aio::read_text(r, max).await?)),
             t => {
                 return Err(WireError::InvalidTag {
                     what: "field type",
@@ -439,7 +439,7 @@ impl StderrMessage {
             value: code,
         })?;
         Ok(match code {
-            StderrCode::Next => Self::Next(aio::read_string(r, max_string).await?),
+            StderrCode::Next => Self::Next(aio::read_text(r, max_string).await?),
             StderrCode::Read => Self::Read(aio::read_u64(r).await?),
             StderrCode::Write => Self::Write(aio::read_bytes(r, max_string).await?),
             StderrCode::Last => Self::Last,
@@ -448,7 +448,7 @@ impl StderrMessage {
                 id: aio::read_u64(r).await?,
                 level: Verbosity::from_u64_clamped(aio::read_u32(r).await?.into()),
                 ty: ActivityType(aio::read_u32(r).await?.into()),
-                text: aio::read_string(r, max_string).await?,
+                text: aio::read_text(r, max_string).await?,
                 fields: read_fields(r, max_string).await?,
                 parent: aio::read_u64(r).await?,
             },
@@ -771,6 +771,20 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+
+    /// A builder's output is bytes: a log line or error message that is
+    /// not UTF-8 (as the C++ daemon sends it) is read lossily.
+    #[tokio::test]
+    async fn non_utf8_text_is_read_lossily() {
+        let mut buf = Vec::new();
+        crate::primitives::write_u64(&mut buf, StderrCode::Next as u64).unwrap();
+        crate::primitives::write_bytes(&mut buf, b"caf\xe9\n").unwrap();
+        let v = WorkerVersion::new(1, 38);
+        let m = StderrMessage::read(&mut buf.as_slice(), &v, 1024)
+            .await
+            .unwrap();
+        assert_eq!(m, StderrMessage::Next("caf\u{fffd}\n".into()));
+    }
 
     #[tokio::test]
     async fn messages_round_trip() {
