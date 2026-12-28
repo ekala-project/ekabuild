@@ -171,13 +171,10 @@ and from the should list 223, 36 (relocated part), 9, 26/95, 39 (rest: 235)
 and 192.
 
 **Should** (before or during the trial; mostly operability and coverage):
-- 234: `PrivateTmp` hides indirect roots under `/tmp` from the daemon and the roots daemon (their links are removed as stale).
-- 172, 188: iptables faults, `verified` pairs, lying peers and peer GC races are not VM-tested.
-- 166: iroh relays are untested.
-- 179: leases do not refuse `__noChroot` builds and have no CPU accounting.
-- M7a exit items: 194 (rootless unit not booted in a test), 195 (Ubuntu 24.04 AppArmor CI; upstream suite with `subuid`), 200 (≤ 2% overhead on `bench` not measured).
-- 99: the nixpkgs difftest has 83 leaf packages, not the design's ~200 (the stdenv bootstrap chain is in: 459 of 460 identical, the one difference upstream's).
-- Upgrade test on a soaked store (release-readiness §5).
+- Fixed 2026-12-27/28: 9, 26/95, 36 (relocated part), 39 (partly; rest in 235), 99 (stdenv chain: 459 of 460 identical, the one difference upstream's), 166 (local relay), 172/188 (VM faults, lying peers, GC races, lease expiry), 179 (refusals, CPU accounting), 192, 194, 195, 200 (`subuid` is the default), 223, 234, 237, 239, 240 (durability), 244, 245 (Decision 38).
+- 99: the nixpkgs leaf sample has 83 packages, not the design's ~200.
+- 166/188 leftovers: NAT traversal, connection migration, TLS relays, E2 at 2 GiB.
+- Upgrade test on a soaked store (release-readiness §5), after the soak.
 
 **Nice** (M7 follow-ups, divergences, tooling):
 - M7c leftovers: 160 (c, e, f), 191 (rollback limited by disk writeback), 197–199.
