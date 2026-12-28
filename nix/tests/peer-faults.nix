@@ -11,7 +11,22 @@
 #    build completes peer to peer, and the bytes A received from B (its
 #    iptables counter) stay within the intermediate's size plus one 64 MiB
 #    commit window per cut: the transfer never restarts from zero.
-# 2. **E3, a peer lost mid-build.** A build placed on A (speed factor 2)
+# 2. **A lying peer** (`EKABUILD_TEST_LIE_TO_GRANTEES` on B, a test-only
+#    hook: B lies to peers that read under a grant, never to home).
+#    (a) `chunk`: every object record B streams to A is corrupted; A
+#    rejects them (BLAKE3), gives up on the direct fetch, home relays the
+#    intermediate (from B, honestly) and the build succeeds with the
+#    right bytes. (b) `nar-hash`: B's manifests claim another narHash
+#    than the one home vouched for; A refuses the path and the build
+#    fails with the reason (a rejected intermediate is not relayed,
+#    docs/m6-design.md §4.2); with B honest again, the same build
+#    succeeds. Nothing B lied about becomes valid on A.
+# 3. **A peer GC between grant and fetch.** A fetches a 64 MiB
+#    intermediate from B under a grant; after the first 8 MiB the A↔B
+#    link is dropped, B collects garbage (`nix-store --gc` on its
+#    daemon), the link comes back: home's pin on B keeps the
+#    intermediate, A resumes and the build succeeds.
+# 4. **E3, a peer lost mid-build.** A build placed on A (speed factor 2)
 #    while A crashes (the VM is killed): home re-places it on B and the
 #    request succeeds; nothing partial is valid at home.
 {
@@ -45,6 +60,10 @@ let
       big = mk "big-''${tag}" [ "on-b" ] "head -c ${toString (mib * 1024 * 1024)} /dev/urandom > $out" { };
       use = mk "big-use-''${tag}" [ "on-a" ] "wc -c < $big > $out" { inherit big; };
       slow = mk "slow-''${tag}" [ ] "echo start; sleep 30; echo $RANDOM > $out" { };
+      mid = mk "mid-''${tag}" [ "on-b" ] "head -c 8388608 /dev/urandom > $out" { };
+      mid-use = mk "mid-use-''${tag}" [ "on-a" ] "sha256sum $mid | cut -c1-64 > $out" { inherit mid; };
+      gcmid = mk "gcmid-''${tag}" [ "on-b" ] "head -c 67108864 /dev/urandom > $out" { };
+      gcmid-use = mk "gcmid-use-''${tag}" [ "on-a" ] "sha256sum $gcmid | cut -c1-64 > $out" { inherit gcmid; };
     }
   '';
 
@@ -168,6 +187,96 @@ testers.runNixOSTest {
         # Never from zero: a restart after the last cut alone would have
         # re-sent 70%.
         assert total < size * 1.5, results["e2"]
+
+    def out_of(attr, tag):
+        d = home.succeed(eka(f"nix-instantiate ${expr} -A {attr} --argstr tag {tag}")).strip()
+        return home.succeed(eka(f"nix-store -q --outputs {d}")).strip()
+
+    def build_tag(attr, tag):
+        return home.execute(eka(f"nix-build --no-out-link ${expr} -A {attr} --argstr tag {tag} 2> /tmp/{attr}-{tag}.err"))
+
+    def valid(m, path):
+        return m.execute(eka(f"nix-store -q --hash {path}"))[0] == 0
+
+    def set_lie(value):
+        d = "/run/systemd/system/ekabuild.service.d"
+        if value:
+            b.succeed(f"mkdir -p {d}", f"printf '[Service]\\nEnvironment=EKABUILD_TEST_LIE_TO_GRANTEES={value}\\n' > {d}/lie.conf")
+        else:
+            b.succeed(f"rm -f {d}/lie.conf")
+        b.succeed("systemctl daemon-reload", "systemctl restart ekabuild.service")
+        b.wait_for_unit("ekabuild.service")
+        b.wait_until_succeeds(f"ss -uln | grep -q ':{PORT} '")
+
+    def journal_since(m, since, pattern):
+        return m.succeed(f"journalctl -u ekabuild --no-pager --since '{since}' | grep -E '{pattern}' || true")
+
+    with subtest("a lying peer: corrupted chunks are rejected, home relays"):
+        set_lie("chunk")
+        since = a.succeed("date '+%Y-%m-%d %H:%M:%S'").strip()
+        s0 = status(home)["homeLink"]
+        rc, _ = build_tag("mid-use", "lie1")
+        print(home.succeed("tail -20 /tmp/mid-use-lie1.err"))
+        assert rc == 0, "the build failed"
+        mid = out_of("mid", "lie1")
+        rejected = journal_since(a, since, "rejected object")
+        assert rejected.strip(), "A rejected nothing"
+        assert valid(a, mid), "the intermediate is not valid on A"
+        a.succeed(eka(f"nix-store --verify-path {mid}"))
+        want = b.succeed(f"sha256sum ${pl.rl.root}{mid} | cut -c1-64").strip()
+        got = home.succeed(f"cat ${pl.rl.root}{out_of('mid-use', 'lie1')}").strip()
+        assert got == want, (got, want)
+        # The status file is rewritten every 2 s: wait for both counters.
+        s = wait_status(home, lambda s: s["homeLink"]["relayFallbacks"] > s0["relayFallbacks"]
+                        and s["homeLink"]["relayedBytes"] > s0["relayedBytes"])
+        results["lyingChunk"] = {"rejectedRecordLines": len(rejected.splitlines()),
+                                 "relayFallbacks": s["homeLink"]["relayFallbacks"] - s0["relayFallbacks"],
+                                 "relayedBytes": s["homeLink"]["relayedBytes"] - s0["relayedBytes"]}
+        print(results["lyingChunk"])
+
+    with subtest("a lying peer: a wrong narHash is refused"):
+        set_lie("nar-hash")
+        rc, _ = build_tag("mid-use", "lie2")
+        err = home.succeed("cat /tmp/mid-use-lie2.err")
+        print(err[-3000:])
+        assert rc != 0, "a path with a lying narHash was accepted"
+        assert "not what the orchestrator vouched for" in err, err[-3000:]
+        mid = out_of("mid", "lie2")
+        assert not valid(a, mid), "the lied-about path is valid on A"
+        set_lie("")
+        rc, _ = build_tag("mid-use", "lie2")
+        print(home.succeed("tail -5 /tmp/mid-use-lie2.err"))
+        assert rc == 0, "the build failed with B honest again"
+        assert valid(a, mid)
+        a.succeed(eka(f"nix-store --verify-path {mid}"))
+        results["lyingNarHash"] = {"refused": True, "honestRetry": "ok"}
+
+    with subtest("a peer GC between grant and fetch: the pin holds, the fetch resumes"):
+        b.succeed("tc qdisc del dev eth1 root", "tc qdisc add dev eth1 root tbf rate 40mbit burst 256kb latency 400ms")
+        reset_links(a)
+        home.succeed(f"({EKA} nix-build --no-out-link ${expr} -A gcmid-use --argstr tag g > /tmp/gc.out 2> /tmp/gc.err; echo $? > /tmp/gc.rc) >/dev/null 2>&1 &")
+        for _ in range(600):
+            r = link_bytes(a, [b])["b"][0]
+            if r >= 8 << 20 or home.execute("test -s /tmp/gc.rc")[0] == 0:
+                break
+            time.sleep(0.5)
+        assert r >= 8 << 20, f"A received only {r} bytes from B: {home.succeed('cat /tmp/gc.err')}"
+        a.succeed(f"iptables -I INPUT 1 -s {ip(b)} -j DROP", f"iptables -I OUTPUT 1 -d {ip(b)} -j DROP")
+        gcmid = out_of("gcmid", "g")
+        gc = b.succeed(eka("nix-store --gc 2>&1 | tail -3"))
+        kept = valid(b, gcmid)
+        time.sleep(20)
+        a.succeed(f"iptables -D INPUT -s {ip(b)} -j DROP", f"iptables -D OUTPUT -d {ip(b)} -j DROP")
+        home.wait_until_succeeds("test -s /tmp/gc.rc", timeout=900)
+        print(home.succeed("tail -20 /tmp/gc.err"))
+        assert home.succeed("cat /tmp/gc.rc").strip() == "0"
+        out = home.succeed("cat /tmp/gc.out").strip()
+        assert valid(a, gcmid)
+        a.succeed(eka(f"nix-store --verify-path {gcmid}"))
+        results["gcBetweenGrantAndFetch"] = {"receivedBeforeDrop": r, "gc": gc.strip(),
+                                             "keptOnB": kept, "receivedTotal": link_bytes(a, [b])["b"][0]}
+        print(results["gcBetweenGrantAndFetch"])
+        assert kept, "B's GC deleted an intermediate home had pinned"
 
     with subtest("E3: a peer lost mid-build; re-placed, the request succeeds"):
         b.succeed("tc qdisc del dev eth1 root")

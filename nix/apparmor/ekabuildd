@@ -15,9 +15,16 @@
 #   namespaces, `--userns-anchor` the per-build-subuid anchor, and the
 #   sibling unit's `--userns-serve`).
 #
-# Builders exec'd from the helper inherit its (unconfined-flagged) profile,
-# so nested user namespaces in builds (recursive Nix, `uid-range` builds
-# that `unshare`) are allowed as well.
+# Builders exec'd from the helper inherit its (unconfined-flagged) profile
+# (checked on Ubuntu 24.04: `ekabuild-sandbox (unconfined)`), so they may
+# create nested user namespaces too. Mounting in one is up to ekabuild's own
+# sandbox: `uid-range` builds may; other builds may not, since their
+# Landlock domain forbids `mount` (concerns 196, 237), with or without AppArmor.
+#
+# Tested on the Ubuntu 24.04 cloud image and kernel (`checks.<system>.
+# ubuntu-apparmor`): without this profile ekabuild's sandbox fails there;
+# with it, sandboxed builds work with `build-uid-broker = single` and
+# `subuid`.
 #
 # Install (Ubuntu, Debian): copy to /etc/apparmor.d/ekabuildd, adjust
 # @{ekabuild_bin} if the binaries live elsewhere, then

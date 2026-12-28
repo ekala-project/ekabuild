@@ -17,9 +17,13 @@
 #    home); revoke ends it on both sides;
 # 3. a second lease, revoked by the lender in the middle of a build: the
 #    build is lost there and completes at home;
-# 4. an `ekalease1` ticket: a build runs on the stock lender and its
+# 4. a lease that expires in the middle of a build (issued for 340 s;
+#    the build sleeps 15 min, but only on the lender, told apart by its
+#    memory size): the lender ends it at expiry, the build is lost there
+#    and completes at home;
+# 5. an `ekalease1` ticket: a build runs on the stock lender and its
 #    signed output is imported;
-# 5. every import is signed; the borrower's store verifies.
+# 6. every import is signed; the borrower's store verifies.
 {
   lib,
   pkgs,
@@ -54,6 +58,8 @@ let
     in {
       quick = mk "lease-quick-''${tag}" "echo built-on $(cat /proc/sys/kernel/hostname 2>/dev/null) > $out";
       slow = mk "lease-slow-''${tag}" "echo start; sleep 30; echo slow > $out";
+      # Long only on the lender (2560 MiB of memory against 2048).
+      expire = mk "lease-expire-''${tag}" "m=$(awk '/MemTotal/ {print $2}' /proc/meminfo); if [ $m -gt 2300000 ]; then echo on-the-lender; sleep 900; fi; echo expire > $out";
     }
   '';
 
@@ -90,7 +96,8 @@ testers.runNixOSTest {
           group = "ekabuild";
         };
         environment.systemPackages = [ config.services.ekabuild.package ];
-        virtualisation.memorySize = 2048;
+        # More than the borrower: `expire` tells them apart by it.
+        virtualisation.memorySize = 2560;
       };
 
     borrower =
@@ -184,8 +191,8 @@ testers.runNixOSTest {
                 return e
         raise Exception(f"no {key}={value} in {entries}")
 
-    def issue():
-        t = must(lender, f"{ENV} ekabuild lease issue --for 1h --jobs 2 --system i686-linux --addr {ip(lender)}:{PORT} 2>/tmp/issue.err").strip()
+    def issue(duration="1h"):
+        t = must(lender, f"{ENV} ekabuild lease issue --for {duration} --jobs 2 --system i686-linux --addr {ip(lender)}:{PORT} 2>/tmp/issue.err").strip()
         err = lender.succeed("cat /tmp/issue.err")
         found = re.search(r"lease (\S+) until", err)
         assert found, err
@@ -196,6 +203,9 @@ testers.runNixOSTest {
     def build(attr, tag):
         return must(borrower, eka(f"nix-build --no-out-link ${expr} -A {attr} --argstr tag {tag}")).strip()
 
+    # Validity on the lender is asked of its daemon (`eka`): a root
+    # `nix-store --store 'local?root=…'` would take its store directory
+    # over (root:nixbld 1775) and lock the daemon out of it.
     def held(m, path, root="${rl.root}"):
         return m.execute(f"test -e {root}{path}")[0] == 0
 
@@ -236,7 +246,36 @@ testers.runNixOSTest {
         assert borrower.succeed("cat /tmp/slow.rc").strip() == "0"
         out = borrower.succeed("cat /tmp/slow.out").strip()
         assert held(borrower, out)
-        lender.fail(f"{ENV} nix-store --store 'local?root=${rl.root}' -q --hash {out}")
+        lender.fail(eka(f"nix-store -q --hash {out}"))
+
+    with subtest("a lease expiring mid-build: the build completes at home"):
+        ticket, lid3 = issue("340s")
+        lease(borrower, "accept", "--trust", "trusted", "--speed", "8", ticket)
+        t0 = time.time()
+        borrower.succeed(f"({EKA} nix-build --no-out-link ${expr} -A expire --argstr tag five > /tmp/expire.out 2> /tmp/expire.err; echo $? > /tmp/expire.rc) >/dev/null 2>&1 &")
+        try:
+            lender.wait_until_succeeds("pgrep -f 'slee[p] 900'", timeout=120)
+        except Exception:
+            print(borrower.succeed("cat /tmp/expire.err; cat /tmp/expire.rc || true"))
+            print(borrower.succeed("journalctl -u ekabuild --no-pager | tail -40"))
+            print(lender.succeed("journalctl -u ekabuild --no-pager | tail -40; ps aux | grep -v ']$' | tail -30"))
+            raise
+        placed = round(time.time() - t0, 1)
+        borrower.wait_until_succeeds("test -s /tmp/expire.rc", timeout=900)
+        print(borrower.succeed("tail -20 /tmp/expire.err"))
+        assert borrower.succeed("cat /tmp/expire.rc").strip() == "0"
+        done = round(time.time() - t0, 1)
+        out = borrower.succeed("cat /tmp/expire.out").strip()
+        assert held(borrower, out)
+        assert borrower.succeed(f"cat ${rl.root}{out}").strip() == "expire"
+        lender.fail(eka(f"nix-store -q --hash {out}"))
+        lender.wait_until_fails("pgrep -f 'slee[p] 900'", timeout=60)
+        assert find(listing(lender)["lent"], "id", lid3)["state"] == "expired"
+        b3 = find(listing(borrower)["borrowed"], "executor", lid3)
+        print(b3)
+        assert done < 340 + 300, f"took {done} s"
+        results["expiry"] = {"leaseSeconds": 340, "placedAfter": placed, "completedAfter": done,
+                             "borrowerState": b3["state"]}
 
     with subtest("an ekalease1 ticket from an ekapkgs lender"):
         t1 = stock.succeed("cat /run/ekalease1.ticket").strip()

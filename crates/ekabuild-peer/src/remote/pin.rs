@@ -166,53 +166,56 @@ impl Pins {
     }
 
     /// Make sure `paths` are pinned on the current connection (opening
-    /// one, with the whole live set, if needed).
+    /// one, with the whole live set, if needed). A kept connection that
+    /// turns out dead (the remote's process killed, an idle session
+    /// closed) is replaced once: its pins are gone with it, so the whole
+    /// live set is pinned again on a fresh one instead of losing the run.
     async fn ensure(&self, paths: &[StorePath]) -> Result<(), Lost> {
         let connect = &self.connect;
         let mut st = self.conn.lock().await;
-        let fresh = match &st.conn {
-            Some(c) => c.is_broken(),
-            None => true,
-        };
-        let want: BTreeSet<StorePath> = if fresh {
+        let mut retried = false;
+        loop {
+            let fresh = match &st.conn {
+                Some(c) => c.is_broken(),
+                None => true,
+            };
+            let want: BTreeSet<StorePath> = if fresh {
+                st.conn = None;
+                st.pinned.clear();
+                let c = connect().await?;
+                st.conn = Some(c);
+                let since = *self.generation.lock();
+                let mut all = self.live_set(since);
+                all.extend(paths.iter().cloned());
+                all
+            } else {
+                paths
+                    .iter()
+                    .filter(|p| !st.pinned.contains(*p))
+                    .cloned()
+                    .collect()
+            };
+            if want.is_empty() {
+                return Ok(());
+            }
+            let Some(c) = st.conn.as_mut() else {
+                return Ok(());
+            };
+            let err = match tokio::time::timeout(self.op_timeout, c.add_temp_roots(&want)).await {
+                Ok(Ok(())) => {
+                    st.pinned.extend(want);
+                    return Ok(());
+                }
+                Ok(Err(e)) => super::with_stderr(format!("pinning paths: {e}"), &c.stderr()),
+                Err(_) => "pinning paths: timed out".to_owned(),
+            };
             st.conn = None;
             st.pinned.clear();
-            let c = connect().await?;
-            st.conn = Some(c);
-            let since = *self.generation.lock();
-            let mut all = self.live_set(since);
-            all.extend(paths.iter().cloned());
-            all
-        } else {
-            paths
-                .iter()
-                .filter(|p| !st.pinned.contains(*p))
-                .cloned()
-                .collect()
-        };
-        if want.is_empty() {
-            return Ok(());
-        }
-        let Some(c) = st.conn.as_mut() else {
-            return Ok(());
-        };
-        match tokio::time::timeout(self.op_timeout, c.add_temp_roots(&want)).await {
-            Ok(Ok(())) => {
-                st.pinned.extend(want);
-                Ok(())
+            if fresh || retried {
+                return Err(Lost::new(LostAt::Connect, err));
             }
-            Ok(Err(e)) => {
-                let tail = c.stderr();
-                st.conn = None;
-                Err(Lost::new(
-                    LostAt::Connect,
-                    super::with_stderr(format!("pinning paths: {e}"), &tail),
-                ))
-            }
-            Err(_) => {
-                st.conn = None;
-                Err(Lost::new(LostAt::Connect, "pinning paths: timed out"))
-            }
+            tracing::debug!("{err}; pinning again on a new connection");
+            retried = true;
         }
     }
 

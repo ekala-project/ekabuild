@@ -349,3 +349,100 @@ fn roots_daemon_sentinel() {
     // Upstream's daemon (no sentinel) when completeness is not required.
     assert_eq!(ask(format!("{}\0", full(&a)), false).expect("ok").len(), 1);
 }
+
+/// A relocated store (concern 36): processes running from the physical
+/// store dir are runtime roots too, named under the logical dir.
+#[test]
+fn relocated_proc_runtime_roots() {
+    let t = tempfile::tempdir().expect("tempdir");
+    let proc_dir = t.path().join("proc");
+    let phys = "/ekabuild-root/nix/store";
+    let p = proc_dir.join("77");
+    fs::create_dir_all(p.join("fd")).expect("mkdir");
+    symlink(format!("{phys}/{}/bin/sh", sp(1, "exe")), p.join("exe")).expect("symlink");
+    symlink(format!("/nix/store/{}", sp(2, "logical")), p.join("cwd")).expect("symlink");
+    symlink(format!("{phys}/{}/x", sp(3, "fd")), p.join("fd/3")).expect("symlink");
+    fs::write(
+        p.join("maps"),
+        format!(
+            "7f00-7f01 r-xp 00000000 fd:01 1 {phys}/{}/lib/libm.so\n",
+            sp(4, "maps")
+        ),
+    )
+    .expect("write");
+    fs::write(
+        p.join("environ"),
+        format!("PATH={phys}/{}/bin\0", sp(5, "env")),
+    )
+    .expect("write");
+    let names =
+        |roots: &Roots| -> Vec<String> { roots.keys().map(|p| p.name().to_owned()).collect() };
+    // Upstream's scan (logical dir only) sees the cwd, and the environment
+    // (its regex also matches the logical dir inside the physical one).
+    let plain = find_runtime_roots_unchecked(&proc_dir, &StoreDir::default()).expect("scan");
+    let mut plain = names(&plain);
+    plain.sort();
+    assert_eq!(plain, vec!["env", "logical"]);
+    let mut l = layout(&t.path().join("state"));
+    l.real_store_dir = Some(phys.into());
+    let roots = l.find_runtime_roots_unchecked(&proc_dir).expect("scan");
+    let mut got = names(&roots);
+    got.sort();
+    assert_eq!(got, vec!["env", "exe", "fd", "logical", "maps"]);
+    assert_eq!(
+        labels(&roots, &sp(1, "exe")),
+        vec![format!("{}/77/exe", proc_dir.display())]
+    );
+    // A trailing slash or the logical dir itself changes nothing.
+    l.real_store_dir = Some(format!("{phys}/").into());
+    assert_eq!(
+        l.find_runtime_roots_unchecked(&proc_dir)
+            .expect("scan")
+            .len(),
+        5
+    );
+    l.real_store_dir = Some("/nix/store".into());
+    assert_eq!(
+        l.find_runtime_roots_unchecked(&proc_dir)
+            .expect("scan")
+            .len(),
+        2
+    );
+}
+
+/// Concern 223: a privileged reader (root, `ekabuild-roots`) skips roots
+/// even it cannot read, as upstream's root daemon does, and reports them;
+/// an unprivileged one fails.
+#[test]
+fn privileged_reader_skips_unreadable_roots() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = tempfile::tempdir().expect("tempdir");
+    let mut l = layout(&t.path().join("state"));
+    let (a, b) = (sp(1, "a"), sp(2, "b"));
+    fs::create_dir_all(l.gcroots_dir()).expect("mkdir");
+    symlink(full(&a), l.gcroots_dir().join("a")).expect("symlink");
+    let fuse = t.path().join("fuse");
+    fs::create_dir_all(&fuse).expect("mkdir");
+    symlink(full(&b), fuse.join("result")).expect("symlink");
+    l.add_indirect_root(&fuse.join("result")).expect("indirect");
+    fs::set_permissions(&fuse, fs::Permissions::from_mode(0o000)).expect("chmod");
+    if fs::symlink_metadata(fuse.join("result")).is_ok() {
+        fs::set_permissions(&fuse, fs::Permissions::from_mode(0o755)).expect("chmod");
+        eprintln!("skipped: running with permission bypass (root)");
+        return;
+    }
+    l.privileged_reader = Some(false);
+    let err = l
+        .find_permanent_roots_unchecked()
+        .expect_err("unprivileged");
+    assert!(
+        err.to_string().contains("cannot read potential root"),
+        "{err}"
+    );
+    l.privileged_reader = Some(true);
+    let (roots, skipped) = l.find_permanent_roots_reporting().expect("privileged");
+    fs::set_permissions(&fuse, fs::Permissions::from_mode(0o755)).expect("chmod");
+    assert_eq!(roots.keys().cloned().collect::<Vec<_>>(), vec![a]);
+    assert_eq!(skipped.len(), 1);
+    assert_eq!(skipped[0].path, fuse.join("result"));
+}

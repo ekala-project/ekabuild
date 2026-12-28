@@ -614,22 +614,30 @@ async fn ingest(
     mut nar: BoxStream<'static, std::io::Result<Bytes>>,
     optimise: bool,
 ) -> Result<bool, Fail> {
+    let nar_size = info.info.nar_size;
     let (tx, rx) = mpsc::channel::<std::io::Result<Vec<u8>>>(8);
     let job = tokio::task::spawn_blocking(move || {
         ingest_blocking(&daemon, &roots, &info, ChanReader::new(rx), optimise)
     });
     let mut stream_err = None;
-    while let Some(chunk) = nar.next().await {
-        match chunk {
-            Ok(b) => {
+    let mut sent = 0u64;
+    let mut ended = false;
+    loop {
+        match nar.next().await {
+            Some(Ok(b)) => {
+                sent += b.len() as u64;
                 if tx.send(Ok(b.to_vec())).await.is_err() {
                     // The ingest stopped (valid already, or an error).
                     break;
                 }
             }
-            Err(e) => {
+            Some(Err(e)) => {
                 stream_err = Some(e.to_string());
                 let _ = tx.send(Err(e)).await;
+                break;
+            }
+            None => {
+                ended = true;
                 break;
             }
         }
@@ -640,6 +648,12 @@ async fn ingest(
         .map_err(|e| Fail::Lost(format!("internal error: the import task failed: {e}")))?;
     match (r, stream_err) {
         (Err(_), Some(e)) => Err(Fail::Lost(e)),
+        // A stream that ended short of the claimed narSize was cut (a
+        // copy-back whose connection dropped ends its pipe cleanly): a
+        // lost transfer, not content the machine got wrong.
+        (Err(Fail::Content(e)), None) if ended && sent < nar_size => Err(Fail::Lost(format!(
+            "the NAR ended after {sent} of {nar_size} bytes: {e}"
+        ))),
         (r, _) => r,
     }
 }
@@ -1472,6 +1486,30 @@ mod tests {
                 assert_eq!(l.at, LostAt::AfterBuild);
                 assert!(l.reason.contains("connection reset"), "{l}");
             }
+            e => panic!("{e:?}"),
+        }
+        assert!(!valid(&f, &out.path));
+        assert_eq!(gate.counts(), ImportCounts::default());
+    }
+
+    /// A NAR stream that ends cleanly but short of its narSize (the pipe
+    /// of a copy-back whose connection dropped) is lost, not rejected.
+    #[tokio::test]
+    async fn a_short_stream_is_lost_not_rejected() {
+        let f = fixture();
+        let gate = daemon_gate(&f);
+        let sink = sink(&f, &gate);
+        let (sk1, _) = key(1);
+        let (mut out, nar) = ia("short", b"cut off without an error");
+        sign(&mut out, "cache-1", &sk1);
+        let stream =
+            futures::stream::iter(vec![Ok(Bytes::copy_from_slice(&nar[..nar.len() / 2]))]).boxed();
+        let err = sink
+            .import(&id("a"), T, &out.path, &out.info, stream)
+            .await
+            .unwrap_err();
+        match err {
+            FetchError::Lost(l) => assert!(l.reason.contains("NAR ended after"), "{l}"),
             e => panic!("{e:?}"),
         }
         assert!(!valid(&f, &out.path));

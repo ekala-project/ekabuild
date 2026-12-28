@@ -78,6 +78,10 @@ pub struct JobShape {
     /// Must stay on `trusted` executors (§5.1: FODs with `impureEnvVars`,
     /// `__noChroot`, `remote-trusted-only`).
     pub trusted_only: bool,
+    /// `__noChroot`: ekabuildd peers and leases refuse it (they always
+    /// sandbox builds they serve, `docs/m6-design.md` §8.4), so it is
+    /// never placed on them.
+    pub no_chroot: bool,
     /// The inputs' closure, as far as the store knows the references
     /// (computed only when there is more than one executor; empty
     /// otherwise).
@@ -96,6 +100,7 @@ impl JobShape {
             is_builtin: false,
             is_fod: false,
             trusted_only: false,
+            no_chroot: false,
             input_closure: Arc::from(Vec::new()),
             est: None,
         }

@@ -187,7 +187,8 @@ let
     NoNewPrivileges = true;
     ProtectSystem = "strict";
     ProtectHome = "read-only";
-    PrivateTmp = true;
+    # Not private: roots under /tmp must be visible (concern 234).
+    PrivateTmp = false;
     PrivateDevices = true;
     PrivateNetwork = true;
     IPAddressDeny = "any";
@@ -337,7 +338,9 @@ in
         The store dir as the daemon names paths (its logical store dir):
         what `ekabuild-roots` reports roots under. Differs from `storeDir`
         only for a relocated store (`extraArgs = [ "--store"
-        "local?root=/x&store=/nix/store" ]`).
+        "local?root=/x&store=/nix/store" ]`); then `ekabuild-roots` also
+        gets `--real-store-dir` `storeDir`, so processes running from the
+        physical dir are runtime roots (concern 36).
       '';
     };
 
@@ -575,8 +578,10 @@ in
         default = "none";
         example = [ "https://relay.example.org" ];
         description = ''
-          `peer-relays`: `none` (direct addresses only; no third party is
-          contacted), `default` (n0's public relays) or relay URLs.
+          `peer-relays`: `none` (no home relay; no third party is
+          contacted, except the relay a machine line names with `relay=`,
+          for that peer), `default` (n0's public relays) or relay URLs
+          (this daemon's home relays: peers reach it through them).
         '';
       };
 
@@ -797,6 +802,7 @@ in
           "d ${cfg.storeDir} 1775 ${cfg.user} ${cfg.group} -"
           "d ${cfg.stateDir} 0755 ${cfg.user} ${cfg.group} -"
           "d ${cfg.ekabuildStateDir} 0700 ${cfg.user} ${cfg.group} -"
+          "d ${cfg.ekabuildStateDir}/tmp 0700 ${cfg.user} ${cfg.group} 10d"
           # The daemon user's home: ssh keys, known_hosts and config for
           # remote builders (ssh runs as this user).
           "d ${cfg.ekabuildStateDir}/.ssh 0700 ${cfg.user} ${cfg.group} -"
@@ -864,6 +870,8 @@ in
             NIX_CONF_DIR = "/etc/ekabuild";
             NIX_DAEMON_SOCKET_PATH = cfg.socketPath;
             EKABUILD_STATE_DIR = cfg.ekabuildStateDir;
+            # /tmp is the host's, read-only (concern 234).
+            TMPDIR = "${cfg.ekabuildStateDir}/tmp";
             # No user configuration: a daemon's dotfiles should not change its
             # policy (docs/concerns.md #2).
             NIX_USER_CONF_FILES = "";
@@ -938,7 +946,13 @@ in
             # read-only, not yes: indirect GC roots and sandbox-paths may
             # live under /home (privilege-model.md §2.4).
             ProtectHome = "read-only";
-            PrivateTmp = true;
+            # No PrivateTmp (concern 234): indirect roots such as
+            # `nix-build -o /tmp/x/result` must resolve in the daemon's view,
+            # or the GC treats their `gcroots/auto` link as stale, removes it
+            # and collects the path. Upstream's nix-daemon.service has none.
+            # ProtectSystem keeps /tmp read-only; the daemon's own temp
+            # files go to TMPDIR in its state dir.
+            PrivateTmp = false;
             # The builder runs unprivileged; setuid/fcaps gains are never
             # needed. Ambient capabilities inside the build's user namespace
             # survive NNP. `newuidmap` (subuid build users) runs in the
@@ -1121,7 +1135,16 @@ in
                     cfg.rootsDaemon.storeDir
                     "--state-dir"
                     cfg.stateDir
-                  ];
+                  ]
+                  # A relocated store: processes run from the physical
+                  # dir too (concern 36).
+                  + lib.optionalString (cfg.rootsDaemon.storeDir != cfg.storeDir) (
+                    " "
+                    + lib.escapeShellArgs [
+                      "--real-store-dir"
+                      cfg.storeDir
+                    ]
+                  );
                   # Not root (Decision 37 (a)): a dynamic user holding just
                   # the two capabilities; nothing on the file system is
                   # writable to it (the socket comes from systemd).

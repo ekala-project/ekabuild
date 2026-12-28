@@ -178,7 +178,15 @@ testers.runNixOSTest {
     with subtest("gc through the socket"):
         kept = machine.succeed(f"echo keep > /tmp/keep && {env} nix-store --add /tmp/keep").strip()
         machine.succeed(f"ln -s {kept} /ekabuild/var/nix/gcroots/keep")
+        # An indirect root under /tmp (concern 234): the daemon must see the
+        # host's /tmp, or it drops the gcroots/auto link and collects it.
+        machine.succeed("echo tmproot > /tmp/tmproot && chmod 644 /tmp/tmproot")
+        tq = machine.succeed(as_alice("nix-store --add /tmp/tmproot")).strip()
+        machine.succeed(as_alice("mkdir -p /tmp/alice-r"))
+        machine.succeed(as_alice(f"nix-store --realise {tq} --add-root /tmp/alice-r/result"))
         machine.succeed(f"{env} nix-store --gc")
+        machine.succeed(f"test -e {tq}")
+        machine.succeed("ls -l /ekabuild/var/nix/gcroots/auto | grep -q /tmp/alice-r/result")
         machine.fail(f"test -e {p}")
         machine.fail(as_alice(f"nix path-info {p}"))
         machine.succeed(f"test -e {kept}")

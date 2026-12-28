@@ -241,18 +241,15 @@ impl Session {
         }
     }
 
-    /// Sends what `cx` captured to the client.
+    /// Sends what `cx` captured and did not send live to the client.
     async fn forward_log(cx: &OpContext, s: &SubstCx) {
         for (level, msg) in log::drain(&s.log) {
-            if level == tracing::Level::ERROR {
-                cx.logger.log_error_info(Verbosity::Error, &msg).await;
-            } else {
-                cx.logger.warn(&msg).await;
-            }
+            log::send_message(&cx.logger, level, &msg).await;
         }
     }
 
-    /// Runs `f` with the substitution context on a blocking thread.
+    /// Runs `f` with the substitution context on a blocking thread; its
+    /// warnings, errors and downloads reach the client live (concern 39).
     async fn with_subst<T: Send + 'static>(
         &self,
         cx: &OpContext,
@@ -260,9 +257,11 @@ impl Session {
     ) -> OpResult<T> {
         let s = self.subst();
         let s2 = s.clone();
+        let live = log::LiveForward::start(&s.log, &cx.logger);
         let r = tokio::task::spawn_blocking(move || f(&s2))
             .await
             .map_err(|e| OpError::new(format!("internal error: {e}")));
+        live.finish().await;
         Self::forward_log(cx, &s).await;
         r?
     }
@@ -333,6 +332,7 @@ impl Session {
             subst: self.subst(),
             nested: false,
             peer: self.peer.is_some(),
+            lease: self.peer.as_ref().and_then(|p| p.lent()).cloned(),
         }
     }
 

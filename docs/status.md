@@ -60,7 +60,8 @@ Main options:
 
 Also in `nix/`: `user-unit.nix` (rootless `systemd --user`, mode C),
 `apparmor/ekabuildd`, and VM tests under `nix/tests/` (module, owner, soak,
-upgrade, uid-isolation, remote-*, peers, lease, …).
+upgrade, uid-isolation, user-unit, conformance-vm, remote-*, peers, lease, …),
+and `ubuntu-apparmor` (the Ubuntu 24.04 cloud image under qemu).
 
 ## Measured headline numbers
 
@@ -76,7 +77,7 @@ upgrade, uid-isolation, remote-*, peers, lease, …).
 | Orchestrator, M5 (3 VMs vs `nix-build --builders`) | W1 **3.24×** faster with 12× fewer home-link bytes, W2 2.86×, W3 1.97×, W4 16.6×; 0 unchecked imports; client matrix 2.18–2.37 passes | [m5-results](m5-results.md) |
 | Peers, M6 | 0 intermediate bytes via home; a 512 MiB transfer survives 3 cuts (+10.5%); a build survives a peer crash; a rebuilt 16 MiB blob moves as a 49.9 KB delta | [m6-results](m6-results.md) |
 | Eval upload, M7f | cold NixOS eval 3.6–3.8 s vs C++ 2.4–2.9 s (was 15.8 s, before write-behind); an unchanged 212 MB tree re-add 1.1 s vs 2.0 s; `ekabuild-trees`: a nixpkgs bump sends 3.76% of the NAR | [m7f-eval-results](m7f-eval-results.md) |
-| Subuids, M7a | +4 ms per sandboxed build (`subuid` vs `single`) | concern 200 |
+| Subuids, M7a | +3.6–4.0 ms per sandboxed build (`subuid` vs `single`); `bench` +6.8% (bar 2%: ≈ 10 ms anchor per `--stdio` daemon start); upstream suite in a VM identical with `subuid` and `single`; Ubuntu 24.04 with AppArmor's userns restriction works with the profile | concerns 195, 200 |
 | Owner takeover (VM, 632 paths) | in-place import 10.1 s; rollback to C++ 4.6 s; CAS 48% of the store's size | [release-readiness §4.5](release-readiness.md) |
 
 ## Milestones
@@ -85,7 +86,7 @@ M0–M6 are done. M7 is split into sub-milestones:
 
 | Sub | Status |
 |---|---|
-| M7a subuids, mode C, AppArmor | implemented and VM-tested; the module default is still `single` |
+| M7a subuids, mode C, AppArmor | implemented and tested (isolation VM, rootless `systemd --user` unit, upstream suite with `subuid`, Ubuntu 24.04 AppArmor); exit not met on one item, `bench` +6.8% against ≤ 2% (concern 200), so the module default is still `single` |
 | M7b hardening, release readiness, soak | done except the soak, which is running |
 | M7c transfer v3 | done |
 | M7d estimates, reservations | implemented behind flags (off): estimates, reservations with fair share, and late binding over two near-tied builders (concern 225); the 3-VM fair-share benchmark is not done |
@@ -137,20 +138,19 @@ the user's step.
 
 ### Open concerns by severity
 
-There are 106 rows marked Open in [concerns.md](concerns.md), plus 7 marked
+There are 102 rows marked Open in [concerns.md](concerns.md), plus 8 marked
 "Partly fixed". Most of them record choices or accepted divergences.
 
 **Must** (block leaving VMs; release-readiness §6): only the soak. No open
-concern is a must. Concerns 210, 211, 221 and 222 were closed on 2026-12-27.
+concern is a must. Concerns 210, 211, 221 and 222 were closed on 2026-12-27,
+and from the should list 223, 36 (relocated part), 9, 26/95, 39 (rest: 235)
+and 192.
 
 **Should** (before or during the trial; mostly operability and coverage):
-- 223: a user can block every deleting GC with a root even root cannot read (a FUSE mount).
-- 36: in a relocated store, runtime roots are read under the logical store dir.
-- 9, 26/95, 39: dropped log lines are counted but not reported; the narinfo cache is in memory only; substitution warnings arrive late.
+- 234: `PrivateTmp` hides indirect roots under `/tmp` from the daemon and the roots daemon (their links are removed as stale).
 - 172, 188: iptables faults, `verified` pairs, lying peers and peer GC races are not VM-tested.
 - 166: iroh relays are untested.
 - 179: leases do not refuse `__noChroot` builds and have no CPU accounting.
-- 192: no startup sweep of slot-owned build dirs.
 - M7a exit items: 194 (rootless unit not booted in a test), 195 (Ubuntu 24.04 AppArmor CI; upstream suite with `subuid`), 200 (≤ 2% overhead on `bench` not measured).
 - 99: the stdenv bootstrap chain is not in the nixpkgs difftest.
 - Upgrade test on a soaked store (release-readiness §5).
@@ -162,6 +162,7 @@ concern is a must. Concerns 210, 211, 221 and 222 were closed on 2026-12-27.
 - Store and CAS notes: 13, 37, 63, 81, 82, 93, 96, 100, 102, 103, 112, 117–119, 122, 124, 125, 128, 131, 133, 159.
 - Protocol, build and GC divergences: 8, 10, 20, 22, 25, 29, 38, 42, 44, 46, 53–55, 65–69, 76, 86, 90, 189, 193, 196, 201, 202.
 - Test and tooling debt: 4–7, 59 (uid part), 94, 137, 139, 143.
+- Substitution progress details: 235.
 - Blocked on hosting: 114, 115, 126 (see below).
 
 ## Waiting on the user (outward-facing)

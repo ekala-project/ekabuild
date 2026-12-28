@@ -395,11 +395,21 @@ impl BinaryCache {
         .into()
     }
 
+    /// Whether this is an HTTP(S) cache (the only kind upstream keeps in
+    /// its narinfo disk cache).
+    pub fn is_http(&self) -> bool {
+        matches!(self.backend, Backend::Http { .. })
+    }
+
     /// Fetch (or reuse, within `meta_ttl`) `nix-cache-info` and check it.
+    /// An HTTP cache's is also reused from, and recorded in, `disk`
+    /// (upstream `HttpBinaryCacheStore::init` with `upToDateCacheExists`
+    /// and `createCache`, `nix:src/libstore/http-binary-cache-store.cc`).
     pub async fn ensure_init(
         &self,
         store_dir: &StoreDir,
         meta_ttl: Duration,
+        disk: Option<&crate::narinfo_cache::DiskCache>,
     ) -> Result<(), SubstError> {
         let fresh = |st: &State| {
             st.info
@@ -428,15 +438,32 @@ impl BinaryCache {
                 .await
                 .map_err(|e| self.local_err(CACHE_INFO_FILE, e))?;
         }
-        let info = match self.get_small(CACHE_INFO_FILE).await? {
-            Some(b) => CacheInfo::parse(&String::from_utf8_lossy(&b)).map_err(|source| {
-                SubstError::CacheInfo {
-                    cache: self.uri.to_string(),
-                    source,
+        let disk = disk.filter(|_| self.is_http());
+        let parse = |text: &str| {
+            CacheInfo::parse(text).map_err(|source| SubstError::CacheInfo {
+                cache: self.uri.to_string(),
+                source,
+            })
+        };
+        let mut fetched_at = Instant::now();
+        let stored = disk.and_then(|d| d.cache_info(&self.uri, meta_ttl));
+        let info = match stored {
+            Some((age, text)) => {
+                fetched_at = Instant::now().checked_sub(age).unwrap_or(fetched_at);
+                parse(&text)?
+            }
+            None => match self.get_small(CACHE_INFO_FILE).await? {
+                Some(b) => {
+                    let text = String::from_utf8_lossy(&b);
+                    let info = parse(&text)?;
+                    if let Some(d) = disk {
+                        d.put_cache_info(&self.uri, &text);
+                    }
+                    info
                 }
-            })?,
-            None if !matches!(self.backend, Backend::Http { .. }) => CacheInfo::default(),
-            None => return Err(SubstError::NotABinaryCache(self.uri.to_string())),
+                None if !self.is_http() => CacheInfo::default(),
+                None => return Err(SubstError::NotABinaryCache(self.uri.to_string())),
+            },
         };
         if let Some(sd) = &info.store_dir
             && sd != store_dir.as_str()
@@ -447,7 +474,7 @@ impl BinaryCache {
                 ours: store_dir.as_str().to_owned(),
             });
         }
-        self.state.lock().info = Some((Instant::now(), Arc::new(info)));
+        self.state.lock().info = Some((fetched_at, Arc::new(info)));
         Ok(())
     }
 

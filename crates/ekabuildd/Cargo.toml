@@ -56,6 +56,7 @@ protox.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+iroh-relay.workspace = true
 reqwest.workspace = true
 tonic = { workspace = true, features = ["channel"] }
 hyper-util.workspace = true

@@ -32,7 +32,7 @@ Three ekabuildd instances on temporary relocated stores, iroh on loopback, relay
 
 `vm-module`, `vm-m3-builds`, `vm-remote-ekabuild`, `vm-remote-faults` and `module-owner-units` still pass with the changed module and staging; `module-peer-units` covers the new options: the latter evaluates a peer with every new option and checks the rendered `nix.conf`, the key install and the firewall, and that bad values (host names in `listen`, a short node id, `allow` without `listen`, a key in the store, a relay that is not a URL) fail their assertions.
 
-**Relays are untested** (D4): the approved fetch of `iroh-relay`'s `server` feature crates was not done in WP9 either; all VM tests use direct addresses (concern 166).
+**Relays** (D4, concern 166; added 2026-12-27): `vm-peer-relay` runs home, A and B with UDP between every pair dropped and a local `iroh-relay` server (`ekabuild-test-relay`, plain HTTP) on home; A and B are homed on it, home knows them by `relay=` only. A build on B, and an 8 MiB intermediate from B to A, both pass; the intermediate went peer to peer through the relay (0 home-relayed bytes; the relay forwarded 10.6 MB each way). It found that `relay=` was ignored with `peer-relays = none` (fixed). The other VM tests still use direct addresses.
 
 ## Peer difftest (§9.3)
 
@@ -125,7 +125,7 @@ The M5 remote suite (`ekabuild-remote`, `conformance/remote/`) is in the ekabuil
 
 ## Not covered
 
-- Relays (D4); NAT traversal; connection migration (a UDP port change).
-- A peer GC between grant and fetch; a lying peer in a VM (corrupted chunk, wrong narHash; the integration tests cover the unsigned case); lease expiry mid-build in a VM (the integration tests cover expiry).
+- NAT traversal; connection migration (a UDP port change); TLS relays. (Relays: `vm-peer-relay`, above.)
+- Added later (2026-12-27, concern 188): `vm-peer-faults` covers a lying peer (corrupted chunks: rejected, relayed by home; a wrong narHash: refused) and a peer GC between grant and fetch (home's pins hold); `vm-lease` covers lease expiry mid-build (the lender's build is killed, the borrower completes at home). Still open: a GC after the pins lapse.
 - The lender's FOD-network and quota refusals in a VM (`pasta` and `__noChroot` refusals are not implemented, concern 179 (g)); quota refusals are in `lease.rs`.
 - E2 at the design's 2 GiB (512 MiB here) and 3 cuts in one transfer only.

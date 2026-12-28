@@ -224,6 +224,41 @@ async fn basic_404_and_retry() {
     assert_eq!(srv.hits("/nix-cache-info"), 1);
 }
 
+/// Concerns 26/95: with the persistent layer, a second process (a fresh
+/// substituter on the same file, as a `--stdio` session) asks the cache
+/// for neither `nix-cache-info` nor narinfos it already knows.
+#[tokio::test(flavor = "multi_thread")]
+async fn narinfo_disk_cache_spans_processes() {
+    let srv = Server::default();
+    srv.file("/nix-cache-info", INFO.into());
+    let p = path(1, "disk");
+    let nar = big_nar("disk");
+    let (ni, _) = publish(&srv, &Entry::new(info_for(&p, &nar, &[]), nar));
+    let missing = path(2, "missing");
+    let addr = srv.start().await;
+    let t = tempfile::tempdir().unwrap();
+    let file = t.path().join("narinfo-cache-v1.sqlite");
+    let session = || {
+        let cfg = config(vec![uri(addr)]);
+        let shared = ekabuild_subst::SubstShared::new(&cfg).unwrap();
+        shared.attach_narinfo_disk_cache(&file).unwrap();
+        Substituter::new_shared(&cfg, &shared)
+    };
+    for _ in 0..2 {
+        let sub = session();
+        let infos = sub
+            .query_path_infos([p.clone(), missing.clone()])
+            .await
+            .unwrap();
+        assert_eq!(infos.len(), 1);
+        assert_eq!(infos[&p].nar_size, ni.nar_size);
+        assert_eq!(sub.caches()[0].priority(), 40);
+    }
+    assert_eq!(srv.hits("/nix-cache-info"), 1);
+    assert_eq!(srv.hits(&format!("/{}.narinfo", p.hash_part())), 1);
+    assert_eq!(srv.hits(&format!("/{}.narinfo", missing.hash_part())), 1);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn retries_are_bounded() {
     let srv = Server::default();

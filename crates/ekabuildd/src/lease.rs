@@ -155,6 +155,8 @@ pub(crate) struct Lent {
     builds: AtomicU64,
     bytes_in: AtomicU64,
     bytes_out: AtomicU64,
+    /// CPU time of the lease's builds (cgroup `cpu.stat`, µs).
+    cpu_usec: AtomicU64,
     /// The lease set's roots.
     roots: Mutex<BTreeSet<StorePath>>,
     generation: AtomicU64,
@@ -193,6 +195,7 @@ impl Lent {
             bytes_in: self.bytes_in.load(Ordering::SeqCst),
             bytes_out: self.bytes_out.load(Ordering::SeqCst),
             disk: self.quota.used(),
+            cpu_usec: self.cpu_usec.load(Ordering::SeqCst),
         }
     }
 
@@ -247,6 +250,12 @@ impl Lent {
         Ok(())
     }
 
+    /// Count `usec` microseconds of CPU time one of the lease's builds
+    /// took (its cgroup's `cpu.stat`, `crate::build_ops`).
+    pub(crate) fn add_cpu(&self, usec: u64) {
+        self.cpu_usec.fetch_add(usec, Ordering::SeqCst);
+    }
+
     /// Count `n` bytes the borrower read.
     pub(crate) fn read_bytes(&self, n: u64) {
         self.bytes_out.fetch_add(n, Ordering::SeqCst);
@@ -292,6 +301,7 @@ impl Lent {
             builds: AtomicU64::new(usage.builds),
             bytes_in: AtomicU64::new(usage.bytes_in),
             bytes_out: AtomicU64::new(usage.bytes_out),
+            cpu_usec: AtomicU64::new(usage.cpu_usec),
             roots: Mutex::new(roots.into_iter().collect()),
             generation: AtomicU64::new(0),
             scope: Mutex::new(None),
@@ -530,6 +540,9 @@ async fn issue(d: &Arc<Daemon>, req: AdminRequest) -> Result<serde_json::Value, 
         systems,
         features,
         addrs,
+        timeout,
+        max_silent_time,
+        max_log_size,
     } = req
     else {
         return Err("internal error: not an issue request".into());
@@ -564,7 +577,9 @@ async fn issue(d: &Arc<Daemon>, req: AdminRequest) -> Result<serde_json::Value, 
         jobs,
         cores,
         disk,
-        ..Limits::default()
+        max_silent_time,
+        timeout,
+        max_log_size,
     };
     let signing_key = signing_keys(&d.settings).into_iter().next();
     let ticket = Ticket {
@@ -600,6 +615,7 @@ async fn issue(d: &Arc<Daemon>, req: AdminRequest) -> Result<serde_json::Value, 
         builds: AtomicU64::new(0),
         bytes_in: AtomicU64::new(0),
         bytes_out: AtomicU64::new(0),
+        cpu_usec: AtomicU64::new(0),
         roots: Mutex::new(BTreeSet::new()),
         generation: AtomicU64::new(0),
         scope: Mutex::new(None),

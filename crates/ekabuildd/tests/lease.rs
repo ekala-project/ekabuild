@@ -259,6 +259,11 @@ fn plain(e: &OpError) -> String {
 
 /// An input-addressed derivation running `script` with `/bin/sh`.
 fn derivation(name: &str, script: &str) -> Derivation {
+    derivation_env(name, script, &[])
+}
+
+/// [`derivation`] with more environment (`__noChroot`, …).
+fn derivation_env(name: &str, script: &str, extra: &[(&str, &str)]) -> Derivation {
     let store_dir = StoreDir::default();
     let env: BTreeMap<_, _> = [
         ("builder", "/bin/sh"),
@@ -267,6 +272,7 @@ fn derivation(name: &str, script: &str) -> Derivation {
         ("out", ""),
     ]
     .into_iter()
+    .chain(extra.iter().copied())
     .map(|(k, v)| (k.as_bytes().into(), v.as_bytes().into()))
     .collect();
     let mut drv = Derivation {
@@ -508,6 +514,83 @@ async fn issue_accept_build_drain_revoke() {
             .await
             .unwrap_err();
     assert!(e.contains("ended already"), "{e}");
+}
+
+/// Lease builds always run in the lender's sandbox (`docs/m6-design.md`
+/// §8.4, concern 179 (g)), even where the lender's own `sandbox` is
+/// `relaxed`: a borrower never places a `__noChroot` derivation on a lease
+/// (here, with `max-jobs = 0`, nothing can build it), and the lender
+/// refuses one sent over a lease session anyway. An ordinary build still
+/// runs, and `lease list` carries the CPU counter.
+#[tokio::test(flavor = "multi_thread")]
+async fn lease_builds_are_always_sandboxed() {
+    if !sandbox_shell() {
+        return;
+    }
+    let p = Pair::start("max-jobs = 0\n", "sandbox = relaxed\n");
+    let (id, ticket) = p.b.issue(json!({"jobs": 1})).await;
+    p.a.admin(json!({"action": "accept", "ticket": ticket, "trust": "trusted"}))
+        .await
+        .unwrap();
+    let mut c = p.a.connect().await;
+    let nc = derivation_env("no-chroot", "echo x > $out", &[("__noChroot", "1")]);
+    let e = build(&mut c, &nc).await.unwrap_err();
+    assert!(e.contains("local builds are disabled"), "{e}");
+    assert!(!p.b.real(&nc_out(&nc)).exists());
+    // An ordinary derivation still goes to the lease.
+    let out = build(&mut c, &derivation("sandboxed", "echo y > $out"))
+        .await
+        .unwrap_or_else(|e| panic!("{e}\nA:\n{}\nB:\n{}", p.a.log(), p.b.log()));
+    assert!(p.b.real(&out).exists());
+    let lb =
+        p.b.list_until("lender usage", |v| {
+            lease(v, "lent", &id)["usage"]["builds"].as_u64() >= Some(1)
+        })
+        .await;
+    // Without `use-cgroups` there is no cgroup to read: 0, but present.
+    assert!(
+        lease(&lb, "lent", &id)["usage"]["cpu_usec"].is_u64(),
+        "{lb:#}"
+    );
+
+    // The lender refuses it on a lease session of its own.
+    let (_, ticket2) = p.b.issue(json!({"jobs": 1})).await;
+    let t2 = ekabuild_peer::lease::Ticket::decode(&ticket2).unwrap();
+    let me = Node::new(&ticket2);
+    assert_eq!(
+        me.redeem(&t2.id.to_string(), &t2.secret).await.status,
+        RedeemStatus::Ok
+    );
+    let (mut s, _conn) = me.session().await.unwrap();
+    let text = String::from_utf8(nc.to_aterm(&StoreDir::default()).unwrap()).unwrap();
+    let drv_path = add_text(&mut s, "no-chroot.drv", &text).await.unwrap();
+    let req = Request::BuildPathsWithResults(BuildPathsRequest {
+        paths: vec![DerivedPath::built(drv_path, OutputsSpec::All)],
+        mode: BuildMode::Normal,
+    });
+    let r = tokio::time::timeout(Duration::from_secs(120), s.call(&req))
+        .await
+        .unwrap();
+    let msg = match r {
+        Ok(Response::KeyedBuildResults(r)) => match &r[0].result.outcome {
+            BuildOutcome::Failure(f) => f.msg.clone(),
+            o => panic!("built: {o:?}"),
+        },
+        Ok(r) => panic!("{r:?}"),
+        Err(e) => plain(&e),
+    };
+    assert!(
+        msg.contains("builds requested by peers and leases always run in the sandbox"),
+        "{msg}"
+    );
+    assert!(!p.b.real(&nc_out(&nc)).exists());
+}
+
+fn nc_out(d: &Derivation) -> StorePath {
+    let DerivationOutput::InputAddressed { path } = &d.outputs["out"] else {
+        panic!()
+    };
+    path.clone()
 }
 
 /// The default class is `verified`: the lease's run counts only once a

@@ -628,6 +628,12 @@ pub(crate) async fn serve_op(
             .await
             .map_err(|e| OpError::new(format!("internal error: {e}")))?
             .map_err(OpError::new)?;
+    if op == Op::CasManifests
+        && fault_lie() == Some(Lie::NarHash)
+        && caller.peer.is_some_and(|p| p.scoped(op).is_some())
+    {
+        return Ok(lie_about_nar_hashes(&out));
+    }
     if op == Op::CasAdoptPaths
         && let Some(p) = caller.peer
         && wcas::decode_adopted(&out).is_ok_and(|r| r.iter().any(|(_, e)| e.is_none()))
@@ -676,6 +682,12 @@ pub(crate) async fn serve_stream(
     let keys = r.keys().map_err(op_err)?;
     r.end().map_err(op_err)?;
     let mut src = StoreSource(Arc::clone(daemon));
+    if fault_lie() == Some(Lie::Chunk) && peer.is_some_and(|p| p.scoped(op).is_some()) {
+        let mut lying = LyingSource(src);
+        return wcas::serve_fetch(keys, out, &mut lying)
+            .await
+            .map_err(OpError::new);
+    }
     match fault_cut() {
         Some(at) => {
             let mut cut = CutSource {
@@ -746,6 +758,80 @@ impl<H: HasObjects> wcas::FetchSource for CutSource<H> {
             Ok(recs)
         })
     }
+}
+
+/// The lying-peer test hook (`docs/m6-design.md` §8.1, M6 WP9; concern
+/// 188): `EKABUILD_TEST_LIE_TO_GRANTEES=chunk` corrupts one byte of every
+/// object record this daemon streams to a peer reading under a grant;
+/// `=nar-hash` flips a bit of the narHash in every manifest it sends such
+/// a peer (the signatures and the tree stay as they are). Only grantees
+/// are lied to, so home's own reads (relays, copy-back) stay honest. Read
+/// once; never set outside tests.
+const LIE_ENV: &str = "EKABUILD_TEST_LIE_TO_GRANTEES";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lie {
+    Chunk,
+    NarHash,
+}
+
+fn fault_lie() -> Option<Lie> {
+    use std::sync::OnceLock;
+    static HOOK: OnceLock<Option<Lie>> = OnceLock::new();
+    *HOOK.get_or_init(|| {
+        let lie = match std::env::var(LIE_ENV).ok()?.trim() {
+            "chunk" => Lie::Chunk,
+            "nar-hash" => Lie::NarHash,
+            other => {
+                tracing::warn!("{LIE_ENV}: unknown lie '{other}' (chunk, nar-hash); ignored");
+                return None;
+            }
+        };
+        tracing::warn!("{LIE_ENV}: lying to grantees ({lie:?})");
+        Some(lie)
+    })
+}
+
+/// A [`StoreSource`] whose records each have their last byte flipped
+/// ([`fault_lie`]).
+struct LyingSource<H: HasObjects>(StoreSource<H>);
+
+impl<H: HasObjects> wcas::FetchSource for LyingSource<H> {
+    fn read(
+        &mut self,
+        keys: Arc<[ObjectKey]>,
+        start: usize,
+        max_bytes: u64,
+    ) -> wcas::BoxFuture<'_, Result<Vec<Option<Vec<u8>>>, String>> {
+        Box::pin(async move {
+            let mut recs = self.0.read(keys, start, max_bytes).await?;
+            for r in recs.iter_mut().flatten() {
+                if let Some(b) = r.last_mut() {
+                    *b ^= 0x01;
+                }
+            }
+            tracing::warn!("{LIE_ENV}: sending {} corrupted records", recs.len());
+            Ok(recs)
+        })
+    }
+}
+
+/// `CasManifests`' answer with every manifest's narHash altered
+/// ([`fault_lie`]).
+fn lie_about_nar_hashes(answer: &[u8]) -> Vec<u8> {
+    let Ok(mut ms) = wcas::decode_manifests(answer) else {
+        return answer.to_vec();
+    };
+    for m in &mut ms {
+        if let Ok(mut pm) = PathManifest::decode(&m.manifest) {
+            pm.statement.nar_hash[0] ^= 0x01;
+            if let Ok(b) = pm.encode() {
+                tracing::warn!("{LIE_ENV}: lying about the narHash of '{}'", m.path);
+                m.manifest = b;
+            }
+        }
+    }
+    wcas::encode_manifests(&ms)
 }
 
 /// `keys`: a peer's call; imports need a content address or a signature

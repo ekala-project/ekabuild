@@ -645,6 +645,38 @@ fn unreadable_indirect_root_fails_closed() {
     assert!(store.is_valid(&c));
 }
 
+/// Concern 223: a GC whose reader bypasses permission checks (root, as
+/// upstream's daemon) logs a root even it cannot read and collects its
+/// paths, as upstream; one user's FUSE mount cannot block every GC.
+#[test]
+fn privileged_reader_collects_past_unreadable_root() {
+    use std::os::unix::fs::PermissionsExt;
+    if bypasses_permissions() {
+        eprintln!("skipped: running with permission bypass (root)");
+        return;
+    }
+    let (mut env, store, [_, _, _, c, d]) = chain();
+    let fuse = env.tmp.path().join("fuse");
+    std::fs::create_dir_all(&fuse).expect("mkdir");
+    std::os::unix::fs::symlink(full(&c), fuse.join("result")).expect("symlink");
+    env.layout
+        .add_indirect_root(&fuse.join("result"))
+        .expect("indirect root");
+    std::fs::set_permissions(&fuse, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+    env.layout.privileged_reader = Some(true);
+    let res = gc(&env, &store, whole(GcAction::DeleteDead));
+    std::fs::set_permissions(&fuse, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let res = res.expect("gc");
+    assert_eq!(res.paths, set(&[&c, &d]));
+    // The indirect root is kept (not dangling), as upstream.
+    assert_eq!(
+        std::fs::read_dir(env.layout.auto_roots_dir())
+            .expect("auto")
+            .count(),
+        1
+    );
+}
+
 /// An unreadable directory under `gcroots/` also fails closed.
 #[test]
 fn unreadable_gcroots_dir_fails_closed() {

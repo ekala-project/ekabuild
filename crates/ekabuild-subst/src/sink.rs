@@ -101,6 +101,63 @@ pub trait NarSink: Send + Sync + 'static {
         let _ = path;
         Ok(false)
     }
+
+    /// A download of `path` from `cache` (its NAR of `nar_size` bytes, or
+    /// its CAS objects) starts: what upstream reports as an
+    /// `actSubstitute` activity with an `actCopyPath` child
+    /// (`nix:src/libstore/build/store-object-substitution-goal.cc`,
+    /// `copyStorePath` in `nix:src/libstore/store-api.cc`). The returned
+    /// handle gets the NAR progress and is dropped when the attempt ends.
+    /// Unlike the other methods, called on the async runtime: it must not
+    /// block. The default reports nothing.
+    fn copy_started(
+        &self,
+        path: &StorePath,
+        cache: &str,
+        nar_size: u64,
+    ) -> Option<Arc<dyn CopyProgress>> {
+        let _ = (path, cache, nar_size);
+        None
+    }
+}
+
+/// Progress of one path's download ([`NarSink::copy_started`]). Must not
+/// block.
+pub trait CopyProgress: Send + Sync {
+    /// `done` of `total` NAR bytes received (upstream `act.progress(total,
+    /// narSize)`, a `resProgress` result).
+    fn progress(&self, done: u64, total: u64);
+}
+
+/// A [`NarIngest`] that reports the bytes written to a [`CopyProgress`],
+/// at most every 100 ms (and once complete, before the commit).
+pub(crate) struct CountingIngest {
+    pub(crate) inner: Box<dyn NarIngest>,
+    pub(crate) progress: Arc<dyn CopyProgress>,
+    pub(crate) done: u64,
+    pub(crate) total: u64,
+    pub(crate) last: std::time::Instant,
+}
+
+impl NarIngest for CountingIngest {
+    fn write(&mut self, data: &[u8]) -> Result<(), SinkError> {
+        self.inner.write(data)?;
+        self.done += data.len() as u64;
+        if self.last.elapsed() >= std::time::Duration::from_millis(100) {
+            self.last = std::time::Instant::now();
+            self.progress.progress(self.done, self.total);
+        }
+        Ok(())
+    }
+
+    fn commit(self: Box<Self>, verified: &VerifiedNar) -> Result<(), SinkError> {
+        self.progress.progress(self.done, self.total);
+        self.inner.commit(verified)
+    }
+
+    fn abort(self: Box<Self>, reason: &SubstError) {
+        self.inner.abort(reason)
+    }
 }
 
 /// [`Substituted::cache`](crate::Substituted::cache) of a path restored by

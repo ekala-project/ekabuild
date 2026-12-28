@@ -4,6 +4,7 @@
 //! ```text
 //! ekabuild lease issue  [--for 4h] [--jobs N] [--cores N] [--disk 20G]
 //!                       [--system S]... [--feature F]... [--addr HOST:PORT]...
+//!                       [--timeout 4h] [--max-silent-time 30m] [--max-log-size 64M]
 //! ekabuild lease accept TICKET|- [--trust verified|untrusted|trusted|trusted-unsigned]
 //!                       [--speed F] [--key NAME:KEY]
 //! ekabuild lease list   [--json]
@@ -78,6 +79,18 @@ pub(crate) struct IssueArgs {
     /// Addresses the borrower dials (default: the peer endpoint's).
     #[arg(long = "addr", value_name = "HOST:PORT")]
     addrs: Vec<String>,
+    /// Cap of the borrower's `timeout` per build (`30m`, `4h`; default:
+    /// this daemon's settings apply).
+    #[arg(long, value_name = "DURATION")]
+    timeout: Option<String>,
+    /// Cap of the borrower's `max-silent-time` (`10m`; default: this
+    /// daemon's).
+    #[arg(long = "max-silent-time", value_name = "DURATION")]
+    max_silent_time: Option<String>,
+    /// Cap of the borrower's `max-build-log-size` (`64M`; default: this
+    /// daemon's).
+    #[arg(long = "max-log-size", value_name = "SIZE")]
+    max_log_size: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -110,6 +123,14 @@ pub(crate) fn request(cmd: &LeaseCommand, stdin: impl FnOnce() -> String) -> Res
                 "systems": a.systems,
                 "features": a.features,
                 "addrs": a.addrs,
+                "timeout": a.timeout.as_deref().map(parse_duration).transpose()?.unwrap_or(0),
+                "max_silent_time": a
+                    .max_silent_time
+                    .as_deref()
+                    .map(parse_duration)
+                    .transpose()?
+                    .unwrap_or(0),
+                "max_log_size": a.max_log_size.as_deref().map(parse_size).transpose()?.unwrap_or(0),
             })
         }
         LeaseCommand::Accept(a) => {
@@ -199,6 +220,11 @@ fn secs(n: u64) -> String {
     }
 }
 
+/// CPU seconds from microseconds, one decimal (`12.3s`).
+fn cpu(usec: u64) -> String {
+    format!("{}.{}s", usec / 1_000_000, (usec % 1_000_000) / 100_000)
+}
+
 /// The table `ekabuild lease list` prints.
 pub(crate) fn render_list(v: &Value) -> String {
     let mut out = String::new();
@@ -216,13 +242,14 @@ pub(crate) fn render_list(v: &Value) -> String {
                 .as_str()
                 .map_or("-".to_owned(), |n| n[..n.len().min(10)].to_owned());
             out.push_str(&format!(
-                "  {} {:<9} left {:<7} borrower {:<10} jobs {} builds {} in {} out {} disk {}/{}\n",
+                "  {} {:<9} left {:<7} borrower {:<10} jobs {} builds {} cpu {} in {} out {} disk {}/{}\n",
                 s(&l["id"]),
                 s(&l["state"]),
                 secs(num(&l["remaining"])),
                 node,
                 num(&l["limits"]["jobs"]),
                 num(&l["usage"]["builds"]),
+                cpu(num(&l["usage"]["cpu_usec"])),
                 num(&l["usage"]["bytes_in"]),
                 num(&l["usage"]["bytes_out"]),
                 num(&l["usage"]["disk"]),
@@ -248,8 +275,9 @@ pub(crate) fn render_list(v: &Value) -> String {
             ));
             if b["usage"].is_object() {
                 out.push_str(&format!(
-                    " builds {} in {} out {}",
+                    " builds {} cpu {} in {} out {}",
                     num(&b["usage"]["builds"]),
+                    cpu(num(&b["usage"]["cpu_usec"])),
                     num(&b["usage"]["bytes_in"]),
                     num(&b["usage"]["bytes_out"]),
                 ));
@@ -335,9 +363,23 @@ mod tests {
             json!({
                 "action": "issue", "duration": 7200, "jobs": 4, "cores": 0,
                 "disk": 1u64 << 30, "systems": [], "features": [],
-                "addrs": ["10.0.0.1:7461"],
+                "addrs": ["10.0.0.1:7461"], "timeout": 0, "max_silent_time": 0,
+                "max_log_size": 0,
             })
         );
+        let caps = req(&[
+            "issue",
+            "--timeout",
+            "1h",
+            "--max-silent-time",
+            "10m",
+            "--max-log-size",
+            "64M",
+        ])
+        .unwrap();
+        assert_eq!(caps["timeout"], 3600);
+        assert_eq!(caps["max_silent_time"], 600);
+        assert_eq!(caps["max_log_size"], 64u64 << 20);
         assert_eq!(req(&["issue"]).unwrap()["duration"], 4 * 3600);
         assert!(req(&["issue", "--for", "2w"]).is_err());
         assert!(req(&["issue", "--disk", "1P"]).is_err());
@@ -366,7 +408,7 @@ mod tests {
         let v = json!({
             "lent": [{
                 "id": "ab", "state": "active", "remaining": 3700, "node": "0123456789abcdef",
-                "limits": {"jobs": 2, "disk": 0}, "usage": {"builds": 3, "bytes_in": 10, "bytes_out": 20, "disk": 10},
+                "limits": {"jobs": 2, "disk": 0}, "usage": {"builds": 3, "bytes_in": 10, "bytes_out": 20, "disk": 10, "cpu_usec": 12_345_678},
             }],
             "borrowed": [{
                 "executor": "lease:cd", "state": "draining", "remaining": 90, "lender": "fedcba9876543210",
@@ -375,7 +417,7 @@ mod tests {
         });
         assert_eq!(
             render_list(&v),
-            "lent:\n  ab active    left 61m     borrower 0123456789 jobs 2 builds 3 in 10 out 20 disk 10/-\n\
+            "lent:\n  ab active    left 61m     borrower 0123456789 jobs 2 builds 3 cpu 12.3s in 10 out 20 disk 10/-\n\
              borrowed:\n  lease:cd draining  left 90s     lender fedcba9876 ekalease2 trust verified\n"
         );
     }

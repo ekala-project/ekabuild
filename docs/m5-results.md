@@ -26,7 +26,7 @@ The tests share `nix/tests/remote-lib.nix`. Home (the orchestrator) runs `servic
 | `vm-remote-ekabuild` | Two ekabuildd builders over `ssh-ng://` (`ekabuild-cas-1`) | An 8 MiB home-only input is staged by CAS (`casStagedPaths`). After a one-byte edit, staging the new version sends **58–61 KB**. Of `inter → final`, only `final` comes home (by CAS): `inter` is not valid at home, and the builder's copy hashes to what `final` recorded. With `keep-intermediates = all` (a unit drop-in), the next chain's intermediate arrives home in the background. Imports are signed, and the store verifies |
 | `vm-remote-client-matrix` | See below | |
 
-Not covered by VM tests: `verified` agreement and disagreement (it is unit-tested, concern 162), and the iptables fault cases of §8.1 item 4 (mid-stage, mid-copy-back, remote GC between probe and build). The peer-loss cases above are the ones WP9 asked for.
+Added later (2026-12-27, concern 172): `vm-remote-faults` now also drops the link (iptables, IPv4 and IPv6) mid-stage and mid-copy-back, and runs remote GC between probe and build and in a loop during a build; `vm-remote-ekabuild` covers `verified` agreement, disagreement (`NotDeterministic`) and a trusted run winning a disagreement. Two bugs found by them are fixed: a copy-back cut mid-NAR was counted as a rejected import, and a dead pin connection lost the next run.
 
 ## Client matrix (§8.2, D4)
 

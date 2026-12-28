@@ -36,6 +36,11 @@
 #   capabilities. Install `nix/apparmor/ekabuildd` (it allows `userns,` for
 #   ekabuildd and ekabuild-sandbox) and load it with `apparmor_parser -r`.
 #   Binaries in /nix/store are covered by its default attachment paths;
+#   `subuid` also needs `newuidmap`/`newgidmap`, which Ubuntu ships in the
+#   `uidmap` package (not in the 24.04 cloud image; `apt install uidmap`);
+#   `useradd` already grants each user a 65536-id range;
+# - a relocated `storeDir` must exist before the first client connects (the
+#   C++ client resolves NIX_STORE_DIR before the socket starts the daemon);
 # - Docker: the default seccomp profile refuses `unshare(CLONE_NEWUSER)`
 #   and `mount` without CAP_SYS_ADMIN, and the default AppArmor profile
 #   (`docker-default`) denies mounts, so the sandbox probe fails. Run the

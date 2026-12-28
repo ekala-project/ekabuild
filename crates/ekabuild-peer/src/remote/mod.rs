@@ -1182,6 +1182,16 @@ macro_rules! remote_executor_impl {
                 &self,
                 job: &ekabuild_sched::executor::JobShape,
             ) -> Result<(), ekabuild_sched::executor::Rejection> {
+                // Peers and leases build only in their sandbox (the
+                // lender refuses `__noChroot`, `docs/m6-design.md` §8.4).
+                if job.no_chroot
+                    && matches!(
+                        self.machine.0.endpoint.transport,
+                        crate::remote::ssh::Transport::Iroh { .. }
+                    )
+                {
+                    return Err(ekabuild_sched::executor::Rejection::default());
+                }
                 self.machine.0.spec.eligible(job)
             }
 

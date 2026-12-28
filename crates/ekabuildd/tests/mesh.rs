@@ -1568,3 +1568,83 @@ async fn peer_fetch_cut_mid_transfer_resumes() {
         "the cut fetch sent {cut} bytes, the uncut one {whole}"
     );
 }
+
+// ---------------------------------------------------------------------
+// Relays (concern 166, D4): `peer-relays` and a machine's `relay=` through
+// a local iroh relay (`iroh-relay`'s server, a dev-dependency only).
+
+/// A local relay without TLS on loopback: the server and its `http://` URL.
+async fn local_relay() -> (iroh_relay::server::Server, String) {
+    let mut cfg = iroh_relay::server::ServerConfig::default();
+    cfg.relay = Some(iroh_relay::server::RelayConfig::new(
+        std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+    ));
+    let server = iroh_relay::server::Server::spawn(cfg).await.unwrap();
+    let url = format!("http://{}/", server.http_addr().unwrap());
+    (server, url)
+}
+
+/// Home knows B by node id and relay only (`ekabuild://<id>?relay=…`, no
+/// `addr=`), and has no `peer-relays` of its own: the machine's `relay=`
+/// alone must get the first packets to B, whose endpoint is homed on the
+/// relay by its `peer-relays`. The build runs on B and comes back; the
+/// relay saw both endpoints and forwarded datagrams between them. (On
+/// loopback iroh may then move the connection to a direct path; the VM
+/// test `vm-peers` blocks UDP between the peers, so there every byte goes
+/// through the relay.)
+#[tokio::test(flavor = "multi_thread")]
+async fn build_through_a_local_relay() {
+    if !sandbox_shell() {
+        return;
+    }
+    let (relay, url) = local_relay().await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut a = Peer::new(&dir.path().join("a"));
+    let mut b = Peer::new(&dir.path().join("b"));
+    let a_id = a.key("--peer-id");
+    let b_id = b.key("--peer-id");
+    let port = free_udp_port();
+    b.start_logged(
+        &format!(
+            "peer-listen = 127.0.0.1:{port}\npeer-relays = {url}\npeer-allow = {a_id}=build\n\
+             max-jobs = 1\nbuilders =\n"
+        ),
+        Some("info"),
+    );
+    let machine = format!("ekabuild://{b_id}?relay={url}");
+    a.start_logged(
+        &format!(
+            "max-jobs = 0\nbuilders = {machine} x86_64-linux - 1\n\
+             builder-trust = ekabuild://{b_id}=trusted-unsigned\n"
+        ),
+        Some("info"),
+    );
+
+    let mut c = a.connect().await;
+    let drv = derivation("over-a-relay", "echo built-via-relay > $out");
+    let drv_path = upload_drv(&mut c, &drv, &[]).await;
+    let r = build_drv(&mut c, &drv_path).await;
+    let BuildOutcome::Success(s) = &r.outcome else {
+        panic!("{r:?}\nhome:\n{}\nB:\n{}", a.log(), b.log())
+    };
+    let out = &s.built_outputs["out"].out_path;
+    assert_eq!(
+        std::fs::read_to_string(real(&a, out)).unwrap(),
+        "built-via-relay\n"
+    );
+    assert!(real(&b, out).exists(), "not built on B");
+
+    let m = &relay.metrics().server;
+    assert!(m.accepts.get() >= 2, "accepts {}", m.accepts.get());
+    assert!(
+        m.unique_client_keys.get() >= 2,
+        "unique keys {}",
+        m.unique_client_keys.get()
+    );
+    assert!(
+        m.send_packets_sent.get() > 0 && m.bytes_sent.get() > 0,
+        "nothing relayed: {} packets, {} bytes",
+        m.send_packets_sent.get(),
+        m.bytes_sent.get()
+    );
+}

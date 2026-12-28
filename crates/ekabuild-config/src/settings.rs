@@ -533,8 +533,9 @@ impl RemoteBuildSettings {
 /// Which relays an iroh endpoint uses (`peer-relays`).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum PeerRelays {
-    /// `none` (the default): direct addresses only; no third party is
-    /// contacted.
+    /// `none` (the default): no home relay; no third party is contacted,
+    /// except the relay a machine line names for its peer (`relay=`),
+    /// when dialling that peer.
     #[default]
     None,
     /// `default`: n0's public relays.

@@ -16,6 +16,10 @@ const RTM_NEWLINK: u16 = 16;
 const RTM_NEWROUTE: u16 = 24;
 const RTM_GETROUTE: u16 = 26;
 const RTM_NEWRULE: u16 = 32;
+const RTM_NEWADDR: u16 = 20;
+const RTM_GETADDR: u16 = 22;
+const IFA_ADDRESS: u16 = 1;
+const IFA_LOCAL: u16 = 2;
 const NLMSG_ERROR: u16 = 2;
 const NLMSG_DONE: u16 = 3;
 const NLM_F_REQUEST: u16 = 1;
@@ -88,10 +92,21 @@ impl Prefix {
         }
     }
     const fn v6(first: u16, len: u8) -> Self {
+        Self::v6s([first, 0, 0], len)
+    }
+    const fn v6s(s: [u16; 3], len: u8) -> Self {
         Self {
-            addr: IpAddr::V6(Ipv6Addr::new(first, 0, 0, 0, 0, 0, 0, 0)),
+            addr: IpAddr::V6(Ipv6Addr::new(s[0], s[1], s[2], 0, 0, 0, 0, 0)),
             len,
         }
+    }
+    /// One address.
+    const fn host(addr: IpAddr) -> Self {
+        let len = match addr {
+            IpAddr::V4(_) => 32,
+            IpAddr::V6(_) => 128,
+        };
+        Self { addr, len }
     }
 }
 
@@ -99,7 +114,10 @@ impl Prefix {
 /// (concern 196, `docs/m6-design.md` §8.4): loopback, RFC 1918 private,
 /// RFC 6598 shared (CGNAT, e.g. tailnets), link-local (cloud metadata),
 /// IETF protocol assignments, benchmarking, multicast and reserved IPv4;
-/// IPv6 unique-local, site-local, link-local and multicast. IPv4-mapped
+/// IPv6 unique-local, site-local, link-local and multicast, and the NAT64
+/// prefixes (the well-known `64:ff9b::/96`, RFC 6052, and the local-use
+/// `64:ff9b:1::/48`, RFC 8215), through which a NAT64 gateway would reach
+/// any IPv4 address, private ones included (concern 201). IPv4-mapped
 /// IPv6 destinations are routed as IPv4.
 pub(super) const PRIVATE: &[Prefix] = &[
     Prefix::v4([0, 0, 0, 0], 8),
@@ -117,6 +135,8 @@ pub(super) const PRIVATE: &[Prefix] = &[
     Prefix::v6(0xfe80, 10),
     Prefix::v6(0xfec0, 10),
     Prefix::v6(0xff00, 8),
+    Prefix::v6s([0x64, 0xff9b, 0], 96),
+    Prefix::v6s([0x64, 0xff9b, 1], 48),
 ];
 
 /// The priority of the DNS forwarder's exception, and of the prohibit
@@ -269,6 +289,104 @@ fn request(fd: &rustix::fd::OwnedFd, req: &[u8]) -> Result<(), Errno> {
     }
 }
 
+/// `RTM_GETADDR` dump of every family.
+pub(super) fn addr_dump_request(seq: u32) -> Vec<u8> {
+    let mut m = Vec::with_capacity(24);
+    put_header(&mut m, RTM_GETADDR, NLM_F_REQUEST | NLM_F_DUMP, seq);
+    m.extend_from_slice(&[0u8; 8]); // struct ifaddrmsg, AF_UNSPEC
+    finish(m)
+}
+
+/// The interface addresses in a dump's messages (`IFA_LOCAL` if present,
+/// else `IFA_ADDRESS`), and whether the dump is done.
+pub(super) fn parse_addrs(buf: &[u8], out: &mut Vec<IpAddr>) -> Result<bool, Errno> {
+    let mut rest = buf;
+    while rest.len() >= 16 {
+        let len = u32::from_ne_bytes([rest[0], rest[1], rest[2], rest[3]]) as usize;
+        if len < 16 || len > rest.len() {
+            return Err(Errno::PROTO);
+        }
+        let ty = u16::from_ne_bytes([rest[4], rest[5]]);
+        let whole = &rest[..len];
+        let msg = &rest[16..len];
+        rest = &rest[len.next_multiple_of(4).min(rest.len())..];
+        match ty {
+            NLMSG_DONE => return Ok(true),
+            NLMSG_ERROR => {
+                return match parse_ack(whole)? {
+                    0 => Ok(true),
+                    e => Err(Errno::from_raw_os_error(e)),
+                };
+            }
+            RTM_NEWADDR if msg.len() >= 8 => {}
+            _ => continue,
+        }
+        let family = msg[0];
+        let (mut local, mut address) = (None, None);
+        let mut attrs = &msg[8..];
+        while attrs.len() >= 4 {
+            let alen = usize::from(u16::from_ne_bytes([attrs[0], attrs[1]]));
+            if alen < 4 || alen > attrs.len() {
+                break;
+            }
+            let aty = u16::from_ne_bytes([attrs[2], attrs[3]]);
+            let payload = &attrs[4..alen];
+            match aty {
+                IFA_LOCAL => local = Some(payload),
+                IFA_ADDRESS => address = Some(payload),
+                _ => {}
+            }
+            attrs = &attrs[alen.next_multiple_of(4).min(attrs.len())..];
+        }
+        let addr = match (family, local.or(address)) {
+            (AF_INET, Some(&[a, b, c, d])) => IpAddr::V4(Ipv4Addr::new(a, b, c, d)),
+            (AF_INET6, Some(d)) if d.len() == 16 => {
+                let mut o = [0u8; 16];
+                o.copy_from_slice(d);
+                IpAddr::V6(Ipv6Addr::from(o))
+            }
+            _ => continue,
+        };
+        out.push(addr);
+    }
+    Ok(false)
+}
+
+/// The addresses of this network namespace's interfaces.
+fn addresses(fd: &rustix::fd::OwnedFd) -> Result<Vec<IpAddr>, Errno> {
+    rustix::net::sendto(
+        fd,
+        &addr_dump_request(1),
+        SendFlags::empty(),
+        &SocketAddrNetlink::new(0, 0),
+    )?;
+    let mut out = Vec::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let (n, _) = rustix::net::recv(fd, &mut buf[..], RecvFlags::empty())?;
+        if n == 0 || parse_addrs(&buf[..n], &mut out)? {
+            return Ok(out);
+        }
+    }
+}
+
+/// What the host itself is reachable at, read in the host's network
+/// namespace before the build's exists (concern 201): every address of
+/// every interface (as a /32 or /128) and every directly connected prefix
+/// of its main table, on any interface, not only the one `pasta` copies.
+/// Without them a peer's build could reach the lender's services on its
+/// other public addresses, and networks on its other interfaces, through
+/// `pasta`'s default route. Prefixes already in [`PRIVATE`] are left out.
+pub(super) fn host_prefixes() -> Result<Vec<Prefix>, Errno> {
+    let fd = netlink_socket()?;
+    let mut out: Vec<Prefix> = addresses(&fd)?.into_iter().map(Prefix::host).collect();
+    out.extend(onlink_prefixes(&fd)?);
+    out.retain(|p| !PRIVATE.iter().any(|q| q.contains(p)));
+    out.sort();
+    out.dedup();
+    Ok(out)
+}
+
 /// The on-link prefixes of this network namespace's main table: after
 /// `pasta --config-net`, the host's LAN subnets as `pasta` copied them.
 fn onlink_prefixes(fd: &rustix::fd::OwnedFd) -> Result<Vec<Prefix>, Errno> {
@@ -291,14 +409,17 @@ fn onlink_prefixes(fd: &rustix::fd::OwnedFd) -> Result<Vec<Prefix>, Errno> {
 /// The egress policy of a peer's or lease's fixed-output build under
 /// `pasta` (concern 196), in its network namespace once `pasta` has
 /// configured it: `prohibit` rules (`EACCES` on `connect`) for
-/// [`PRIVATE`] and every on-link prefix (the lender's LAN, whatever its
-/// addresses), after an exception for `dns_forward`, `pasta`'s DNS
+/// [`PRIVATE`], every on-link prefix (the lender's LAN, whatever its
+/// addresses) and `host` (the host's own addresses and connected prefixes,
+/// [`host_prefixes`]), after an exception for `dns_forward`, `pasta`'s DNS
 /// forwarder. Stage 1 holds `CAP_NET_ADMIN` over the namespace through its
-/// user namespace; the builder does not, so it cannot remove them. Returns
-/// the prefixes blocked.
-pub(super) fn block_private(dns_forward: Ipv4Addr) -> Result<Vec<Prefix>, Errno> {
+/// user namespace; the builder does not, so it cannot remove them. The
+/// namespace's own address (the one `pasta` copied) stays local: the local
+/// table's rule comes first. Returns the prefixes blocked.
+pub(super) fn block_private(dns_forward: Ipv4Addr, host: &[Prefix]) -> Result<Vec<Prefix>, Errno> {
     let fd = netlink_socket()?;
     let mut blocked: Vec<Prefix> = PRIVATE.to_vec();
+    blocked.extend(host.iter().copied());
     blocked.extend(
         onlink_prefixes(&fd)?
             .into_iter()
@@ -441,6 +562,60 @@ mod tests {
         done.extend_from_slice(&0i32.to_ne_bytes());
         let done = finish(done);
         assert_eq!(parse_onlink_routes(&done, &mut out), Ok(true));
+    }
+
+    fn addr_msg(family: u8, attrs: &[(u16, &[u8])]) -> Vec<u8> {
+        let mut m = Vec::new();
+        put_header(&mut m, RTM_NEWADDR, 2, 1);
+        m.extend_from_slice(&[family, 24, 0, 0]);
+        m.extend_from_slice(&2u32.to_ne_bytes());
+        for (ty, p) in attrs {
+            put_attr(&mut m, *ty, p);
+        }
+        finish(m)
+    }
+
+    #[test]
+    fn interface_addresses() {
+        let m = addr_dump_request(5);
+        assert_eq!(m.len(), 24);
+        assert_eq!(&m[4..6], &22u16.to_ne_bytes());
+        assert_eq!(&m[6..8], &(1u16 | 0x300).to_ne_bytes());
+        let mut v6 = [0u8; 16];
+        v6[0..4].copy_from_slice(&[0x20, 0x01, 0x0d, 0xb8]);
+        v6[15] = 7;
+        let mut dump = Vec::new();
+        // Point-to-point: IFA_LOCAL is ours, IFA_ADDRESS the peer's.
+        dump.extend(addr_msg(
+            AF_INET,
+            &[
+                (IFA_ADDRESS, &[198, 51, 100, 9]),
+                (IFA_LOCAL, &[203, 0, 113, 5]),
+            ],
+        ));
+        dump.extend(addr_msg(AF_INET6, &[(IFA_ADDRESS, &v6)]));
+        let mut out = Vec::new();
+        assert_eq!(parse_addrs(&dump, &mut out), Ok(false));
+        assert_eq!(
+            out,
+            vec![
+                IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5)),
+                IpAddr::V6(Ipv6Addr::from(v6))
+            ]
+        );
+        assert_eq!(Prefix::host(out[0]), Prefix::v4([203, 0, 113, 5], 32));
+        assert_eq!(Prefix::host(out[1]).len, 128);
+    }
+
+    #[test]
+    fn nat64_is_private() {
+        let nat64: IpAddr = "64:ff9b::a00:1".parse().unwrap();
+        let local_use: IpAddr = "64:ff9b:1:2::c0a8:101".parse().unwrap();
+        for a in [nat64, local_use] {
+            assert!(PRIVATE.iter().any(|p| p.contains(&Prefix::host(a))), "{a}");
+        }
+        let public: IpAddr = "2606:4700::1".parse().unwrap();
+        assert!(!PRIVATE.iter().any(|p| p.contains(&Prefix::host(public))));
     }
 
     #[test]

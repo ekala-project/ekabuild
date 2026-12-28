@@ -155,6 +155,14 @@ fn supervise_spec(
         crate::Isolation::None => None,
     }
     .transpose()?;
+    // Peers' and leases' builds: what the host is reachable at, read
+    // before we leave its network namespace (concern 201).
+    let host_prefixes = match &spec.isolation {
+        crate::Isolation::Namespaces(ns) if ns.pasta.as_ref().is_some_and(|p| p.block_private) => {
+            pasta::host_prefixes()?
+        }
+        _ => Vec::new(),
+    };
     if let Some(slot) = slot {
         slot.enter()?;
     }
@@ -165,7 +173,7 @@ fn supervise_spec(
     };
     if let crate::Isolation::Namespaces(ns) = &spec.isolation
         && ns.pasta.as_ref().is_some_and(|p| p.block_private)
-        && let Err(e) = pasta::block_private()
+        && let Err(e) = pasta::block_private(&host_prefixes)
     {
         pasta::stop(&pasta_pids);
         return Err(e);

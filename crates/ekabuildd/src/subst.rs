@@ -131,6 +131,16 @@ impl SubstPool {
         }
     }
 
+    /// Persists HTTP caches' narinfo lookups and `nix-cache-info` in
+    /// `path` (concerns 26, 95); a failure only logs a warning.
+    pub(crate) fn attach_narinfo_disk_cache(&self, path: &std::path::Path) {
+        if let Some(shared) = &self.shared
+            && let Err(e) = shared.attach_narinfo_disk_cache(path)
+        {
+            tracing::warn!("the narinfo cache stays in memory only: {e}");
+        }
+    }
+
     /// The substituter for a session with `settings`, or `None` if it
     /// does not substitute (`substitute = false`, or no substituters).
     /// Without one, the cold tier is not used either (Decision 31).
@@ -220,6 +230,8 @@ struct DaemonSink {
     cas: bool,
     /// The session's `cas-cold-tier`.
     cold: bool,
+    /// Where downloads are reported to the client (concern 39).
+    log: Captured,
 }
 
 /// Free bytes of the file system holding `path` (for unprivileged
@@ -294,6 +306,15 @@ struct RepairSink {
 }
 
 impl NarSink for RepairSink {
+    fn copy_started(
+        &self,
+        path: &StorePath,
+        cache: &str,
+        nar_size: u64,
+    ) -> Option<Arc<dyn ekabuild_subst::CopyProgress>> {
+        self.inner.copy_started(path, cache, nar_size)
+    }
+
     fn is_valid(&self, path: &StorePath) -> Result<bool, SinkError> {
         if *path == self.target {
             return Ok(false);
@@ -456,6 +477,16 @@ impl NarIngest for RepairIngest {
 impl NarSink for DaemonSink {
     fn is_valid(&self, path: &StorePath) -> Result<bool, SinkError> {
         self.daemon.is_valid(path).map_err(sink_err)
+    }
+
+    fn copy_started(
+        &self,
+        path: &StorePath,
+        cache: &str,
+        _nar_size: u64,
+    ) -> Option<Arc<dyn ekabuild_subst::CopyProgress>> {
+        self.log
+            .copy_started(self.daemon.print(path), cache.to_owned())
     }
 
     fn begin(&self, info: &ValidPathInfo) -> Result<Option<Box<dyn NarIngest>>, SinkError> {
@@ -864,6 +895,7 @@ impl SubstCx {
             optimise: crate::optimise::auto_optimise(&self.settings),
             cas: self.settings.cas_substitution,
             cold: self.settings.cas_cold_tier,
+            log: Arc::clone(&self.log),
         })
     }
 
@@ -918,6 +950,7 @@ impl SubstCx {
                 optimise: crate::optimise::auto_optimise(&self.settings),
                 cas: false,
                 cold: false,
+                log: Arc::clone(&self.log),
             },
             target: path.clone(),
         });

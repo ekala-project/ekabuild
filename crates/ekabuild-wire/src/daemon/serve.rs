@@ -330,19 +330,19 @@ async fn perform_op<H: OpHandler>(
         },
     };
 
-    let mut payload = match &req {
-        Request::AddToStore(_) if v.at_least(1, 25) => Payload::framed(reader, limits.max_frame),
-        Request::AddToStore(_) => Payload::raw_nar(reader, limits.max_raw_nar),
-        Request::AddToStoreNar(a) => match buffered_nar {
-            Some(nar) => Payload::buffered(nar),
-            None if v.at_least(1, 23) => Payload::framed(reader, limits.max_frame),
-            None => Payload::tunnel(reader, logger.chan.clone(), a.info.info.nar_size),
-        },
-        Request::AddMultipleToStore(_)
-        | Request::AddBuildLog(_)
-        | Request::AddToStoreScanning(_)
-        | Request::Private(_) => Payload::framed(reader, limits.max_frame),
-        _ => Payload::empty(),
+    // Builds read no payload: while one runs, the connection is watched
+    // for the client hanging up, which cancels it ([`hung_up`]).
+    let builds = matches!(
+        req,
+        Request::BuildPaths(_) | Request::BuildPathsWithResults(_) | Request::BuildDerivation(_)
+    );
+    let (mut payload, watch) = if builds {
+        (Payload::empty(), Some(reader))
+    } else {
+        (
+            open_payload(&req, reader, v, limits, logger, buffered_nar),
+            None,
+        )
     };
 
     // A private op with a streamed response: the request, `STDERR_LAST`,
@@ -360,9 +360,19 @@ async fn perform_op<H: OpHandler>(
         _ => None,
     };
 
-    let outcome = match denied.or_else(|| late_check(&req, trusted, private_ok)) {
-        Some(e) => Err(e),
-        None => dispatch(handler, cx, req, &mut payload).await,
+    let outcome = match (
+        denied.or_else(|| late_check(&req, trusted, private_ok)),
+        watch,
+    ) {
+        (Some(e), _) => Err(e),
+        (None, Some(r)) => tokio::select! {
+            o = dispatch(handler, cx, req, &mut payload) => o,
+            () = hung_up(r) => {
+                tracing::debug!("the client hung up during {op:?}: cancelled");
+                return Ok(Next::Close(ServeError::Wire(WireError::Truncated)));
+            }
+        },
+        (None, None) => dispatch(handler, cx, req, &mut payload).await,
     };
 
     // Skip what the handler didn't read (`~FramedSource`, `EnsureRead`).
@@ -406,6 +416,49 @@ async fn perform_op<H: OpHandler>(
                 Ok(Next::Continue)
             }
         }
+    }
+}
+
+/// The payload reader of `req` (none for most operations).
+fn open_payload<'a>(
+    req: &Request,
+    reader: &'a mut ConnReader,
+    v: &crate::version::WorkerVersion,
+    limits: super::Limits,
+    logger: &Logger,
+    buffered_nar: Option<Vec<u8>>,
+) -> Payload<'a> {
+    match req {
+        Request::AddToStore(_) if v.at_least(1, 25) => Payload::framed(reader, limits.max_frame),
+        Request::AddToStore(_) => Payload::raw_nar(reader, limits.max_raw_nar),
+        Request::AddToStoreNar(a) => match buffered_nar {
+            Some(nar) => Payload::buffered(nar),
+            None if v.at_least(1, 23) => Payload::framed(reader, limits.max_frame),
+            None => Payload::tunnel(reader, logger.chan.clone(), a.info.info.nar_size),
+        },
+        Request::AddMultipleToStore(_)
+        | Request::AddBuildLog(_)
+        | Request::AddToStoreScanning(_)
+        | Request::Private(_) => Payload::framed(reader, limits.max_frame),
+        _ => Payload::empty(),
+    }
+}
+
+/// Resolves when the client has hung up: end of file or an error on the
+/// connection while an operation that reads nothing more from it runs.
+/// Upstream's daemon watches the connection for `POLLHUP` and interrupts
+/// the operation, cancelling its builds (`MonitorFdHup` in
+/// `nix:src/libstore/daemon.cc`,
+/// `nix:src/libutil/unix/include/nix/util/monitor-fd.hh`); end of file is
+/// the transport-independent equivalent here (sockets, `--stdio`, iroh
+/// streams), so a client that only shuts down its write side counts as
+/// gone too. Bytes the client sends meanwhile are left for the next
+/// operation.
+async fn hung_up(r: &mut ConnReader) {
+    use tokio::io::AsyncBufReadExt;
+    match r.fill_buf().await {
+        Ok([]) | Err(_) => {}
+        Ok(_) => std::future::pending().await,
     }
 }
 

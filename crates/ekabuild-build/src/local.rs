@@ -146,6 +146,11 @@ pub struct BuiltinSettings {
 /// Temp-roots paths in the requesting client's session (blocking).
 pub type RootsFn = Arc<dyn Fn(&[StorePath]) + Send + Sync>;
 
+/// Told a finished build's CPU time from its cgroup (`cpu.stat` user +
+/// system, microseconds): a lease's usage counter (`docs/m6-design.md`
+/// §3.3).
+pub type CpuFn = Arc<dyn Fn(u64) + Send + Sync>;
+
 /// The requesting client's settings for a build, passed through
 /// [`ekabuild_sched::RequestOptions::context`] as an `Arc<JobSettings>`.
 #[derive(Clone, Default)]
@@ -190,6 +195,14 @@ pub struct JobSettings {
     /// `fod-network` (Decision 27): the network of fixed-output and impure
     /// builds in the namespace sandbox.
     pub fod_network: FodNetwork,
+    /// A build requested by a peer or a lease (`docs/m6-design.md` §2.6,
+    /// §8.4): always in the namespace sandbox, whatever `sandbox` says,
+    /// and a `__noChroot` derivation is refused.
+    pub peer_job: bool,
+    /// Told the CPU time of each build that ran with a cgroup (a lease's
+    /// usage; `None` otherwise). Builds without a cgroup (`use-cgroups`
+    /// off) report nothing, as upstream reports no CPU times then.
+    pub cpu_usage: Option<CpuFn>,
 }
 
 /// The `fod-network` setting (Decision 27; `docs/m7-design.md` M7b WP6).
@@ -669,7 +682,19 @@ fn prepare(
 
     // Sandboxing (`makeDerivationBuilder`, BE §3.1).
     let no_chroot = options.no_chroot;
-    let mut use_chroot = match settings.sandbox {
+    if settings.peer_job && no_chroot {
+        return Err(misc(format!(
+            "derivation {} has '__noChroot' set, but builds requested by peers and leases \
+             always run in the sandbox",
+            magenta(format!("'{pdrv}'"))
+        )));
+    }
+    let mode = if settings.peer_job {
+        SandboxMode::Enabled
+    } else {
+        settings.sandbox
+    };
+    let mut use_chroot = match mode {
         SandboxMode::Enabled => {
             if no_chroot {
                 return Err(misc(format!(
@@ -1733,6 +1758,9 @@ async fn run(inner: Arc<Inner>, job: BuildJob, grant: Grant, events: EventSink) 
             .ok()
             .flatten(),
     };
+    if let (Some(f), Some(cg)) = (&settings.cpu_usage, cg_stats) {
+        f(cg.cpu_user_usec.unwrap_or(0) + cg.cpu_system_usec.unwrap_or(0));
+    }
     // `stopDaemon`: the builder is gone, so are its connections.
     if let Some(h) = recursive_handle.take() {
         h.stop().await;

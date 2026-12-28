@@ -19,7 +19,9 @@ use ekabuild_core::{
 };
 use ekabuild_subst::signing::{SecretKey, sign};
 use ekabuild_subst::{Compression, NarInfo};
-use ekabuild_wire::daemon::{BuildPathsRequest, QueryValidPathsRequest, Request, Response};
+use ekabuild_wire::daemon::{
+    BuildPathsRequest, QueryValidPathsRequest, Request, Response, StderrMessage,
+};
 use ekabuild_wire::worker::BuildMode;
 
 fn key() -> SecretKey {
@@ -134,6 +136,78 @@ fn git_blob(contents: &[u8]) -> Hash {
     Hash::from_digest(HashAlgo::Sha1, &h.finalize()).unwrap()
 }
 
+/// Each of `paths` (with its NAR size) was reported as an `actSubstitute`
+/// activity (fields: path, cache) with an `actCopyPath` child (`copying
+/// path '…' from '…'`; fields: path, cache, `local`) whose last progress
+/// result is complete, and both were stopped.
+fn check_copy_activities(
+    msgs: &[StderrMessage],
+    sd: &StoreDir,
+    uri: &str,
+    paths: &[(&StorePath, usize)],
+) {
+    use ekabuild_wire::daemon::{ActivityType, Field, ResultType};
+    for (p, size) in paths {
+        let shown = sd.display(p);
+        let want = vec![Field::String(shown.clone()), Field::String(uri.to_owned())];
+        let subst = msgs
+            .iter()
+            .find_map(|m| match m {
+                StderrMessage::StartActivity {
+                    id,
+                    ty,
+                    fields,
+                    parent: 0,
+                    ..
+                } if *ty == ActivityType::SUBSTITUTE && *fields == want => Some(*id),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("no actSubstitute for {shown}: {msgs:?}"));
+        let copy = msgs
+            .iter()
+            .find_map(|m| match m {
+                StderrMessage::StartActivity {
+                    id,
+                    ty,
+                    text,
+                    fields,
+                    parent,
+                    ..
+                } if *ty == ActivityType::COPY_PATH && *parent == subst => {
+                    assert_eq!(text, &format!("copying path '{shown}' from '{uri}'"));
+                    let mut want = want.clone();
+                    want.push(Field::String("local".into()));
+                    assert_eq!(fields, &want);
+                    Some(*id)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("no actCopyPath for {shown}"));
+        let last = msgs
+            .iter()
+            .filter_map(|m| match m {
+                StderrMessage::Result { id, ty, fields } if *id == copy => {
+                    assert_eq!(*ty, ResultType::PROGRESS);
+                    Some(fields.clone())
+                }
+                _ => None,
+            })
+            .next_back()
+            .expect("progress");
+        let n = *size as u64;
+        assert_eq!(
+            last,
+            vec![Field::Int(n), Field::Int(n), Field::Int(0), Field::Int(0)]
+        );
+        for id in [copy, subst] {
+            assert!(
+                msgs.iter()
+                    .any(|m| matches!(m, StderrMessage::StopActivity(s) if *s == id))
+            );
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn substitutes_closures_and_answers_queries() {
     let cache = Cache::new();
@@ -225,8 +299,22 @@ async fn substitutes_closures_and_answers_queries() {
     assert_eq!(m.download_size, ni_p.file_size + ni_q.file_size);
     assert_eq!(m.nar_size, (np.len() + nq.len()) as u64);
 
-    // EnsurePath substitutes the closure, references first.
-    c.call(&Request::EnsurePath(p.clone())).await.unwrap();
+    // EnsurePath substitutes the closure, references first, reporting
+    // each download as upstream's `actSubstitute` with an `actCopyPath`
+    // child and its progress (concern 39).
+    let req = Request::EnsurePath(p.clone());
+    c.send(&req).await;
+    let (msgs, err) = c.messages().await;
+    assert!(err.is_none(), "{err:?}");
+    Response::read(
+        req.op(),
+        &c.ctx,
+        &mut c.r,
+        ekabuild_wire::aio::ReadLimits::default(),
+    )
+    .await
+    .unwrap();
+    check_copy_activities(&msgs, &sd, &cache.uri(), &[(&q, nq.len()), (&p, np.len())]);
     assert!(c.is_valid(&q).await && c.is_valid(&p).await);
     assert_eq!(c.nar_from_path(&p).await, np);
     assert_eq!(c.nar_from_path(&q).await, nq);

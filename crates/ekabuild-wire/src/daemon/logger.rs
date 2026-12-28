@@ -480,6 +480,8 @@ struct LogState {
     pending: VecDeque<Vec<u8>>,
     pending_bytes: usize,
     dropped: u64,
+    /// Of `dropped`, how many were already reported.
+    dropped_reported: u64,
 }
 
 impl LogState {
@@ -504,6 +506,19 @@ pub(crate) struct Channel {
     state: Mutex<LogState>,
     verbosity: AtomicU8,
     version: WorkerVersion,
+}
+
+impl Drop for Channel {
+    /// Drops never followed by another operation are only logged here.
+    fn drop(&mut self) {
+        let st = self.state.get_mut().unwrap_or_else(|e| e.into_inner());
+        let n = st.dropped - st.dropped_reported;
+        if n > 0 {
+            tracing::warn!(
+                "client connection: {n} log message(s) were dropped (queue full) and never sent"
+            );
+        }
+    }
 }
 
 /// Handle for sending log messages to the client from an operation
@@ -559,6 +574,33 @@ impl Logger {
     /// Messages dropped because the queue was full.
     pub fn dropped_messages(&self) -> u64 {
         self.state().dropped
+    }
+
+    /// The `STDERR_NEXT` warning for drops not reported yet, marking them
+    /// reported; also logged to the daemon's log. Upstream's queue
+    /// (`TunnelLogger::enqueueMsg`, `nix:src/libstore/daemon.cc`) is
+    /// unbounded and never drops, so this line has no upstream twin; it
+    /// keeps the client from silently missing messages (concern 9).
+    fn take_dropped_report(&self, st: &mut LogState) -> Option<Vec<u8>> {
+        let n = st.dropped - st.dropped_reported;
+        if n == 0 {
+            return None;
+        }
+        st.dropped_reported = st.dropped;
+        let text = format!(
+            "{n} log message(s) were dropped: more than {MAX_PENDING_MESSAGES} messages or \
+             {} MiB were logged while no operation was running",
+            MAX_PENDING_BYTES >> 20
+        );
+        tracing::warn!("client connection: {text}");
+        if Verbosity::Warn > self.verbosity() {
+            return None;
+        }
+        let mut buf = Vec::new();
+        StderrMessage::Next(format!("{}{text}\n", Verbosity::Warn.prefix()))
+            .encode(&self.chan.version, &mut buf)
+            .ok()?;
+        Some(buf)
     }
 
     /// Send a message now if the stderr phase is open, otherwise queue it
@@ -669,14 +711,19 @@ impl Logger {
     /// the queued messages.
     pub(crate) async fn start_work(&self) -> io::Result<()> {
         let mut w = self.chan.writer.lock().await;
-        let pending = {
+        let (pending, dropped) = {
             let mut st = self.state();
             st.can_send = true;
             st.pending_bytes = 0;
-            std::mem::take(&mut st.pending)
+            let dropped = self.take_dropped_report(&mut st);
+            (std::mem::take(&mut st.pending), dropped)
         };
         let res = async {
             for msg in pending {
+                w.write_all(&msg).await?;
+            }
+            // The drops came after the queued messages.
+            if let Some(msg) = dropped {
                 w.write_all(&msg).await?;
             }
             w.flush().await
@@ -765,6 +812,39 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn dropped_messages_are_reported() {
+        let (client, server) = tokio::io::duplex(64 << 20);
+        let w: ConnWriter = BufWriter::new(Box::new(server));
+        let v = WorkerVersion::new(1, 38);
+        let logger = Logger::new(w, v.clone(), Verbosity::Info);
+        // Outside the stderr phase: queued up to the cap, then dropped.
+        for i in 0..MAX_PENDING_MESSAGES + 3 {
+            logger.log(Verbosity::Info, &format!("m{i}")).await;
+        }
+        assert_eq!(logger.dropped_messages(), 3);
+        logger.start_work().await.unwrap();
+        // Reported once only.
+        logger.start_work().await.unwrap();
+        drop(logger);
+        let mut r = client;
+        let mut got = Vec::new();
+        loop {
+            match StderrMessage::read(&mut r, &v, 1 << 20).await {
+                Ok(StderrMessage::Next(s)) => got.push(s),
+                Ok(m) => panic!("unexpected {m:?}"),
+                Err(_) => break,
+            }
+        }
+        assert_eq!(got.len(), MAX_PENDING_MESSAGES + 1);
+        assert_eq!(got[0], "m0\n");
+        let last = got.last().unwrap();
+        assert!(
+            last.contains("warning") && last.contains("3 log message(s) were dropped"),
+            "{last}"
+        );
     }
 
     #[test]

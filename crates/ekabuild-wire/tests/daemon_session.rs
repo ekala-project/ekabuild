@@ -209,9 +209,22 @@ impl OpHandler for Mock {
         Ok(false)
     }
 
-    async fn build_paths(&mut self, _: &OpContext, _: BuildPathsRequest) -> OpResult<()> {
+    async fn build_paths(&mut self, _: &OpContext, r: BuildPathsRequest) -> OpResult<()> {
         self.call("build_paths");
-        Err(OpError::new("building is not implemented yet (M3)"))
+        if r.paths.is_empty() {
+            return Err(OpError::new("building is not implemented yet (M3)"));
+        }
+        // A build that never ends: dropping it (the client hung up)
+        // records "build_paths dropped".
+        struct OnDrop(Mock);
+        impl Drop for OnDrop {
+            fn drop(&mut self) {
+                self.0.call("build_paths dropped");
+            }
+        }
+        let _guard = OnDrop(self.clone());
+        std::future::pending::<()>().await;
+        Ok(())
     }
 
     async fn register_drv_output(&mut self, _: &OpContext, _: Realisation) -> OpResult<()> {
@@ -1056,6 +1069,42 @@ async fn pipelined_requests() {
     }
     drop(c);
     server.await.unwrap().unwrap();
+}
+
+/// A client that hangs up while a build runs cancels it: the operation's
+/// future is dropped (upstream's `MonitorFdHup`), and the connection ends.
+#[tokio::test]
+async fn hangup_during_a_build_cancels_it() {
+    let (mut c, server, mock) = start(true, &latest()).await;
+    c.send(&Request::BuildPaths(BuildPathsRequest {
+        paths: vec![ekabuild_core::DerivedPath::Opaque(sp("hang"))],
+        mode: BuildMode::Normal,
+    }))
+    .await;
+    for _ in 0..200 {
+        if mock
+            .seen
+            .lock()
+            .unwrap()
+            .calls
+            .iter()
+            .any(|c| c == "build_paths")
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    drop(c);
+    let r = tokio::time::timeout(std::time::Duration::from_secs(10), server)
+        .await
+        .expect("the server did not notice the hangup")
+        .unwrap();
+    assert!(r.is_err(), "{r:?}");
+    let calls = mock.seen.lock().unwrap().calls.clone();
+    assert!(
+        calls.iter().any(|c| c == "build_paths dropped"),
+        "{calls:?}"
+    );
 }
 
 /// `builder-rpc-v0` sockets: the fixed version, `SubmitOutput` (with a

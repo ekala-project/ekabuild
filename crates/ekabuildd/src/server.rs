@@ -228,6 +228,8 @@ fn open_daemon(
     let tmp = state.join("tmp");
     std::fs::create_dir_all(&tmp).map_err(|e| format!("creating '{}': {e}", tmp.display()))?;
     let subst = SubstPool::new(&loaded.settings, paths.store_dir.clone());
+    // Upstream keeps this per user in `~/.cache/nix/binary-cache-v*.sqlite`.
+    subst.attach_narinfo_disk_cache(&state.join(NARINFO_DISK_CACHE));
     cold_hint(&store, &loaded.settings);
     // Build uids (M7a): fatal if `subuid` cannot be set up, never a silent
     // fall-back to `single`.
@@ -236,6 +238,10 @@ fn open_daemon(
     let _ = daemon.uid_broker.set(uids);
     Ok(daemon)
 }
+
+/// The persistent narinfo cache in the ekabuild state dir (concerns 26,
+/// 95; [`ekabuild_subst::narinfo_cache::DiskCache`]).
+const NARINFO_DISK_CACHE: &str = "narinfo-cache-v1.sqlite";
 
 /// At startup: how many paths the cold tier holds, and that they are only
 /// restored for clients that substitute from at least one substituter
@@ -301,7 +307,42 @@ async fn open_daemon_async_with(
     );
     // The scheduler and executor, from the daemon's settings.
     let _ = daemon.builds();
+    sweep_stale_build_dirs(&daemon);
     Ok(daemon)
+}
+
+/// Concern 192: in the background, delete build directories left by an
+/// earlier daemon process killed with its sandbox helpers
+/// ([`ekabuild_build::builddir::sweep_stale`]), in the default build root
+/// and the configured `build-dir`, handing slot-owned files back first.
+fn sweep_stale_build_dirs(daemon: &Arc<Daemon>) {
+    let mut roots = vec![daemon.paths.state_dir.join("builds")];
+    if let Some(d) = daemon
+        .settings
+        .other
+        .get("build-dir")
+        .map(|v| v.trim())
+        .filter(|v| !v.is_empty())
+    {
+        roots.push(PathBuf::from(d));
+    }
+    roots.dedup();
+    let reclaim = daemon.uid_broker.get().and_then(|b| b.reclaim_any());
+    tokio::task::spawn_blocking(move || {
+        for root in roots {
+            let r =
+                ekabuild_build::builddir::sweep_stale(&root, Path::new("/proc"), reclaim.as_ref());
+            for p in &r.removed {
+                tracing::info!("removed the stale build directory '{}'", p.display());
+            }
+            for (p, e) in &r.failed {
+                tracing::warn!(
+                    "cannot remove the stale build directory '{}': {e}",
+                    p.display()
+                );
+            }
+        }
+    });
 }
 
 // ---------------------------------------------------------------------------

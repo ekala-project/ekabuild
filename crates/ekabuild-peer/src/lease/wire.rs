@@ -122,6 +122,11 @@ pub struct Usage {
     pub bytes_out: u64,
     /// Bytes charged to the disk quota.
     pub disk: u64,
+    /// CPU time of the lease's builds, microseconds (their cgroups'
+    /// `cpu.stat` user + system; 0 without `use-cgroups`). Absent from
+    /// older lenders' replies.
+    #[serde(default)]
+    pub cpu_usec: u64,
 }
 
 /// `LeaseStatus` response.
@@ -155,6 +160,15 @@ pub enum AdminRequest {
         /// endpoint's).
         #[serde(default)]
         addrs: Vec<String>,
+        /// Caps of the borrower's `timeout` and `max-silent-time`
+        /// (seconds) and `max-build-log-size` (bytes); 0: the lender's
+        /// own settings apply.
+        #[serde(default)]
+        timeout: u64,
+        #[serde(default)]
+        max_silent_time: u64,
+        #[serde(default)]
+        max_log_size: u64,
     },
     /// Borrow: redeem a ticket and add the lease executor.
     Accept {
@@ -196,6 +210,9 @@ mod tests {
             systems: vec![],
             features: vec![],
             addrs: vec![],
+            timeout: 0,
+            max_silent_time: 0,
+            max_log_size: 0,
         };
         let j = serde_json::to_string(&r).unwrap();
         assert!(j.starts_with(r#"{"action":"issue","duration":3600"#), "{j}");

@@ -41,8 +41,8 @@ pub use error::{SinkError, SubstError};
 pub use narinfo::NarInfo;
 pub use signing::{PublicKey, PublicKeys, SecretKey, TrustPolicy};
 pub use sink::{
-    CasPathInfo, CasSession, CasSink, CommitWait, LOCAL_SOURCE, NarIngest, NarSink, ObjectKey,
-    RenderedNar, TreeAdopt, VerifiedNar, VerifiedRecord, VerifiedTree,
+    CasPathInfo, CasSession, CasSink, CommitWait, CopyProgress, LOCAL_SOURCE, NarIngest, NarSink,
+    ObjectKey, RenderedNar, TreeAdopt, VerifiedNar, VerifiedRecord, VerifiedTree,
 };
 pub use substituter::{
     RealisationSearch, SubstShared, SubstitutablePathInfo, SubstituteOutcome, Substituted,

@@ -152,6 +152,13 @@ impl SubstShared {
     pub fn cas_stats(&self) -> CasStats {
         self.cas.fetcher().stats()
     }
+
+    /// Keeps HTTP caches' narinfo lookups and `nix-cache-info` in the
+    /// SQLite file `path` too, across processes and restarts
+    /// ([`crate::narinfo_cache::DiskCache`]).
+    pub fn attach_narinfo_disk_cache(&self, path: &std::path::Path) -> Result<(), String> {
+        self.narinfos.attach_disk(path)
+    }
 }
 
 type Flight = Shared<BoxFuture<'static, Result<SubstituteOutcome, Arc<SubstError>>>>;
@@ -342,8 +349,12 @@ impl Substituter {
         let res = join_all(inner.caches.iter().map(|c| async move {
             (
                 c.clone(),
-                c.ensure_init(c.store_dir(&inner.store_dir), inner.meta_ttl)
-                    .await,
+                c.ensure_init(
+                    c.store_dir(&inner.store_dir),
+                    inner.meta_ttl,
+                    inner.narinfos.disk(),
+                )
+                .await,
             )
         }))
         .await;
@@ -367,17 +378,34 @@ impl Substituter {
         path: &StorePath,
     ) -> Result<Option<Arc<NarInfo>>, SubstError> {
         let inner = &self.inner;
-        let ni = match inner.narinfos.get(cache.uri_arc(), path.hash_part()) {
+        let sd = cache.store_dir(&inner.store_dir);
+        // Only HTTP caches use the persistent layer, as upstream.
+        let persistent = cache.is_http();
+        let cached = if persistent {
+            let whence = crate::narinfo::narinfo_file_for(path);
+            inner
+                .narinfos
+                .get_persistent(cache.uri_arc(), path.hash_part(), sd, &whence)
+        } else {
+            inner.narinfos.get(cache.uri_arc(), path.hash_part())
+        };
+        let ni = match cached {
             Lookup::Present(n) => Some(n),
             Lookup::Absent => None,
             Lookup::Unknown => {
-                let r = cache
-                    .get_narinfo(cache.store_dir(&inner.store_dir), path)
-                    .await?
-                    .map(Arc::new);
-                inner
-                    .narinfos
-                    .insert(cache.uri_arc(), path.hash_part(), r.clone());
+                let r = cache.get_narinfo(sd, path).await?.map(Arc::new);
+                if persistent {
+                    inner.narinfos.insert_persistent(
+                        cache.uri_arc(),
+                        path.hash_part(),
+                        r.clone(),
+                        sd,
+                    );
+                } else {
+                    inner
+                        .narinfos
+                        .insert(cache.uri_arc(), path.hash_part(), r.clone());
+                }
                 r
             }
         };
@@ -961,9 +989,10 @@ impl Substituter {
                     .await
                     .map_err(|_| SubstError::Cancelled)?;
                 info!("copying path '{shown}' from '{}'", cache.uri());
+                let progress = sink.copy_started(&path, cache.uri(), info.info.nar_size);
                 match &cand {
                     Cand::Nar(ni) => {
-                        self.fetch_into(cache, ni, info, &sink, Some((job, gate_rx)))
+                        self.fetch_into(cache, ni, info, &sink, Some((job, gate_rx)), progress)
                             .await
                     }
                     Cand::Cas(m, a, cs) => {
@@ -1375,7 +1404,7 @@ impl Substituter {
             .acquire_owned()
             .await
             .map_err(|_| SubstError::Cancelled)?;
-        self.fetch_into(cache, &ni, ni_info, sink, Some((job, gate)))
+        self.fetch_into(cache, &ni, ni_info, sink, Some((job, gate)), None)
             .await
     }
 
@@ -1446,6 +1475,7 @@ impl Substituter {
         info: ValidPathInfo,
         sink: &Arc<dyn NarSink>,
         gate: Option<(OwnedSemaphorePermit, oneshot::Receiver<bool>)>,
+        progress: Option<Arc<dyn crate::sink::CopyProgress>>,
     ) -> Result<SubstituteOutcome, SubstError> {
         if !ni.compression.can_decode() {
             return Err(CompressionError::Unsupported(ni.compression).into());
@@ -1469,6 +1499,16 @@ impl Substituter {
         let pipe = tokio::task::spawn_blocking(move || -> Result<Verified, SubstError> {
             let Some(ingest) = s.begin(&i).map_err(SubstError::Sink)? else {
                 return Ok(None);
+            };
+            let ingest: Box<dyn NarIngest> = match progress {
+                Some(progress) => Box::new(crate::sink::CountingIngest {
+                    inner: ingest,
+                    progress,
+                    done: 0,
+                    total: i.info.nar_size,
+                    last: std::time::Instant::now(),
+                }),
+                None => ingest,
             };
             pipeline::run_verified(ChannelReader::new(rx), &exp, ingest).map(Some)
         });

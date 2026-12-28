@@ -37,6 +37,11 @@
   # What `nix daemon --version` reports for the ekabuild backend. Upstream
   # gates tests on it (`requireDaemonNewerThan`), up to 2.36pre today.
   daemonVersion ? "2.37.0",
+  # Extra daemon-side nix.conf text for every ekabuildd the shim starts
+  # (appended to `NIX_CONFIG`), e.g. `build-uid-broker = subuid` for the
+  # suite in a VM (nix/tests/conformance-vm.nix). Empty: the shim is
+  # unchanged.
+  daemonConfig ? "",
 }:
 
 let
@@ -54,6 +59,12 @@ let
     SH
   '';
 
+  # `daemonConfig` for the daemon only (clients would warn about ekabuild
+  # settings); empty: nothing, so the default shim's text is unchanged.
+  daemonEnv = lib.optionalString (daemonConfig != "") (
+    "NIX_CONFIG=\"\${NIX_CONFIG-}\"${lib.escapeShellArg ("\n" + daemonConfig)} "
+  );
+
   # Shared by both entry points: run ekabuildd with the daemon's arguments.
   daemonFn = ''
     ekabuild_daemon() {
@@ -63,7 +74,7 @@ let
           exit 0
         fi
       done
-      exec ${lib.getExe' ekabuild "ekabuildd"} --coexistence isolated "$@"
+      ${daemonEnv}exec ${lib.getExe' ekabuild "ekabuildd"} --coexistence isolated "$@"
     }
   '';
 

@@ -741,6 +741,42 @@ fn fixed_output_derivations_under_pasta() {
     assert!(text.contains("pasta checks passed"), "{text}");
 }
 
+/// Add `addr`/32 to `lo` of this network namespace (`ip addr add`, by one
+/// `RTM_NEWADDR`): one of the "host's" other public addresses.
+fn add_address_to_lo(addr: [u8; 4]) {
+    use rustix::net::netlink::SocketAddrNetlink;
+    use rustix::net::{AddressFamily, RecvFlags, SendFlags, SocketFlags, SocketType};
+    let attr = |ty: u16| {
+        let mut a = 8u16.to_ne_bytes().to_vec();
+        a.extend_from_slice(&ty.to_ne_bytes());
+        a.extend_from_slice(&addr);
+        a
+    };
+    let mut m = Vec::new();
+    m.extend_from_slice(&40u32.to_ne_bytes());
+    m.extend_from_slice(&20u16.to_ne_bytes()); // RTM_NEWADDR
+    m.extend_from_slice(&(1u16 | 4 | 0x400 | 0x200).to_ne_bytes());
+    m.extend_from_slice(&[0u8; 8]); // seq, pid
+    m.extend_from_slice(&[2, 32, 0, 0]); // AF_INET, /32, flags, universe
+    m.extend_from_slice(&1u32.to_ne_bytes()); // lo
+    m.extend(attr(2)); // IFA_LOCAL
+    m.extend(attr(1)); // IFA_ADDRESS
+    assert_eq!(m.len(), 40);
+    let fd = rustix::net::socket_with(
+        AddressFamily::NETLINK,
+        SocketType::RAW,
+        SocketFlags::CLOEXEC,
+        None,
+    )
+    .unwrap();
+    rustix::net::sendto(&fd, &m, SendFlags::empty(), &SocketAddrNetlink::new(0, 0)).unwrap();
+    let mut buf = [0u8; 256];
+    let (n, _) = rustix::net::recv(&fd, &mut buf[..], RecvFlags::empty()).unwrap();
+    assert!(n >= 20, "short netlink ack");
+    let err = i32::from_ne_bytes([buf[16], buf[17], buf[18], buf[19]]);
+    assert_eq!(err, 0, "RTM_NEWADDR: errno {}", -err);
+}
+
 fn pasta_inner(pasta: &Path, port: u16) {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -798,9 +834,32 @@ fn pasta_inner(pasta: &Path, port: u16) {
     // `pasta` is gone with the build, and not counted as a straggler.
     assert_eq!(out.report.stragglers_killed, 0, "{:?}", out.report);
 
+    // The "host" also has a public address on another interface (concern
+    // 201), with a service there that this namespace reaches directly.
+    add_address_to_lo([203, 0, 113, 7]);
+    let public = std::net::TcpListener::bind("203.0.113.7:0").unwrap();
+    let pq = public.local_addr().unwrap().port();
+    let reached_public = Arc::new(AtomicBool::new(false));
+    let r = Arc::clone(&reached_public);
+    std::thread::spawn(move || {
+        for c in public.incoming() {
+            if c.is_ok() {
+                r.store(true, Ordering::SeqCst);
+            }
+        }
+    });
+    std::net::TcpStream::connect(("203.0.113.7", pq)).unwrap();
+    let t0 = std::time::Instant::now();
+    while !reached_public.load(Ordering::SeqCst) {
+        assert!(t0.elapsed().as_secs() < 10, "no accept");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    reached_public.store(false, Ordering::SeqCst);
+
     // A peer's or lease's FOD (concern 196): the internet yes; the LAN
-    // (on-link and RFC 1918), link-local addresses (cloud metadata) and
-    // unique-local IPv6 are refused by the egress rules (`EACCES`).
+    // (on-link and RFC 1918), link-local addresses (cloud metadata),
+    // unique-local IPv6, NAT64 and the host's own other addresses
+    // (concern 201) are refused by the egress rules (`EACCES`).
     let script = format!(
         r#"
         if exec 3<>/dev/tcp/198.51.100.1/{port}; then
@@ -810,7 +869,8 @@ fn pasta_inner(pasta: &Path, port: u16) {
         else
           echo "http=failed"
         fi
-        for to in 10.77.0.1/{q} 10.77.0.9/{q} 192.168.1.1/80 169.254.169.254/80 fd00::1/80; do
+        for to in 10.77.0.1/{q} 10.77.0.9/{q} 192.168.1.1/80 169.254.169.254/80 fd00::1/80 \
+                  64:ff9b::a00:1/80 203.0.113.7/{pq}; do
           e=$( (exec 3<>/dev/tcp/$to) 2>&1 ) && e=": open"
           echo "$to=${{e##*: }}"
         done
@@ -832,10 +892,13 @@ fn pasta_inner(pasta: &Path, port: u16) {
         "192.168.1.1/80".into(),
         "169.254.169.254/80".into(),
         "fd00::1/80".into(),
+        "64:ff9b::a00:1/80".into(),
+        format!("203.0.113.7/{pq}"),
     ] {
         assert_eq!(f[&to], "Permission denied", "{to}: {output}");
     }
     assert!(!reached.load(Ordering::SeqCst), "{output}");
+    assert!(!reached_public.load(Ordering::SeqCst), "{output}");
 
     // Without pasta, the same FOD shares this ("host") namespace, so the
     // loopback service is reachable: the check above is meaningful.

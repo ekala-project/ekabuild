@@ -1052,6 +1052,8 @@ pub(crate) struct RequestCx<'a> {
     pub(crate) nested: bool,
     /// The session serves a peer or lease (`crate::peer_auth`).
     pub(crate) peer: bool,
+    /// The session's lease, if it serves one (CPU usage, M6b).
+    pub(crate) lease: Option<Arc<crate::lease::Lent>>,
 }
 
 /// The remote executors of a request (`docs/m5-design.md` §1.1, D3): the
@@ -1132,7 +1134,8 @@ fn job_settings(cx: &RequestCx<'_>) -> JobSettings {
             .filter(|v| !v.is_empty())
             .map(PathBuf::from),
         sandbox,
-        sandbox_fallback: other_bool(s, "sandbox-fallback", true),
+        // Never for peers and leases (`docs/m6-design.md` §8.4).
+        sandbox_fallback: !cx.peer && other_bool(s, "sandbox-fallback", true),
         post_build_hook: s.post_build_hook.trim().to_owned(),
         diff_hook,
         impure_env,
@@ -1174,6 +1177,11 @@ fn job_settings(cx: &RequestCx<'_>) -> JobSettings {
                 .and_then(FodNetwork::parse)
                 .unwrap_or_default()
         },
+        peer_job: cx.peer,
+        cpu_usage: cx.lease.as_ref().map(|l| {
+            let l = Arc::clone(l);
+            Arc::new(move |usec| l.add_cpu(usec)) as ekabuild_build::local::CpuFn
+        }),
     }
 }
 
@@ -1626,6 +1634,8 @@ pub(crate) async fn run(
     }
     let mut handle = builds.scheduler.submit(req);
     let mut acts = Activities::new(&op.logger, mode, cx.daemon.store_dir()).await;
+    // Substitution warnings, errors and downloads, live (concern 39).
+    let live = log::LiveForward::start(&cx.subst.log, &op.logger);
     let mut result = Err("internal error: the request ended without a result".to_owned());
     // `Worker::run`: give the store a chance to collect garbage every 10
     // seconds while the request runs (`min-free`, `crate::autogc`).
@@ -1660,6 +1670,7 @@ pub(crate) async fn run(
             }
         }
     }
+    live.finish().await;
     acts.finish(result.as_ref().ok().map(Vec::as_slice)).await;
     forward_captured(op, &cx.subst.log).await;
     let results = result.map_err(OpError::new)?;
@@ -1679,11 +1690,7 @@ pub(crate) async fn run(
 
 async fn forward_captured(op: &OpContext, c: &Captured) {
     for (level, msg) in log::drain(c) {
-        if level == tracing::Level::ERROR {
-            op.logger.log_error_info(Verbosity::Error, &msg).await;
-        } else {
-            op.logger.warn(&msg).await;
-        }
+        log::send_message(&op.logger, level, &msg).await;
     }
 }
 

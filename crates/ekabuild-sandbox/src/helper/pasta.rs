@@ -91,13 +91,20 @@ pub(super) fn stop(pids: &[i32]) {
     }
 }
 
+/// The host's own addresses and connected prefixes, read while stage 1
+/// is still in the host's network namespace (for [`block_private`]).
+pub(super) fn host_prefixes() -> Result<Vec<super::netlink::Prefix>, String> {
+    super::netlink::host_prefixes()
+        .map_err(|e| format!("reading the host's addresses for the build's egress rules: {e}"))
+}
+
 /// [`PastaSpec::block_private`]: the egress rules, in our network
 /// namespace after `pasta` configured it.
-pub(super) fn block_private() -> Result<(), String> {
+pub(super) fn block_private(host: &[super::netlink::Prefix]) -> Result<(), String> {
     let dns: std::net::Ipv4Addr = crate::pasta::DNS_FORWARD
         .parse()
         .map_err(|e| format!("DNS_FORWARD: {e}"))?;
-    super::netlink::block_private(dns)
+    super::netlink::block_private(dns, host)
         .map(drop)
         .map_err(|e| format!("adding the egress rules of the build's network namespace: {e}"))
 }

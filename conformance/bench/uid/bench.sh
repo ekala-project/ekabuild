@@ -122,6 +122,6 @@ median() { tr ' ' '\n' | grep . | sort -g | awk '{a[NR] = $1} END {print (NR % 2
 s=$(echo "${times[single]}" | median)
 u=$(echo "${times[subuid]}" | median)
 awk -v s="$s" -v u="$u" -v k="$k" -v n="$n" 'BEGIN {
-  printf "median: single %.3f s, subuid %.3f s (%+.1f%%); per build %+.2f ms (%d builds, %d substituted paths)\n",
-    s, u, (u - s) * 100 / s, (u - s) * 1000 / k, k, n
+  printf "median: single %.3f s, subuid %.3f s (%+.1f%%); per build %s (%d builds, %d substituted paths)\n",
+    s, u, (u - s) * 100 / s, k ? sprintf("%+.2f ms", (u - s) * 1000 / k) : "n/a", k, n
 }'

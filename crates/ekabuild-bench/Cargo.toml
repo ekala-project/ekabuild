@@ -20,6 +20,16 @@ path = "src/placesim.rs"
 name = "ekabuild-ekalease1-lender"
 path = "src/ekalease1_lender.rs"
 
+# A local iroh relay for relay tests (concern 166); `--features test-relay`
+# only (`nix/tests/peer-relay.nix`), never in the default build.
+[[bin]]
+name = "ekabuild-test-relay"
+path = "src/test_relay.rs"
+required-features = ["test-relay"]
+
+[features]
+test-relay = ["dep:iroh-relay"]
+
 [dependencies]
 bytes.workspace = true
 clap.workspace = true
@@ -30,6 +40,7 @@ ekacas.workspace = true
 futures.workspace = true
 http-body-util.workspace = true
 iroh.workspace = true
+iroh-relay = { workspace = true, optional = true }
 hyper.workspace = true
 hyper-util.workspace = true
 serde_json.workspace = true

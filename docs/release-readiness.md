@@ -32,16 +32,23 @@ made owner mode unusable on a standard NixOS layout were fixed in WP8
 | Upgrade across every store and DB migration (ekabuild-db v1, ekabuild-store v1→v7, ekabuild-lease v1) with populated stores from M2b, M3b and M6 releases; inventory journal; cold tier; store-check clean | `conformance/upgrade/run.sh` (`nix/tests/upgrade.nix`) | pass (§5) |
 | Long-run stability under work, faults and invariant checks | `nix run .#soak` (`nix/tests/soak.nix`, `conformance/soak/`) | harness validated by short runs (§3.1); **7-day run started 2026-12-27** (§3.2) |
 | Per-build subuids, AppArmor, roots daemon | `vm-uid-isolation` (M7a WP5) | pass (earlier WPs) |
+| Rootless mode C (`systemd --user` unit, per-build subuids, fd-store restart) | `vm-user-unit` (concern 194) | pass (2026-12-27) |
+| Ubuntu 24.04 (own kernel, `apparmor_restrict_unprivileged_userns = 1`) with `nix/apparmor/ekabuildd`, `single` and `subuid` | `ubuntu-apparmor` (concern 195) | pass (2026-12-27) |
+| Upstream functional suite with `subuid` (VM) | `vm-conformance-subuid` (concern 195) | same outcomes as `single`; post-hook times out in the VM in both modes (concern 236) |
 | Upstream functional suite | `conformance-ekabuild` | per `conformance/upstream/expectations.toml` |
 
 ## 2. The §3.2 checklist
 
-1. `subuid` in the module: done (M7a); the soak runs with it.
+1. `subuid` in the module: available and tested (M7a); the soak runs with it. The default stays `single` until `bench`'s 2% bar is met (concern 200: +6.8%); set `buildUsers = "subuid"` explicitly.
 2. Every **must** row of §3.1: closed except 36's privhelper part (runtime
    and permanent roots go through the read-only `ekabuild-roots`, on by
    default, Decision 37 (a)). The **must** items WP8 found are closed (221
    unreadable indirect roots: fail closed, plus `ekabuild-roots`; 210:
-   `import-nix-db`).
+   `import-nix-db`). The GC rule for unreadable roots (concern 223): an
+   unprivileged reader fails closed; `ekabuild-roots`, which bypasses read
+   and search permission checks, skips a root even it cannot read (a link in
+   another user's FUSE mount) with a log line, as upstream's root daemon
+   does, so one user cannot block every deleting GC.
 3. Rollback rehearsed in a VM: **done** (`vm-owner`, §4).
 4. 7-day soak: **running** since 2026-12-27 (§3.2); passes if it ends
    with zero failures and no trend (`report.md`).
@@ -58,7 +65,8 @@ made owner mode unusable on a standard NixOS layout were fixed in WP8
 - **home** runs `services.ekabuild` as production would: `buildUsers =
   "subuid"` (sibling unit, NoNewPrivileges daemon), the default roots
   daemon (`ekabuild-roots`, Decision 37 (a); reporting under the logical
-  `/nix/store`), sandbox without fallback,
+  `/nix/store`; the running soak's build predates `--real-store-dir`,
+  concern 36), sandbox without fallback,
   `fod-network = pasta` (default), automatic GC with a tight `min-free` (free
   space at start minus 3 GiB, 400 MiB for `--smoke`), write-behind
   durability (default), CAS substitution from local caches. Its store
@@ -397,12 +405,19 @@ upgrade on a soaked store.
 | # | Concern | Why it blocks | Bar |
 |---|---|---|---|
 | — | The 7-day soak (§3). | Decision 36 | must |
-| 223 | A user can block every deleting GC with a root even root cannot read (a link in their FUSE mount). | GC availability | should |
-| 36 | Runtime roots of other users' processes come from `ekabuild-roots` (on by default); in a relocated store (the soak) it reports under the logical store dir, as ekabuildd's own scan would, so runtime roots of processes running from the physical dir are not seen. | GC safety with relocated stores only | should |
+| 234 | `PrivateTmp` on ekabuildd and the roots daemon hides indirect roots under `/tmp`: their `gcroots/auto` links look dangling, are removed and the paths collected. | GC safety | should |
 | 172 | iptables fault cases and `verified` pairs untested in VMs. | Peers only | should |
-| 9, 26/95, 39 | Operational (dropped log lines, narinfo cache in memory, late warnings). | Operability | should |
+| 235 | Rest of 39: worker-level substitution progress, `actFileTransfer`, CAS byte progress, warnings from other threads. | Operability | nice |
 
-Closed on 2026-12-27: 221 (fail closed, and `ekabuild-roots` on by
+Closed on 2026-12-27: 223 (the GC rule for unreadable roots: a reader
+that bypasses permission checks, i.e. `ekabuild-roots`, logs and skips a
+root even it cannot read, as upstream's root daemon does; an unprivileged
+reader still fails closed, Decision 37 (a); see the concern), 36's relocated
+part (`/proc` scan and `ekabuild-roots --real-store-dir` match the physical
+store dir too), 9 (dropped log lines reported), 26/95 (persistent narinfo
+cache for HTTP caches), 39 (live warnings, `actSubstitute`/`actCopyPath`
+with progress; rest in 235), 192 (startup sweep of stale build dirs);
+221 (fail closed, and `ekabuild-roots` on by
 default, Decision 37 (a)), 210 (`import-nix-db`), 222 (fd store released on
 stop) and 211 (signatures by `copy-sigs`; CA fields by `ekabuild rollback
 --to-nix`, Decision 37 (b)). Fixed by WP8: 218 (owner mode refused its own socket-activated listener

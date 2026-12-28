@@ -1587,6 +1587,7 @@ async fn build_node(
         trusted_only: options.no_chroot
             || (drv_type.is_fixed() && !options.impure_env_vars.is_empty())
             || set.config().is_trusted_only(&drv.name),
+        no_chroot: options.no_chroot,
         input_closure: Arc::from(closure),
         est: est.map(|e| e.duration()),
     };

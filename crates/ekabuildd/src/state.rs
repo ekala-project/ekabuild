@@ -111,6 +111,8 @@ impl Daemon {
             .clone()
             .unwrap_or_else(|| PathBuf::from(paths.store_dir.as_str()));
         let mut gc_layout = GcLayout::new(paths.store_dir.clone(), &paths.state_dir);
+        // A relocated store's processes run from the physical dir (concern 36).
+        gc_layout.real_store_dir = paths.real_store_dir.clone();
         let flag = |k: &str| settings.other.get(k).is_some_and(|v| v.trim() == "true");
         if flag("use-roots-daemon") {
             let socket = gc_layout.roots_daemon_socket_path();

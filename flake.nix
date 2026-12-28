@@ -55,6 +55,21 @@
           m3-builds = pkgs.callPackage ./nix/tests/m3-builds.nix args;
           # M7a WP5 (docs/m7-design.md §2.4): per-build subuids.
           uid-isolation = pkgs.callPackage ./nix/tests/uid-isolation.nix args;
+          # M7a exit (concern 195): the upstream suite in a VM, `single`
+          # then `subuid` (the build sandbox cannot run newuidmap).
+          conformance-subuid = pkgs.callPackage ./nix/tests/conformance-vm.nix {
+            conformance = self.lib.conformance {
+              inherit system;
+              backend = "ekabuild";
+            };
+            inherit (args) nix-cli;
+            inherit (self.packages.${system}) ekabuild;
+          };
+          # M7a mode C (concern 194): the rootless `systemd --user` units.
+          user-unit = pkgs.callPackage ./nix/tests/user-unit.nix {
+            inherit (args) nix-cli;
+            inherit (self.packages.${system}) ekabuild;
+          };
           # Needs the network: run its driver outside the build sandbox.
           dogfood = pkgs.callPackage ./nix/tests/dogfood.nix args;
           # M7b WP8 (docs/m7-design.md §3.2, concern 170): owner mode on the
@@ -116,6 +131,12 @@
           # E2/E3: a peer fetch cut three times (link drop, receiver and
           # sender killed), a peer lost mid-build;
           peer-faults = pkgs.callPackage ./nix/tests/peer-faults.nix { inherit (args) module; };
+          # Concern 166 (D4): peers reachable only through a local iroh
+          # relay (UDP between the VMs dropped).
+          peer-relay = pkgs.callPackage ./nix/tests/peer-relay.nix {
+            inherit (args) module;
+            relay = self.packages.${system}.ekabuild-test-relay;
+          };
           # M6b: lease issue/accept/build/drain/revoke between VMs, and an
           # ekapkgs `ekalease1` lender (the pin's nix daemon behind the
           # test lender).
@@ -423,6 +444,22 @@
       packages = forAllSystems (pkgs: rec {
         ekabuild = pkgs.callPackage ./nix/package.nix { };
         default = ekabuild;
+        # A local iroh relay for `vm-peer-relay` (concern 166): ekabuild-bench
+        # with its `test-relay` feature, that binary only. Test tooling.
+        ekabuild-test-relay = ekabuild.overrideAttrs (o: {
+          pname = "ekabuild-test-relay";
+          cargoBuildFlags = [
+            "-p"
+            "ekabuild-bench"
+            "--bin"
+            "ekabuild-test-relay"
+            "--features"
+            "ekabuild-bench/test-relay"
+          ];
+          meta = o.meta // {
+            mainProgram = "ekabuild-test-relay";
+          };
+        });
         # `ekabuild-difftest` with the pinned C++ daemon, the corpus and
         # builder tools filled in (see nix/difftest.nix).
         difftest = (difftestFor pkgs).wrapper;
@@ -808,6 +845,25 @@
           # Needs KVM.
           vm-uid-isolation = vm.uid-isolation;
 
+          # M7a mode C (concern 194): nix/user-unit.nix's `systemd --user`
+          # units installed by a lingering user; builds in per-build subuids
+          # (newuidmap run by the daemon), fd-store restart, `single`. KVM.
+          vm-user-unit = vm.user-unit;
+
+          # M7a exit (concern 195): upstream's functional suite in a VM with
+          # `build-uid-broker = single`, then `subuid`; fails if a test
+          # regresses with subuid. KVM, about 30 minutes.
+          vm-conformance-subuid = vm.conformance-subuid;
+
+          # M7a rootless CI on Ubuntu 24.04 (D3 (b), concern 195): the real
+          # cloud image and kernel under qemu, AppArmor's userns
+          # restriction on; ekabuild's sandbox fails without
+          # nix/apparmor/ekabuildd and works with it (single, subuid). KVM.
+          ubuntu-apparmor = pkgs.callPackage ./nix/tests/ubuntu-apparmor.nix {
+            inherit (self.packages.${system}) ekabuild;
+            inherit (nix-upstream.packages.${system}) nix-cli;
+          };
+
           # M5 WP9 (docs/m5-design.md §8.1–8.2), ekabuildd as the
           # orchestrator; all need KVM:
           # upstream's remote-builds.nix with the client on services.ekabuild
@@ -834,6 +890,8 @@
           # fault injection: a cut peer fetch resumes (E2), builds survive
           # a lost peer (E3);
           vm-peer-faults = vm.peer-faults;
+          # peers that reach each other only through a local relay;
+          vm-peer-relay = vm.peer-relay;
           # leases between VMs and an ekalease1 lender.
           vm-lease = vm.lease;
 

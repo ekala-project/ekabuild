@@ -67,6 +67,21 @@ pub const COMPLETE_SENTINEL: &str = "00000000000000000000000000000000-ekabuild-r
 /// directory under `gcroots/` or `profiles/`. Upstream (running as root)
 /// logs `cannot read potential root` and goes on; a deleting GC must not,
 /// since the paths it protects would be collected (concern 221).
+///
+/// The rule (concern 223): only a reader that bypasses read and search
+/// permission checks (root, or `CAP_DAC_READ_SEARCH` in the initial user
+/// namespace: upstream's daemon, `ekabuild-roots`) sees what upstream
+/// sees, so only it may skip such a root as upstream does
+/// (`LocalStore::findRoots`, `nix:src/libstore/gc.cc`: `EACCES`,
+/// `ENOENT`, `ENOTDIR` are logged and ignored). What even it cannot read
+/// (a link inside another user's FUSE mount without `allow_root`, an
+/// NFS home with `root_squash`) upstream collects too, and its owner made
+/// it so; failing closed there let one user block every deleting GC. An
+/// unprivileged reader cannot tell "unreadable to me" from "unreadable to
+/// root", so it records the root and a deleting GC refuses (Decision 37
+/// (a)), unless the root-run `ekabuild-roots` covered it. Errors other
+/// than these (`EIO`, `ENOTCONN` from a dead FUSE daemon) fail every
+/// reader's GC, as upstream.
 #[derive(Debug)]
 pub struct UnreadableRoot {
     /// What could not be read (the indirect root's target, or the entry).
@@ -93,10 +108,24 @@ impl std::fmt::Display for UnreadableRoot {
 pub struct GcLayout {
     /// The logical store dir, e.g. `/nix/store`.
     pub store_dir: StoreDir,
+    /// The physical store dir of a relocated ("chroot") store, e.g.
+    /// `/ekabuild-root/nix/store` (`None`: the same as `store_dir`).
+    /// The `/proc` scan also maps runtime roots under it to store paths
+    /// (concern 36): processes run from the physical dir there. Upstream's
+    /// scan only matches the logical dir (`findRuntimeRootsUnchecked`,
+    /// `nix:src/libstore/local-gc.cc`, `isInStore`), so it misses them;
+    /// matching more only adds roots.
+    pub real_store_dir: Option<PathBuf>,
     /// The state dir, e.g. `/nix/var/nix`.
     pub state_dir: PathBuf,
     /// Runtime-root source.
     pub runtime_roots: RuntimeRoots,
+    /// Whether this process reads potential roots with read and search
+    /// permission checks bypassed (`CAP_DAC_READ_SEARCH` or
+    /// `CAP_DAC_OVERRIDE` in the initial user namespace, as upstream's
+    /// root daemon); `None` detects it ([`reader_bypasses_dac`]). See
+    /// [`UnreadableRoot`] for what it changes (concern 223).
+    pub privileged_reader: Option<bool>,
 }
 
 impl GcLayout {
@@ -104,9 +133,27 @@ impl GcLayout {
     pub fn new(store_dir: StoreDir, state_dir: impl Into<PathBuf>) -> Self {
         Self {
             store_dir,
+            real_store_dir: None,
             state_dir: state_dir.into(),
             runtime_roots: RuntimeRoots::Proc(PathBuf::from("/proc")),
+            privileged_reader: None,
         }
+    }
+
+    /// Whether unreadable potential roots are skipped, as upstream (root)
+    /// skips them, rather than collected as [`UnreadableRoot`]s.
+    fn skips_unreadable(&self) -> bool {
+        self.privileged_reader.unwrap_or_else(reader_bypasses_dac)
+    }
+
+    /// The `/proc` scan of [`find_runtime_roots_unchecked`] for this
+    /// layout (logical and, if relocated, physical store dir).
+    pub fn find_runtime_roots_unchecked(&self, proc_dir: &Path) -> Result<Roots, GcError> {
+        find_runtime_roots_unchecked_relocated(
+            proc_dir,
+            &self.store_dir,
+            self.real_store_dir.as_deref(),
+        )
     }
 
     /// `<state>/gcroots`.
@@ -167,11 +214,17 @@ impl GcLayout {
             store_dir: &self.store_dir,
             auto_dir: self.auto_roots_dir(),
             remove_stale: true,
+            skip_unreadable: self.skips_unreadable(),
             unreadable: RefCell::new(Vec::new()),
+            skipped: RefCell::new(Vec::new()),
         };
         walker.find_roots(&self.gcroots_dir(), None, roots)?;
         walker.find_roots(&self.profiles_dir(), None, roots)?;
         self.find_runtime_roots(store, censor, roots)?;
+        // Already logged as upstream does (`cannot read potential root`).
+        for u in walker.skipped.into_inner() {
+            debug!("ignoring potential root {u}: unreadable even with permission checks bypassed");
+        }
         let unreadable = walker.unreadable.into_inner();
         if matches!(
             self.runtime_roots,
@@ -188,8 +241,17 @@ impl GcLayout {
     /// The store paths every permanent root (`gcroots/`, `profiles/`,
     /// indirect roots) names, **unchecked** (no validity filter) and
     /// without removing stale links: what `ekabuild-roots` serves, as root.
-    /// Fails if any potential root cannot be read, naming it.
+    /// Fails if any potential root cannot be read, naming it, unless this
+    /// process is a privileged reader: then, as upstream's root daemon, it
+    /// logs and skips roots even it cannot read (concern 223).
     pub fn find_permanent_roots_unchecked(&self) -> Result<Roots, GcError> {
+        self.find_permanent_roots_reporting()
+            .map(|(roots, _)| roots)
+    }
+
+    /// [`Self::find_permanent_roots_unchecked`], also returning the
+    /// unreadable roots a privileged reader skipped (for its log).
+    pub fn find_permanent_roots_reporting(&self) -> Result<(Roots, Vec<UnreadableRoot>), GcError> {
         struct AllValid;
         impl PathValidity for AllValid {
             fn is_valid_path(&self, _: &StorePath) -> Result<bool, BoxError> {
@@ -201,7 +263,9 @@ impl GcLayout {
             store_dir: &self.store_dir,
             auto_dir: self.auto_roots_dir(),
             remove_stale: false,
+            skip_unreadable: self.skips_unreadable(),
             unreadable: RefCell::new(Vec::new()),
+            skipped: RefCell::new(Vec::new()),
         };
         let mut roots = Roots::new();
         walker.find_roots(&self.gcroots_dir(), None, &mut roots)?;
@@ -210,7 +274,7 @@ impl GcLayout {
         if !unreadable.is_empty() {
             return Err(GcError::UnreadableRoots(unreadable));
         }
-        Ok(roots)
+        Ok((roots, walker.skipped.into_inner()))
     }
 
     /// Upstream `findRuntimeRoots`: unchecked runtime roots, filtered to valid
@@ -222,9 +286,7 @@ impl GcLayout {
         roots: &mut Roots,
     ) -> Result<(), GcError> {
         let unchecked = match &self.runtime_roots {
-            RuntimeRoots::Proc(proc_dir) => {
-                find_runtime_roots_unchecked(proc_dir, &self.store_dir)?
-            }
+            RuntimeRoots::Proc(proc_dir) => self.find_runtime_roots_unchecked(proc_dir)?,
             RuntimeRoots::RootsDaemon(socket) => request_runtime_roots(socket, &self.store_dir)?,
             RuntimeRoots::RootsDaemonWithPermanent(socket) => {
                 request_roots(socket, &self.store_dir, true)?
@@ -306,6 +368,10 @@ struct Walker<'a> {
     /// Remove dangling `gcroots/auto` links (upstream); not in the
     /// read-only `ekabuild-roots`.
     remove_stale: bool,
+    /// A privileged reader: log and skip unreadable roots (upstream).
+    skip_unreadable: bool,
+    /// Roots skipped that way, for the caller's log.
+    skipped: RefCell<Vec<UnreadableRoot>>,
     /// Potential roots that could not be read (see [`UnreadableRoot`]).
     unreadable: RefCell<Vec<UnreadableRoot>>,
 }
@@ -320,9 +386,15 @@ const UNREADABLE: [Errno; 2] = [Errno::ACCESS, Errno::PERM];
 
 impl Walker<'_> {
     /// Records an unreadable potential root and logs it as upstream does.
+    /// A privileged reader only logs it: upstream (root) ignores it too.
     fn unreadable(&self, path: &Path, link: &Path, error: io::Error) {
         info!("cannot read potential root '{}'", path.display());
-        self.unreadable.borrow_mut().push(UnreadableRoot {
+        let list = if self.skip_unreadable {
+            &self.skipped
+        } else {
+            &self.unreadable
+        };
+        list.borrow_mut().push(UnreadableRoot {
             path: path.to_path_buf(),
             link: link.to_path_buf(),
             error,
@@ -509,7 +581,12 @@ fn maps_line_path(line: &str) -> Option<&str> {
     (fields.next().is_none() && path.starts_with('/')).then_some(path)
 }
 
-fn scan_process(pid_dir: &Path, store_dir: &StoreDir, unchecked: &mut Unchecked) -> io::Result<()> {
+fn scan_process(
+    pid_dir: &Path,
+    store_dir: &StoreDir,
+    real_store_dir: Option<&StoreDir>,
+    unchecked: &mut Unchecked,
+) -> io::Result<()> {
     read_proc_link(&pid_dir.join("exe"), unchecked)?;
     read_proc_link(&pid_dir.join("cwd"), unchecked)?;
 
@@ -548,6 +625,11 @@ fn scan_process(pid_dir: &Path, store_dir: &StoreDir, unchecked: &mut Unchecked)
     for m in scan_store_paths(store_dir, &env) {
         unchecked.entry(m).or_default().insert(label.clone());
     }
+    if let Some(real) = real_store_dir {
+        for m in scan_store_paths(real, &env) {
+            unchecked.entry(m).or_default().insert(label.clone());
+        }
+    }
     Ok(())
 }
 
@@ -559,6 +641,23 @@ pub fn find_runtime_roots_unchecked(
     proc_dir: &Path,
     store_dir: &StoreDir,
 ) -> Result<Roots, GcError> {
+    find_runtime_roots_unchecked_relocated(proc_dir, store_dir, None)
+}
+
+/// [`find_runtime_roots_unchecked`] for a relocated store: targets under
+/// the physical store dir `real_store_dir` (and its store paths in
+/// `environ`) count as well, named under the logical `store_dir`
+/// (concern 36; see [`GcLayout::real_store_dir`]).
+pub fn find_runtime_roots_unchecked_relocated(
+    proc_dir: &Path,
+    store_dir: &StoreDir,
+    real_store_dir: Option<&Path>,
+) -> Result<Roots, GcError> {
+    let real = real_store_dir
+        .and_then(|p| p.to_str())
+        .map(|p| p.trim_end_matches('/'))
+        .filter(|p| !p.is_empty() && *p != store_dir.as_str())
+        .map(StoreDir::new);
     let mut unchecked = Unchecked::new();
 
     // Upstream silently skips the scan if `/proc` cannot be opened.
@@ -571,7 +670,7 @@ pub fn find_runtime_roots_unchecked(
                 continue;
             }
             let pid_dir = proc_dir.join(name);
-            match scan_process(&pid_dir, store_dir, &mut unchecked) {
+            match scan_process(&pid_dir, store_dir, real.as_ref(), &mut unchecked) {
                 Ok(()) => {}
                 // The process may have exited, or not be ours to look at.
                 Err(e) if errno_is(&e, &PROC_GONE) => {}
@@ -597,11 +696,36 @@ pub fn find_runtime_roots_unchecked(
 
     let mut roots = Roots::new();
     for (target, links) in unchecked {
-        if let Some(path) = to_store_path(store_dir, &target) {
+        let path =
+            to_store_path(store_dir, &target).or_else(|| to_store_path(real.as_ref()?, &target));
+        if let Some(path) = path {
             roots.entry(path).or_default().extend(links);
         }
     }
     Ok(roots)
+}
+
+/// Whether this process bypasses read and search permission checks on
+/// every file: `CAP_DAC_READ_SEARCH` (2) or `CAP_DAC_OVERRIDE` (1) in its
+/// effective set (`/proc/self/status`, `CapEff`), and in the initial user
+/// namespace (`/proc/self/uid_map` is the identity over all ids): a
+/// namespace's capabilities do not reach files of unmapped owners. Any
+/// read failure answers `false` (the safe side: fail closed).
+pub fn reader_bypasses_dac() -> bool {
+    let initial_ns = fs::read_to_string("/proc/self/uid_map").is_ok_and(|m| {
+        let f: Vec<&str> = m.split_whitespace().collect();
+        f == ["0", "0", "4294967295"]
+    });
+    initial_ns && fs::read_to_string("/proc/self/status").is_ok_and(|st| cap_eff_bypasses_dac(&st))
+}
+
+/// The `CapEff` test of [`reader_bypasses_dac`] on a `status` text.
+fn cap_eff_bypasses_dac(status: &str) -> bool {
+    status
+        .lines()
+        .find_map(|l| l.strip_prefix("CapEff:"))
+        .and_then(|v| u64::from_str_radix(v.trim(), 16).ok())
+        .is_some_and(|caps| caps & 0b110 != 0)
 }
 
 /// Upstream `requestRuntimeRoots`: read NUL-terminated store paths from the
@@ -677,6 +801,18 @@ mod tests {
             None
         );
         assert_eq!(maps_line_path("7f00-7f01 rw-p 00000000 00:00 0"), None);
+    }
+
+    #[test]
+    fn cap_eff() {
+        assert!(cap_eff_bypasses_dac(
+            "Name:\tx\nCapEff:\t000001ffffffffff\n"
+        ));
+        assert!(cap_eff_bypasses_dac("CapEff:\t0000000000000004\n"));
+        assert!(cap_eff_bypasses_dac("CapEff:\t0000000000000002\n"));
+        assert!(!cap_eff_bypasses_dac("CapEff:\t0000000000080000\n"));
+        assert!(!cap_eff_bypasses_dac("CapEff:\t0000000000000000\n"));
+        assert!(!cap_eff_bypasses_dac("Name:\tx\n"));
     }
 
     #[test]

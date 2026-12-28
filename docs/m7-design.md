@@ -100,6 +100,19 @@ init userns                anchor userns (made once, newuidmap)    per-build use
 - **Benchmark** `bench-uid`: `nix run .#bench` plus 200 trivial sandboxed builds, `single` against `subuid`.
 - **Exit:** all of the above pass, the upstream suite is unchanged with `subuid`, and the median per-build overhead is ≤ 5 ms and ≤ 2% on `bench`. The dogfood and soak VMs (§3.3) run with `subuid`. Then the module default flips to `subuid` wherever `/etc/subuid` is managed (NixOS), and the M6 §8.4 lease caveat is lifted.
 - **Rootless CI matrix** (roadmap test gate): NixOS with AppArmor enabled is offline. A real Ubuntu 24.04 image or GitHub runner needs a network fetch (**D3**).
+- **Exit status (2026-12-27): not met; the module default stays `single`.**
+
+  | Item | Result |
+  |---|---|
+  | Isolation VM test, difftest, `uid-range`, `keep-failed` | pass (`vm-uid-isolation`, concern 195) |
+  | Rootless `systemd --user` unit booted (mode C) | pass: `vm-user-unit` (concern 194) |
+  | Upstream suite unchanged with `subuid` | pass: `vm-conformance-subuid`, the suite in a NixOS VM (the build sandbox cannot run `newuidmap`), 220 pass / 26 skip / 5 xfail in both modes, identical per test; `post-hook` times out in the VM in both modes (concern 236) |
+  | Ubuntu 24.04 AppArmor (D3 (b)) | pass: `ubuntu-apparmor`, the real cloud image and kernel with `apparmor_restrict_unprivileged_userns = 1`: the sandbox fails without `nix/apparmor/ekabuildd`, works with it for `single` and `subuid` |
+  | ≤ 5 ms per build | pass: +3.6–4.0 ms |
+  | ≤ 2% on `bench` | **fail: +6.8%** (0.428 → 0.457 s): ≈ 10 ms per daemon start for the anchor, which `bench`'s per-run `--stdio` daemon pays every time, plus 8 × ≈ 3.6 ms (concern 200) |
+  | Soak with `subuid` | running (the 7-day soak's `home` uses `subuid`); dogfood runs ekabuildd `--stdio` as root without the module, so it has no subuid mode |
+
+  The flip needs the 2% bar met (reuse the anchor across `--stdio` sessions and cut the per-build cost, concern 200) or the bar revised to a persistent daemon, where the anchor cost is paid once per start. Also found: builders cannot mount in a nested user namespace (Landlock, concern 237).
 
 ## 3. M7b: hardening and release readiness
 

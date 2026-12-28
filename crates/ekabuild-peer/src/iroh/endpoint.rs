@@ -176,9 +176,17 @@ impl EndpointConfig {
 }
 
 /// iroh's relay mode for `peer-relays`.
+///
+/// `none` is a relay transport with an empty relay map, not iroh's
+/// `Disabled`: the endpoint has no home relay and contacts no relay by
+/// itself, but it can still dial a peer through the relay its machine line
+/// names (`ekabuild://…?relay=…`, or a lease ticket's relays), which iroh
+/// connects to on demand. With `Disabled` there is no relay transport at
+/// all, and such a peer was unreachable unless `peer-relays` named its
+/// relay too (concern 166, found by `mesh.rs` `build_through_a_local_relay`).
 fn relay_mode(r: &PeerRelays) -> Result<RelayMode, String> {
     Ok(match r {
-        PeerRelays::None => RelayMode::Disabled,
+        PeerRelays::None => RelayMode::Custom(::iroh::RelayMap::empty()),
         PeerRelays::Default => RelayMode::Default,
         PeerRelays::Urls(urls) => {
             let urls = urls
@@ -282,7 +290,7 @@ mod tests {
     fn relay_modes() {
         assert!(matches!(
             relay_mode(&PeerRelays::None).unwrap(),
-            RelayMode::Disabled
+            RelayMode::Custom(m) if m.is_empty()
         ));
         assert!(matches!(
             relay_mode(&PeerRelays::Default).unwrap(),
