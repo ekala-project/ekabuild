@@ -71,7 +71,11 @@ fn supervise() -> Result<Report, String> {
         .as_fd()
         .try_clone_to_owned()
         .map_err(|e| format!("duplicating stdin: {e}"))?;
-    let mut reader = BufReader::new(File::from(stdin_fd)).take(MAX_SPEC_BYTES);
+    // On a socket, the first message may carry the anchor fd (M7a,
+    // `userns_fd_passed`); on a pipe nothing is read here.
+    let (first, passed_fd) = userns::recv_first(stdin_fd.as_fd())?;
+    let mut reader = BufReader::new(std::io::Cursor::new(first).chain(File::from(stdin_fd)))
+        .take(MAX_SPEC_BYTES);
     let mut line = Vec::new();
     reader
         .read_until(b'\n', &mut line)
@@ -80,9 +84,12 @@ fn supervise() -> Result<Report, String> {
         return Err("reading the sandbox spec: no complete line on stdin".into());
     }
     // Input after the spec line already counts as a cancellation, or as
-    // control requests.
-    let early_input = reader.get_ref().buffer().to_vec();
-    let lifeline = reader.into_inner().into_inner();
+    // control requests: what is buffered, then what is left of the first
+    // message.
+    let mut early_input = reader.get_ref().buffer().to_vec();
+    let (rest, lifeline) = reader.into_inner().into_inner().into_inner();
+    let pos = usize::try_from(rest.position()).unwrap_or(usize::MAX);
+    early_input.extend_from_slice(rest.get_ref().get(pos..).unwrap_or_default());
 
     let spec: SandboxSpec =
         serde_json::from_slice(&line).map_err(|e| format!("parsing the sandbox spec: {e}"))?;
@@ -95,7 +102,7 @@ fn supervise() -> Result<Report, String> {
 
     // M7a: adopt the anchor namespace fd (marking it close-on-exec) and
     // open the hand-back trees while still in the host's mount namespace.
-    let slot = userns::Slot::open(&spec)?;
+    let slot = userns::Slot::open(&spec, passed_fd)?;
 
     // No inherited fd may reach the builder. Mark every fd above 2
     // close-on-exec (upstream's `closeExtraFDs`, concern 31); on a kernel

@@ -169,9 +169,12 @@ impl Server {
                 out
             }
         };
+        // Done before the client can see the response: decrementing after
+        // the write let a fast client start its next request first, so the
+        // server briefly counted one more than the client had in flight.
+        self.in_flight.fetch_sub(1, Ordering::SeqCst);
         let _ = s.write_all(&out).await;
         let _ = s.shutdown().await;
-        self.in_flight.fetch_sub(1, Ordering::SeqCst);
     }
 }
 

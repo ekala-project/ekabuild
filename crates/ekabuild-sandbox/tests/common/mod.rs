@@ -42,6 +42,7 @@ pub fn sh_spec(script: &str, cwd: &Path) -> SandboxSpec {
         lifeline: false,
         control: false,
         userns_fd: None,
+        userns_fd_passed: false,
         id_map: None,
     }
 }

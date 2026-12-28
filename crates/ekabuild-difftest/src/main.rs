@@ -47,6 +47,9 @@ compares BuildResults and output path infos.
   --ekabuildd PATH      ekabuildd binary (default: from PATH)
   --shell PATH          bash for the probe builders (default: from PATH)
   --coreutils DIR       coreutils prefix for the builders (default: from PATH)
+  --util-linux DIR      util-linux prefix with bin/unshare and bin/mount for the
+                        sandbox-nested-userns probe (default: from PATH; the
+                        probe is left out without one)
   --work DIR            work directory (default: a new temporary directory)
   --keep                keep the run directories
   --json FILE           write the full report as JSON
@@ -83,6 +86,7 @@ struct Args {
     ekabuildd: Option<PathBuf>,
     shell: Option<PathBuf>,
     coreutils: Option<PathBuf>,
+    util_linux: Option<PathBuf>,
     work: Option<PathBuf>,
     keep: bool,
     json: Option<PathBuf>,
@@ -119,6 +123,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, Error> {
             "--ekabuildd" => a.ekabuildd = Some(value(&arg)?.into()),
             "--shell" => a.shell = Some(value(&arg)?.into()),
             "--coreutils" => a.coreutils = Some(value(&arg)?.into()),
+            "--util-linux" => a.util_linux = Some(value(&arg)?.into()),
             "--work" => a.work = Some(value(&arg)?.into()),
             "--json" => a.json = Some(value(&arg)?.into()),
             "--keep" => a.keep = true,
@@ -279,6 +284,14 @@ fn run(args: Args) -> Result<ExitCode, Error> {
         coreutils: match args.coreutils {
             Some(p) => absolute(p)?,
             None => parent(&which("ls")?, 2)?,
+        },
+        util_linux: match args.util_linux {
+            Some(p) => Some(absolute(p)?),
+            // `which` resolves symlinks: the package's own prefix.
+            None => which("unshare")
+                .ok()
+                .and_then(|p| parent(&p, 2).ok())
+                .filter(|d| d.join("bin/mount").is_file()),
         },
         only: args.probes,
         sandbox: args.sandbox,

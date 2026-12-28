@@ -219,8 +219,11 @@ impl Phase {
 struct Entry {
     orch: String,
     demand: Demand,
-    /// Expected run time (for queue `eta`s).
+    /// Expected run time (for queue `eta`s, and charged at the grant).
     est: Duration,
+    /// Whether the orchestrator stated `est`; if not, it is replaced by
+    /// [`DrfQueue::typical_hold`] at the grant.
+    stated: bool,
     ttl: Duration,
     phase: Phase,
 }
@@ -250,6 +253,10 @@ pub struct DrfQueue {
     granted: Vec<Token>,
     /// Totals since creation.
     stats: Counters,
+    /// How long bound slots were held, per orchestrator and over all
+    /// (moving averages, seconds): [`DrfQueue::typical_hold`].
+    holds: HashMap<String, f64>,
+    hold_all: Option<f64>,
 }
 
 /// Counters over the table's life.
@@ -273,7 +280,36 @@ impl DrfQueue {
             vtime: HashMap::new(),
             granted: Vec::new(),
             stats: Counters::default(),
+            holds: HashMap::new(),
+            hold_all: None,
         }
+    }
+
+    /// What to charge at the grant for a reservation that states no
+    /// estimate: how long `orch`'s bound slots were held recently, else
+    /// anyone's, else `None` (the caller's default).
+    ///
+    /// The charge is corrected to the time actually held at the release,
+    /// but until then it counts: with a fixed 60 s default and jobs of a
+    /// few seconds, the in-flight charges (60 s over the weight per held
+    /// slot) outweighed the time actually used for minutes, and a 2:1
+    /// pair of orchestrators got their slots in about the inverse ratio
+    /// (`bench-fairshare`, concern 241).
+    pub fn typical_hold(&self, orch: &str) -> Option<Duration> {
+        self.holds
+            .get(orch)
+            .or(self.hold_all.as_ref())
+            .map(|s| Duration::from_secs_f64(s.max(0.001)))
+    }
+
+    fn learn_hold(&mut self, orch: &str, secs: f64) {
+        const ALPHA: f64 = 0.2;
+        let ewma = |old: Option<f64>| old.map_or(secs, |o| o + ALPHA * (secs - o));
+        let v = ewma(self.holds.get(orch).copied());
+        if self.holds.len() < 4096 || self.holds.contains_key(orch) {
+            self.holds.insert(orch.to_owned(), v);
+        }
+        self.hold_all = Some(ewma(self.hold_all));
     }
 
     pub fn epoch(&self) -> u64 {
@@ -329,6 +365,33 @@ impl DrfQueue {
         ttl: Duration,
         now: Duration,
     ) -> Result<(Token, State), Refusal> {
+        self.reserve_with(orch, demand, est, true, ttl, now)
+    }
+
+    /// [`Self::reserve`] for a reservation that states no estimate: it is
+    /// charged [`Self::typical_hold`] when granted, or `fallback` while the
+    /// table has seen no bound slot released.
+    pub fn reserve_unstated(
+        &mut self,
+        orch: &str,
+        demand: Demand,
+        fallback: Duration,
+        ttl: Duration,
+        now: Duration,
+    ) -> Result<(Token, State), Refusal> {
+        let est = self.typical_hold(orch).unwrap_or(fallback);
+        self.reserve_with(orch, demand, est, false, ttl, now)
+    }
+
+    fn reserve_with(
+        &mut self,
+        orch: &str,
+        demand: Demand,
+        est: Duration,
+        stated: bool,
+        ttl: Duration,
+        now: Duration,
+    ) -> Result<(Token, State), Refusal> {
         self.expire(now);
         let demand = Demand {
             slots: demand.slots.max(1),
@@ -358,6 +421,7 @@ impl DrfQueue {
                 orch: orch.to_owned(),
                 demand,
                 est,
+                stated,
                 ttl,
                 phase: Phase::Queued {
                     deadline: now + ttl,
@@ -467,6 +531,9 @@ impl DrfQueue {
         };
         if let Some(at) = e.phase.held_since() {
             let held = now.saturating_sub(at).as_secs_f64();
+            if matches!(e.phase, Phase::Bound { .. }) {
+                self.learn_hold(&e.orch, held);
+            }
             let dv =
                 self.dominant(e.demand) * (held - e.est.as_secs_f64()) / self.cfg.weight(&e.orch);
             if let Some(v) = self.vtime.get_mut(&e.orch) {
@@ -478,16 +545,31 @@ impl DrfQueue {
 
     /// `orch` reserves: if it had nothing here, it starts at the least
     /// virtual time of the orchestrators that do (no banked credit).
+    ///
+    /// Their virtual times without what their held slots were charged in
+    /// advance (the estimates, corrected at the release): those charges
+    /// are provisional, and copying them into a newcomer's virtual time
+    /// made them permanent. With M5's 60 s default estimate and jobs of a
+    /// few seconds, the first orchestrator to be granted a slot kept a
+    /// lead of 60 s over its weight for the whole run (`bench-fairshare`,
+    /// concern 241).
     fn activate(&mut self, orch: &str) {
         let active = |o: &str| self.entries.values().any(|e| e.orch == o);
         if active(orch) {
             return;
         }
+        let advance = |o: &str| -> f64 {
+            self.entries
+                .values()
+                .filter(|e| e.orch == o && e.phase.held_since().is_some())
+                .map(|e| self.dominant(e.demand) * e.est.as_secs_f64() / self.cfg.weight(o))
+                .sum()
+        };
         let floor = self
             .vtime
             .iter()
             .filter(|(o, _)| active(o))
-            .map(|(_, v)| *v)
+            .map(|(o, v)| *v - advance(o))
             .fold(f64::INFINITY, f64::min);
         if self.vtime.len() > 4096 {
             // Forget idle orchestrators (they restart at the floor).
@@ -721,9 +803,17 @@ impl DrfQueue {
             let Some(id) = pick else {
                 return;
             };
+            let typical = self
+                .entries
+                .get(&id)
+                .filter(|e| !e.stated)
+                .and_then(|e| self.typical_hold(&e.orch));
             let Some(e) = self.entries.get_mut(&id) else {
                 return;
             };
+            if let Some(t) = typical {
+                e.est = t;
+            }
             e.phase = match e.phase {
                 Phase::Queued { bind: true, .. } => {
                     self.stats.bound += 1;
@@ -986,10 +1076,23 @@ mod tests {
         for _ in 0..5 {
             toks.push(t.reserve("o1", one(), S, S * 60, Duration::ZERO).unwrap().0);
         }
-        // o2 arrived first and took all three; as they end, o1 catches up.
+        // o2 arrived first and took all three. o1 arrived while those
+        // were only charged in advance, so it starts level with o2's
+        // settled time (concern 241) and, as they end, catches up: 3 slot-s
+        // of o2's are 1.5 of o1's at weight 2, so o1 gets all three.
         for g in t.take_granted() {
             t.bind(g, S).unwrap();
             t.release(g, S);
+        }
+        let mut held: HashMap<String, u32> = HashMap::new();
+        for g in t.take_granted() {
+            *held.entry(t.owner(g).unwrap().to_owned()).or_default() += 1;
+        }
+        assert_eq!(held.get("o1"), Some(&3), "{held:?}");
+        // Then, level, they share 2:1.
+        let o1_held: Vec<Token> = toks[5..8].to_vec();
+        for g in &o1_held {
+            t.release(*g, S * 2);
         }
         let mut held: HashMap<String, u32> = HashMap::new();
         for g in t.take_granted() {
@@ -1001,6 +1104,55 @@ mod tests {
         assert_eq!(sh.len(), 2);
         assert!((sh[0].dominant - 2.0 / 3.0).abs() < 1e-9, "{sh:?}");
         assert_eq!(sh[0].weight, 2.0);
+    }
+
+    #[test]
+    fn a_newcomer_does_not_inherit_advance_charges() {
+        // Concern 240: o1 holds a slot charged 60 s in advance; o2 arriving
+        // now starts at o1's settled virtual time (0), not at 60.
+        let mut t = q(2, &[]);
+        let (a, _) = t
+            .reserve("o1", one(), S * 60, S * 60, Duration::ZERO)
+            .unwrap();
+        t.bind(a, Duration::ZERO).unwrap();
+        assert_eq!(t.virtual_time("o1"), 60.0 / 2.0);
+        t.reserve("o2", one(), S * 60, S * 60, Duration::ZERO)
+            .unwrap();
+        // Granted at once (a free slot), charged its own advance only.
+        assert_eq!(t.virtual_time("o2"), 30.0);
+        // When both end after a second, both are charged what they held.
+        for g in t.take_granted() {
+            let _ = t.bind(g, Duration::ZERO);
+        }
+        t.release(a, S);
+        assert!((t.virtual_time("o1") - 0.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn unstated_estimates_are_learnt() {
+        let mut t = q(1, &[]);
+        assert_eq!(t.typical_hold("o1"), None);
+        let (a, _) = t
+            .reserve_unstated("o1", one(), S * 60, S * 60, Duration::ZERO)
+            .unwrap();
+        t.bind(a, Duration::ZERO).unwrap();
+        assert_eq!(t.take_granted(), vec![a]);
+        assert_eq!(t.virtual_time("o1"), 60.0);
+        // Queued behind it, while nothing was learnt yet.
+        let (b, _) = t
+            .reserve_unstated("o1", one(), S * 60, S * 60, Duration::ZERO)
+            .unwrap();
+        t.release(a, S * 2);
+        assert_eq!(t.typical_hold("o1"), Some(S * 2));
+        // Granted now: charged the learnt 2 s, not the 60 s fallback.
+        assert_eq!(t.take_granted(), vec![b]);
+        assert!(
+            (t.virtual_time("o1") - 4.0).abs() < 1e-9,
+            "{}",
+            t.virtual_time("o1")
+        );
+        // Others start from what anyone held.
+        assert_eq!(t.typical_hold("o2"), Some(S * 2));
     }
 
     #[test]

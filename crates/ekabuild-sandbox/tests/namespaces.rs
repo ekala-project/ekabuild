@@ -68,10 +68,34 @@ fn find_setfattr() -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
+/// util-linux's `unshare` from the local store, with `mount` beside it.
+fn find_unshare() -> Option<PathBuf> {
+    let with_mount = |p: &PathBuf| p.with_file_name("mount").is_file();
+    if let Some(p) = resolve("unshare")
+        && p.starts_with(STORE)
+        && with_mount(&p)
+    {
+        return Some(p);
+    }
+    std::fs::read_dir(STORE)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            let n = p.file_name().unwrap().to_string_lossy();
+            n.contains("-util-linux-") && n.ends_with("-bin")
+        })
+        .map(|p| p.join("bin/unshare"))
+        .find(|p| p.is_file() && with_mount(p))
+}
+
 struct Tools {
     bash: PathBuf,
     coreutils_bin: PathBuf,
     setfattr: Option<PathBuf>,
+    /// util-linux's `unshare` (with `mount` beside it), for nested
+    /// namespaces (concern 237).
+    unshare: Option<PathBuf>,
     closure: BTreeSet<PathBuf>,
 }
 
@@ -83,8 +107,10 @@ fn tools() -> Option<Tools> {
         return None;
     };
     let setfattr = find_setfattr();
+    let unshare = find_unshare();
     let mut roots = vec![store_root(&bash)?, store_root(&ls)?];
     roots.extend(setfattr.as_deref().and_then(store_root));
+    roots.extend(unshare.as_deref().and_then(store_root));
     let out = Command::new("nix-store").arg("-qR").args(&roots).output();
     let closure: BTreeSet<PathBuf> = match out {
         Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout)
@@ -100,6 +126,7 @@ fn tools() -> Option<Tools> {
         bash,
         coreutils_bin: ls.parent().unwrap().to_owned(),
         setfattr,
+        unshare,
         closure,
     })
 }
@@ -154,7 +181,10 @@ impl Sandbox {
             ns.bind(p, p);
         }
         let mut path = self.tools.coreutils_bin.display().to_string();
-        if let Some(s) = &self.tools.setfattr {
+        for s in [&self.tools.setfattr, &self.tools.unshare]
+            .into_iter()
+            .flatten()
+        {
             path = format!("{path}:{}", s.parent().unwrap().display());
         }
         SandboxSpec {
@@ -175,6 +205,7 @@ impl Sandbox {
             lifeline: false,
             control: false,
             userns_fd: None,
+            userns_fd_passed: false,
             id_map: None,
         }
     }
@@ -608,10 +639,10 @@ fn run_with_log_file(sb: &Sandbox, spec: &SandboxSpec) -> (ekabuild_sandbox::Rep
     (report, std::fs::read_to_string(&log).unwrap())
 }
 
-/// Concern 52: Landlock's filesystem rules allow everything the chroot
-/// offers (inputs, build dir, outputs, `/etc`, `/dev`, `/proc`, the log)
-/// and deny anything else, here a file in the chroot's root that no rule
-/// covers.
+/// Concern 52: Landlock's filesystem rules (`sandbox-landlock-filesystem`,
+/// off by default since concern 237) allow everything the chroot offers
+/// (inputs, build dir, outputs, `/etc`, `/dev`, `/proc`, the log) and deny
+/// anything else, here a file in the chroot's root that no rule covers.
 #[test]
 fn landlock_denies_reads_outside_the_allowed_set() {
     let Some(sb) = Sandbox::new() else { return };
@@ -634,7 +665,8 @@ fn landlock_denies_reads_outside_the_allowed_set() {
     let mut results = Vec::new();
     for landlock in [true, false] {
         let mut spec = sb.spec(script, true);
-        spec.hardening.landlock = landlock;
+        spec.hardening.landlock = true;
+        spec.hardening.landlock_filesystem = landlock;
         std::fs::write(sb.root().join("secret"), "s\n").unwrap();
         let (report, log) = run_with_log_file(&sb, &spec);
         assert_eq!(
@@ -663,6 +695,55 @@ fn landlock_denies_reads_outside_the_allowed_set() {
             ("shell", "ok"),
         ] {
             assert_eq!(f.get(k).map(String::as_str), Some(v), "{k}: {f:?}");
+        }
+    }
+}
+
+/// Concern 237: a builder (not `uid-range`) may create a nested user and
+/// mount namespace and mount in it, as upstream's may (bubblewrap,
+/// `unshare -rm`, a nested sandboxed Nix): upstream applies only Landlock's
+/// abstract-socket scope, no filesystem rules, and its seccomp filter
+/// allows `unshare` and `mount`. With `sandbox-landlock-filesystem` the
+/// kernel refuses the mount, which is why those rules are opt-in.
+#[test]
+fn nested_user_namespace_may_mount() {
+    let Some(sb) = Sandbox::new() else { return };
+    if sb.tools.unshare.is_none() {
+        eprintln!("SKIPPED: util-linux (unshare, mount) is not in {STORE}");
+        return;
+    }
+    let script = r#"
+        echo "outer=$(id -u)"
+        unshare -rm /bin/sh -c '
+            echo "inner=$(id -u)"
+            mount -t tmpfs none /tmp && echo x > /tmp/f && echo "tmpfs=$(cat /tmp/f)"
+            mkdir -p /build/a /build/b && echo y > /build/a/y &&
+                mount --bind /build/a /build/b && echo "bind=$(cat /build/b/y)"
+        ' 2>&1 || echo "unshare=$?"
+        [ -e /tmp/f ] && echo "after=leaked" || echo "after=clean"
+    "#;
+    let abi = ekabuild_sys::sandbox::landlock_abi().unwrap_or(0);
+    for landlock_filesystem in [false, true] {
+        if landlock_filesystem && abi < 2 {
+            continue;
+        }
+        let mut spec = sb.spec(script, true);
+        spec.hardening = Hardening::available();
+        spec.hardening.landlock_filesystem = landlock_filesystem;
+        let out = run(&spec);
+        let f = fields(&ok(&out));
+        assert_eq!(f["outer"], "1000", "{f:?}");
+        if landlock_filesystem {
+            // The kernel denies mount in a Landlock filesystem domain.
+            assert_eq!(f.get("tmpfs"), None, "{f:?}");
+            assert_eq!(f.get("bind"), None, "{f:?}");
+        } else {
+            assert_eq!(f["inner"], "0", "{f:?}");
+            assert_eq!(f.get("tmpfs").map(String::as_str), Some("x"), "{f:?}");
+            assert_eq!(f.get("bind").map(String::as_str), Some("y"), "{f:?}");
+            assert_eq!(f.get("unshare"), None, "{f:?}");
+            // The nested mount namespace's tmpfs stayed there.
+            assert_eq!(f["after"], "clean", "{f:?}");
         }
     }
 }

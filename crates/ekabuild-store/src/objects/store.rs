@@ -787,6 +787,14 @@ impl ObjectStore {
         self.packs.sync()
     }
 
+    /// Makes every pack on disk durable, including those other (dead)
+    /// processes appended to: for the open-time check after a crash
+    /// ([`crate::writebehind`]), which must not trust a pack tail it has
+    /// only read back from the page cache.
+    pub fn sync_all_packs(&self) -> Result<(), ObjectError> {
+        self.packs.sync_all()
+    }
+
     /// The active pack's id and how much of it is durable, if any of it
     /// is. For diagnostics and crash tests: records of that pack below this
     /// length survive power loss.

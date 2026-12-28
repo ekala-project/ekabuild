@@ -366,6 +366,31 @@ impl Packs {
         }
     }
 
+    /// fdatasyncs **every** pack in the directory, then the directory
+    /// itself. [`sync`](Self::sync) only covers what this process appended;
+    /// after a crash the packs a dead process appended to may still hold
+    /// unsynced tails in the page cache, which index rows of its deferred
+    /// adds point into (concern 240). Clean files cost one cheap
+    /// `fdatasync` each.
+    pub(crate) fn sync_all(&self) -> Result<(), ObjectError> {
+        let _serial = self.sync_lock.lock();
+        self.writer.lock().check_failed()?;
+        for (id, path) in list_packs(&self.dir)? {
+            let file = match File::open(&path) {
+                Ok(f) => f,
+                // Removed meanwhile (compaction): nothing to sync.
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(io_err("opening pack", &path)(e)),
+            };
+            let len = file
+                .metadata()
+                .map_err(io_err("stat of pack", &path))?
+                .len();
+            self.sync_pack_file(id, &path, &file, len)?;
+        }
+        self.sync_dir()
+    }
+
     /// The power-loss test hook directory, if set.
     pub(crate) fn sync_log(&self) -> Option<&Path> {
         self.sync_log.as_deref()

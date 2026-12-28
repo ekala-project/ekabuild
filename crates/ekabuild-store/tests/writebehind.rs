@@ -245,3 +245,90 @@ fn durable_materialise_flushes_deferred_adds_first() {
     store.materialise(&[], &target).unwrap();
     assert_eq!(unsynced(&store), 0);
 }
+
+/// Concern 240 (seen once in `powerloss.rs`'s loop): a crash leaves `x`
+/// unsynced; the next process's open-time check verifies it from the page
+/// cache and deletes its row. Then `y`, with the same content (no new pack
+/// bytes: its objects are `x`'s), and `z`, referring to `y`, are added and
+/// flushed. The flush syncs only the new process's own pack, so unless the
+/// open-time check synced the dead process's packs, a power loss could
+/// still cut `x`'s (and so `y`'s) objects, with no row left to invalidate
+/// `z`: "materialised z refers to invalid y".
+#[test]
+fn open_after_a_crash_syncs_the_dead_process_packs() {
+    let tmp = Tmp::new();
+    let (state_dir, src, target) = dirs(&tmp);
+    let log = tmp.path().join("sync-log");
+    let cfg = || config(true).with_sync_log(&log);
+    let x = sp(1, "x");
+    let y = sp(2, "y");
+    let z = sp(3, "z");
+    let store = Store::open(&state_dir, cfg()).unwrap();
+    add(&store, &src, &target, &x, 1, &[]);
+    store.abandon_write_behind();
+    drop(store);
+
+    let store = Store::open(&state_dir, cfg()).unwrap();
+    assert_eq!(store.write_behind_recovery().verified, 1);
+    add(&store, &src, &target, &y, 1, &[]);
+    add(&store, &src, &target, &z, 2, &[&y]);
+    store.flush_write_behind().unwrap();
+    assert_eq!(unsynced(&store), 0);
+    // A later durable commit makes their (relaxed) registrations durable.
+    store.db().checkpoint().unwrap();
+    drop(store);
+
+    // A power loss now: every pack loses everything not known synced.
+    let r = ekabuild_store::powerloss::simulate_power_loss(&state_dir, &log, &mut || 0).unwrap();
+    assert!(r.packs.iter().all(|t| t.lost() == 0), "{r:?}");
+    let store = Store::open(&state_dir, cfg()).unwrap();
+    assert!(
+        store.recovery_on_open().paths_reset.is_empty(),
+        "{:?}",
+        store.recovery_on_open()
+    );
+    for p in [&x, &y, &z] {
+        assert_eq!(state(&store, p), Some(PathState::Materialised), "{p}");
+    }
+    let check = check_invariants(&store, Some(&target)).unwrap();
+    assert!(check.is_clean(), "{:?}", check.problems);
+}
+
+/// Concern 240's second half: objects lost from a pack with no
+/// `unsynced_paths` row left (storage that loses synced data): the path
+/// `recovery` resets takes its valid referrers with it.
+#[test]
+fn referrers_of_reset_paths_are_invalidated_without_unsynced_rows() {
+    let tmp = Tmp::new();
+    let (state_dir, src, target) = dirs(&tmp);
+    // `a`, then (another process, so another pack) `b`, referring to it;
+    // both flushed, no `unsynced_paths` row left.
+    let a = sp(1, "a");
+    let b = sp(2, "b");
+    let store = Store::open(&state_dir, config(true)).unwrap();
+    add(&store, &src, &target, &a, 1, &[]);
+    drop(store);
+    let packs = list_packs(&state_dir.join("cas/packs")).unwrap();
+    assert_eq!(packs.len(), 1);
+    let (_, path) = packs[0].clone();
+    let store = Store::open(&state_dir, config(true)).unwrap();
+    add(&store, &src, &target, &b, 2, &[&a]);
+    assert_eq!(list_packs(&state_dir.join("cas/packs")).unwrap().len(), 2);
+    drop(store);
+    // The pack holding `a` loses its records anyway.
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len(ekacas::pack::PACK_HEADER_LEN)
+        .unwrap();
+
+    let store = Store::open(&state_dir, config(true)).unwrap();
+    assert_eq!(store.recovery_on_open().paths_reset, vec![a.clone()]);
+    let r = store.write_behind_recovery().clone();
+    assert_eq!(r.unsynced, 0, "{r:?}");
+    assert_eq!(r.invalidated, vec![b.clone()], "{r:?}");
+    assert_eq!(state(&store, &b), Some(PathState::CasOnly));
+    let check = check_invariants(&store, Some(&target)).unwrap();
+    assert!(check.is_clean(), "{:?}", check.problems);
+}

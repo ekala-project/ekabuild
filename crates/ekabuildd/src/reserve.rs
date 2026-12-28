@@ -51,7 +51,8 @@ const LOCAL_ORCHESTRATOR: &str = "local";
 const MAX_WAIT: Duration = Duration::from_secs(30);
 /// How often a waiter re-checks without a wake-up (expiries, local load).
 const POLL: Duration = Duration::from_millis(100);
-/// `est` of a reservation that states none (M5's `R`).
+/// `est` of a reservation that states none, before the table has seen a
+/// bound slot released (M5's `R`; then [`DrfQueue::typical_hold`]).
 const DEFAULT_EST: Duration = Duration::from_secs(60);
 
 /// Whether this daemon takes reservations.
@@ -303,7 +304,8 @@ pub(crate) async fn for_build(
             let res = Arc::clone(table(d)?);
             let orch = orchestrator(Some(p), "");
             let r = res.with(d, |q, now| {
-                let (t, _) = q.reserve(&orch, Demand::default(), DEFAULT_EST, res.ttl, now)?;
+                let (t, _) =
+                    q.reserve_unstated(&orch, Demand::default(), DEFAULT_EST, res.ttl, now)?;
                 q.bind_when_granted(t, now).map(|_| t)
             });
             match r {
@@ -396,18 +398,22 @@ pub(crate) async fn serve_op(
             } else {
                 Duration::from_millis(req.ttl_ms)
             };
-            let est = if req.est_ms == 0 {
-                DEFAULT_EST
-            } else {
-                Duration::from_millis(req.est_ms)
-            };
+            let stated = (req.est_ms != 0).then(|| Duration::from_millis(req.est_ms));
             let demand = Demand {
                 slots: 1,
                 memory: req.memory,
             };
-            let a = res.with(d, |q, now| match q.reserve(&orch, demand, est, ttl, now) {
-                Ok((t, st)) => res.answer(t, Ok(st), now),
-                Err(r) => refused(r),
+            let a = res.with(d, |q, now| {
+                // No estimate: charged what this orchestrator's builds held
+                // here lately when granted (concern 241), else M5's `R`.
+                let r = match stated {
+                    Some(est) => q.reserve(&orch, demand, est, ttl, now),
+                    None => q.reserve_unstated(&orch, demand, DEFAULT_EST, ttl, now),
+                };
+                match r {
+                    Ok((t, st)) => res.answer(t, Ok(st), now),
+                    Err(r) => refused(r),
+                }
             });
             tracing::debug!(
                 "reserve from {}: {}",

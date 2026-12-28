@@ -333,6 +333,8 @@ pub(crate) async fn run_targets(
     let mut index = Vec::with_capacity(targets.len());
     let mut deps = Vec::new();
     let mut inline = Vec::new();
+    // Per key: a result known without a node (`already_valid`).
+    let mut ready: Vec<Option<BuildResult>> = Vec::new();
     let sd = inner.store_dir();
     for t in targets {
         let k = match t {
@@ -345,6 +347,18 @@ pub(crate) async fn run_targets(
         }
         index.push(keys.len());
         keys.push(k);
+        if profile.mode == BuildMode::Normal
+            && let Target::Path(ekabuild_core::DerivedPath::Built {
+                drv_path: SingleDerivedPath::Opaque(p),
+                outputs,
+            }) = t
+            && let Some(r) = already_valid(inner, p, outputs).await?
+        {
+            inline.push(false);
+            ready.push(Some(r));
+            continue;
+        }
+        ready.push(None);
         let dep = match t {
             Target::Path(ekabuild_core::DerivedPath::Opaque(p)) => {
                 inline.push(false);
@@ -383,8 +397,15 @@ pub(crate) async fn run_targets(
     let joined = join(deps, profile.keep_going).await;
     let mut out = Vec::with_capacity(targets.len());
     let mut error = None;
-    let results: Vec<Option<BuildResult>> = joined
-        .results
+    let mut from_nodes = joined.results.into_iter();
+    let merged: Vec<Option<Shared>> = ready
+        .into_iter()
+        .map(|r| match r {
+            Some(r) => Some(Arc::new(Ok(r))),
+            None => from_nodes.next().flatten(),
+        })
+        .collect();
+    let results: Vec<Option<BuildResult>> = merged
         .iter()
         .zip(&inline)
         .map(|(r, inline)| match r.as_deref() {
@@ -427,6 +448,68 @@ pub(crate) async fn run_targets(
         out.push(results[i].clone());
     }
     Ok(out)
+}
+
+/// A request's target `drv^outputs` whose wanted outputs are all valid
+/// here: `AlreadyValid`, without a node (`None`: let the goal decide).
+///
+/// Upstream's goals belong to one client's `Worker`, and each starts with
+/// `checkPathValidity` (`derivation-goal.cc`), so a client asking for a
+/// derivation whose outputs another client's build has just registered is
+/// done at once. Here goal nodes are shared between requests, and a request
+/// that joined the other build's unfinished node would wait for all of it,
+/// including its `post-build-hook`. A hook that asks the daemon for its own
+/// `$DRV_PATH^*` (as upstream's `post-hook.sh` does with `nix copy`) then
+/// waited for itself: a deadlock (concern 236). The outputs are registered
+/// before the hook runs, so this check answers the hook. Valid at home
+/// only (a remote holder still goes through the goal), and as the output
+/// node would answer, including recording a valid output's build-trace
+/// entry under `ca-derivations`.
+async fn already_valid(
+    inner: &Inner,
+    drv_path: &StorePath,
+    outputs: &OutputsSpec,
+) -> Result<Option<BuildResult>, String> {
+    if !inner.store.is_valid(drv_path).await? {
+        return Ok(None);
+    }
+    let drv = inner.store.read_derivation(drv_path).await?;
+    if drv.drv_type().map_or(true, |t| t.is_impure()) {
+        return Ok(None);
+    }
+    let names: BTreeSet<String> = match outputs {
+        OutputsSpec::All => drv.outputs.keys().cloned().collect(),
+        OutputsSpec::Names(n) => n.clone(),
+    };
+    if names.is_empty() {
+        return Ok(None);
+    }
+    let mut built = BTreeMap::new();
+    for o in &names {
+        let Some(p) = output_path(inner, drv_path, &drv, o).await? else {
+            return Ok(None);
+        };
+        if !inner.store.is_valid(&p).await? {
+            return Ok(None);
+        }
+        built.insert(o.clone(), p);
+    }
+    if inner.config.xp.ca_derivations {
+        for (o, p) in &built {
+            let id = DrvOutput {
+                drv_path: drv_path.clone(),
+                output_name: o.clone(),
+            };
+            inner.store.register_trace_entry(&id, p).await?;
+        }
+    }
+    Ok(Some(success(
+        BuildSuccessStatus::AlreadyValid,
+        built
+            .into_iter()
+            .map(|(o, p)| (o, UnkeyedRealisation::new(p)))
+            .collect(),
+    )))
 }
 
 /// The first target of each distinct key, in key order.

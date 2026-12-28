@@ -284,11 +284,19 @@ fn probe_sandbox(
     let support = SandboxSupport::from_probe(&probe);
     let wanted = s.sandbox.as_str() != "false";
     if support.available {
+        let fs_rules = other_bool(s, "sandbox-landlock-filesystem", false);
         tracing::info!(
             "namespace sandbox available (landlock: {}, cgroup delegation: {})",
+            // Filesystem rules only with `sandbox-landlock-filesystem`
+            // (concern 237).
             match (probe.landlock_abi, probe.landlock) {
-                (Some(abi), _) if abi >= 6 => format!("ABI {abi}, filesystem rules and scope"),
-                (Some(abi), _) if abi >= 2 => format!("ABI {abi}, filesystem rules only"),
+                (Some(abi), _) if fs_rules && abi >= 6 => {
+                    format!("ABI {abi}, filesystem rules and scope")
+                }
+                (Some(abi), _) if abi >= 6 => format!("ABI {abi}, scope"),
+                (Some(abi), _) if fs_rules && abi >= 2 => {
+                    format!("ABI {abi}, filesystem rules only")
+                }
                 (Some(abi), _) => format!("ABI {abi}, unused"),
                 (None, Some(true)) => "active, no ABI".to_owned(),
                 (None, Some(false)) => "inactive".to_owned(),
@@ -427,10 +435,13 @@ fn setup_cgroups(
 
 /// The build uid broker of `build-uid-broker` (M7a, `docs/m7-design.md`
 /// §2.2). `inherited`: the anchor user namespace from systemd's fd store.
-/// An error is fatal: `subuid` never falls back to `single` silently.
+/// `hold`: may leave a holder of a new anchor for later daemons
+/// (`build-userns-hold`). An error is fatal: `subuid` never falls back to
+/// `single` silently.
 pub(crate) fn uid_broker(
     s: &DaemonSettings,
     inherited: Option<std::os::fd::OwnedFd>,
+    hold: bool,
 ) -> Result<Arc<dyn ekabuild_build::local::UidBroker>, String> {
     use ekabuild_build::uids::{AnchorSource, NewUidMap, SubUidConfig};
     use ekabuild_sandbox::userns::{FD_NAME, IdRange};
@@ -462,6 +473,12 @@ pub(crate) fn uid_broker(
                 .contains("uid-range");
             cfg.socket = (!b.userns_socket.is_empty()).then(|| PathBuf::from(&b.userns_socket));
             cfg.spawn = b.userns_spawn;
+            cfg.hold = std::time::Duration::from_secs(if hold {
+                b.userns_hold
+                    .unwrap_or(ekabuild_config::BuildUidSettings::DEFAULT_USERNS_HOLD)
+            } else {
+                0
+            });
             let broker = NewUidMap::open(&cfg, inherited)?;
             if broker.source() != &AnchorSource::Inherited
                 && let Err(e) = broker.keep_in_fd_store()
@@ -1141,6 +1158,7 @@ fn job_settings(cx: &RequestCx<'_>) -> JobSettings {
         impure_env,
         filter_syscalls: other_bool(s, "filter-syscalls", true),
         allow_new_privileges: other_bool(s, "allow-new-privileges", false),
+        landlock_filesystem: other_bool(s, "sandbox-landlock-filesystem", false),
         nix_config: String::new(),
         builtins: BuiltinSettings {
             hashed_mirrors: other_list(s, "hashed-mirrors")

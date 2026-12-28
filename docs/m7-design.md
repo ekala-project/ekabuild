@@ -65,7 +65,7 @@ init userns                anchor userns (made once, newuidmap)    per-build use
 └──────────────────────┘   └──────────────────────────────────┘    └───────────────────────────────┘
 ```
 
-1. **At startup** (`build-uid-broker = subuid`), ekabuildd runs `ekabuild-sandbox --userns-anchor`. This child `unshare(CLONE_NEWUSER)`s and waits on a pipe. The daemon runs `newuidmap`/`newgidmap` on the child's pid with `0 → D` (the daemon's uid) and `B → B` for the configured subordinate range `[B, B + N)`. This is exactly upstream nswrapper's map (PM §1.2), and `newuidmap` must run from a process other than its target. The daemon opens `/proc/<pid>/ns/user` and keeps that fd; the anchor exits. An nsfs fd keeps the namespace alive with no process in it.
+1. **At startup** (`build-uid-broker = subuid`), ekabuildd runs `ekabuild-sandbox --userns-anchor`. This child `unshare(CLONE_NEWUSER)`s and waits on a pipe. The daemon runs `newuidmap`/`newgidmap` on the child's pid with `0 → D` (the daemon's uid) and `B → B` for the configured subordinate range `[B, B + N)`. This is exactly upstream nswrapper's map (PM §1.2), and `newuidmap` must run from a process other than its target. The daemon opens `/proc/<pid>/ns/user` and keeps that fd; the anchor exits. An nsfs fd keeps the namespace alive with no process in it. (Since concern 200, a `--stdio` store server's anchor child instead leaves a holder, `ekabuild-sandbox --userns-hold`, in the namespace, serving the fd on `$XDG_RUNTIME_DIR/ekabuild/userns-<ranges>.sock` to later daemons of the user until `build-userns-hold` seconds (600) pass idle; they check it by reading the holder's `/proc` maps instead of entering it.)
    - In Owner mode the fd also goes into systemd's fd store (as the fence fd, concern 56), so restarts don't re-run `newuidmap`.
    - Startup checks as nswrapper (`nswrapper.cc:32-42`): the range doesn't wrap and contains neither D nor the daemon's gid, and `/etc/subuid` grants it. Fail loudly; never fall back to `single` silently (C.15).
 2. **Per build**, the broker hands out a **slot** `s` with host uid `B + s·k`, where `k = 1`, or `k = 65536` for a slot that serves `uid-range` builds. The `SandboxSpec` gains `userns_fd` and `id_map` fields (concern 52).
@@ -78,7 +78,7 @@ init userns                anchor userns (made once, newuidmap)    per-build use
    - PTYs: the sandbox already mounts its own devpts; the slave is chowned in the nested namespace.
    - `kvm`: `newgidmap` maps only subgid ranges and D's own gid, so the host `kvm` group cannot be mapped. The `kvm` feature then needs a world-accessible `/dev/kvm` (PM §2.3). The probe reports this; `system-features` drops `kvm` when it isn't accessible.
 5. **Range sizing.** Default `build-subuid-slots = max-jobs + 8` (nested recursive builds and peer jobs). It uses 65536-wide slots only when `uid-range` is in `system-features`. The module allocates `ekabuild:<B>:<N>` explicitly, with `N` = 2^23 as PM §3 suggests.
-6. **`unsafe` scope (Decision 24).** The anchor fd is an fd-inheritance case: one fd left without `CLOEXEC` for the helper. rustix's safe `setns` (`rustix::thread::move_into_link_name_space`) covers the rest. Concern 31's `close_range` wrapper lands in `ekabuild-sys::sandbox` at the same time, so the helper can close stray fds instead of refusing to run.
+6. **`unsafe` scope (Decision 24).** The anchor fd is an fd-inheritance case: one fd left without `CLOEXEC` for the helper. (Since concern 200 the daemon instead sends it with the spec as `SCM_RIGHTS` over a socket on the helper's stdin, `SandboxSpec::userns_fd_passed`: the inherited fd's `pre_exec` hook made every build spawn a `fork` of the daemon, ≈ 8 ms, instead of a `posix_spawn`, ≈ 0.2 ms. Only `--userns-check` and `--userns-chown` still inherit it.) rustix's safe `setns` (`rustix::thread::move_into_link_name_space`) covers the rest. Concern 31's `close_range` wrapper lands in `ekabuild-sys::sandbox` at the same time, so the helper can close stray fds instead of refusing to run.
 
 **NixOS module.** `services.ekabuild.buildUsers = "single" | "subuid"` sets `users.users.ekabuild.subUidRanges`/`subGidRanges` and the setting. It must also resolve `NoNewPrivileges = true` (`nix/module.nix:532-537`): with NNP set, the setuid `newuidmap` exec'd by the daemon does not gain privilege. **DECISION NEEDED (D1)**, §10.
 
@@ -100,19 +100,19 @@ init userns                anchor userns (made once, newuidmap)    per-build use
 - **Benchmark** `bench-uid`: `nix run .#bench` plus 200 trivial sandboxed builds, `single` against `subuid`.
 - **Exit:** all of the above pass, the upstream suite is unchanged with `subuid`, and the median per-build overhead is ≤ 5 ms and ≤ 2% on `bench`. The dogfood and soak VMs (§3.3) run with `subuid`. Then the module default flips to `subuid` wherever `/etc/subuid` is managed (NixOS), and the M6 §8.4 lease caveat is lifted.
 - **Rootless CI matrix** (roadmap test gate): NixOS with AppArmor enabled is offline. A real Ubuntu 24.04 image or GitHub runner needs a network fetch (**D3**).
-- **Exit status (2026-12-27): not met; the module default stays `single`.**
+- **Exit status (2026-12-27): met; the module default is now `subuid`.**
 
   | Item | Result |
   |---|---|
   | Isolation VM test, difftest, `uid-range`, `keep-failed` | pass (`vm-uid-isolation`, concern 195) |
   | Rootless `systemd --user` unit booted (mode C) | pass: `vm-user-unit` (concern 194) |
-  | Upstream suite unchanged with `subuid` | pass: `vm-conformance-subuid`, the suite in a NixOS VM (the build sandbox cannot run `newuidmap`), 220 pass / 26 skip / 5 xfail in both modes, identical per test; `post-hook` times out in the VM in both modes (concern 236) |
+  | Upstream suite unchanged with `subuid` | pass: `vm-conformance-subuid`, the suite in a NixOS VM (the build sandbox cannot run `newuidmap`), 220 pass / 26 skip / 5 xfail in both modes, identical per test; `post-hook` timed out in the VM in both modes. That was a daemon deadlock (a post-build hook's `nix copy $DRV_PATH^*` joined its own unfinished build), fixed 2026-12-27 (concern 236); since then the VM run gates on expectations.toml too: **222 / 26 / 5 xfail, all as expected, in both modes** |
   | Ubuntu 24.04 AppArmor (D3 (b)) | pass: `ubuntu-apparmor`, the real cloud image and kernel with `apparmor_restrict_unprivileged_userns = 1`: the sandbox fails without `nix/apparmor/ekabuildd`, works with it for `single` and `subuid` |
-  | ≤ 5 ms per build | pass: +3.6–4.0 ms |
-  | ≤ 2% on `bench` | **fail: +6.8%** (0.428 → 0.457 s): ≈ 10 ms per daemon start for the anchor, which `bench`'s per-run `--stdio` daemon pays every time, plus 8 × ≈ 3.6 ms (concern 200) |
+  | ≤ 5 ms per build | pass: +0.1–0.25 ms (was +3.6–4.0 ms) |
+  | ≤ 2% on `bench` | pass: +1.0% and +1.3% (medians of 31 and 41 alternating rounds, host load 6–11; was +6.8%) after concern 200: the anchor fd travels with the spec (`posix_spawn` instead of a `fork` of the daemon: ≈ 8 ms → 0.2 ms per build), an anchor holder serves later `--stdio` store servers (start cost ≈ 21 ms → ≈ 0), and `--stdio`'s server-start polling (20 ms steps) |
   | Soak with `subuid` | running (the 7-day soak's `home` uses `subuid`); dogfood runs ekabuildd `--stdio` as root without the module, so it has no subuid mode |
 
-  The flip needs the 2% bar met (reuse the anchor across `--stdio` sessions and cut the per-build cost, concern 200) or the bar revised to a persistent daemon, where the anchor cost is paid once per start. Also found: builders cannot mount in a nested user namespace (Landlock, concern 237).
+  Flipped (2026-12-27) after `vm-uid-isolation`, `vm-user-unit`, `module-subuid-units`, `vm-module` and `vm-owner` passed with these changes. Also fixed: builders may mount in a nested user namespace as upstream's may (Landlock filesystem rules now opt-in, concern 237). Open: concurrent daemons of one user share the slots (concern 239).
 
 ## 3. M7b: hardening and release readiness
 
@@ -222,6 +222,48 @@ The remaining costs are **around** the deltas, so M7c is "transfer v3", with no 
   - then 3 VMs with two homes sharing a builder;
   - metrics: each orchestrator's slot share against its weight under saturation (Jain index), makespan per orchestrator, idle-slot-seconds while any queue is non-empty, and reservation churn (cancels per bound job).
 - **Exit:** under saturation each share is within ±10% of its weight, where FIFO measurably is not. A single orchestrator shows no regression on W1–W4. Idle-slot-seconds are ≤ the FIFO baseline, and churn is ≤ 1 cancel per bound job.
+
+### 5.3 Exit status (2026-12-27): not met; defaults stay `off`
+
+**The 3-VM benchmark** (`conformance/bench/fairshare/`, concern 229): two homes o1 and o2 (ekabuildd orchestrators, `max-jobs = 0`) share one ekabuildd builder over iroh (`vmTests.*.bench-fairshare`, 3 VMs), or two builders (`bench-fairshare-late`, 4 VMs, where `peer-reservations = on` also means late binding). Builders: 2 vCPU, `max-jobs = 4`; jobs are `sleep` of 1–5 s (mean 3 s), so slots are the resource; 5 ms each way on every link. Each run restarts every daemon with `peer-reservations = off` (FIFO: the builder runs peers' builds in arrival order, each home keeps its machine line's `max-jobs` outstanding) or `on` (weighted DRF, `peer-share` on the builder), alternating which goes first. Every build records its start and end on the builder; the driver derives shares while both homes still had unstarted jobs (saturation), idle slot-seconds in that window, makespans, per-job latency (result time from the `nix-build` start), throughput, and the builders' reservation counters. Scenarios: **S1** two 60-job fan-outs, weights 2:1, 4 outstanding each; **S2** weights 1:1, o1 8 outstanding and o2 2 (concern 226's depth limit); **S3** one home alone, two 3-stage pipelines and a 60-job fan-out. Host: 24 threads, shared with the 7-day soak VM (5 vCPU) and another agent's builds; load average median 17 (3–48) during the run. Results: `/nix/store/nzkzchxr4a1z7px83r0shlbxrk61qydy-vm-test-run-ekabuild-bench-fairshare` (`report.md`, `runs.jsonl` with every job's interval).
+
+The first run found that **weighted DRF inverted the weights** on the real daemon (S1: o1 at weight 2 got 28–31%): ekabuildd orchestrators state no estimate, the builder charged M5's 60 s, and a newcomer copied the advance charges into its starting virtual time (concern 241, fixed; `placesim fairshare` had stated exact run times and missed it; it now has `--est 0`/`--est 60`). After the fix, one builder, 5 rounds, medians (range):
+
+| Scenario | mode | shares (target) | max dev | Jain | makespans o1 / o2 s | latency mean o1 / o2 s | jobs/min | idle slot-s (saturated) |
+|---|---|---|---|---|---|---|---|---|
+| S1 2:1 | off (FIFO) | 0.501 / 0.499 (0.667 / 0.333) | 49.6% (48.2–50.0) | 0.901 | 96.1 / 98.5 | 45.0 / 47.8 | 77.1 | 2.5 |
+| S1 2:1 | on (DRF) | 0.660 / 0.340 | **2.1%** (0.8–2.4) | 0.9998 | 76.7 / 100.4 | 36.8 / 60.1 | 74.1 | 12.4 |
+| S2 1:1, depth 8 vs 2 | off | 0.796 / 0.204 (0.5 / 0.5) | 59.2% (57.1–60.0) | 0.740 | 62.0 / 135.8 | 29.0 / 78.4 | 54.6 | 1.5 |
+| S2 1:1, depth 8 vs 2 | on | 0.631 / 0.369 | **26.2%** (19.5–31.2) | 0.936 | 81.2 / 125.5 | 39.1 / 63.5 | 60.3 | 11.1 |
+| S3 one home | off | – | – | – | 63.5 (61.0–70.1) | 31.1 | 66.6 | – |
+| S3 one home | on | – | – | – | 64.5 (62.7–71.2) (+1.6%) | 32.0 | 65.1 | – |
+
+Churn: 0 cancels and 0 expiries per bound job in every one-builder run (single-candidate reservations bind when granted).
+
+**Late binding** (two builders, `bench-fairshare-late`, 120 jobs per home, 3 rounds; `/nix/store/nzsw391cs4cndmh0mmryhdgv59x0yby7-vm-test-run-ekabuild-bench-fairshare-late`). Its first run collapsed: every reservation exchange of a machine went over the single control connection, `ReserveStatus` polls fell behind the 10 s ttl, and the builders counted 1,247 expiries for 240 bound jobs (concern 242). With a reservation pool per machine, expiries fell to 7–177 per run, but late binding still loses most of the fleet:
+
+| Scenario | mode | shares (target) | max dev | makespans o1 / o2 s | jobs/min | utilisation | cancels per bound job |
+|---|---|---|---|---|---|---|---|
+| S1 2:1 | off | 0.505 / 0.495 | 48.6% | 100.7 / 100.0 | 155.2 | 0.97 | – |
+| S1 2:1 | on (late) | 0.692 / 0.308 | 30.4% (7.5–62.4) | 175.8 / 189.1 | 78.9 | 0.49 | 1.03 |
+| S2 1:1, depth 8 vs 2 | off | 0.800 / 0.200 | 59.9% | 66.4 / 137.9 | 109.4 | 0.68 | – |
+| S2 1:1, depth 8 vs 2 | on (late) | 0.980 / 0.020 | 96.0% | 121.7 / 319.7 | 46.0 | 0.29 | 1.00 |
+| S3 one home | off | – | – | 61.3 | 137.6 | 0.89 | – |
+| S3 one home | on (late) | – | – | **203.7** (3.3×) | 39.2 | 0.25 | 0.92 |
+
+Every job holds a queued reservation on both builders (doubling the queues), a grant that reaches a job already bound elsewhere holds its slot until the cancel arrives, and a granted slot waits for the job's staging and `ReserveBind`; the simulator modelled one round trip of that, the VM shows far more. Late binding as built is a regression even for one home (S3), not just under contention; it is only reached with `peer-reservations = on` and two near-tied `ekabuild://` builders.
+
+Against the exit criteria:
+
+| Criterion | Result |
+|---|---|
+| Under saturation each share within ±10% of its weight, where FIFO measurably is not | **met for S1** (2.1% against FIFO's 49.6%); **not for S2** (26.2%, FIFO 59.2%): a home that keeps fewer builds outstanding than its share of the slots never has a reservation queued when its slot frees, and the work-conserving builder grants it to the other (concern 226; `placesim --depth 2` removes it) |
+| A single orchestrator shows no regression on W1–W4 | **met** in the VM's single-home scenario (S3 +1.6% makespan, within the spread). The M5 W1–W4 benchmark uses stock builders, which never reserve (`RemoteExecutor::reserves` is `ekabuild://` only), so `on` cannot change it there |
+| Idle-slot-seconds ≤ the FIFO baseline | **not met**: 12.4 against 2.5 (S1), 11.1 against 1.5 (S2), about 3% of the slot-time; S1's throughput is 4% lower. `placesim` shows 0, so it is in the daemon path (concern 243) |
+| Churn ≤ 1 cancel per bound job | **met** with one builder (0); late binding 0.92–1.03, and its throughput falls by half or more (S1 78.9 against 155.2 jobs/min; S3 3.3× the makespan for one home) |
+| Upstream suite with the flags on | **met**: `conformance-ekabuild` with `peer-reservations = on` and `placement-estimates = history` in every test daemon, 222 pass / 26 skip / 5 xfail, all as expected |
+
+**Defaults.** §0 lets a flag's default flip once its exit is met and recorded; it does not require the flip. `peer-reservations` stays **`off`**: its exit is not met (idle slots, depth-limited shares, and late binding). `placement-estimates = history` has now met its own exit (concern 180: the suite with the flag on was the last item) but also stays **`off`** for now: the 7-day soak that gates the dev-machine trial runs today's defaults, and at the M5 benchmark's scale `history` changed bytes, not wall clock. Flipping it after the soak is the user's call; it is recorded here, so §0's precondition holds.
 
 ## 6. M7e: speculative and duplicate execution (OR §3.6)
 

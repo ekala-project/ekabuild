@@ -3,7 +3,8 @@
 # Returns:
 #
 # - `wrapper`: `ekabuild-difftest` with the pinned C++ `nix-daemon` and
-#   `nix-instantiate`, the corpus, a bash and a coreutils filled in. Extra
+#   `nix-instantiate`, the corpus, a bash, a coreutils and a util-linux
+#   (the nested-namespace probe) filled in. Extra
 #   arguments pass through (`--candidate cpp`, `--probe NAME`, `--json F`,
 #   `--ekabuildd PATH`, …). The flake app `difftest`.
 # - `check { reference, candidate }`: runs the corpus in the build sandbox
@@ -17,6 +18,7 @@
   writeShellApplication,
   bash,
   coreutils,
+  util-linux,
   # nix-upstream.packages.${system}
   upstream,
   # The ekabuild package (nix/package.nix): `ekabuild-difftest`, `ekabuildd`.
@@ -35,6 +37,8 @@ let
     (lib.getExe bash)
     "--coreutils"
     "${coreutils}"
+    "--util-linux"
+    "${lib.getBin util-linux}"
   ];
 
   wrapper = writeShellApplication {

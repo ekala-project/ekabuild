@@ -160,10 +160,11 @@ pub(crate) fn late_binding_capable(core: &Core) -> bool {
         && matches!(core.endpoint.transport, super::ssh::Transport::Iroh { .. })
 }
 
-/// One reservation op on the control connection: the answer, or `None`
-/// when the machine does not negotiate `ekabuild-reserve-1`.
+/// One reservation op on a connection of the machine's reservation pool:
+/// the answer, or `None` when the machine does not negotiate
+/// `ekabuild-reserve-1`.
 async fn control_call(core: &Arc<Core>, op: Op, body: &[u8]) -> Result<Option<Vec<u8>>, Lost> {
-    let mut conn = core.control.get().await?;
+    let mut conn = core.reserve.get().await?;
     let r = match &mut conn.client {
         Client::Worker(c) if c.has_reserve() => {
             Some(c.private_call(op, body, RESERVE_MAX_RESPONSE).await)

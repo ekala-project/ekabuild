@@ -199,7 +199,7 @@ async fn concurrent_builds_get_distinct_subuids() {
     let d = Daemon::start(
         &["--force-trusted"],
         "sandbox = true\nsandbox-fallback = false\nsandbox-paths = /nix/store\nmax-jobs = 2\n\
-         build-uid-broker = subuid\nbuild-userns-spawn = true\n",
+         build-uid-broker = subuid\nbuild-userns-spawn = true\nbuild-userns-hold = 2\n",
     );
     let mut c = d.connect().await;
     let drvs = Drvs {
@@ -433,7 +433,7 @@ async fn uid_range_builds_in_a_wide_slot() {
     let d = Daemon::start(
         &["--force-trusted"],
         &format!(
-            "{conf}build-uid-broker = subuid\nbuild-userns-spawn = true\nbuild-subuid-slots = 4\n"
+            "{conf}build-uid-broker = subuid\nbuild-userns-spawn = true\nbuild-userns-hold = 0\nbuild-subuid-slots = 4\n"
         ),
     );
     let mut c = d.connect().await;
@@ -482,7 +482,7 @@ async fn keep_failed_dirs_are_the_daemons() {
     let d = Daemon::start(
         &["--force-trusted"],
         "sandbox = true\nsandbox-fallback = false\nsandbox-paths = /nix/store\n\
-         keep-failed = true\nbuild-uid-broker = subuid\nbuild-userns-spawn = true\n",
+         keep-failed = true\nbuild-uid-broker = subuid\nbuild-userns-spawn = true\nbuild-userns-hold = 0\n",
     );
     let mut c = d.connect().await;
     let drvs = Drvs {

@@ -50,7 +50,7 @@ machine, the 7-day VM soak has to pass. It is running now and ends ~2027-01-03.
 Main options:
 - `enable`, `package`, `user`/`group`;
 - `coexistence` (`isolated` default; `owner` takes over `/nix/store` and fences C++ Nix out);
-- `buildUsers` (`single` default, `subuid` for per-build uids) with `subUidRange`;
+- `buildUsers` (`subuid` default since 2026-12-27: per-build uids; `single`) with `subUidRange`;
 - `apparmor.enable`;
 - `rootsDaemon.{enable,permanentRoots}` (on by default);
 - `settings`, `extraConfig`, `includeNixConf`;
@@ -75,9 +75,10 @@ and `ubuntu-apparmor` (the Ubuntu 24.04 cloud image under qemu).
 | Update transfer, M7c (`ekm.v2`) | daily 5.08×, daily-b 3.34×, **weekly 8.03×**, system update 7.09×; manifests 2.0% of weekly; rollback fetches 0 bytes | [§ M7c](../research/experiments/dedup-results.md#m7c-manifests-and-delta-packing-wp9-wp10-concerns-129-158-160) |
 | Throughput, M7c | weekly cold closure by CAS 69 → 43 s (0.92× the NAR path); whole-closure rollback median 26.5 s | [§ M7c throughput](../research/experiments/dedup-results.md#m7c-throughput-wp11-concerns-96-106-130) |
 | Orchestrator, M5 (3 VMs vs `nix-build --builders`) | W1 **3.24×** faster with 12× fewer home-link bytes, W2 2.86×, W3 1.97×, W4 16.6×; 0 unchecked imports; client matrix 2.18–2.37 passes | [m5-results](m5-results.md) |
+| Fair share, M7d (3 VMs: two homes, one builder) | weights 2:1: DRF **0.660 / 0.340** (2.1% off) against FIFO's 0.501 / 0.499; throughput −4%; one home alone +1.6% makespan; late binding (4 VMs) halves throughput (78.9 against 155.2 jobs/min) and one home alone takes 3.3× as long | [m7-design §5.3](m7-design.md) |
 | Peers, M6 | 0 intermediate bytes via home; a 512 MiB transfer survives 3 cuts (+10.5%); a build survives a peer crash; a rebuilt 16 MiB blob moves as a 49.9 KB delta | [m6-results](m6-results.md) |
 | Eval upload, M7f | cold NixOS eval 3.6–3.8 s vs C++ 2.4–2.9 s (was 15.8 s, before write-behind); an unchanged 212 MB tree re-add 1.1 s vs 2.0 s; `ekabuild-trees`: a nixpkgs bump sends 3.76% of the NAR | [m7f-eval-results](m7f-eval-results.md) |
-| Subuids, M7a | +3.6–4.0 ms per sandboxed build (`subuid` vs `single`); `bench` +6.8% (bar 2%: ≈ 10 ms anchor per `--stdio` daemon start); upstream suite in a VM identical with `subuid` and `single`; Ubuntu 24.04 with AppArmor's userns restriction works with the profile | concerns 195, 200 |
+| Subuids, M7a | +0.1–0.25 ms per sandboxed build (`subuid` vs `single`; was +3.6–4.0); `bench` +1.0–1.3% (bar 2%; was +6.8%); upstream suite in a VM identical with `subuid` and `single`; Ubuntu 24.04 with AppArmor's userns restriction works with the profile | concerns 195, 200 |
 | Owner takeover (VM, 632 paths) | in-place import 10.1 s; rollback to C++ 4.6 s; CAS 48% of the store's size | [release-readiness §4.5](release-readiness.md) |
 
 ## Milestones
@@ -86,10 +87,10 @@ M0–M6 are done. M7 is split into sub-milestones:
 
 | Sub | Status |
 |---|---|
-| M7a subuids, mode C, AppArmor | implemented and tested (isolation VM, rootless `systemd --user` unit, upstream suite with `subuid`, Ubuntu 24.04 AppArmor); exit not met on one item, `bench` +6.8% against ≤ 2% (concern 200), so the module default is still `single` |
+| M7a subuids, mode C, AppArmor | done (2026-12-27): isolation VM, rootless `systemd --user` unit, upstream suite with `subuid`, Ubuntu 24.04 AppArmor; `bench` +1.0–1.3% against ≤ 2% (concern 200), so the module default is now `subuid`; builders may mount in nested user namespaces as upstream (concern 237) |
 | M7b hardening, release readiness, soak | done except the soak, which is running |
 | M7c transfer v3 | done |
-| M7d estimates, reservations | implemented behind flags (off): estimates, reservations with fair share, and late binding over two near-tied builders (concern 225); the 3-VM fair-share benchmark is not done |
+| M7d estimates, reservations | implemented behind flags (off). Estimates: exit met (the upstream suite with the flag on passes), default left `off` until after the soak (concern 180). Reservations: the 3-VM fair-share benchmark is done; DRF holds a 2:1 split within 2.1% where FIFO is 50% off, but the exit is not met (idle slots +3%, a shallow orchestrator still 26% short, late binding collapses under contention), so `peer-reservations` stays `off` (m7-design §5.3, concerns 241–243) |
 | M7e speculative execution | behind a flag (off); exit not met |
 | M7f evaluator co-design (internal) | done; bytes exit met, speed exit needs a protocol change |
 | M7g composefs | dropped |
@@ -132,9 +133,30 @@ the user's step.
 - Concern 217, the `mesh.rs` relay-fallback flake: a test race (a status
   file written mid-relay); fixed in the test and proven by 100 runs 12 at a
   time. No product bug.
+- Concern 200, M7a's last exit item: `bench` with `subuid` +1.0–1.3% (bar
+  2%; was +6.8%): the anchor fd now travels with the spec, so the helper is
+  `posix_spawn`ed instead of a `fork` of the daemon (≈ 8 ms per build), and
+  `--stdio` store servers reuse an anchor holder instead of `newuidmap`
+  each start. The module default is now `buildUsers = "subuid"`.
+- Concern 237: builders may mount in nested user namespaces (bubblewrap,
+  `unshare -rm`) as upstream's may; Landlock's filesystem rules are opt-in
+  (`sandbox-landlock-filesystem`). Difftest probe `sandbox-nested-userns`.
 - Concern 225, M7d late binding: wired behind `peer-reservations` (off by
   default), with an integration test; it found and fixed an orphaned
   reservation when a job bound elsewhere mid-`ReserveSlot`.
+
+- Concern 236, `post-hook` timing out in the NixOS-VM suite: a daemon
+  deadlock, not the VM. A post-build hook that asks the daemon for its own
+  derivation joined the shared goal of the build running it. Offline, the
+  Nix sandbox hid it (`nix` turns substitution off, so the hook's request
+  got its own goal). Fixed in `ekabuild-sched` (`already_valid`); the VM
+  runner now also gates on expectations.toml (one retry), and passes
+  222 / 26 / 5 xfail in both broker modes in 7 minutes.
+- Concern 229, the 3-VM `bench-fairshare`: built and run (m7-design §5.3).
+  It found two defects in weighted DRF (the weights came out inverted,
+  concern 241; fixed) and that late binding collapses under two
+  orchestrators (concern 242; the expiry storm is fixed, the throughput
+  loss is not).
 
 ### Open concerns by severity
 
@@ -157,7 +179,7 @@ and 192.
 
 **Nice** (M7 follow-ups, divergences, tooling):
 - M7c leftovers: 160 (c, e, f), 191 (rollback limited by disk writeback), 197–199.
-- M7d: 180 (default flip), 226–229. M7e: 230–233 (exit not met). M7f: 204, 205, 212–216.
+- M7d: 180 (default flip after the soak, the user's call), 226–228, 242 (late binding's throughput), 243 (idle slots with reservations). M7e: 230–233 (exit not met). M7f: 204, 205, 212–216.
 - Placement and orchestration choices: 141, 151, 154–157, 162–165, 167–169, 173, 174, 184, 186, 187, 209.
 - Store and CAS notes: 13, 37, 63, 81, 82, 93, 96, 100, 102, 103, 112, 117–119, 122, 124, 125, 128, 131, 133, 159.
 - Protocol, build and GC divergences: 8, 10, 20, 22, 25, 29, 38, 42, 44, 46, 53–55, 65–69, 76, 86, 90, 189, 193, 196, 201, 202.

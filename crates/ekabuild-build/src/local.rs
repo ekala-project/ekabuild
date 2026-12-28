@@ -172,6 +172,10 @@ pub struct JobSettings {
     pub impure_env: BTreeMap<String, String>,
     pub filter_syscalls: bool,
     pub allow_new_privileges: bool,
+    /// `sandbox-landlock-filesystem` (ekabuild's own, off by default;
+    /// concern 237): Landlock filesystem rules in the namespace sandbox,
+    /// [`ekabuild_sandbox::Hardening::landlock_filesystem`].
+    pub landlock_filesystem: bool,
     /// `sandbox-paths` (with `extra-sandbox-paths`), parsed.
     pub sandbox_paths: PathsInChroot,
     /// `allowed-impure-host-deps`.
@@ -1161,9 +1165,8 @@ fn prepare(
     };
 
     // M7a: the build's slot in the anchor namespace, and what to hand it.
-    let (userns_fd, id_map) = match (&uid.userns, &chroot, &chroot_root) {
-        (Some(fd), Some(parent), Some(root)) => {
-            use std::os::fd::AsRawFd;
+    let (userns_fd_passed, id_map) = match (&uid.userns, &chroot, &chroot_root) {
+        (Some(_), Some(parent), Some(root)) => {
             let mut give = vec![layout.tmp_dir.clone()];
             // Upstream `chownToBuilder`s the files it writes for the builder.
             give.extend(benv.extra_files.keys().map(|n| layout.tmp_dir.join(n)));
@@ -1183,7 +1186,8 @@ fn prepare(
                 give.extend([root.clone(), root.join("etc")]);
             }
             (
-                Some(fd.as_raw_fd()),
+                // The fd goes with the spec over the helper's stdin.
+                true,
                 Some(IdMap {
                     uid: uid.id.uid,
                     gid: uid.id.gid,
@@ -1194,7 +1198,7 @@ fn prepare(
                 }),
             )
         }
-        _ => (None, None),
+        _ => (false, None),
     };
 
     let spec = SandboxSpec {
@@ -1208,15 +1212,17 @@ fn prepare(
             no_new_privs: !settings.allow_new_privileges,
             filter_syscalls: settings.filter_syscalls
                 && ekabuild_sandbox::seccomp::Arch::native().is_some(),
-            // Concern 52: the abstract-socket scope as upstream, and the
-            // filesystem rules in the namespace sandbox.
+            // Concern 52: the abstract-socket scope as upstream; the
+            // filesystem rules only on request (concern 237).
             landlock: true,
+            landlock_filesystem: settings.landlock_filesystem,
             personality: Personality::for_system_on_this_host(&system),
         },
         timeout_secs: None,
         lifeline: true,
         control: control.is_some(),
-        userns_fd,
+        userns_fd: None,
+        userns_fd_passed,
         id_map,
     };
 
@@ -1600,12 +1606,29 @@ async fn run(inner: Arc<Inner>, job: BuildJob, grant: Grant, events: EventSink) 
         },
     };
     let mut cmd = tokio::process::Command::new(&inner.config.helper);
-    if let (Some(fd), Some(_)) = (&uid.userns, &spec.userns_fd) {
-        // The anchor namespace, at the number the spec names.
-        ekabuild_sys::sandbox::keep_fd_on_exec(cmd.as_std_mut(), Arc::clone(fd));
+    // M7a: the anchor namespace goes with the spec over a socket
+    // (`SCM_RIGHTS`) rather than as an inherited fd, whose `pre_exec` hook
+    // would make this a `fork` of the daemon instead of a `posix_spawn`
+    // (≈ 8 ms against 0.2 ms per build here, concern 200).
+    let mut passed = None;
+    match (&uid.userns, spec.userns_fd_passed) {
+        (Some(fd), true) => match std::os::unix::net::UnixStream::pair() {
+            Ok((ours, theirs)) => {
+                cmd.stdin(Stdio::from(std::os::fd::OwnedFd::from(theirs)));
+                passed = Some((ours, Arc::clone(fd)));
+            }
+            Err(e) => {
+                return RunOutcome::Failed(
+                    misc(format!("creating the sandbox helper's socket: {e}")),
+                    timings(start),
+                );
+            }
+        },
+        _ => {
+            cmd.stdin(Stdio::piped());
+        }
     }
-    cmd.stdin(Stdio::piped())
-        .stdout(Stdio::piped())
+    cmd.stdout(Stdio::piped())
         .stderr(Stdio::from(slave))
         .env_clear()
         .kill_on_drop(false);
@@ -1641,6 +1664,7 @@ async fn run(inner: Arc<Inner>, job: BuildJob, grant: Grant, events: EventSink) 
             let msg = format!("moving the build into {}: {e}", cg.dir().display());
             // No spec: the helper exits when its stdin closes.
             drop(child.stdin.take());
+            drop(passed.take());
             let _ = child.wait().await;
             if let Some(cg) = cgroup {
                 let _ = tokio::task::spawn_blocking(move || destroy_cgroup(cg)).await;
@@ -1658,6 +1682,28 @@ async fn run(inner: Arc<Inner>, job: BuildJob, grant: Grant, events: EventSink) 
         tokio::spawn(async move {
             while let Some(line) = lifeline_rx.recv().await {
                 if stdin.write_all(&line).await.is_err() {
+                    break;
+                }
+            }
+        });
+    } else if let Some((sock, fd)) = passed {
+        tokio::spawn(async move {
+            let Ok(mut sock) = sock
+                .set_nonblocking(true)
+                .and_then(|()| tokio::net::UnixStream::from_std(sock))
+            else {
+                return;
+            };
+            let mut fd = Some(fd);
+            while let Some(line) = lifeline_rx.recv().await {
+                let mut rest = &line[..];
+                if let Some(fd) = fd.take() {
+                    match send_with_fd(&sock, rest, &fd).await {
+                        Ok(n) => rest = &rest[n..],
+                        Err(_) => break,
+                    }
+                }
+                if sock.write_all(rest).await.is_err() {
                     break;
                 }
             }
@@ -2111,4 +2157,39 @@ async fn run(inner: Arc<Inner>, job: BuildJob, grant: Grant, events: EventSink) 
 /// The bytes of a [`ByteString`] as a lossy string (for messages).
 pub fn lossy(b: &ByteString) -> String {
     bytes_to_string(b)
+}
+
+/// Send the first bytes of `data` with `fd` attached (`SCM_RIGHTS`):
+/// the sandbox helper's anchor namespace (M7a,
+/// [`SandboxSpec::userns_fd_passed`]). Returns how many bytes went.
+async fn send_with_fd(
+    sock: &tokio::net::UnixStream,
+    data: &[u8],
+    fd: &std::os::fd::OwnedFd,
+) -> std::io::Result<usize> {
+    use std::os::fd::AsFd;
+    loop {
+        sock.writable().await?;
+        let sent = sock.try_io(tokio::io::Interest::WRITABLE, || {
+            let fds = [fd.as_fd()];
+            let mut space =
+                [std::mem::MaybeUninit::<u8>::uninit(); rustix::cmsg_space!(ScmRights(1))];
+            let mut control = rustix::net::SendAncillaryBuffer::new(&mut space);
+            if !control.push(rustix::net::SendAncillaryMessage::ScmRights(&fds)) {
+                return Err(std::io::Error::other("no room for the fd"));
+            }
+            rustix::net::sendmsg(
+                sock,
+                &[std::io::IoSlice::new(data)],
+                &mut control,
+                rustix::net::SendFlags::NOSIGNAL,
+            )
+            .map_err(std::io::Error::from)
+        });
+        match sent {
+            Ok(n) => return Ok(n),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(e) => return Err(e),
+        }
+    }
 }

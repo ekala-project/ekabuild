@@ -258,14 +258,18 @@ in
         "single"
         "subuid"
       ];
-      default = "single";
+      # `subuid` since M7a's exit was met (2026-12-27, concern 200).
+      default = "subuid";
       description = ''
-        `build-uid-broker`: `single` runs every build as the daemon user
-        (upstream single-user mode); `subuid` gives each sandboxed build its
-        own uid from {option}`services.ekabuild.subUidRange` (M7a), so a
-        build that escapes its namespaces is not the store owner and cannot
-        touch other builds. `subuid` also allows the `uid-range` system
-        feature (add it to `settings.system-features`).
+        `build-uid-broker`: `subuid` (the default) gives each sandboxed
+        build its own uid from {option}`services.ekabuild.subUidRange`
+        (M7a), so a build that escapes its namespaces is not the store
+        owner and cannot touch other builds; `newuidmap` runs once in the
+        sibling unit `ekabuild-userns.service`. It also allows the
+        `uid-range` system feature (add it to `settings.system-features`).
+        `single` runs every build as the daemon user (upstream single-user
+        mode), keeping {option}`services.ekabuild.extraGroups` (e.g. `kvm`
+        with a `/dev/kvm` that is not world-accessible).
       '';
     };
 

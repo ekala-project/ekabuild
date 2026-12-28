@@ -171,6 +171,23 @@
             nixPin = nix-upstream.packages.${system}.nix;
             estimates = "history";
           };
+          # M7d `bench-fairshare`, VM part (docs/m7-design.md §5.2): two
+          # orchestrators share one ekabuildd builder (3 VMs), or two
+          # (`-late`, 4 VMs: late binding), reservations off vs on. Not a
+          # check (about an hour each). `-smoke`: one short round.
+          bench-fairshare = pkgs.callPackage ./conformance/bench/fairshare/bench.nix {
+            inherit (args) module;
+          };
+          bench-fairshare-late = pkgs.callPackage ./conformance/bench/fairshare/bench.nix {
+            inherit (args) module;
+            builders = 2;
+            rounds = 3;
+          };
+          bench-fairshare-smoke = pkgs.callPackage ./conformance/bench/fairshare/bench.nix {
+            inherit (args) module;
+            rounds = 1;
+            jobs = 12;
+          };
           bench-remote-smoke = pkgs.callPackage ./conformance/bench/remote/bench.nix {
             inherit (args) module;
             nixPin = nix-upstream.packages.${system}.nix;
@@ -621,6 +638,30 @@
             }
           );
           meta.description = "M5 benchmark: ekabuildd vs nix build --builders on 3 VMs";
+        };
+        # nix run .#bench-fairshare -- [OUT_DIR] [late]
+        # M7d's fair-share benchmark (docs/m7-design.md §5.2) outside the
+        # build sandbox: two orchestrators sharing one builder (3 VMs), or
+        # two builders with `late` (4 VMs); reservations off vs on. Writes
+        # runs.jsonl, report.json and report.md to OUT_DIR.
+        bench-fairshare = {
+          type = "app";
+          program = pkgs.lib.getExe (
+            pkgs.writeShellApplication {
+              name = "ekabuild-bench-fairshare";
+              text = ''
+                out=$(realpath -m "''${1:-bench-fairshare-results}")
+                mkdir -p "$out"
+                export out
+                case "''${2:-}" in
+                  late) driver=${self.vmTests.${pkgs.stdenv.hostPlatform.system}.bench-fairshare-late.driver} ;;
+                  *) driver=${self.vmTests.${pkgs.stdenv.hostPlatform.system}.bench-fairshare.driver} ;;
+                esac
+                exec "$driver/bin/nixos-test-driver" -o "$out"
+              '';
+            }
+          );
+          meta.description = "M7d benchmark: fair share across two orchestrators, reservations off vs on";
         };
         # nix run .#bench-peers -- [OUT_DIR]
         # W5 (docs/m6-design.md §9.4): 4 VMs, the M4 channel fixture

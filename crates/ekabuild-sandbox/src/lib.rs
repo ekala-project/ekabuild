@@ -29,8 +29,10 @@
 //!
 //! The daemon spawns the helper binary with no arguments and:
 //!
-//! - **stdin**: a pipe. The daemon writes the spec as one line of JSON
-//!   ([`SandboxSpec::to_line`]). If [`SandboxSpec::lifeline`] is set, it then
+//! - **stdin**: a pipe or a unix stream socket. The daemon writes the spec
+//!   as one line of JSON ([`SandboxSpec::to_line`]); on a socket, the
+//!   first message may carry the anchor namespace fd as `SCM_RIGHTS`
+//!   ([`SandboxSpec::userns_fd_passed`]). If [`SandboxSpec::lifeline`] is set, it then
 //!   keeps the pipe open for the whole build; closing it (or writing
 //!   anything more) cancels the build. With [`SandboxSpec::control`], it may
 //!   write [`ControlRequest`] lines instead, each answered by a
@@ -47,7 +49,8 @@
 //!   that are neither of the following are debug messages, `"\2\n"` means the
 //!   builder is about to be exec'd, and `"\1"` plus a message line means the
 //!   setup failed.
-//! - **no other fds**, except [`SandboxSpec::userns_fd`] (M7a): the helper
+//! - **no other fds**, except [`SandboxSpec::userns_fd`] (M7a; the daemon
+//!   passes it over stdin instead, [`SandboxSpec::userns_fd_passed`]): the helper
 //!   marks every fd above 2 close-on-exec before anything else (concern
 //!   31; on kernels without `close_range` it refuses to run when one is
 //!   not).
@@ -156,7 +159,16 @@ pub struct SandboxSpec {
     /// `None`: the single-uid sandbox (`1000 → daemon uid`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub userns_fd: Option<i32>,
-    /// The build's slot in the anchor namespace, with [`Self::userns_fd`].
+    /// M7a, instead of [`Self::userns_fd`]: stdin is a unix stream socket
+    /// and the anchor fd arrives as `SCM_RIGHTS` with the first bytes of
+    /// the spec line. The daemon can then spawn the helper with
+    /// `posix_spawn`: an inherited fd needs a `pre_exec` hook that clears
+    /// its `FD_CLOEXEC`, which forces a `fork` of the whole daemon
+    /// (≈ 8 ms per build on a busy daemon, concern 200).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub userns_fd_passed: bool,
+    /// The build's slot in the anchor namespace, with [`Self::userns_fd`]
+    /// or [`Self::userns_fd_passed`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id_map: Option<IdMap>,
 }
@@ -519,15 +531,22 @@ pub struct Hardening {
     pub filter_syscalls: bool,
     /// Landlock, best effort by the kernel's ABI (concern 52):
     /// `LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET` (ABI 6) as upstream, so the
-    /// builder cannot connect to abstract sockets outside its domain; and,
-    /// in the namespace sandbox (ABI 2, not for `uid-range` builds, which
-    /// may mount), filesystem rules: everything below the chroot's store
-    /// dir, build dir, `/tmp`, `/dev`, `/proc` and `sandbox-paths` targets,
-    /// read-only `/etc`, and listing `/`; nothing reached any other way (an
-    /// fd smuggled in from outside the chroot). Without Landlock a setup
-    /// debug line says so, as upstream; with `allow-new-privileges` and no
-    /// `CAP_SYS_ADMIN`, a warning.
+    /// builder cannot connect to abstract sockets outside its domain.
+    /// Without Landlock a setup debug line says so, as upstream; with
+    /// `allow-new-privileges` and no `CAP_SYS_ADMIN`, a warning.
     pub landlock: bool,
+    /// Landlock filesystem rules on top of [`Hardening::landlock`], beyond
+    /// upstream (`sandbox-landlock-filesystem`, off by default; concern
+    /// 237): in the namespace sandbox (ABI 2, never for `uid-range`
+    /// builds), everything below the chroot's store dir, build dir, `/tmp`,
+    /// `/dev`, `/proc` and `sandbox-paths` targets, read-only `/etc`, and
+    /// listing `/`; nothing reached any other way (an fd smuggled in from
+    /// outside the chroot). A Landlock filesystem domain forbids `mount`
+    /// in nested namespaces too, so a builder with these rules cannot run
+    /// bubblewrap, `unshare -rm` or a nested sandboxed Nix, which upstream's
+    /// builders can.
+    #[serde(default)]
+    pub landlock_filesystem: bool,
     /// `personality(2)` flags (`nix:src/libstore/linux/personality.cc`).
     pub personality: Personality,
 }
@@ -576,6 +595,7 @@ impl Hardening {
             no_new_privs: true,
             filter_syscalls: true,
             landlock: true,
+            landlock_filesystem: false,
             personality: Personality {
                 linux32: false,
                 addr_no_randomize: true,
@@ -650,10 +670,16 @@ impl SandboxSpec {
         if let Isolation::Namespaces(ns) = &self.isolation {
             ns.validate()?;
         }
-        match (self.userns_fd, &self.id_map) {
-            (None, None) => {}
-            (Some(fd), Some(map)) if fd > 2 => map.validate()?,
-            (Some(_), Some(_)) => {
+        match (self.userns_fd, self.userns_fd_passed, &self.id_map) {
+            (None, false, None) => {}
+            (Some(fd), false, Some(map)) if fd > 2 => map.validate()?,
+            (None, true, Some(map)) => map.validate()?,
+            (Some(_), true, _) => {
+                return Err(SpecError::BadIdMap(
+                    "userns_fd and userns_fd_passed exclude each other".into(),
+                ));
+            }
+            (Some(_), false, Some(_)) => {
                 return Err(SpecError::BadIdMap("the anchor fd must be above 2".into()));
             }
             _ => {
@@ -754,6 +780,7 @@ mod tests {
             lifeline: false,
             control: false,
             userns_fd: None,
+            userns_fd_passed: false,
             id_map: None,
         }
     }
@@ -780,6 +807,18 @@ mod tests {
         assert!(with(Some(3), None).is_err());
         assert!(with(None, Some(map.clone())).is_err());
         assert!(with(Some(2), Some(map.clone())).is_err());
+        let passed = |fd: Option<i32>, m: Option<IdMap>| {
+            SandboxSpec {
+                userns_fd: fd,
+                userns_fd_passed: true,
+                id_map: m,
+                ..spec()
+            }
+            .validate()
+        };
+        assert_eq!(passed(None, Some(map.clone())), Ok(()));
+        assert!(passed(Some(3), Some(map.clone())).is_err());
+        assert!(passed(None, None).is_err());
         let bad = |f: fn(&mut IdMap)| {
             let mut m = map.clone();
             f(&mut m);

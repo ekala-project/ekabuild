@@ -262,6 +262,10 @@ pub static KNOWN_SETTINGS: &[SettingInfo] = &[
     // `pasta` is (named as Lix's). Daemon-wide, so no client can change them.
     o("fod-network", &[], false),
     o("pasta-path", &[], false),
+    // ekabuild's own: Landlock filesystem rules for sandboxed builds
+    // (concern 237; off, as upstream, since they forbid nested mounts).
+    // Daemon-wide, so no client can change it.
+    o("sandbox-landlock-filesystem", &[], false),
     // ekabuild's own: per-machine policy for `builders` (docs/m5-design.md
     // §5, §7, Decision 33). Daemon-wide, so no client can relax it.
     o("builder-trust", &[], true),
@@ -311,6 +315,7 @@ pub static KNOWN_SETTINGS: &[SettingInfo] = &[
     o("build-subuid-slots", &[], false),
     o("build-userns-socket", &[], false),
     o("build-userns-spawn", &[], false),
+    o("build-userns-hold", &[], false),
     // Upstream's local-store `use-roots-daemon`
     // (`nix:src/libstore/include/nix/store/local-store.hh`): runtime roots
     // from `nix store roots-daemon` on `<state>/gc-roots-socket/socket`
@@ -782,6 +787,17 @@ pub struct BuildUidSettings {
     /// daemon itself (rootless and test daemons; impossible with
     /// `NoNewPrivileges`).
     pub userns_spawn: bool,
+    /// `build-userns-hold` (seconds; default unset: 600; 0: off): with
+    /// `build-userns-spawn`, how long a holder process serves the anchor
+    /// a `--stdio` store server made to later ones of the same user after
+    /// the last of them took it (concern 200). Long-running daemons keep
+    /// their own anchor and neither leave nor adopt a holder.
+    pub userns_hold: Option<u64>,
+}
+
+impl BuildUidSettings {
+    /// `build-userns-hold` when unset.
+    pub const DEFAULT_USERNS_HOLD: u64 = 600;
 }
 
 fn parse_id_range(name: &str, value: &str) -> Result<Option<(u32, u32)>, ValueError> {
@@ -1345,6 +1361,7 @@ impl DaemonSettings {
             "build-subuid-slots" => self.build_uids.slots = parse_int(n, value)?,
             "build-userns-socket" => self.build_uids.userns_socket = value.trim().to_owned(),
             "build-userns-spawn" => self.build_uids.userns_spawn = b(value)?,
+            "build-userns-hold" => self.build_uids.userns_hold = Some(parse_int(n, value)?),
             _ => {
                 let joined = tokens(value).collect::<Vec<_>>().join(" ");
                 let entry = self.other.entry(n.to_owned()).or_default();
@@ -1824,7 +1841,9 @@ mod tests {
         s.set("build-userns-socket", "/run/ekabuild/userns.sock")
             .unwrap();
         s.set("build-userns-spawn", "true").unwrap();
+        s.set("build-userns-hold", "30").unwrap();
         let b = &s.build_uids;
+        assert_eq!(b.userns_hold, Some(30));
         assert_eq!(b.broker.as_str(), "subuid");
         assert_eq!(b.subuid_range, Some((100_000, 65536)));
         assert_eq!(b.subgid_range, Some((200_000, 10)));

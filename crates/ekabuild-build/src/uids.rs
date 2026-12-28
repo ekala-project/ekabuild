@@ -11,11 +11,19 @@
 //!    [`ekabuild_sandbox::userns::FD_NAME`]), after a restart;
 //! 2. the sibling unit's socket (`build-userns-socket`, Decision 36: the
 //!    daemon keeps `NoNewPrivileges`, the sibling runs `newuidmap`);
-//! 3. `newuidmap` run by the daemon itself (`build-userns-spawn = true`;
-//!    rootless and test daemons without `NoNewPrivileges`).
+//! 3. with `build-userns-spawn = true` (rootless and test daemons without
+//!    `NoNewPrivileges`): for `--stdio` store servers, a holder left by an
+//!    earlier one of this user (`build-userns-hold`,
+//!    [`ekabuild_sandbox::userns::adopt_held`]); else `newuidmap` run by
+//!    the daemon itself, which (again for `--stdio`) leaves such a holder
+//!    for the next one (concern 200: each `--stdio` store server is a new
+//!    daemon).
 //!
-//! Every candidate is checked by entering it (`--userns-check`): exactly the
-//! expected maps, root there, `setgroups` allowed. The ranges are checked
+//! Every candidate is checked: exactly the expected maps, root there,
+//! `setgroups` allowed. When a process inside the namespace is known (the
+//! holder, the sibling, the anchor child) by reading its `/proc` entries
+//! ([`ekabuild_sandbox::userns::verify_in`]), otherwise by entering it
+//! (`--userns-check`). The ranges are checked
 //! against `/etc/subuid` and `/etc/subgid` as nswrapper does
 //! (`nswrapper.cc:32-42`): they do not wrap, contain neither the daemon's
 //! uid nor its gid, and are granted to the daemon user. A failure is fatal;
@@ -33,7 +41,8 @@ use std::time::Duration;
 
 use ekabuild_sandbox::UID_RANGE_COUNT;
 use ekabuild_sandbox::userns::{
-    AnchorMaps, FD_NAME, IdRange, check_anchor, create_anchor, find_tool, receive_anchor,
+    AnchorMaps, FD_NAME, Hold, IdRange, adopt_held, check_anchor, create_anchor_held, find_tool,
+    receive_anchor_with_peer, verify_in,
 };
 
 /// The uid and gid a build runs as on the host (the first of
@@ -353,6 +362,11 @@ pub struct SubUidConfig {
     pub socket: Option<PathBuf>,
     /// May run `newuidmap` itself (`build-userns-spawn`).
     pub spawn: bool,
+    /// With [`Self::spawn`]: how long a holder serves the anchor to later
+    /// daemons of this user after its last one (`build-userns-hold`, in
+    /// seconds; zero: no holder). The socket is
+    /// [`ekabuild_sandbox::userns::hold_socket`]'s.
+    pub hold: Duration,
     /// `/etc/subuid` and `/etc/subgid` (tests use others).
     pub subuid_file: PathBuf,
     pub subgid_file: PathBuf,
@@ -368,6 +382,7 @@ impl SubUidConfig {
             uid_range: false,
             socket: None,
             spawn: false,
+            hold: Duration::ZERO,
             subuid_file: "/etc/subuid".into(),
             subgid_file: "/etc/subgid".into(),
         }
@@ -386,6 +401,8 @@ pub enum AnchorSource {
     Sibling(PathBuf),
     /// `newuidmap` run by this process.
     Spawned,
+    /// A holder left by an earlier daemon of this user (its socket).
+    Held(PathBuf),
 }
 
 /// Per-build subuids through one anchor namespace (M7a).
@@ -527,17 +544,45 @@ fn acquire_anchor(
         }
     }
     if let Some(sock) = &cfg.socket {
-        match receive_anchor(sock, Duration::from_secs(30)).and_then(check) {
+        // The sibling serves from inside the namespace: read its maps;
+        // one that does not (an older one) is entered instead.
+        let got = receive_anchor_with_peer(sock, Duration::from_secs(30)).and_then(|(fd, pid)| {
+            match verify_in(pid, &fd, maps) {
+                Ok(()) => Ok(Arc::new(fd)),
+                Err(_) => check(fd),
+            }
+        });
+        match got {
             Ok(fd) => return Ok((fd, AnchorSource::Sibling(sock.clone()))),
             Err(e) => tried.push(format!("build-userns-socket '{}': {e}", sock.display())),
         }
     }
     if cfg.spawn {
+        let hold = (!cfg.hold.is_zero())
+            .then(|| ekabuild_sandbox::userns::hold_socket(maps))
+            .flatten()
+            .map(|socket| Hold {
+                socket,
+                idle: cfg.hold,
+            });
+        if let Some(h) = &hold {
+            match adopt_held(&h.socket, maps) {
+                Ok(fd) => return Ok((Arc::new(fd), AnchorSource::Held(h.socket.clone()))),
+                // None yet, or one that idled out: make a new one.
+                Err(e) => tracing::debug!("no build user namespace holder: {e}"),
+            }
+        }
         let tools = find_tool("newuidmap").zip(find_tool("newgidmap"));
         match tools {
             None => tried.push("build-userns-spawn: newuidmap/newgidmap not found".to_owned()),
-            Some((u, g)) => match create_anchor(&cfg.helper, maps, &u, &g).and_then(check) {
-                Ok(fd) => return Ok((fd, AnchorSource::Spawned)),
+            // Checked on the anchor child (`verify_in`).
+            Some((u, g)) => match create_anchor_held(&cfg.helper, maps, &u, &g, hold.as_ref()) {
+                Ok((fd, held)) => {
+                    if let Some(e) = held {
+                        tracing::info!("build user namespace: {e}");
+                    }
+                    return Ok((Arc::new(fd), AnchorSource::Spawned));
+                }
                 Err(e) => tried.push(format!("build-userns-spawn: {e}")),
             },
         }

@@ -349,6 +349,9 @@ pub enum Behaviour {
     Burst(usize),
     /// Be lost this many times, then succeed.
     Lost(usize),
+    /// Register the outputs at once, then finish after this long (a
+    /// `post-build-hook` running after registration).
+    RegisteredThen(Duration),
 }
 
 #[derive(Debug, Default)]
@@ -548,6 +551,11 @@ impl Executor for FakeExecutor {
                     events.log(vec![b'x'; n]);
                     tokio::time::sleep(Duration::from_secs(1)).await;
                     RunOutcome::Registered(register(), timings)
+                }
+                Behaviour::RegisteredThen(d) => {
+                    let outs = register();
+                    tokio::time::sleep(d).await;
+                    RunOutcome::Registered(outs, timings)
                 }
                 Behaviour::Lost(times) => {
                     tokio::time::sleep(Duration::from_secs(1)).await;

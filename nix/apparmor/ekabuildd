@@ -17,9 +17,10 @@
 #
 # Builders exec'd from the helper inherit its (unconfined-flagged) profile
 # (checked on Ubuntu 24.04: `ekabuild-sandbox (unconfined)`), so they may
-# create nested user namespaces too. Mounting in one is up to ekabuild's own
-# sandbox: `uid-range` builds may; other builds may not, since their
-# Landlock domain forbids `mount` (concerns 196, 237), with or without AppArmor.
+# create nested user namespaces too, and mount in them as upstream's builders
+# may (bubblewrap, `unshare -rm`, a nested sandboxed Nix), unless
+# `sandbox-landlock-filesystem` is set: a Landlock filesystem domain forbids
+# `mount` (concerns 196, 237), with or without AppArmor.
 #
 # Tested on the Ubuntu 24.04 cloud image and kernel (`checks.<system>.
 # ubuntu-apparmor`): without this profile ekabuild's sandbox fails there;

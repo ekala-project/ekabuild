@@ -127,6 +127,48 @@ async fn concurrent_requests_share_builds() {
     assert_eq!(w.sched.live_goals(), 0);
 }
 
+/// Concern 236: a request for a derivation whose outputs another
+/// request's unfinished build has already registered (its post-build hook
+/// asking for `$DRV_PATH^*`) is answered at once, as upstream's per-client
+/// goal would (`checkPathValidity`), instead of joining the shared node and
+/// waiting for the build, hook included: the hook waited for itself.
+#[tokio::test(start_paused = true)]
+async fn registered_outputs_do_not_wait_for_the_running_build() {
+    let w = World::new(4);
+    let x = w.store.drv_outputs("x", &["out", "dev"], &[], &[]);
+    w.exec.set("x", Behaviour::RegisteredThen(100 * S));
+    let t0 = tokio::time::Instant::now();
+    let h1 = w
+        .sched
+        .submit(request(vec![built(&x)], RequestOptions::default()));
+    tokio::time::sleep(S).await;
+    assert!(w.store.is_valid_now(&out_path("x", "out")));
+    for targets in [
+        vec![built(&x)],
+        vec![Target::Path(DerivedPath::Built {
+            drv_path: ekabuild_core::SingleDerivedPath::Opaque(x.clone()),
+            outputs: OutputsSpec::names(["dev".to_owned()]),
+        })],
+    ] {
+        let res = w
+            .sched
+            .submit(request(targets, RequestOptions::default()))
+            .finish()
+            .await
+            .unwrap();
+        let r = res[0].as_ref().unwrap();
+        assert_eq!(status(r), ok(BuildSuccessStatus::AlreadyValid));
+        assert!(t0.elapsed() < 2 * S, "waited for the running build");
+    }
+    let r1 = h1.finish().await.unwrap();
+    assert_eq!(
+        status(r1[0].as_ref().unwrap()),
+        ok(BuildSuccessStatus::Built)
+    );
+    assert_eq!(w.stats().completed("x"), 1);
+    assert_eq!(w.sched.live_goals(), 0);
+}
+
 #[tokio::test(start_paused = true)]
 async fn without_keep_going_siblings_are_cancelled() {
     let w = World::new(4);

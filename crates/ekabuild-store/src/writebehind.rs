@@ -45,8 +45,24 @@
 //! has it removed and re-materialised from the CAS; one whose CAS content
 //! is lost becomes invalid ("registered, no content", as in
 //! [`crate::recovery`]), and so does every valid path referring to an
-//! invalid one (re-materialised if its own content is intact). Then the
-//! trees and packs are synced and the rows deleted. So "valid ⇒
+//! invalid one (re-materialised if its own content is intact); the
+//! referrers of paths [`crate::recovery`] reset are invalidated the same
+//! way, even when no row is left. Then the trees and **every** pack are
+//! synced, and only then the rows deleted.
+//!
+//! **Ordering after a crash (concern 240).** A deferred add may store no
+//! new pack bytes at all: its objects can deduplicate against those of an
+//! earlier add, whose bytes sit in a pack written by a process that has
+//! since crashed, not synced (the flusher syncs only its own process's
+//! active pack). If the open-time check deleted that earlier add's row
+//! after verifying it from the page cache, without syncing the dead
+//! process's packs, then a later add sharing its objects and its flusher
+//! would both treat them as durable, and a power loss could cut them: the
+//! path would be reset with no row left to invalidate its referrers. So
+//! the check fdatasyncs every pack on disk
+//! ([`ObjectStore::sync_all_packs`]) before deleting any row: an object
+//! with an index row and no `unsynced_paths` row covering it is then
+//! always durable. So "valid ⇒
 //! materialised" and the closure invariant hold after any crash, which
 //! upstream does not guarantee after a power loss (it may keep a
 //! registration whose files never reached the disk); what a power loss can
@@ -638,7 +654,10 @@ impl Store {
             let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
             Ok(rows.collect::<Result<Vec<_>, _>>()?)
         })?;
-        if rows.is_empty() {
+        // Paths `recovery` reset (their objects were lost) need the check
+        // too, even with no unsynced row left: their valid referrers must
+        // not stay valid (concern 240).
+        if rows.is_empty() && self.recovery_on_open().paths_reset.is_empty() {
             return Ok(report);
         }
         report.unsynced = rows.len();
@@ -788,11 +807,17 @@ impl Store {
             .cloned()
             .collect();
         report.invalidated = invalid.into_iter().filter(|p| !again.contains(p)).collect();
-        // What survived is durable from here on.
+        // What survived is durable from here on. Every pack, not only this
+        // process's (it has none yet): the checks above read the dead
+        // process's unsynced pack tails back from the page cache, and once
+        // the rows are gone a later add may deduplicate against those
+        // objects and be flushed without them ever being synced, so a power
+        // loss would then take away the content of paths with no row left
+        // to check: a valid path referring to a reset one (concern 240).
         if let Some(log) = &self.config().sync_log {
             let _ = write_tree_log(log, &[]);
         }
-        self.objects().sync()?;
+        self.objects().sync_all_packs()?;
         let dirs: BTreeSet<PathBuf> = rows.iter().map(|(_, d)| PathBuf::from(d)).collect();
         for d in &dirs {
             if let Ok(fd) = fsutil::open_dir(d) {

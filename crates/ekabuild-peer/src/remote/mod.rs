@@ -415,6 +415,11 @@ struct Core {
     slots: TokenPool,
     inventory: PathInventory,
     control: Pool<Lost>,
+    /// Late binding's reservation exchanges (`reserve.rs`): each queued
+    /// reservation long-polls its status, so they get connections of
+    /// their own rather than queue behind each other (and placement's
+    /// probes) on the one control connection (concern 242).
+    reserve: Pool<Lost>,
     jobs: Pool<Lost>,
     transfer: Pool<Lost>,
     pins: Arc<Pins>,
@@ -476,8 +481,11 @@ impl RemoteMachine {
             };
             let idle = settings.idle_timeout;
             let slots = spec.max_jobs.max(1);
-            let (control, jobs, transfer, pins) = (
+            let (control, reserve, jobs, transfer, pins) = (
                 Pool::new(1, idle, connector(weak.clone())),
+                // A job reserves on two machines, so up to every slot of
+                // the set's two best machines' worth.
+                Pool::new(2 * slots as usize, idle, connector(weak.clone())),
                 Pool::new(slots as usize, idle, connector(weak.clone())),
                 Pool::new(settings.transfer_connections, idle, connector(weak.clone())),
                 Pins::new(
@@ -490,6 +498,7 @@ impl RemoteMachine {
                 slots: TokenPool::new(slots, slots),
                 inventory: PathInventory::new(),
                 control,
+                reserve,
                 jobs,
                 transfer,
                 pins,

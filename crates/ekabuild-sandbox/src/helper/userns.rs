@@ -1,5 +1,6 @@
 //! M7a per-build subuids, helper side (`docs/m7-design.md` §2.2): the
-//! `--userns-anchor`, `--userns-check` and `--userns-serve` modes, and the
+//! `--userns-anchor`, `--userns-hold`, `--userns-check` and
+//! `--userns-serve` modes, and the
 //! steps stage 1 and stage 2 take with [`SandboxSpec::userns_fd`].
 //!
 //! Per build:
@@ -34,7 +35,8 @@ use rustix::process::{Gid, Uid};
 use rustix::thread::LinkNameSpaceType;
 
 use crate::userns::{
-    ANCHOR_READY, AnchorMaps, AnchorView, IdRange, find_tool, parse_map, read_line, write_flush,
+    ANCHOR_HOLD, ANCHOR_READY, AnchorMaps, AnchorView, HELD, IdRange, find_tool, parse_map,
+    read_line, write_flush,
 };
 use crate::{IdMap, SandboxSpec};
 
@@ -48,9 +50,19 @@ fn fail(msg: &str) -> ! {
     std::process::exit(crate::EXIT_SETUP_FAILED)
 }
 
-/// `--userns-anchor`: a new user namespace that waits for its maps. Exits
-/// when stdin closes.
-pub(super) fn run_anchor() -> ! {
+/// `--userns-anchor [SOCKET IDLE-SECS]`: a new user namespace that waits
+/// for its maps. Exits when stdin closes; with a socket, a [`ANCHOR_HOLD`]
+/// line first starts a holder in the namespace (`--userns-hold`), whose
+/// answer is relayed on stdout.
+pub(super) fn run_anchor(args: &[OsString]) -> ! {
+    let hold = match args {
+        [] => None,
+        [socket, idle] => Some((socket, idle)),
+        _ => fail(&format!(
+            "usage: ekabuild-sandbox {} [SOCKET IDLE-SECS]",
+            crate::userns::ANCHOR_ARG
+        )),
+    };
     if let Err(e) = ekabuild_sys::sandbox::unshare(UnshareFlags::NEWUSER) {
         fail(&format!(
             "cannot create a user namespace: {e}{}",
@@ -60,8 +72,159 @@ pub(super) fn run_anchor() -> ! {
     if write_flush(std::io::stdout(), ANCHOR_READY).is_err() {
         std::process::exit(1)
     }
+    if let Some((socket, idle)) = hold
+        && read_line(std::io::stdin()).is_ok_and(|l| l == ANCHOR_HOLD)
+    {
+        let answer = spawn_holder(socket, idle).unwrap_or_else(|e| {
+            let mut l = format!("error: {e}").into_bytes();
+            l.retain(|&b| b != b'\n');
+            l.push(b'\n');
+            l
+        });
+        let _ = write_flush(std::io::stdout(), &answer);
+    }
     let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
     std::process::exit(0)
+}
+
+/// Start `--userns-hold` (inherits this namespace), detached into its own
+/// process group with no stdio of ours; its first line.
+fn spawn_holder(socket: &OsString, idle: &OsString) -> Result<Vec<u8>, String> {
+    use std::os::unix::process::CommandExt;
+    let me = std::env::current_exe().map_err(|e| format!("finding this binary: {e}"))?;
+    let mut child = std::process::Command::new(me)
+        .arg(crate::userns::HOLD_ARG)
+        .arg(socket)
+        .arg(idle)
+        .env_clear()
+        .current_dir("/")
+        .process_group(0)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| format!("spawning the holder: {e}"))?;
+    let out = child.stdout.take().ok_or("no stdout")?;
+    let line = read_line(out).map_err(|e| format!("waiting for the holder: {e}"))?;
+    if line.is_empty() {
+        // It exited (its stderr is closed): reap it.
+        let _ = child.wait();
+        return Err("the holder exited".into());
+    }
+    Ok(line)
+}
+
+/// `--userns-hold <socket> <idle-secs>`, run inside the anchor namespace:
+/// serve the namespace's fd on `<socket>` to the same uid
+/// (`crate::userns::adopt_held`) until `<idle-secs>` pass without a
+/// connection, then remove the socket (if still ours) and exit. Writes
+/// [`HELD`] on stdout once it listens, or exits with an error message.
+pub(super) fn run_hold(args: &[OsString]) -> ! {
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::net::{UnixListener, UnixStream};
+    let r = (|| {
+        let [socket, idle] = args else {
+            return Err(format!(
+                "usage: ekabuild-sandbox {} SOCKET IDLE-SECS",
+                crate::userns::HOLD_ARG
+            ));
+        };
+        let socket = PathBuf::from(socket);
+        let idle: u64 = idle
+            .to_str()
+            .and_then(|s| s.parse().ok())
+            .filter(|&n| n > 0)
+            .ok_or_else(|| format!("invalid idle time {idle:?}"))?;
+        let fd: OwnedFd = File::open("/proc/self/ns/user")
+            .map_err(|e| format!("opening /proc/self/ns/user: {e}"))?
+            .into();
+        let listener = match UnixListener::bind(&socket) {
+            Ok(l) => l,
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                if UnixStream::connect(&socket).is_ok() {
+                    return Err(format!("'{}' is served already", socket.display()));
+                }
+                // A holder that died without removing it.
+                let _ = std::fs::remove_file(&socket);
+                UnixListener::bind(&socket)
+                    .map_err(|e| format!("binding '{}': {e}", socket.display()))?
+            }
+            Err(e) => return Err(format!("binding '{}': {e}", socket.display())),
+        };
+        std::fs::set_permissions(&socket, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+            .map_err(|e| format!("chmod '{}': {e}", socket.display()))?;
+        let ours = std::fs::symlink_metadata(&socket)
+            .map(|m| (m.dev(), m.ino()))
+            .map_err(|e| format!("'{}': {e}", socket.display()))?;
+        if write_flush(std::io::stdout(), HELD).is_err() {
+            return Err("the anchor helper is gone".into());
+        }
+        let timeout = rustix::event::Timespec {
+            tv_sec: i64::try_from(idle).unwrap_or(i64::MAX),
+            tv_nsec: 0,
+        };
+        loop {
+            let mut fds = [rustix::event::PollFd::new(
+                &listener,
+                rustix::event::PollFlags::IN,
+            )];
+            match rustix::event::poll(&mut fds, Some(&timeout)) {
+                Ok(0) => break,
+                Ok(_) => {
+                    if let Ok((conn, _)) = listener.accept() {
+                        crate::userns::serve_one(&conn, &fd);
+                    }
+                }
+                Err(rustix::io::Errno::INTR) => {}
+                Err(e) => return Err(format!("waiting on '{}': {e}", socket.display())),
+            }
+        }
+        // Idle: leave, removing the socket unless another holder took it.
+        if std::fs::symlink_metadata(&socket).is_ok_and(|m| (m.dev(), m.ino()) == ours) {
+            let _ = std::fs::remove_file(&socket);
+        }
+        Ok(())
+    })();
+    match r {
+        Ok(()) => std::process::exit(0),
+        Err(e) => {
+            // The anchor helper relays this line (stderr is closed).
+            let _ = write_flush(std::io::stdout(), format!("error: {e}\n").as_bytes());
+            fail(&e)
+        }
+    }
+}
+
+/// The first message on stdin if it is a socket, with the fd it carries
+/// (`SCM_RIGHTS`, [`SandboxSpec::userns_fd_passed`]); nothing on a pipe.
+pub(super) fn recv_first(stdin: BorrowedFd<'_>) -> Result<(Vec<u8>, Option<OwnedFd>), String> {
+    use rustix::net::{RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags};
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut space = [std::mem::MaybeUninit::<u8>::uninit(); rustix::cmsg_space!(ScmRights(1))];
+    let mut control = RecvAncillaryBuffer::new(&mut space);
+    let msg = loop {
+        match rustix::net::recvmsg(
+            stdin,
+            &mut [std::io::IoSliceMut::new(&mut buf)],
+            &mut control,
+            RecvFlags::CMSG_CLOEXEC,
+        ) {
+            Ok(msg) => break msg,
+            Err(rustix::io::Errno::INTR) => {}
+            Err(rustix::io::Errno::NOTSOCK) => return Ok((Vec::new(), None)),
+            Err(e) => return Err(format!("reading the sandbox spec: {e}")),
+        }
+    };
+    buf.truncate(msg.bytes);
+    let mut fd = None;
+    for m in control.drain() {
+        if let RecvAncillaryMessage::ScmRights(fds) = m {
+            for f in fds {
+                fd.get_or_insert(f);
+            }
+        }
+    }
+    Ok((buf, fd))
 }
 
 /// Adopt the inherited namespace fd `arg` (a number).
@@ -134,6 +297,10 @@ pub(super) fn run_serve(args: &[OsString]) -> ! {
         std::fs::set_permissions(&socket, std::os::unix::fs::PermissionsExt::from_mode(0o600))
             .map_err(|e| format!("chmod '{}': {e}", socket.display()))?;
         let _ = ekabuild_sys::notify::notify_with_fds("READY=1\n", &[]);
+        // Serve from inside the namespace, so a daemon can check what it
+        // receives by reading this process's maps
+        // (`crate::userns::verify_in`) instead of entering it.
+        enter(&fd)?;
         eprintln!(
             "serving the build user namespace ({}) on {}",
             maps.uid
@@ -218,12 +385,24 @@ pub(super) struct Slot {
 impl Slot {
     /// Step 1: adopt the anchor fd and open the hand-back trees. Must run
     /// before the mount namespace is unshared.
-    pub(super) fn open(spec: &SandboxSpec) -> Result<Option<Self>, String> {
-        let (Some(fd), Some(map)) = (spec.userns_fd, &spec.id_map) else {
+    /// `passed`: an fd that came with the spec over stdin
+    /// ([`SandboxSpec::userns_fd_passed`]).
+    pub(super) fn open(
+        spec: &SandboxSpec,
+        passed: Option<OwnedFd>,
+    ) -> Result<Option<Self>, String> {
+        let Some(map) = &spec.id_map else {
             return Ok(None);
         };
-        let anchor =
-            ekabuild_sys::adopt_fd(fd).map_err(|e| format!("the build user namespace fd: {e}"))?;
+        let anchor = match (spec.userns_fd, spec.userns_fd_passed, passed) {
+            (Some(fd), false, _) => ekabuild_sys::adopt_fd(fd)
+                .map_err(|e| format!("the build user namespace fd: {e}"))?,
+            (None, true, Some(fd)) => fd,
+            (None, true, None) => {
+                return Err("the build user namespace fd did not come with the spec".into());
+            }
+            _ => return Ok(None),
+        };
         let mut trees = Vec::new();
         for p in &map.hand_back {
             match open_dir(rustix::fs::CWD, p) {

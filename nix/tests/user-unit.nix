@@ -78,8 +78,8 @@ let
     echo "uid=$(id -u) gid=$(id -g) store=$(stat -c %u:%g $depFile)" > $out/id
     read -r inner outer count < /proc/self/uid_map
     echo "$inner $outer $count" > $out/uid_map
-    # Recorded, not gated (concern 237): can a builder mount in a user
-    # namespace of its own?
+    # Concern 237: a builder may mount in a user namespace of its own, as
+    # upstream's may (no Landlock filesystem rules by default).
     if unshare -Urm ${bash}/bin/bash -c 'mount -t tmpfs none /tmp' 2> $out/nested-err; then
       echo nested=yes > $out/nested
     else
@@ -158,7 +158,9 @@ testers.runNixOSTest {
         assert ident == "uid=1000 gid=100 store=65534:65534", ident
         inner, outer, count = machine.succeed(f"cat {out}/uid_map").split()
         print("builder uid_map:", inner, outer, count)
-        print("builder nested userns + mount:", machine.succeed(f"cat {out}/nested {out}/nested-err"))
+        nested = machine.succeed(f"cat {out}/nested {out}/nested-err")
+        print("builder nested userns + mount:", nested)
+        assert "nested=yes" in nested, nested
         assert inner == "1000" and count == "1", (inner, count)
         assert lo <= int(outer) < hi, (outer, lo, hi)
         machine.succeed(f"test -z \"$(find {out} ! -uid {alice_uid})\"")

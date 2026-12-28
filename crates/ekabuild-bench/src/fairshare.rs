@@ -63,6 +63,13 @@ pub(crate) struct FairshareArgs {
     /// its slots (ekabuildd today: 1, the machine's `max-jobs`).
     #[arg(long, default_value_t = 1)]
     depth: u32,
+    /// The estimate orchestrators state with each reservation, seconds;
+    /// `0`: none, as ekabuildd orchestrators today, and the builder
+    /// charges what the orchestrator's slots were held lately
+    /// (`DrfQueue::typical_hold`), else 60 s; unset: each job's exact run
+    /// time.
+    #[arg(long)]
+    est: Option<f64>,
 }
 
 /// One job of an orchestrator's workload.
@@ -249,6 +256,7 @@ pub(crate) fn simulate(
     rtt: f64,
     mode: Mode,
     depth: u32,
+    est: Option<f64>,
 ) -> Report {
     let half = rtt / 2.0;
     let weights: HashMap<String, f64> = orchs.iter().map(|o| (o.name.clone(), o.weight)).collect();
@@ -435,13 +443,22 @@ pub(crate) fn simulate(
                 }
             }
             Ev::Reserve { b, o, j } => {
-                let r = bs[b].table.reserve(
-                    &orchs[o].name,
-                    Demand::default(),
-                    dur(orchs[o].jobs[j].run),
-                    MAX_RESERVE_TTL,
-                    dur(now),
-                );
+                let r = match est {
+                    Some(e) if e <= 0.0 => bs[b].table.reserve_unstated(
+                        &orchs[o].name,
+                        Demand::default(),
+                        Duration::from_secs(60),
+                        MAX_RESERVE_TTL,
+                        dur(now),
+                    ),
+                    _ => bs[b].table.reserve(
+                        &orchs[o].name,
+                        Demand::default(),
+                        dur(est.unwrap_or(orchs[o].jobs[j].run)),
+                        MAX_RESERVE_TTL,
+                        dur(now),
+                    ),
+                };
                 if let Ok((t, _)) = r {
                     bs[b].tokens.insert(t, (o, j));
                     os[o].reserved.entry(j).or_default().push((b, t));
@@ -669,7 +686,7 @@ pub(crate) fn run(a: &FairshareArgs) {
         println!("|---|---|---|---|---|---|---|---|");
         let reps: Vec<Report> = [Mode::Fifo, Mode::Drf, Mode::DrfLate]
             .into_iter()
-            .map(|m| simulate(&orchs, 2, a.slots, a.rtt, m, a.depth))
+            .map(|m| simulate(&orchs, 2, a.slots, a.rtt, m, a.depth, a.est))
             .collect();
         for r in &reps {
             println!(
@@ -746,9 +763,9 @@ mod tests {
                 jobs: fan_out(200, 1.0, 10.0, 2),
             },
         ];
-        let fifo = simulate(&orchs, 2, 4, 0.05, Mode::Fifo, 1);
-        let drf = simulate(&orchs, 2, 4, 0.05, Mode::Drf, 1);
-        let late = simulate(&orchs, 2, 4, 0.05, Mode::DrfLate, 1);
+        let fifo = simulate(&orchs, 2, 4, 0.05, Mode::Fifo, 1, None);
+        let drf = simulate(&orchs, 2, 4, 0.05, Mode::Drf, 1, None);
+        let late = simulate(&orchs, 2, 4, 0.05, Mode::DrfLate, 1, None);
         assert!(fifo.max_dev > 0.2, "{fifo:?}");
         assert!(drf.max_dev < 0.10, "{drf:?}");
         assert!(late.max_dev < 0.10, "{late:?}");
@@ -762,7 +779,7 @@ mod tests {
     fn everything_finishes() {
         for (_, orchs) in scenarios(50, 3) {
             for m in [Mode::Fifo, Mode::Drf, Mode::DrfLate] {
-                let r = simulate(&orchs, 2, 2, 0.05, m, 2);
+                let r = simulate(&orchs, 2, 2, 0.05, m, 2, None);
                 assert!(r.makespans.iter().all(|m| *m > 0.0), "{r:?}");
                 if m != Mode::Fifo {
                     let jobs: usize = orchs.iter().map(|o| o.jobs.len()).sum();

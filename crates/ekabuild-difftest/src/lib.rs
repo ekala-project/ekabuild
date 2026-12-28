@@ -68,6 +68,10 @@ pub struct Corpus {
     pub shell: PathBuf,
     /// `--argstr coreutils`.
     pub coreutils: PathBuf,
+    /// `--argstr utilLinux`: a util-linux prefix (`unshare`, `mount`) for
+    /// the nested-namespace sandbox probe (concern 237); without it the
+    /// corpus leaves that probe out.
+    pub util_linux: Option<PathBuf>,
     /// Only these probes (all if empty).
     pub only: Vec<String>,
     /// `--arg sandbox true`: the corpus adds the sandbox probes.
@@ -76,7 +80,7 @@ pub struct Corpus {
 
 impl Corpus {
     fn args(&self) -> Vec<String> {
-        vec![
+        let mut args = vec![
             self.file.to_string_lossy().into_owned(),
             "--argstr".into(),
             "shell".into(),
@@ -87,7 +91,15 @@ impl Corpus {
             "--arg".into(),
             "sandbox".into(),
             if self.sandbox { "true" } else { "false" }.into(),
-        ]
+        ];
+        if let Some(u) = &self.util_linux {
+            args.extend([
+                "--argstr".into(),
+                "utilLinux".into(),
+                u.to_string_lossy().into_owned(),
+            ]);
+        }
+        args
     }
 }
 

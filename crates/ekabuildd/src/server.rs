@@ -233,7 +233,12 @@ fn open_daemon(
     cold_hint(&store, &loaded.settings);
     // Build uids (M7a): fatal if `subuid` cannot be set up, never a silent
     // fall-back to `single`.
-    let uids = crate::build_ops::uid_broker(&loaded.settings, userns_fd)?;
+    // A holder of the anchor for later daemons only from `--stdio` store
+    // servers: a long-running daemon keeps its anchor (and the fd store
+    // across restarts), and a holder left in its cgroup would block the
+    // per-build cgroups' `subtree_control` (concern 200).
+    let hold = args.stdio || args.stdio_server;
+    let uids = crate::build_ops::uid_broker(&loaded.settings, userns_fd, hold)?;
     let daemon = Daemon::new(store, paths, loaded.settings, tmp, subst);
     let _ = daemon.uid_broker.set(uids);
     Ok(daemon)
@@ -1047,6 +1052,10 @@ async fn shared_server(args: &Args, paths: &NixPaths) -> Result<UnixStream, BoxE
         .spawn()
         .map_err(|e| format!("starting '{}': {e}", exe.display()))?;
     let started = std::time::Instant::now();
+    // Polled from 1 ms, doubling to 20 ms: the server is usually up within
+    // tens of ms, and a fixed 20 ms step added up to that much to every
+    // `--stdio` session that starts one (concern 200).
+    let mut step = Duration::from_millis(1);
     loop {
         if let Ok(s) = connect(&socket) {
             return Ok(s);
@@ -1064,7 +1073,8 @@ async fn shared_server(args: &Args, paths: &NixPaths) -> Result<UnixStream, BoxE
         if started.elapsed() > Duration::from_secs(330) {
             return Err(format!("timed out starting the store server for '{uri}'").into());
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        tokio::time::sleep(step).await;
+        step = (step * 2).min(Duration::from_millis(20));
     }
 }
 

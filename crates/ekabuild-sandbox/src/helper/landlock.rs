@@ -4,9 +4,12 @@
 //! `setupLandlock`) applies only `LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET`, and
 //! only on ABI 6 or newer, logging a debug line otherwise; an `EPERM` (no
 //! `NO_NEW_PRIVS` and no `CAP_SYS_ADMIN`, i.e. `allow-new-privileges`
-//! without a user namespace) is a warning. This does the same, and adds the
-//! filesystem rules its TODO asks for in the namespace sandbox (ABI 2 or
-//! newer, so cross-directory renames keep working):
+//! without a user namespace) is a warning. This does the same by default.
+//!
+//! With `sandbox-landlock-filesystem` (ekabuild's own, off by default;
+//! [`crate::Hardening::landlock_filesystem`]) it adds the filesystem rules
+//! upstream's TODO asks for, in the namespace sandbox (ABI 2 or newer, so
+//! cross-directory renames keep working):
 //!
 //! | Where (inside the chroot) | Access |
 //! |---|---|
@@ -15,12 +18,15 @@
 //! | the store dir, the build dir (cwd), `/tmp`, `/dev`, `/proc`, every other `sandbox-paths` target | everything the ABI handles |
 //! | the build log (stdout/stderr, a tty or file) | reopen it (`/dev/stderr`) |
 //!
-//! Everything already visible in the chroot is covered, so a builder sees
-//! no difference; what it loses is any file it reaches some other way: an
-//! fd to a host directory smuggled in over a socket, or a path a kernel
-//! bug lets it escape to. `uid-range` builds get no filesystem rules: they
-//! are root in their namespace and may mount, which a Landlock filesystem
-//! domain forbids.
+//! Everything already visible in the chroot is covered, so a builder reads
+//! and writes as before; what it loses is any file it reaches some other
+//! way (an fd to a host directory smuggled in over a socket, a path a
+//! kernel bug lets it escape to) and, since the kernel denies `mount`,
+//! `pivot_root` and `umount` to any task in a Landlock filesystem domain,
+//! mounting in a nested user namespace (bubblewrap, `unshare -rm`, a nested
+//! sandboxed Nix). Upstream's builders can mount there, so the rules are
+//! off by default (concern 237). `uid-range` builds never get them: they
+//! are root in their namespace and mount by design.
 
 use std::os::fd::{AsFd, BorrowedFd};
 use std::path::Path;
@@ -43,7 +49,11 @@ pub(super) fn apply(spec: &SandboxSpec) -> Result<Option<String>, String> {
     let abi = ABI::from(i32::try_from(version).unwrap_or(i32::MAX));
     let scope = version >= 6;
     let fs = match &spec.isolation {
-        Isolation::Namespaces(ns) if version >= 2 && !uid_range(spec) => Some(ns),
+        Isolation::Namespaces(ns)
+            if spec.hardening.landlock_filesystem && version >= 2 && !uid_range(spec) =>
+        {
+            Some(ns)
+        }
         _ => None,
     };
     if !scope && fs.is_none() {

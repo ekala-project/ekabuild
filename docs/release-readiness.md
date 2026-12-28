@@ -34,12 +34,12 @@ made owner mode unusable on a standard NixOS layout were fixed in WP8
 | Per-build subuids, AppArmor, roots daemon | `vm-uid-isolation` (M7a WP5) | pass (earlier WPs) |
 | Rootless mode C (`systemd --user` unit, per-build subuids, fd-store restart) | `vm-user-unit` (concern 194) | pass (2026-12-27) |
 | Ubuntu 24.04 (own kernel, `apparmor_restrict_unprivileged_userns = 1`) with `nix/apparmor/ekabuildd`, `single` and `subuid` | `ubuntu-apparmor` (concern 195) | pass (2026-12-27) |
-| Upstream functional suite with `subuid` (VM) | `vm-conformance-subuid` (concern 195) | same outcomes as `single`; post-hook times out in the VM in both modes (concern 236) |
+| Upstream functional suite with `subuid` (VM) | `vm-conformance-subuid` (concern 195) | same outcomes as `single`, and both gated on expectations.toml (one retry of unexpected failures): 222 pass / 26 skip / 5 xfail in each mode (2026-12-27, after the post-hook deadlock fix, concern 236) |
 | Upstream functional suite | `conformance-ekabuild` | per `conformance/upstream/expectations.toml` |
 
 ## 2. The §3.2 checklist
 
-1. `subuid` in the module: available and tested (M7a); the soak runs with it. The default stays `single` until `bench`'s 2% bar is met (concern 200: +6.8%); set `buildUsers = "subuid"` explicitly.
+1. `subuid` in the module: the default since 2026-12-27 (M7a's exit met, concern 200: `bench` +1.0–1.3% against the 2% bar); the soak runs with it. `buildUsers = "single"` opts out (e.g. for `kvm` via `extraGroups` with a `/dev/kvm` that is not world-accessible).
 2. Every **must** row of §3.1: closed except 36's privhelper part (runtime
    and permanent roots go through the read-only `ekabuild-roots`, on by
    default, Decision 37 (a)). The **must** items WP8 found are closed (221

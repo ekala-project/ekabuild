@@ -205,7 +205,9 @@ testers.runNixOSTest {
         q = owner.succeed(f"{env} nix-store --add /tmp/owned").strip()
         owner.succeed("systemctl is-active ekabuild.service")
         owner.fail(f"flock -n -x {big_lock} true")
-        owner.succeed("test \"$(systemctl show -P NFileDescriptorStore ekabuild.service)\" = 1")
+        # The fence and (buildUsers = "subuid", the default) the build
+        # user namespace.
+        owner.succeed("test \"$(systemctl show -P NFileDescriptorStore ekabuild.service)\" = 2")
 
     with subtest("owner: a restart adopts the stored fence"):
         owner.succeed("systemctl restart ekabuild.service")
@@ -214,7 +216,9 @@ testers.runNixOSTest {
         owner.succeed(f"{env} nix path-info {q}")
         owner.succeed("systemctl is-active ekabuild.service")
         owner.fail(f"flock -n -x {big_lock} true")
-        owner.succeed("test \"$(systemctl show -P NFileDescriptorStore ekabuild.service)\" = 1")
+        # The fence and (buildUsers = "subuid", the default) the build
+        # user namespace.
+        owner.succeed("test \"$(systemctl show -P NFileDescriptorStore ekabuild.service)\" = 2")
 
     def fence_pids():
         # Pids /proc/locks shows for big-lock: the process that took the

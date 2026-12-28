@@ -27,6 +27,9 @@
   system ? builtins.currentSystem,
   # Both daemons run with `sandbox = true`: add the sandbox probes.
   sandbox ? false,
+  # Prefix of a util-linux with `bin/unshare` and `bin/mount`: adds the
+  # `sandbox-nested-userns` probe (with `sandbox`).
+  utilLinux ? null,
 }:
 
 let
@@ -108,6 +111,29 @@ let
             echo "/build:"; ls -1A /build
             echo "modes:"; stat -c '%n %a %u:%g' / /build /tmp /etc /dev/shm /proc
             echo "store:"; stat -c '%a %u:%g' "$(dirname "$out")"
+          } > "$out"
+        '';
+      };
+    };
+
+    # Concern 237: a builder (no `uid-range`) may create a nested user and
+    # mount namespace and mount in it (bubblewrap, `unshare -rm`, a nested
+    # sandboxed Nix). Upstream's Landlock has no filesystem rules, which
+    # would forbid the mounts. Added only with `utilLinux`.
+    sandbox-nested-userns = probe {
+      drv = mk {
+        name = "difftest-sandbox-nested-userns";
+        script = ''
+          {
+            echo "outer: $(id -u)"
+            ${utilLinux}/bin/unshare -rm ${shell} -c '
+              PATH=${utilLinux}/bin:$PATH
+              echo "inner: $(id -u)"
+              echo "uid_map: $(tr -s " " < /proc/self/uid_map)"
+              mount -t tmpfs none /tmp && echo x > /tmp/f && echo "tmpfs: $(cat /tmp/f)"
+              mkdir -p a b && echo y > a/y && mount --bind a b && echo "bind: $(cat b/y)"
+            ' 2>&1 || echo "unshare: failed ($?)"
+            [[ -e /tmp/f ]] && echo "after: leaked" || echo "after: clean"
           } > "$out"
         '';
       };
@@ -414,7 +440,9 @@ let
       };
     };
   };
-  allProbes = probes // (if sandbox then sandboxProbes else { });
+  sandboxProbes' =
+    if utilLinux == null then removeAttrs sandboxProbes [ "sandbox-nested-userns" ] else sandboxProbes;
+  allProbes = probes // (if sandbox then sandboxProbes' else { });
 in
 {
   probes = allProbes;

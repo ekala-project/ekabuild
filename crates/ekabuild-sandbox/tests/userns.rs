@@ -119,6 +119,15 @@ impl Anchor {
         child
     }
 
+    fn maps(&self) -> AnchorMaps {
+        AnchorMaps::new(
+            rustix::process::getuid().as_raw(),
+            rustix::process::getgid().as_raw(),
+            self.uids,
+            self.gids,
+        )
+    }
+
     fn raw(&self) -> i32 {
         use std::os::fd::AsRawFd;
         self.fd.as_raw_fd()
@@ -401,6 +410,7 @@ fn namespace_build_in_a_slot() {
         lifeline: false,
         control: false,
         userns_fd: Some(a.raw()),
+        userns_fd_passed: false,
         id_map: Some(IdMap {
             give: vec![build.clone()],
             give_group: vec![root.clone(), root.join("nix/store")],
@@ -469,19 +479,172 @@ fn sibling_serves_the_anchor() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let got = ekabuild_sandbox::userns::receive_anchor(&sock, Duration::from_secs(10));
+    let got = ekabuild_sandbox::userns::receive_anchor_with_peer(&sock, Duration::from_secs(10));
     let mode = std::fs::metadata(&sock).map(|m| m.permissions().mode() & 0o777);
+    let maps = a.maps();
+    // The sibling serves from inside the namespace, so its maps can be
+    // read instead of entering it (concern 200).
+    let verified = got
+        .as_ref()
+        .map(|(fd, pid)| ekabuild_sandbox::userns::verify_in(*pid, fd, &maps))
+        .map_err(Clone::clone);
     let _ = sibling.kill();
     let _ = sibling.wait();
-    let fd = Arc::new(got.unwrap());
+    let (fd, _) = got.unwrap();
+    verified.unwrap().unwrap();
+    let fd = Arc::new(fd);
     assert_eq!(mode.unwrap(), 0o600);
-    let maps = AnchorMaps::new(
+    check_anchor(Path::new(HELPER), &fd, &maps).unwrap();
+}
+
+/// Concern 200: an anchor made with a holder is served to later daemons
+/// of this uid (checked through the holder's `/proc` entries), refused
+/// for other maps, and the holder leaves (removing its socket) when idle.
+#[test]
+fn holder_serves_the_anchor_until_idle() {
+    use ekabuild_sandbox::userns::{Hold, adopt_held, create_anchor_held, verify_in};
+    let Some(a) = anchor() else { return };
+    let maps = a.maps();
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("userns.sock");
+    let hold = Hold {
+        socket: socket.clone(),
+        idle: Duration::from_secs(2),
+    };
+    let (u, g) = (
+        find_tool("newuidmap").unwrap(),
+        find_tool("newgidmap").unwrap(),
+    );
+    let (made, held) = create_anchor_held(Path::new(HELPER), &maps, &u, &g, Some(&hold)).unwrap();
+    assert_eq!(held, None);
+    let ino = |fd: &OwnedFd| rustix::fs::fstat(fd).unwrap().st_ino;
+    let got = adopt_held(&socket, &maps).unwrap();
+    assert_eq!(ino(&got), ino(&made));
+    let got = Arc::new(got);
+    check_anchor(Path::new(HELPER), &got, &maps).unwrap();
+    // A second holder for the same socket is refused; the first stays.
+    let (_, second) = create_anchor_held(Path::new(HELPER), &maps, &u, &g, Some(&hold)).unwrap();
+    assert!(second.unwrap().contains("served already"));
+    // Other maps: refused without entering.
+    let wrong = AnchorMaps::new(
         rustix::process::getuid().as_raw(),
         rustix::process::getgid().as_raw(),
-        a.uids,
+        IdRange {
+            base: a.uids.base + 1,
+            count: a.uids.count - 1,
+        },
         a.gids,
     );
-    check_anchor(Path::new(HELPER), &fd, &maps).unwrap();
+    assert!(adopt_held(&socket, &wrong).unwrap_err().contains("uid map"));
+    // Not the namespace of that process.
+    let me = std::process::id();
+    assert!(
+        verify_in(me, &made, &maps)
+            .unwrap_err()
+            .contains("not in that")
+    );
+    // Idle: the holder leaves and removes its socket.
+    let t0 = Instant::now();
+    while socket.exists() {
+        assert!(t0.elapsed() < Duration::from_secs(20), "the holder stayed");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(adopt_held(&socket, &maps).is_err());
+}
+
+/// Concern 200: the anchor fd may come with the spec over a socket on
+/// stdin (`userns_fd_passed`), so the daemon can `posix_spawn` the helper.
+#[test]
+fn anchor_fd_passed_with_the_spec() {
+    use std::io::{IoSlice, Read};
+    use std::os::fd::AsFd;
+    let Some(a) = anchor() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let own = dir.path().join("own");
+    std::fs::create_dir(&own).unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let spec = SandboxSpec {
+        userns_fd: None,
+        userns_fd_passed: true,
+        id_map: Some(IdMap {
+            give: vec![own.clone()],
+            hand_back: vec![own.clone()],
+            ..a.slot(3)
+        }),
+        timeout_secs: Some(60),
+        lifeline: true,
+        ..common::sh_spec("echo map $(cat /proc/self/uid_map); touch made", &own)
+    };
+    let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+    let mut child = Command::new(HELPER)
+        .stdin(Stdio::from(OwnedFd::from(theirs)))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let line = spec.to_line();
+    let fds = [a.fd.as_fd()];
+    let mut space = [std::mem::MaybeUninit::<u8>::uninit(); rustix::cmsg_space!(ScmRights(1))];
+    let mut control = rustix::net::SendAncillaryBuffer::new(&mut space);
+    assert!(control.push(rustix::net::SendAncillaryMessage::ScmRights(&fds)));
+    // Only part of the line with the fd: the helper reads the rest.
+    let n = rustix::net::sendmsg(
+        &ours,
+        &[IoSlice::new(&line[..10])],
+        &mut control,
+        rustix::net::SendFlags::NOSIGNAL,
+    )
+    .unwrap();
+    assert_eq!(n, 10);
+    use std::io::Write;
+    (&ours).write_all(&line[10..]).unwrap();
+    // The lifeline stays open until the report is there.
+    let mut stdout = child.stdout.take().unwrap();
+    let mut report = Vec::new();
+    stdout.read_to_end(&mut report).unwrap();
+    drop(ours);
+    let out = child.wait_with_output().unwrap();
+    let out = Outcome {
+        report: Report::parse(&report).unwrap(),
+        status: out.status,
+        log: out.stderr,
+    };
+    let text = ok(&out);
+    let map: Vec<String> = text
+        .split_whitespace()
+        .skip_while(|w| *w != "map")
+        .skip(1)
+        .take(3)
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(map, ["1000", &(a.uids.base + 3).to_string(), "1"], "{text}");
+    // Handed back to the daemon.
+    assert_eq!(
+        owner(&own.join("made")).0,
+        rustix::process::getuid().as_raw()
+    );
+
+    // Without the fd: refused before anything runs.
+    let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+    let child = Command::new(HELPER)
+        .stdin(Stdio::from(OwnedFd::from(theirs)))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    (&ours).write_all(&line).unwrap();
+    drop(ours);
+    let out = finish(child);
+    assert_eq!(out.report.status, None);
+    assert!(
+        out.report
+            .setup_error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("did not come with the spec"),
+        "{:?}",
+        out.report
+    );
 }
 
 /// Concern 182: a tree a build left owned by its slot (here: no

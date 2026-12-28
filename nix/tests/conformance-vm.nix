@@ -15,15 +15,18 @@
 #   `build-userns-spawn = true` in every daemon's NIX_CONFIG (each test's
 #   ekabuildd runs `newuidmap` itself, as rootless mode C does).
 #
-# The test fails when `subuid` regresses a test that passed (or was skipped)
-# with `single` (conformance-vm-diff.py). Both runs are also compared with
-# expectations.toml (`ekabuild-conformance compare`); those reports are
-# recorded, not gated, since the VM is not the build sandbox: post-hook
-# times out here, and a fresh VM's first run has had flakes (concern 236).
-# `$out/<mode>/` holds testlog.json, testlog.txt and report.txt;
-# `$out/diff.txt` the per-test differences.
+# Each run is gated on expectations.toml (`ekabuild-conformance compare`),
+# after one retry: tests that fail unexpectedly are run once more (in a
+# fresh copy of the tree), and a test that passes then counts as passing
+# and is listed in `flaky.txt` (a fresh VM's first run has had flakes, with
+# a cold 9p store and 8 tests at a time; concern 236). The test also fails
+# when `subuid` regresses a test that passed (or was skipped) with `single`
+# (conformance-vm-diff.py, on the retried logs). `$out/<mode>/` holds
+# testlog.json (first run), testlog-retried.json, testlog.txt, report.txt
+# (the gate), report-first.txt and flaky.txt; `$out/diff.txt` the per-test
+# differences.
 #
-#   nix build .#checks.x86_64-linux.vm-conformance-subuid -L   # KVM, ~30 min
+#   nix build .#checks.x86_64-linux.vm-conformance-subuid -L   # KVM, ~7 min
 {
   lib,
   testers,
@@ -41,6 +44,9 @@
     "single"
     "subuid"
   ],
+  # Test names (meson selectors: `name`, globs allowed) to run instead of
+  # the whole suite, e.g. [ "post-hook" ].
+  selectTests ? [ ],
 }:
 
 let
@@ -98,18 +104,22 @@ let
     dontFixup = true;
   });
 
-  run = mode: shim: ''
+  # `run <results dir> [meson selectors...]`.
+  run = shim: ''
     # As stdenv's genericBuild: no `set -u` (hooks test unset variables).
     set -o pipefail
+    results=$1
+    shift
     cd "$(cat ${tree}/cwd)"
     # shellcheck disable=SC1091
     source ${tree}/env.sh
     export NIX_BUILD_CORES=${toString cores} NIX_DAEMON_PACKAGE=${shim}
     # The prerequisites were built with the tree.
     ninja() { :; }
+    mesonCheckFlags+=(${lib.escapeShellArgs selectTests} "$@")
     mesonCheckPhase || true
-    mkdir -p /results/${mode}
-    cp meson-logs/testlog.json meson-logs/testlog.txt /results/${mode}/
+    mkdir -p "$results"
+    cp meson-logs/testlog.json meson-logs/testlog.txt "$results"/
   '';
 
   # The subuid shim really reaches ekabuildd's settings: a daemon started
@@ -146,8 +156,8 @@ testers.runNixOSTest {
     };
     environment.systemPackages = [ ekabuild ];
     environment.etc = {
-      "conformance/single.sh".text = run "single" testlog.shim;
-      "conformance/subuid.sh".text = run "subuid" subuidShim;
+      "conformance/single.sh".text = run testlog.shim;
+      "conformance/subuid.sh".text = run subuidShim;
       "conformance/probe-subuid.sh".text = probeSubuid;
     };
   };
@@ -161,29 +171,99 @@ testers.runNixOSTest {
     machine.succeed("install -d -o tester -m 0755 /results")
     print(machine.succeed("runuser -u tester -- bash /etc/conformance/probe-subuid.sh"))
 
+    import re
+
+    def fresh_tree():
+        machine.succeed("rm -rf /build && cp -a ${tree}/top /build && chmod -R u+w /build && chown -R tester:users /build")
+
+    def run_suite(mode, results, *selectors):
+        fresh_tree()
+        args = " ".join(f"'{s}'" for s in selectors)
+        status, _ = machine.execute(f"runuser -u tester -- bash /etc/conformance/{mode}.sh {results} {args} > {results}.log 2>&1", timeout=timedelta(hours=4))
+        if status != 0:
+            print(machine.succeed(f"tail -n 60 {results}.log"))
+            raise Exception(f"the {mode} run failed ({status})")
+
+    import subprocess
+
+    def expectations_for(log):
+        # A subset run (`tests`) is compared with the expectations of the
+        # tests that ran only.
+        if not ${if selectTests != [ ] then "True" else "False"}:
+            return "${expectations}"
+        ran = {split(t["name"]) for t in entries(log)}
+        keep, suite = [], None
+        for line in open("${expectations}").read().splitlines():
+            m = re.match(r'^\[\s*"?([^"\]]+)"?\s*\]', line)
+            k = re.match(r'^"?([^"=\s]+)"?\s*=', line)
+            if m:
+                suite = m.group(1)
+            elif k and (suite, k.group(1)) not in ran:
+                continue
+            keep.append(line)
+        path = log.parent / "expectations-subset.toml"
+        path.write_text("\n".join(keep) + "\n")
+        return str(path)
+
+    def compare(log, report):
+        r = subprocess.run(["${ekabuild}/bin/ekabuild-conformance", "compare", str(log), expectations_for(log)],
+                           capture_output=True, text=True)
+        report.write_text(r.stdout + r.stderr)
+        return r.returncode
+
+    def split(name):
+        # As ekabuild-conformance: "suite - project:name" or "suite:name".
+        if " - " in name:
+            suite, rest = name.split(" - ", 1)
+            return suite.split("+")[0], rest.split(":")[-1]
+        suite, rest = name.split(":", 1)
+        return suite, rest
+
+    def entries(path):
+        return [json.loads(l) for l in path.read_text().splitlines() if l.strip()]
+
+    out = machine.out_dir
+    gate = {}
     for mode in ${builtins.toJSON modes}:
         with subtest(f"the suite with build-uid-broker = {mode}"):
-            machine.succeed("rm -rf /build && cp -a ${tree}/top /build && chmod -R u+w /build && chown -R tester:users /build")
-            status, _ = machine.execute(f"runuser -u tester -- bash /etc/conformance/{mode}.sh > /results/{mode}.log 2>&1", timeout=timedelta(hours=4))
-            if status != 0:
-                print(machine.succeed(f"tail -n 60 /results/{mode}.log"))
-                raise Exception(f"the {mode} run failed ({status})")
-            machine.succeed(f"ekabuild-conformance compare /results/{mode}/testlog.json ${expectations} > /results/{mode}/report.txt 2>&1 || true")
-            print(machine.succeed(f"tail -n 5 /results/{mode}/testlog.txt; cat /results/{mode}/report.txt"))
+            run_suite(mode, f"/results/{mode}")
             machine.copy_from_machine(f"/results/{mode}", "")
+            d = out / mode
+            compare(d / "testlog.json", d / "report-first.txt")
+            first = (d / "report-first.txt").read_text()
+            # Unexpected failures get one more run, in a fresh tree.
+            again = set(re.findall(r"^\s+([^:\s]+):(\S+): expected pass, got fail", first, re.M))
+            retried = {}
+            if again:
+                run_suite(mode, f"/results/{mode}-retry",
+                          *[x for s in sorted({s for s, _ in again}) for x in ("--suite", s)],
+                          *sorted({n for _, n in again}))
+                machine.copy_from_machine(f"/results/{mode}-retry", "")
+                retried = {split(t["name"]): t for t in entries(out / f"{mode}-retry" / "testlog.json")}
+            flaky, lines = [], []
+            for t in entries(d / "testlog.json"):
+                k = split(t["name"])
+                if k in again and k in retried:
+                    if retried[k]["result"] == "OK":
+                        flaky.append(f"{k[0]}:{k[1]}")
+                    t = retried[k]
+                lines.append(json.dumps(t))
+            (d / "testlog-retried.json").write_text("\n".join(lines) + "\n")
+            (d / "flaky.txt").write_text("".join(f"{f}\n" for f in flaky))
+            gate[mode] = compare(d / "testlog-retried.json", d / "report.txt")
+            print(f"--- {mode}, first run:\n{first}--- retried {len(again)}, flaky: {flaky}\n--- gate:\n{(d / 'report.txt').read_text()}")
             # The tail of each failing test's output, in the build log.
-            for line in (machine.out_dir / mode / "testlog.json").read_text().splitlines():
-                t = json.loads(line)
+            for t in entries(d / "testlog-retried.json"):
                 if t["result"] not in ("OK", "SKIP", "EXPECTEDFAIL"):
                     tail = "\n".join((t.get("stdout") or "").splitlines()[-25:])
                     print(f"--- {mode}: {t['name']}: {t['result']}\n{tail}")
 
-    import subprocess
-    out = machine.out_dir
-    r = subprocess.run(["${python3.interpreter}", "${diff}", f"{out}/single/testlog.json", f"{out}/subuid/testlog.json"],
-                       capture_output=True, text=True)
-    (out / "diff.txt").write_text(r.stdout + r.stderr)
-    print(r.stdout + r.stderr)
-    assert r.returncode == 0, "subuid regresses tests that pass with single"
+    assert all(rc == 0 for rc in gate.values()), f"unexpected outcomes (after one retry): {gate}"
+    if set(gate) >= {"single", "subuid"}:
+        r = subprocess.run(["${python3.interpreter}", "${diff}", f"{out}/single/testlog-retried.json", f"{out}/subuid/testlog-retried.json"],
+                           capture_output=True, text=True)
+        (out / "diff.txt").write_text(r.stdout + r.stderr)
+        print(r.stdout + r.stderr)
+        assert r.returncode == 0, "subuid regresses tests that pass with single"
   '';
 }

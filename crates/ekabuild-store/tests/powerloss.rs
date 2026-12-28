@@ -439,7 +439,23 @@ fn power_loss_loop() {
     let (mut cut_packs, mut cut_wal, mut max_paths, mut cas_adopted) = (0, 0, 0, 0);
     let mut queued_adopted = 0;
     let (mut trees_damaged, mut wb_rematerialised, mut wb_lost, mut deferred_valid) = (0, 0, 0, 0);
-    for iter in 0..12u64 {
+    // At least 12 iterations, then more (up to 19: seed 20 would let
+    // `batch_chain`'s path numbers reach `cas_substitute`'s at 700_000_000)
+    // until every kind of event below was seen: what a run covers depends
+    // on where the kills land, i.e. on timing (concerns 15, 240).
+    let mut iter = 0u64;
+    loop {
+        let covered = iter >= 12
+            && max_paths > 0
+            && cas_adopted > 0
+            && queued_adopted > 0
+            && cut_packs > 0
+            && deferred_valid > 0
+            && trees_damaged > 0
+            && wb_rematerialised + wb_lost > 0;
+        if covered || iter >= 19 {
+            break;
+        }
         // Kill points are chosen by progress, not wall-clock time, so the
         // loop does the same under load: even iterations are killed at a
         // random moment after the child committed a random number of
@@ -540,6 +556,7 @@ fn power_loss_loop() {
             r.unsynced_trees,
             r.trees_damaged,
         );
+        iter += 1;
     }
     assert!(max_paths > 0, "the child never committed a path");
     assert!(
