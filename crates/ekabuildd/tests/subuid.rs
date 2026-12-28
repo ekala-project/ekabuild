@@ -426,7 +426,8 @@ async fn uid_range_builds_in_a_wide_slot() {
     drop(c);
     drop(d);
 
-    if count < 65536 + 16 {
+    // Wide slots start at the second 65536 ids of the range (concern 239).
+    if count < 2 * 65536 {
         eprintln!("SKIPPED: the subordinate range {base}:{count} has no room for a uid-range slot");
         return;
     }
@@ -528,4 +529,127 @@ async fn keep_failed_dirs_are_the_daemons() {
     assert!(!PathBuf::from(d.store_dir.display(&out_path(&drv))).exists());
     // Deletable by the daemon's uid (`make_writable` for the 0400 file's dir).
     ekabuild_sandbox::chroot::remove_chroot(&kept[0]).unwrap();
+}
+
+/// Concern 239: two daemons of this user on two stores (as a socket daemon
+/// and a `--stdio` store server of another store) share the subordinate
+/// range's slots through the per-user slot locks, so their concurrent
+/// builds still run as two distinct uids, though each daemon alone would
+/// take its first slot.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_daemons_never_share_a_slot() {
+    let Some((sh, sleep, (base, count))) = usable() else {
+        return;
+    };
+    let conf = "sandbox = true\nsandbox-fallback = false\nsandbox-paths = /nix/store\n\
+                max-jobs = 1\nbuild-uid-broker = subuid\nbuild-userns-spawn = true\n\
+                build-userns-hold = 2\n";
+    let (d1, d2) = (
+        Daemon::start(&["--force-trusted"], conf),
+        Daemon::start(&["--force-trusted"], conf),
+    );
+    let (mut c1, mut c2) = (d1.connect().await, d2.connect().await);
+    let tag = format!("ekabuild-two-daemons-{}", std::process::id());
+    let bin = Path::new(&sleep).parent().unwrap().display().to_string();
+    let script =
+        |n: &str| format!("# {tag}-{n}\nPATH={bin}\necho {n} > $out\nsleep 3; : {tag}-{n}");
+    let drvs1 = Drvs {
+        store_dir: d1.store_dir.clone(),
+        cache: MaskedHashCache::default(),
+        sh: sh.clone(),
+    };
+    let drvs2 = Drvs {
+        store_dir: d2.store_dir.clone(),
+        cache: MaskedHashCache::default(),
+        sh,
+    };
+    let a = drvs1.make("two-daemons-a", &script("a"));
+    let b = drvs2.make("two-daemons-b", &script("b"));
+    let (a_drv, b_drv) = (drvs1.add(&mut c1, &a).await, drvs2.add(&mut c2, &b).await);
+
+    let watch_tag = tag.clone();
+    let watcher = std::thread::spawn(move || {
+        let mut seen: BTreeMap<String, BTreeSet<u32>> = BTreeMap::new();
+        let mut locks: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut both = false;
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_secs(60) {
+            for n in ["a", "b"] {
+                for pid in pids_with(&format!("{watch_tag}-{n}")) {
+                    if let Some(u) = host_uid(pid) {
+                        seen.entry(n.to_owned()).or_default().insert(u);
+                    }
+                    // The helper above the builder holds the slot's lock.
+                    if let Some(lock) = slot_lock_above(pid) {
+                        locks.entry(n.to_owned()).or_default().insert(lock);
+                    }
+                }
+            }
+            // Both builders seen alive at once at least once.
+            both |= !pids_with(&format!("{watch_tag}-a")).is_empty()
+                && !pids_with(&format!("{watch_tag}-b")).is_empty();
+            if both && t0.elapsed() > Duration::from_millis(500) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        (seen, locks, both)
+    });
+    let (one, two) = ([&a_drv], [&b_drv]);
+    let ((r1, m1), (r2, m2)) = tokio::join!(build(&mut c1, &one), build(&mut c2, &two));
+    for (r, m) in [(&r1, &m1), (&r2, &m2)] {
+        assert!(
+            r.iter()
+                .all(|r| matches!(r.result.outcome, BuildOutcome::Success { .. })),
+            "{r:?} {m}"
+        );
+    }
+    let (seen, locks, both) = watcher.join().unwrap();
+    assert!(both, "the two builds never ran at the same time: {seen:?}");
+    let (ua, ub) = (&seen["a"], &seen["b"]);
+    assert_eq!((ua.len(), ub.len()), (1, 1), "{seen:?}");
+    let (ua, ub) = (*ua.first().unwrap(), *ub.first().unwrap());
+    assert_ne!(ua, ub, "two daemons ran builds in one uid: {seen:?}");
+    for (n, u) in [("a", ua), ("b", ub)] {
+        assert!(u >= base && u < base + count, "{u} {seen:?}");
+        // Narrow slots: `slot-<uid - base>`.
+        let want = format!("slot-{}", u - base);
+        assert!(
+            locks.get(n).is_some_and(|l| l.contains(&want)),
+            "{n}: no helper holding {want}: {locks:?}"
+        );
+    }
+}
+
+/// The `slot-<offset>` lock file an ancestor of `pid` below the daemon
+/// (the sandbox helper) has open, if any.
+fn slot_lock_above(pid: u32) -> Option<String> {
+    let mut p = pid;
+    for _ in 0..5 {
+        let comm = std::fs::read_to_string(format!("/proc/{p}/comm")).ok()?;
+        if comm.trim() == "ekabuildd" {
+            return None;
+        }
+        if let Ok(fds) = std::fs::read_dir(format!("/proc/{p}/fd")) {
+            for fd in fds.flatten() {
+                if let Ok(target) = std::fs::read_link(fd.path())
+                    && target
+                        .parent()
+                        .is_some_and(|d| d.parent().is_some_and(|d| d.ends_with("uid-slots")))
+                    && let Some(name) = target.file_name().and_then(|n| n.to_str())
+                    && name.starts_with("slot-")
+                {
+                    return Some(name.to_owned());
+                }
+            }
+        }
+        let status = std::fs::read_to_string(format!("/proc/{p}/status")).ok()?;
+        p = status
+            .lines()
+            .find_map(|l| l.strip_prefix("PPid:"))?
+            .trim()
+            .parse()
+            .ok()?;
+    }
+    None
 }

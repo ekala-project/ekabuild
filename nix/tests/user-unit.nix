@@ -169,6 +169,10 @@ testers.runNixOSTest {
         machine.succeed(f"grep -x 'NoNewPrivs:\t0' /proc/{pid}/status")
         j = journal()
         assert "per-build subuids" in j and "Spawned" in j, j
+        # Concern 239: the slot locks are per user, in the home (shared
+        # with `--stdio` store servers of other stores).
+        assert "slot locks in '/home/alice/.local/state/ekabuild/uid-slots/" in j, j
+        machine.succeed(alice("test -f ~/.local/state/ekabuild/uid-slots/*/slot-0"))
         machine.succeed(alice("test -f ~/.config/ekabuild/nix.conf"))
         machine.succeed(alice("grep -qx 'build-uid-broker = subuid' ~/.config/ekabuild/nix.conf"))
 

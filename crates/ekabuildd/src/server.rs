@@ -238,7 +238,7 @@ fn open_daemon(
     // across restarts), and a holder left in its cgroup would block the
     // per-build cgroups' `subtree_control` (concern 200).
     let hold = args.stdio || args.stdio_server;
-    let uids = crate::build_ops::uid_broker(&loaded.settings, userns_fd, hold)?;
+    let uids = crate::build_ops::uid_broker(&loaded.settings, userns_fd, hold, state)?;
     let daemon = Daemon::new(store, paths, loaded.settings, tmp, subst);
     let _ = daemon.uid_broker.set(uids);
     Ok(daemon)

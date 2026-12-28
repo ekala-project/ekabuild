@@ -11,6 +11,10 @@
 #   /proc/<pid>/environ of the other build, cannot read or write either
 #   build directory, the other build's outputs, the store or the state
 #   directories; outputs end up owned by the daemon user;
+# - a second ekabuildd of the daemon user on another store (concern 239)
+#   builds meanwhile in a third slot: the slots are locked per user
+#   (`~ekabuild/.local/state/ekabuild/uid-slots`), and the sandbox helper
+#   holds its slot's lock;
 # - ports of upstream's `user-sandboxing` (tests/nixos/user-sandboxing) and
 #   `setuid` (tests/nixos/setuid.nix, sandboxed variants) tests;
 # - a `uid-range` build is root over 65536 ids (upstream's `id-test.nix`
@@ -102,6 +106,7 @@ testers.runNixOSTest {
     environment.etc = {
       "ekabuild-test/a.nix".text = mk "isolation-a" (waiting "a") "{}";
       "ekabuild-test/b.nix".text = mk "isolation-b" (waiting "b") "{}";
+      "ekabuild-test/c.nix".text = mk "isolation-c" (waiting "c") "{}";
       # The identity probe's owner check: the daemon user's store paths
       # show as the overflow id inside, as upstream's with build users.
       "ekabuild-test/plain.nix".text = mk "plain" ''
@@ -215,6 +220,48 @@ testers.runNixOSTest {
             machine.fail(f"su alice -c 'ls {d}/build'")
             machine.fail(f"su alice -c 'touch {d}/build/bar'")
             machine.fail(f"su alice -c 'cat {d}/build/secret'")
+
+    with subtest("a second daemon of the user (another store) takes a third slot"):
+        # Concern 239: an ekabuildd of the daemon user on another store
+        # (as a `--stdio` store server would be), with the same range and
+        # the sibling's namespace, while a and b hold their slots.
+        main = machine.succeed("systemctl show -p MainPID --value ekabuild.service").strip()
+        exe = machine.succeed(f"readlink /proc/{main}/exe").strip()
+        machine.succeed("install -d -o ekabuild -g ekabuild /ekabuild2 /ekabuild2/store /ekabuild2/tmp")
+        machine.succeed(
+            "systemd-run --unit ekabuild-second --uid=ekabuild --gid=ekabuild "
+            "--setenv=NIX_STORE_DIR=/ekabuild2/store --setenv=NIX_STATE_DIR=/ekabuild2/var/nix "
+            "--setenv=NIX_LOG_DIR=/ekabuild2/var/log/nix --setenv=NIX_CONF_DIR=/etc/ekabuild "
+            "--setenv=EKABUILD_STATE_DIR=/ekabuild2/var/nix/ekabuild --setenv=TMPDIR=/ekabuild2/tmp "
+            "--setenv=NIX_USER_CONF_FILES= --setenv=EKABUILD_LOG=info "
+            f"{exe} --coexistence isolated --config-profile system --socket-path /ekabuild2/socket"
+        )
+        machine.wait_until_succeeds("test -S /ekabuild2/socket", timeout=60)
+        env2 = ("NIX_STORE_DIR=/ekabuild2/store NIX_STATE_DIR=/ekabuild2/var/nix "
+                "NIX_REMOTE=unix:///ekabuild2/socket")
+        machine.succeed(f"({env2} nix-build --no-out-link /etc/ekabuild-test/c.nix > /tmp/c.out 2>/tmp/c.log &)")
+        machine.wait_until_succeeds("test -p /ekabuild2/var/nix/builds/nix-*/build/syncPoint", timeout=120)
+        d2 = machine.succeed("ls -d /ekabuild2/var/nix/builds/nix-*").strip()
+        c = int(machine.succeed(f"stat -c %u {d2}/build"))
+        print("second daemon's slot uid", c, "first daemon's", uid)
+        assert lo <= c < hi and c not in uid.values(), (c, uid)
+        print(machine.succeed("journalctl -u ekabuild-second | grep 'per-build subuids'"))
+        locks = "/ekabuild/var/nix/ekabuild/.local/state/ekabuild/uid-slots/${toString range.start}-${toString range.count}-${toString range.start}-${toString range.count}"
+        print(machine.succeed(f"ls -l {locks}"))
+        # Each running build's helper holds its slot's lock (fds of the
+        # helpers: `ekabuild-sandbox` processes).
+        held = machine.succeed(
+            f"for p in $(pgrep -x ekabuild-sandbo); do ls -l /proc/$p/fd; done | grep -o '{locks}/slot-[0-9]*' | sort -u"
+        ).split()
+        want = sorted(f"{locks}/slot-{u - lo}" for u in [*uid.values(), c])
+        assert sorted(held) == want, (held, want)
+        machine.succeed(f"echo go > {d2}/build/syncPoint")
+        machine.wait_until_succeeds("test -s /tmp/c.out", timeout=120)
+        out = machine.succeed("cat /tmp/c.out").strip()
+        assert machine.succeed(f"cat {out}/f").strip() == "c"
+        machine.succeed("systemctl stop ekabuild-second")
+
+    with subtest("two concurrent builds finish; nothing is left behind"):
         for d in dirs.values():
             machine.succeed(f"echo go > {d}/build/syncPoint")
         for n in dirs:

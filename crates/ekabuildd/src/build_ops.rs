@@ -437,11 +437,13 @@ fn setup_cgroups(
 /// §2.2). `inherited`: the anchor user namespace from systemd's fd store.
 /// `hold`: may leave a holder of a new anchor for later daemons
 /// (`build-userns-hold`). An error is fatal: `subuid` never falls back to
-/// `single` silently.
+/// `single` silently. `state`: the ekabuild state dir, the last resort for
+/// the slot locks ([`ekabuild_build::uids::lock_dir`]).
 pub(crate) fn uid_broker(
     s: &DaemonSettings,
     inherited: Option<std::os::fd::OwnedFd>,
     hold: bool,
+    state: &Path,
 ) -> Result<Arc<dyn ekabuild_build::local::UidBroker>, String> {
     use ekabuild_build::uids::{AnchorSource, NewUidMap, SubUidConfig};
     use ekabuild_sandbox::userns::{FD_NAME, IdRange};
@@ -473,6 +475,7 @@ pub(crate) fn uid_broker(
                 .contains("uid-range");
             cfg.socket = (!b.userns_socket.is_empty()).then(|| PathBuf::from(&b.userns_socket));
             cfg.spawn = b.userns_spawn;
+            cfg.state_dir = Some(state.to_owned());
             cfg.hold = std::time::Duration::from_secs(if hold {
                 b.userns_hold
                     .unwrap_or(ekabuild_config::BuildUidSettings::DEFAULT_USERNS_HOLD)
@@ -490,17 +493,17 @@ pub(crate) fn uid_broker(
             if cfg.uid_range && layout.wide == 0 {
                 eprintln!(
                     "warning: system-features lists 'uid-range', but the subordinate range \
-                     {uids} has no room for a 65536-id slot after {} one-id slots; \
-                     'uid-range' builds will fail",
-                    layout.narrow
+                     {uids} has no room for a 65536-id slot after its first 65536 ids; \
+                     'uid-range' builds will fail"
                 );
             }
             tracing::info!(
                 "per-build subuids: uids {uids}, gids {gids}, {} build slots ({} for uid-range), \
-                 build user namespace from {:?}",
+                 build user namespace from {:?}, slot locks in '{}'",
                 layout.narrow,
                 layout.wide,
-                broker.source()
+                broker.source(),
+                broker.lock_dir().display()
             );
             Ok(Arc::new(broker))
         }

@@ -195,12 +195,14 @@ pub(super) fn run_hold(args: &[OsString]) -> ! {
     }
 }
 
-/// The first message on stdin if it is a socket, with the fd it carries
-/// (`SCM_RIGHTS`, [`SandboxSpec::userns_fd_passed`]); nothing on a pipe.
-pub(super) fn recv_first(stdin: BorrowedFd<'_>) -> Result<(Vec<u8>, Option<OwnedFd>), String> {
+/// The first message on stdin if it is a socket, with the fds it carries
+/// (`SCM_RIGHTS`): the anchor ([`SandboxSpec::userns_fd_passed`]), then the
+/// build slot's lock (concern 239), which the caller keeps open until the
+/// helper exits; nothing on a pipe.
+pub(super) fn recv_first(stdin: BorrowedFd<'_>) -> Result<(Vec<u8>, Vec<OwnedFd>), String> {
     use rustix::net::{RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags};
     let mut buf = vec![0u8; 64 * 1024];
-    let mut space = [std::mem::MaybeUninit::<u8>::uninit(); rustix::cmsg_space!(ScmRights(1))];
+    let mut space = [std::mem::MaybeUninit::<u8>::uninit(); rustix::cmsg_space!(ScmRights(2))];
     let mut control = RecvAncillaryBuffer::new(&mut space);
     let msg = loop {
         match rustix::net::recvmsg(
@@ -211,20 +213,18 @@ pub(super) fn recv_first(stdin: BorrowedFd<'_>) -> Result<(Vec<u8>, Option<Owned
         ) {
             Ok(msg) => break msg,
             Err(rustix::io::Errno::INTR) => {}
-            Err(rustix::io::Errno::NOTSOCK) => return Ok((Vec::new(), None)),
+            Err(rustix::io::Errno::NOTSOCK) => return Ok((Vec::new(), Vec::new())),
             Err(e) => return Err(format!("reading the sandbox spec: {e}")),
         }
     };
     buf.truncate(msg.bytes);
-    let mut fd = None;
+    let mut fds = Vec::new();
     for m in control.drain() {
-        if let RecvAncillaryMessage::ScmRights(fds) = m {
-            for f in fds {
-                fd.get_or_insert(f);
-            }
+        if let RecvAncillaryMessage::ScmRights(got) = m {
+            fds.extend(got);
         }
     }
-    Ok((buf, fd))
+    Ok((buf, fds))
 }
 
 /// Adopt the inherited namespace fd `arg` (a number).

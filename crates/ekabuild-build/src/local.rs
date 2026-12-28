@@ -1621,7 +1621,12 @@ async fn run(inner: Arc<Inner>, job: BuildJob, grant: Grant, events: EventSink) 
         (Some(fd), true) => match std::os::unix::net::UnixStream::pair() {
             Ok((ours, theirs)) => {
                 cmd.stdin(Stdio::from(std::os::fd::OwnedFd::from(theirs)));
-                passed = Some((ours, Arc::clone(fd)));
+                // The slot's lock goes along (concern 239): the helper keeps
+                // it until it exits, so another daemon of this user cannot
+                // take the slot while anything of the build may still run.
+                let mut fds = vec![Arc::clone(fd)];
+                fds.extend(uid.slot_lock.iter().cloned());
+                passed = Some((ours, fds));
             }
             Err(e) => {
                 return RunOutcome::Failed(
@@ -1700,11 +1705,11 @@ async fn run(inner: Arc<Inner>, job: BuildJob, grant: Grant, events: EventSink) 
             else {
                 return;
             };
-            let mut fd = Some(fd);
+            let mut fds = Some(fd);
             while let Some(line) = lifeline_rx.recv().await {
                 let mut rest = &line[..];
-                if let Some(fd) = fd.take() {
-                    match send_with_fd(&sock, rest, &fd).await {
+                if let Some(fds) = fds.take() {
+                    match send_with_fds(&sock, rest, &fds).await {
                         Ok(n) => rest = &rest[n..],
                         Err(_) => break,
                     }
@@ -2169,21 +2174,22 @@ pub fn lossy(b: &ByteString) -> String {
     bytes_to_string(b)
 }
 
-/// Send the first bytes of `data` with `fd` attached (`SCM_RIGHTS`):
+/// Send the first bytes of `data` with `fds` attached (`SCM_RIGHTS`):
 /// the sandbox helper's anchor namespace (M7a,
-/// [`SandboxSpec::userns_fd_passed`]). Returns how many bytes went.
-async fn send_with_fd(
+/// [`SandboxSpec::userns_fd_passed`]), then the build slot's lock, if any
+/// (concern 239). Returns how many bytes went.
+async fn send_with_fds(
     sock: &tokio::net::UnixStream,
     data: &[u8],
-    fd: &std::os::fd::OwnedFd,
+    fds: &[Arc<std::os::fd::OwnedFd>],
 ) -> std::io::Result<usize> {
     use std::os::fd::AsFd;
     loop {
         sock.writable().await?;
         let sent = sock.try_io(tokio::io::Interest::WRITABLE, || {
-            let fds = [fd.as_fd()];
+            let fds: Vec<_> = fds.iter().take(2).map(|f| f.as_fd()).collect();
             let mut space =
-                [std::mem::MaybeUninit::<u8>::uninit(); rustix::cmsg_space!(ScmRights(1))];
+                [std::mem::MaybeUninit::<u8>::uninit(); rustix::cmsg_space!(ScmRights(2))];
             let mut control = rustix::net::SendAncillaryBuffer::new(&mut space);
             if !control.push(rustix::net::SendAncillaryMessage::ScmRights(&fds)) {
                 return Err(std::io::Error::other("no room for the fd"));

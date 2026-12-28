@@ -19,9 +19,12 @@
 # file-capability) `newuidmap`/`newgidmap` itself, once per start
 # (`build-userns-spawn = true`), and keeps the namespace in the user
 # manager's fd store across restarts. A 65536-id range has room for one-id
-# build slots only; `uid-range` builds need more than `build-subuid-slots`
-# + 65536 ids. `buildUsers = "single"` runs builds as the user (upstream's
-# single-user mode).
+# build slots only; `uid-range` builds need at least 131072 ids (their
+# slots start at the second 65536). Every ekabuildd of the user (this unit,
+# `--stdio` store servers of other stores) shares the slots through lock
+# files in `~/.local/state/ekabuild/uid-slots/` (concern 239).
+# `buildUsers = "single"` runs builds as the user (upstream's single-user
+# mode).
 #
 # Cgroups: `Delegate=yes` gives each build a cgroup below the service when
 # the user manager has controllers delegated (cgroup v2, the systemd default

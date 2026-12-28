@@ -72,8 +72,13 @@ fn supervise() -> Result<Report, String> {
         .try_clone_to_owned()
         .map_err(|e| format!("duplicating stdin: {e}"))?;
     // On a socket, the first message may carry the anchor fd (M7a,
-    // `userns_fd_passed`); on a pipe nothing is read here.
-    let (first, passed_fd) = userns::recv_first(stdin_fd.as_fd())?;
+    // `userns_fd_passed`) and the build slot's lock; on a pipe nothing is
+    // read here. The lock stays open until this process exits (after the
+    // build's processes are gone and its files handed back), so no other
+    // daemon of the user takes the slot before (concern 239).
+    let (first, mut passed) = userns::recv_first(stdin_fd.as_fd())?;
+    let passed_fd = (!passed.is_empty()).then(|| passed.remove(0));
+    let _slot_lock = passed;
     let mut reader = BufReader::new(std::io::Cursor::new(first).chain(File::from(stdin_fd)))
         .take(MAX_SPEC_BYTES);
     let mut line = Vec::new();

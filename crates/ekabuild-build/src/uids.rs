@@ -29,15 +29,28 @@
 //! uid nor its gid, and are granted to the daemon user. A failure is fatal;
 //! the daemon never falls back to `single` silently (C.15).
 //!
-//! **Slots.** `build-subuid-slots` (default `max-jobs + 8`) one-id slots
-//! `B + s`, then, when `uid-range` is enabled, as many 65536-id slots as
-//! the rest of the range holds. A slot is held by a [`UidLease`] until the
-//! helper has handed the build's files back and exited.
+//! **Slots.** `build-subuid-slots` (default `max-jobs + 8`, at most 65536)
+//! one-id slots `B + s` in the range's first 65536 ids, then, when
+//! `uid-range` is enabled, a 65536-id slot at each later multiple of 65536
+//! that fits. The offsets do not depend on the settings, so daemons of one
+//! user with different slot counts agree on them. A slot is held by a
+//! [`UidLease`] until the helper has handed the build's files back and
+//! exited.
+//!
+//! **Across processes** (concern 239). Every daemon of the user with the
+//! same ranges (a socket-activated one, `--stdio` store servers of other
+//! stores) shares the slots through [`SlotLocks`]: one lock file per slot,
+//! `slot-<offset>`, held with `flock` for the build's lifetime (the helper
+//! gets the lock with the anchor and keeps it until it exits), as upstream's
+//! `auto-allocate-uids` holds `<state>/userpool2/slot-<n>`
+//! (`nix:src/libstore/unix/user-lock.cc`). The kernel drops the lock of a
+//! killed holder. The directory is per user, not per store:
+//! [`lock_dir`].
 
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ekabuild_sandbox::UID_RANGE_COUNT;
 use ekabuild_sandbox::userns::{
@@ -66,6 +79,10 @@ pub struct UidLease {
     /// Hands trees left by this slot back to the daemon (when the helper
     /// could not); `None` with [`SingleUid`].
     pub reclaim: Option<Reclaim>,
+    /// The slot's lock file, `flock`ed ([`SlotLocks`], concern 239): passed
+    /// to the helper with the anchor, so the slot stays taken for other
+    /// daemons of the user until the helper has exited too.
+    pub slot_lock: Option<Arc<OwnedFd>>,
     release: Option<Box<dyn FnOnce() + Send + Sync>>,
 }
 
@@ -76,23 +93,40 @@ pub struct UidLease {
 pub struct Reclaim {
     helper: PathBuf,
     anchor: Arc<OwnedFd>,
-    uid: u32,
-    gid: u32,
-    count: u32,
+    ids: ReclaimIds,
+}
+
+#[derive(Debug, Clone)]
+enum ReclaimIds {
+    /// One lease's ids.
+    Lease { uid: u32, gid: u32, count: u32 },
+    /// Every id of the range that no other process holds a slot of
+    /// ([`UidBroker::reclaim_any`]).
+    Idle(Arc<Pool>),
 }
 
 impl Reclaim {
-    /// `chown` every entry of the trees `paths` owned by the range back to
+    /// `chown` every entry of the trees `paths` owned by the ids back to
     /// the daemon. Missing paths are skipped.
     pub fn run(&self, paths: &[&Path]) -> Result<(), String> {
-        ekabuild_sandbox::userns::reclaim(
-            &self.helper,
-            &self.anchor,
-            self.uid,
-            self.gid,
-            self.count,
-            paths,
-        )
+        let reclaim = |uid, gid, count| {
+            ekabuild_sandbox::userns::reclaim(&self.helper, &self.anchor, uid, gid, count, paths)
+        };
+        match &self.ids {
+            ReclaimIds::Lease { uid, gid, count } => reclaim(*uid, *gid, *count),
+            ReclaimIds::Idle(pool) => {
+                // No slot is taken while the gate is held; slots another
+                // process holds now are left alone (their builds may be
+                // running), this process's own are not.
+                let _gate = pool.locks.gate_exclusive()?;
+                let ours = pool.slots.lock().used_offsets();
+                let busy = pool.locks.held_elsewhere(&ours)?;
+                for (start, len) in idle_runs(pool.count, &busy) {
+                    reclaim(pool.uids.base + start, pool.gids.base + start, len)?;
+                }
+                Ok(())
+            }
+        }
     }
 
     /// `remove(path)`; if that fails, reclaim the tree and try once more.
@@ -135,6 +169,7 @@ impl UidLease {
             count: 1,
             userns: None,
             reclaim: None,
+            slot_lock: None,
             release: None,
         }
     }
@@ -142,6 +177,10 @@ impl UidLease {
 
 impl Drop for UidLease {
     fn drop(&mut self) {
+        // The lock first: a waiter of this process woken by the release
+        // finds the slot free for every process (unless the helper still
+        // holds it).
+        drop(self.slot_lock.take());
         if let Some(r) = self.release.take() {
             r();
         }
@@ -257,11 +296,19 @@ pub struct SlotLayout {
 }
 
 impl SlotLayout {
-    /// `narrow` one-id slots in a range of `count` ids, plus (if `wide`)
-    /// every 65536-id slot that fits after them.
+    /// `narrow` one-id slots at the start of a range of `count` ids, plus
+    /// (if `wide`) a 65536-id slot at every later multiple of 65536 that
+    /// fits. Fixed offsets (not "after the narrow slots"): another daemon
+    /// of the user may use a different `narrow` on the same range
+    /// (concern 239).
     pub fn new(count: u32, narrow: u32, wide: bool) -> Result<Self, String> {
         if narrow == 0 {
             return Err("build-subuid-slots must be at least 1".to_owned());
+        }
+        if narrow > UID_RANGE_COUNT {
+            return Err(format!(
+                "build-subuid-slots must be at most {UID_RANGE_COUNT}, not {narrow}"
+            ));
         }
         if narrow > count {
             return Err(format!(
@@ -269,7 +316,7 @@ impl SlotLayout {
             ));
         }
         let wide = if wide {
-            (count - narrow) / UID_RANGE_COUNT
+            (count / UID_RANGE_COUNT).saturating_sub(1)
         } else {
             0
         };
@@ -280,9 +327,41 @@ impl SlotLayout {
     pub fn offset(&self, slot: Slot) -> u32 {
         match slot {
             Slot::Narrow(i) => i,
-            Slot::Wide(j) => self.narrow + j * UID_RANGE_COUNT,
+            Slot::Wide(j) => (j + 1) * UID_RANGE_COUNT,
         }
     }
+}
+
+/// How many ids the slot at `offset` covers (the layout's fixed offsets:
+/// one below 65536, 65536 from there).
+fn slot_len(offset: u32) -> u32 {
+    if offset < UID_RANGE_COUNT {
+        1
+    } else {
+        UID_RANGE_COUNT
+    }
+}
+
+/// The runs `(offset, count)` of `[0, count)` outside the slots at the
+/// offsets `busy`.
+fn idle_runs(count: u32, busy: &[u32]) -> Vec<(u32, u32)> {
+    let mut busy: Vec<(u32, u32)> = busy.iter().map(|&o| (o, slot_len(o))).collect();
+    busy.sort_unstable();
+    let mut runs = Vec::new();
+    let mut at = 0u32;
+    for (o, len) in busy {
+        if o > at {
+            runs.push((at, o.min(count) - at));
+        }
+        at = at.max(o.saturating_add(len));
+        if at >= count {
+            break;
+        }
+    }
+    if at < count {
+        runs.push((at, count - at));
+    }
+    runs
 }
 
 /// One slot of a [`SlotLayout`].
@@ -311,15 +390,51 @@ impl Slots {
 
     /// The lowest free slot of the kind, marked used.
     pub fn allocate(&mut self, wide: bool) -> Option<Slot> {
-        let v = if wide {
-            &mut self.wide
-        } else {
-            &mut self.narrow
+        let slot = self.free(wide).next()?;
+        self.take(slot);
+        Some(slot)
+    }
+
+    /// The free slots of the kind, lowest first.
+    pub fn free(&self, wide: bool) -> impl Iterator<Item = Slot> + '_ {
+        let v = if wide { &self.wide } else { &self.narrow };
+        v.iter()
+            .enumerate()
+            .filter(|(_, u)| !**u)
+            .filter_map(move |(i, _)| {
+                let i = u32::try_from(i).ok()?;
+                Some(if wide { Slot::Wide(i) } else { Slot::Narrow(i) })
+            })
+    }
+
+    /// Mark `slot` used.
+    pub fn take(&mut self, slot: Slot) {
+        let (v, i) = match slot {
+            Slot::Narrow(i) => (&mut self.narrow, i),
+            Slot::Wide(i) => (&mut self.wide, i),
         };
-        let i = v.iter().position(|u| !u)?;
-        v[i] = true;
-        let i = u32::try_from(i).ok()?;
-        Some(if wide { Slot::Wide(i) } else { Slot::Narrow(i) })
+        if let Some(u) = v.get_mut(i as usize) {
+            *u = true;
+        }
+    }
+
+    /// The offsets of the slots in use.
+    pub fn used_offsets(&self) -> Vec<u32> {
+        let narrow = self
+            .narrow
+            .iter()
+            .enumerate()
+            .map(|(i, u)| (Slot::Narrow(i as u32), u));
+        let wide = self
+            .wide
+            .iter()
+            .enumerate()
+            .map(|(i, u)| (Slot::Wide(i as u32), u));
+        narrow
+            .chain(wide)
+            .filter(|(_, u)| **u)
+            .map(|(s, _)| self.layout.offset(s))
+            .collect()
     }
 
     pub fn release(&mut self, slot: Slot) {
@@ -370,6 +485,12 @@ pub struct SubUidConfig {
     /// `/etc/subuid` and `/etc/subgid` (tests use others).
     pub subuid_file: PathBuf,
     pub subgid_file: PathBuf,
+    /// The slot locks' directory for these ranges ([`SlotLocks`]); `None`:
+    /// [`lock_dir`] (tests set it).
+    pub lock_dir: Option<PathBuf>,
+    /// The last resort of [`lock_dir`]: the ekabuild state dir (this
+    /// store's daemons only).
+    pub state_dir: Option<PathBuf>,
 }
 
 impl SubUidConfig {
@@ -385,12 +506,244 @@ impl SubUidConfig {
             hold: Duration::ZERO,
             subuid_file: "/etc/subuid".into(),
             subgid_file: "/etc/subgid".into(),
+            lock_dir: None,
+            state_dir: None,
         }
     }
 }
 
 /// How long a build waits for a free uid slot before failing.
 const SLOT_WAIT: Duration = Duration::from_secs(60);
+/// How often a waiting build looks again: a slot another process frees
+/// signals nothing here.
+const SLOT_POLL: Duration = Duration::from_millis(100);
+
+// ---------------------------------------------------------------------------
+// Slot locks across processes (concern 239)
+// ---------------------------------------------------------------------------
+
+/// The lock files of one subordinate range's slots, shared by every daemon
+/// of the user (concern 239; upstream's `userpool2`,
+/// `nix:src/libstore/unix/user-lock.cc`): `slot-<offset>` is `flock`ed
+/// exclusively by the holder of the slot at `offset` (an open file
+/// description: the daemon's lease and the helper's copy of it). `gate` is
+/// held shared for the moment a slot is taken, and exclusively by
+/// [`UidBroker::reclaim_any`]'s hand-back, so that no slot is taken in its
+/// middle. Lock files are never removed (as upstream's): removing one
+/// could split the lock between two inodes.
+#[derive(Debug)]
+pub struct SlotLocks {
+    dir: PathBuf,
+    /// This process's gate fd, locked shared only under the slot table's
+    /// mutex.
+    gate: OwnedFd,
+}
+
+const GATE: &str = "gate";
+
+fn open_lock(path: &Path) -> Result<OwnedFd, String> {
+    use rustix::fs::{Mode, OFlags};
+    rustix::fs::open(
+        path,
+        OFlags::RDWR | OFlags::CREATE | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+        Mode::from_raw_mode(0o600),
+    )
+    .map_err(|e| format!("opening the build slot lock '{}': {e}", path.display()))
+}
+
+/// `flock(op)`, retried on `EINTR`; `Ok(false)` when it would block.
+fn flock(fd: impl AsFd, op: rustix::fs::FlockOperation) -> std::io::Result<bool> {
+    loop {
+        match rustix::fs::flock(fd.as_fd(), op) {
+            Ok(()) => return Ok(true),
+            Err(rustix::io::Errno::INTR) => {}
+            Err(rustix::io::Errno::WOULDBLOCK) => return Ok(false),
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
+/// Create `dir` (0700) and check that it is a directory of this user that
+/// nobody else can write.
+fn private_dir(dir: &Path) -> Result<(), String> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .map_err(|e| format!("creating '{}': {e}", dir.display()))?;
+    let me = rustix::process::geteuid().as_raw();
+    let m = std::fs::symlink_metadata(dir).map_err(|e| format!("'{}': {e}", dir.display()))?;
+    if !m.is_dir() || m.uid() != me || m.mode() & 0o022 != 0 {
+        return Err(format!(
+            "'{}' is not a directory of uid {me} that only it can write",
+            dir.display()
+        ));
+    }
+    Ok(())
+}
+
+impl SlotLocks {
+    /// The locks in `dir` (created 0700; it must be this user's alone).
+    pub fn open(dir: &Path) -> Result<Self, String> {
+        private_dir(dir)?;
+        Ok(Self {
+            dir: dir.to_owned(),
+            gate: open_lock(&dir.join(GATE))?,
+        })
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    fn slot_file(&self, offset: u32) -> PathBuf {
+        self.dir.join(format!("slot-{offset}"))
+    }
+
+    /// The slot at `offset`, locked; `None` while another holder has it.
+    pub fn try_lock(&self, offset: u32) -> Result<Option<OwnedFd>, String> {
+        let path = self.slot_file(offset);
+        let fd = open_lock(&path)?;
+        match flock(&fd, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
+            Ok(true) => Ok(Some(fd)),
+            Ok(false) => Ok(None),
+            Err(e) => Err(format!("locking '{}': {e}", path.display())),
+        }
+    }
+
+    /// Hold the gate shared (`Ok(false)`: a hand-back holds it).
+    fn gate_shared(&self) -> Result<bool, String> {
+        flock(
+            &self.gate,
+            rustix::fs::FlockOperation::NonBlockingLockShared,
+        )
+        .map_err(|e| format!("locking '{}': {e}", self.dir.join(GATE).display()))
+    }
+
+    fn gate_release(&self) {
+        let _ = flock(&self.gate, rustix::fs::FlockOperation::Unlock);
+    }
+
+    /// The gate, held exclusively until the fd is dropped: waits for slots
+    /// being taken right now, and keeps any more from being taken.
+    fn gate_exclusive(&self) -> Result<OwnedFd, String> {
+        let path = self.dir.join(GATE);
+        let fd = open_lock(&path)?;
+        flock(&fd, rustix::fs::FlockOperation::LockExclusive)
+            .map_err(|e| format!("locking '{}': {e}", path.display()))?;
+        Ok(fd)
+    }
+
+    /// The offsets of the slots that another holder (another process, or
+    /// another lease's fd of this one) has locked now, except `skip`.
+    pub fn held_elsewhere(&self, skip: &[u32]) -> Result<Vec<u32>, String> {
+        let entries = std::fs::read_dir(&self.dir)
+            .map_err(|e| format!("reading '{}': {e}", self.dir.display()))?;
+        let mut held = Vec::new();
+        for e in entries {
+            let e = e.map_err(|e| format!("reading '{}': {e}", self.dir.display()))?;
+            let Some(offset) = e
+                .file_name()
+                .to_str()
+                .and_then(|n| n.strip_prefix("slot-"))
+                .and_then(|n| n.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            if skip.contains(&offset) {
+                continue;
+            }
+            // Probing takes the lock for a moment; the caller holds the
+            // gate, so nobody is trying to take a slot meanwhile.
+            if self.try_lock(offset)?.is_none() {
+                held.push(offset);
+            }
+        }
+        Ok(held)
+    }
+}
+
+/// The directory of the slot locks of the ranges `uids` and `gids` for this
+/// user (concern 239): the same for every daemon of the user, whatever its
+/// store, environment or session. The first usable of
+///
+/// 1. `<home>/.local/state/ekabuild/uid-slots/<ranges>`, `<home>` from
+///    `/etc/passwd` (else `$HOME`): the NixOS module's `ekabuild` user has
+///    its home in the ekabuild state dir, a mode C user their own;
+/// 2. `$XDG_RUNTIME_DIR/ekabuild/uid-slots/<ranges>` (else
+///    `/run/user/<uid>/…`), when private;
+/// 3. `<state_dir>/uid-slots/<ranges>`: only this store's daemons (a
+///    warning).
+///
+/// Upstream keeps `userpool2` in the state dir, as its daemon runs as root
+/// on one store.
+pub fn lock_dir(
+    uids: IdRange,
+    gids: IdRange,
+    state_dir: Option<&Path>,
+) -> Result<SlotLocks, String> {
+    use std::os::unix::fs::MetadataExt;
+    let ranges = format!("{}-{}-{}-{}", uids.base, uids.count, gids.base, gids.count);
+    let me = rustix::process::geteuid().as_raw();
+    let home = home_dir(me).or_else(|| std::env::var_os("HOME").map(PathBuf::from));
+    let mut tried = Vec::new();
+    if let Some(home) = home.filter(|h| h.is_absolute()) {
+        // Only a home of this user: never create `.local` in someone
+        // else's (`/var/empty`, `/`).
+        let owned = std::fs::metadata(&home).is_ok_and(|m| m.is_dir() && m.uid() == me);
+        if owned {
+            let dir = home.join(".local/state/ekabuild/uid-slots");
+            match private_dir(&dir).and_then(|()| SlotLocks::open(&dir.join(&ranges))) {
+                Ok(l) => return Ok(l),
+                Err(e) => tried.push(e),
+            }
+        } else {
+            tried.push(format!("the home '{}' is not this user's", home.display()));
+        }
+    }
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(format!("/run/user/{me}")));
+    let private = |p: &Path| {
+        std::fs::symlink_metadata(p)
+            .is_ok_and(|m| m.is_dir() && m.uid() == me && m.mode() & 0o077 == 0)
+    };
+    if runtime.is_absolute() && private(&runtime) {
+        let dir = runtime.join("ekabuild/uid-slots");
+        match private_dir(&dir).and_then(|()| SlotLocks::open(&dir.join(&ranges))) {
+            Ok(l) => return Ok(l),
+            Err(e) => tried.push(e),
+        }
+    }
+    let Some(state) = state_dir else {
+        return Err(format!(
+            "no directory for the build slot locks ({})",
+            tried.join("; ")
+        ));
+    };
+    let dir = state.join("uid-slots");
+    private_dir(&dir)
+        .and_then(|()| SlotLocks::open(&dir.join(&ranges)))
+        .inspect(|l| {
+            tracing::warn!(
+                "build slot locks in '{}' ({}): ekabuildd processes of this user on other \
+                 stores do not see them and may run builds in the same uid",
+                l.dir().display(),
+                tried.join("; ")
+            );
+        })
+}
+
+/// The home of user `uid` in `/etc/passwd`, if any.
+fn home_dir(uid: u32) -> Option<PathBuf> {
+    let passwd = std::fs::read_to_string("/etc/passwd").ok()?;
+    passwd.lines().find_map(|l| {
+        let f: Vec<&str> = l.split(':').collect();
+        (f.len() > 5 && f[2].parse::<u32>().ok() == Some(uid)).then(|| PathBuf::from(f[5]))
+    })
+}
 
 /// Where the anchor came from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -405,6 +758,53 @@ pub enum AnchorSource {
     Held(PathBuf),
 }
 
+/// The slots of one [`NewUidMap`]: this process's table and the locks
+/// shared with the user's other daemons.
+#[derive(Debug)]
+struct Pool {
+    slots: parking_lot::Mutex<Slots>,
+    /// Signalled when a slot of this process is released.
+    freed: parking_lot::Condvar,
+    locks: SlotLocks,
+    uids: IdRange,
+    gids: IdRange,
+    /// Ids in both ranges.
+    count: u32,
+}
+
+impl Pool {
+    fn new(layout: SlotLayout, locks: SlotLocks, uids: IdRange, gids: IdRange) -> Self {
+        Self {
+            slots: parking_lot::Mutex::new(Slots::new(layout)),
+            freed: parking_lot::Condvar::new(),
+            locks,
+            uids,
+            gids,
+            count: uids.count.min(gids.count),
+        }
+    }
+
+    /// The lowest slot of the kind that is free here and in every other
+    /// process, taken and locked; `None` if there is none now.
+    fn take(&self, s: &mut Slots, wide: bool) -> Result<Option<(Slot, OwnedFd)>, String> {
+        if !self.locks.gate_shared()? {
+            return Ok(None);
+        }
+        let layout = s.layout();
+        let got = (|| {
+            for slot in s.free(wide).collect::<Vec<_>>() {
+                if let Some(fd) = self.locks.try_lock(layout.offset(slot))? {
+                    s.take(slot);
+                    return Ok(Some((slot, fd)));
+                }
+            }
+            Ok(None)
+        })();
+        self.locks.gate_release();
+        got
+    }
+}
+
 /// Per-build subuids through one anchor namespace (M7a).
 pub struct NewUidMap {
     helper: PathBuf,
@@ -412,12 +812,11 @@ pub struct NewUidMap {
     uids: IdRange,
     gids: IdRange,
     daemon: BuildUid,
-    slots: Arc<parking_lot::Mutex<Slots>>,
-    /// Signalled when a slot is released.
-    freed: Arc<parking_lot::Condvar>,
+    pool: Arc<Pool>,
     /// How long [`UidBroker::acquire`] waits for a free slot: a finished
     /// build's slot is released only once its helper has exited, which can
-    /// lag behind the job token that admits the next build.
+    /// lag behind the job token that admits the next build, and another
+    /// daemon of the user may hold slots too.
     wait: Duration,
     source: AnchorSource,
 }
@@ -427,7 +826,8 @@ impl std::fmt::Debug for NewUidMap {
         f.debug_struct("NewUidMap")
             .field("uids", &self.uids)
             .field("gids", &self.gids)
-            .field("layout", &self.slots.lock().layout())
+            .field("layout", &self.layout())
+            .field("locks", &self.pool.locks.dir())
             .field("source", &self.source)
             .finish_non_exhaustive()
     }
@@ -475,6 +875,10 @@ impl NewUidMap {
         let uids = pick(cfg.uids, &cfg.subuid_file, daemon.uid, "uid")?;
         let gids = pick(cfg.gids, &cfg.subgid_file, daemon.gid, "gid")?;
         let layout = SlotLayout::new(uids.count.min(gids.count), cfg.slots, cfg.uid_range)?;
+        let locks = match &cfg.lock_dir {
+            Some(d) => SlotLocks::open(d)?,
+            None => lock_dir(uids, gids, cfg.state_dir.as_deref())?,
+        };
         let maps = AnchorMaps::new(daemon.uid, daemon.gid, uids, gids);
         let (anchor, source) = acquire_anchor(cfg, &maps, inherited)?;
         Ok(Self {
@@ -483,8 +887,7 @@ impl NewUidMap {
             uids,
             gids,
             daemon,
-            slots: Arc::new(parking_lot::Mutex::new(Slots::new(layout))),
-            freed: Arc::new(parking_lot::Condvar::new()),
+            pool: Arc::new(Pool::new(layout, locks, uids, gids)),
             wait: SLOT_WAIT,
             source,
         })
@@ -504,12 +907,17 @@ impl NewUidMap {
     }
 
     pub fn layout(&self) -> SlotLayout {
-        self.slots.lock().layout()
+        self.pool.slots.lock().layout()
     }
 
-    /// Slots in use now.
+    /// Slots this process uses now.
     pub fn in_use(&self) -> usize {
-        self.slots.lock().in_use()
+        self.pool.slots.lock().in_use()
+    }
+
+    /// The slot locks' directory.
+    pub fn lock_dir(&self) -> &Path {
+        self.pool.locks.dir()
     }
 
     /// Put the anchor into systemd's fd store (`FDNAME=ekabuild-userns`),
@@ -602,53 +1010,63 @@ fn acquire_anchor(
 
 impl UidBroker for NewUidMap {
     fn acquire(&self, uid_range: bool) -> Result<UidLease, String> {
-        let (slot, layout) = {
-            let deadline = std::time::Instant::now() + self.wait;
-            let mut s = self.slots.lock();
+        let pool = &self.pool;
+        let deadline = Instant::now() + self.wait;
+        let (slot, lock, layout) = {
+            let mut s = pool.slots.lock();
+            let layout = s.layout();
+            let kind_exists = if uid_range {
+                layout.wide
+            } else {
+                layout.narrow
+            } > 0;
             loop {
-                let layout = s.layout();
-                let kind_exists = if uid_range {
-                    layout.wide
-                } else {
-                    layout.narrow
-                } > 0;
-                match s.allocate(uid_range) {
-                    Some(slot) => break (Some(slot), layout),
-                    None if kind_exists && !self.freed.wait_until(&mut s, deadline).timed_out() => {
-                    }
-                    None => break (None, layout),
+                if kind_exists && let Some((slot, lock)) = pool.take(&mut s, uid_range)? {
+                    break (Some(slot), Some(lock), layout);
                 }
+                let now = Instant::now();
+                if !kind_exists || now >= deadline {
+                    break (None, None, layout);
+                }
+                // Woken by a release here; slots of other processes are
+                // polled.
+                pool.freed.wait_until(&mut s, deadline.min(now + SLOT_POLL));
             }
         };
-        let Some(slot) = slot else {
+        let (Some(slot), Some(lock)) = (slot, lock) else {
             return Err(if uid_range && layout.wide == 0 {
                 "no 65536-id build slots: 'uid-range' needs it in system-features and a \
-                 subordinate range of more than build-subuid-slots + 65536 ids"
+                 subordinate range of at least 131072 ids"
                     .to_owned()
             } else {
-                "all build uid slots are in use (raise build-subuid-slots)".to_owned()
+                "all build uid slots are in use (raise build-subuid-slots; other ekabuildd \
+                 processes of this user share them)"
+                    .to_owned()
             });
         };
         let off = layout.offset(slot);
-        let slots = Arc::clone(&self.slots);
-        let freed = Arc::clone(&self.freed);
+        let count = if uid_range { UID_RANGE_COUNT } else { 1 };
+        let pool = Arc::clone(&self.pool);
         Ok(UidLease {
             id: BuildUid {
                 uid: self.uids.base + off,
                 gid: self.gids.base + off,
             },
-            count: if uid_range { UID_RANGE_COUNT } else { 1 },
+            count,
             userns: Some(Arc::clone(&self.anchor)),
             reclaim: Some(Reclaim {
                 helper: self.helper.clone(),
                 anchor: Arc::clone(&self.anchor),
-                uid: self.uids.base + off,
-                gid: self.gids.base + off,
-                count: if uid_range { UID_RANGE_COUNT } else { 1 },
+                ids: ReclaimIds::Lease {
+                    uid: self.uids.base + off,
+                    gid: self.gids.base + off,
+                    count,
+                },
             }),
+            slot_lock: Some(Arc::new(lock)),
             release: Some(Box::new(move || {
-                slots.lock().release(slot);
-                freed.notify_one();
+                pool.slots.lock().release(slot);
+                pool.freed.notify_one();
             })),
         })
     }
@@ -660,13 +1078,14 @@ impl UidBroker for NewUidMap {
         Some((self.daemon.uid, self.daemon.uid))
     }
 
+    /// Every id of the range except the slots other processes hold now
+    /// (concern 239: their builds may be running); this process's own
+    /// slots are included, as before.
     fn reclaim_any(&self) -> Option<Reclaim> {
         Some(Reclaim {
             helper: self.helper.clone(),
             anchor: Arc::clone(&self.anchor),
-            uid: self.uids.base,
-            gid: self.gids.base,
-            count: self.uids.count.min(self.gids.count),
+            ids: ReclaimIds::Idle(Arc::clone(&self.pool)),
         })
     }
 }
@@ -730,17 +1149,24 @@ mod tests {
                 wide: 0
             }
         );
-        // A 2^23 range (the module's) with uid-range.
+        // A 2^23 range (the module's) with uid-range: wide slots at the
+        // multiples of 65536, whatever the narrow count (concern 239).
         let l = SlotLayout::new(1 << 23, 16, true).unwrap();
-        assert_eq!(l.wide, ((1 << 23) - 16) / 65536);
+        assert_eq!(l.wide, (1 << 23) / 65536 - 1);
         assert_eq!(l.offset(Slot::Narrow(3)), 3);
-        assert_eq!(l.offset(Slot::Wide(0)), 16);
-        assert_eq!(l.offset(Slot::Wide(2)), 16 + 2 * 65536);
+        assert_eq!(l.offset(Slot::Wide(0)), 65536);
+        assert_eq!(l.offset(Slot::Wide(2)), 3 * 65536);
+        let other = SlotLayout::new(1 << 23, 40, true).unwrap();
+        assert_eq!(other.wide, l.wide);
+        assert_eq!(other.offset(Slot::Wide(2)), l.offset(Slot::Wide(2)));
         // The last wide slot ends inside the range.
-        assert!(l.offset(Slot::Wide(l.wide - 1)) + 65536 <= 1 << 23);
+        assert_eq!(l.offset(Slot::Wide(l.wide - 1)) + 65536, 1 << 23);
         assert!(SlotLayout::new(10, 11, false).is_err());
         assert!(SlotLayout::new(10, 0, false).is_err());
+        assert!(SlotLayout::new(1 << 23, 65537, false).is_err());
         assert_eq!(SlotLayout::new(65536, 16, true).unwrap().wide, 0);
+        assert_eq!(SlotLayout::new(65536 + 16, 16, true).unwrap().wide, 0);
+        assert_eq!(SlotLayout::new(2 * 65536, 16, true).unwrap().wide, 1);
     }
 
     #[test]
@@ -763,24 +1189,8 @@ mod tests {
 
     #[test]
     fn leases_release_their_slot() {
-        let slots = Arc::new(parking_lot::Mutex::new(Slots::new(SlotLayout {
-            narrow: 1,
-            wide: 0,
-        })));
-        let broker = NewUidMap {
-            helper: "/nonexistent".into(),
-            anchor: Arc::new(OwnedFd::from(tempfile::tempfile().unwrap())),
-            uids: r(100_000, 65536),
-            gids: r(200_000, 65536),
-            daemon: BuildUid {
-                uid: 1000,
-                gid: 100,
-            },
-            slots,
-            freed: Arc::new(parking_lot::Condvar::new()),
-            wait: Duration::ZERO,
-            source: AnchorSource::Spawned,
-        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut broker = test_broker(dir.path(), 1, false, TEST_WAIT);
         let a = broker.acquire(false).unwrap();
         assert_eq!(
             a.id,
@@ -791,12 +1201,231 @@ mod tests {
         );
         assert_eq!(a.count, 1);
         assert!(a.userns.is_some());
-        assert!(broker.acquire(false).unwrap_err().contains("in use"));
-        assert!(broker.acquire(true).unwrap_err().contains("uid-range"));
+        assert!(busy(&mut broker, false).contains("in use"));
+        assert!(busy(&mut broker, true).contains("uid-range"));
         assert_eq!(broker.uid_range(&a), Some((1000, 1000)));
         drop(a);
         assert_eq!(broker.in_use(), 0);
         assert!(broker.acquire(false).is_ok());
+    }
+
+    /// How long the tests' brokers wait for a slot: a lock closed here can
+    /// stay held for a moment by a child that another test thread forks
+    /// (until it `exec`s), as in the daemon.
+    const TEST_WAIT: Duration = Duration::from_secs(10);
+
+    /// The error of an acquisition that must fail now.
+    fn busy(b: &mut NewUidMap, wide: bool) -> String {
+        let wait = std::mem::replace(&mut b.wait, Duration::ZERO);
+        let e = b.acquire(wide).unwrap_err();
+        b.wait = wait;
+        e
+    }
+
+    /// `f` becomes true within [`TEST_WAIT`].
+    fn eventually(f: impl Fn() -> bool) -> bool {
+        let t0 = Instant::now();
+        while !f() {
+            if t0.elapsed() > TEST_WAIT {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        true
+    }
+
+    /// A broker on the slot locks in `dir` (its anchor is a plain file:
+    /// only [`Reclaim::run`] would use it).
+    fn test_broker(dir: &Path, narrow: u32, wide: bool, wait: Duration) -> NewUidMap {
+        let uids = r(100_000, 4 * 65536);
+        let gids = r(200_000, 4 * 65536);
+        let layout = SlotLayout::new(uids.count, narrow, wide).unwrap();
+        NewUidMap {
+            helper: "/nonexistent".into(),
+            anchor: Arc::new(OwnedFd::from(tempfile::tempfile().unwrap())),
+            uids,
+            gids,
+            daemon: BuildUid {
+                uid: 1000,
+                gid: 100,
+            },
+            pool: Arc::new(Pool::new(layout, SlotLocks::open(dir).unwrap(), uids, gids)),
+            wait,
+            source: AnchorSource::Spawned,
+        }
+    }
+
+    #[test]
+    fn idle_runs_skip_held_slots() {
+        let n = 4 * 65536;
+        assert_eq!(idle_runs(n, &[]), vec![(0, n)]);
+        assert_eq!(
+            idle_runs(n, &[3, 0, 65536 * 2]),
+            vec![(1, 2), (4, 65536 * 2 - 4), (65536 * 3, 65536)]
+        );
+        assert_eq!(idle_runs(n, &[65536 * 3]), vec![(0, 65536 * 3)]);
+        assert_eq!(idle_runs(10, &[9]), vec![(0, 9)]);
+        assert_eq!(idle_runs(10, &[0, 1]), vec![(2, 8)]);
+    }
+
+    /// The test binary, run as another process with `EKABUILD_SLOT_CHILD`
+    /// set, running [`slot_child`].
+    fn spawn_child(dir: &Path, mode: &str) -> std::process::Child {
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "uids::tests::slot_child", "--nocapture"])
+            .args(["--test-threads", "1"])
+            .env("EKABUILD_SLOT_CHILD", mode)
+            .env("EKABUILD_SLOT_DIR", dir)
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap()
+    }
+
+    /// Not a test by itself: the other process of the tests below.
+    /// `hammer:<narrow>:<marks>`: take and release slots (two at a time)
+    /// for a while, creating `<marks>/<uid>` exclusively while holding
+    /// one, so that two holders of one uid collide. `hold`: take the
+    /// first narrow slot, say `held <uid>` and wait to be killed.
+    #[test]
+    fn slot_child() {
+        let (Ok(mode), Ok(dir)) = (
+            std::env::var("EKABUILD_SLOT_CHILD"),
+            std::env::var("EKABUILD_SLOT_DIR"),
+        ) else {
+            return;
+        };
+        let dir = PathBuf::from(dir);
+        if mode == "hold" {
+            let b = test_broker(&dir, 2, false, TEST_WAIT);
+            let lease = b.acquire(false).unwrap();
+            println!("held {}", lease.id.uid);
+            std::thread::sleep(Duration::from_secs(120));
+            panic!("not killed");
+        }
+        let mut f = mode.splitn(3, ':');
+        assert_eq!(f.next(), Some("hammer"));
+        let narrow: u32 = f.next().unwrap().parse().unwrap();
+        let marks = PathBuf::from(f.next().unwrap());
+        let b = test_broker(&dir, narrow, true, Duration::from_secs(30));
+        let t0 = Instant::now();
+        let mut n = 0;
+        while t0.elapsed() < Duration::from_millis(1500) {
+            let leases: Vec<UidLease> = (0..2)
+                .map(|i| b.acquire(i == 1 && n % 3 == 0).unwrap())
+                .collect();
+            let made: Vec<PathBuf> = leases
+                .iter()
+                .map(|l| {
+                    let m = marks.join(l.id.uid.to_string());
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&m)
+                        .unwrap_or_else(|e| panic!("uid {} taken twice: {e}", l.id.uid));
+                    m
+                })
+                .collect();
+            std::thread::sleep(Duration::from_millis(1));
+            for m in made {
+                std::fs::remove_file(m).unwrap();
+            }
+            drop(leases);
+            n += 1;
+        }
+        println!("rounds {n}");
+    }
+
+    /// Concern 239: brokers in different processes (with different narrow
+    /// slot counts) on one range never hand out a slot twice.
+    #[test]
+    fn slots_are_exclusive_across_processes() {
+        let dir = tempfile::tempdir().unwrap();
+        let locks = dir.path().join("locks");
+        let marks = dir.path().join("marks");
+        std::fs::create_dir(&marks).unwrap();
+        let kids: Vec<_> = [3, 4, 3]
+            .iter()
+            .map(|n| spawn_child(&locks, &format!("hammer:{n}:{}", marks.display())))
+            .collect();
+        for k in kids {
+            let out = k.wait_with_output().unwrap();
+            let text = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success(), "{text}");
+            assert!(text.contains("rounds "), "{text}");
+        }
+        assert_eq!(std::fs::read_dir(&marks).unwrap().count(), 0);
+    }
+
+    /// The kernel drops a killed holder's lock: the slot is free again, for
+    /// taking and for [`UidBroker::reclaim_any`].
+    #[test]
+    fn a_killed_holders_slot_is_reusable() {
+        use std::io::BufRead;
+        let dir = tempfile::tempdir().unwrap();
+        let mut kid = spawn_child(dir.path(), "hold");
+        let mut line = String::new();
+        let mut out = std::io::BufReader::new(kid.stdout.take().unwrap());
+        // After libtest's "test … ... " on the same line.
+        while !line.contains("held ") {
+            line.clear();
+            assert!(out.read_line(&mut line).unwrap() > 0, "the holder exited");
+        }
+        assert!(line.trim().ends_with("held 100000"), "{line}");
+        let mut b = test_broker(dir.path(), 2, false, TEST_WAIT);
+        let pool = Arc::clone(&b.pool);
+        let locks = &pool.locks;
+        assert_eq!(locks.held_elsewhere(&[]).unwrap(), vec![0]);
+        // The other process holds slot 0: this one gets slot 1, then none.
+        let a = b.acquire(false).unwrap();
+        assert_eq!(a.id.uid, 100_001);
+        assert!(busy(&mut b, false).contains("in use"));
+        // Its own lease is not "elsewhere" when skipped.
+        assert_eq!(locks.held_elsewhere(&[1]).unwrap(), vec![0]);
+        kid.kill().unwrap();
+        kid.wait().unwrap();
+        assert!(eventually(|| locks
+            .held_elsewhere(&[1])
+            .unwrap()
+            .is_empty()));
+        let c = b.acquire(false).unwrap();
+        assert_eq!(c.id.uid, 100_000);
+        drop((a, c));
+        assert!(eventually(|| locks.held_elsewhere(&[]).unwrap().is_empty()));
+    }
+
+    /// A slot whose lock another open file description still holds (the
+    /// helper's copy) stays taken after the lease is gone here.
+    #[test]
+    fn a_passed_lock_keeps_the_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut b = test_broker(dir.path(), 1, false, TEST_WAIT);
+        let a = b.acquire(false).unwrap();
+        let copy = a.slot_lock.as_ref().unwrap().try_clone().unwrap();
+        drop(a);
+        assert_eq!(b.in_use(), 0);
+        assert!(busy(&mut b, false).contains("in use"));
+        drop(copy);
+        b.acquire(false).unwrap();
+    }
+
+    #[test]
+    fn lock_dir_is_private() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = dir.path().join("open");
+        std::fs::create_dir(&open).unwrap();
+        std::fs::set_permissions(&open, std::os::unix::fs::PermissionsExt::from_mode(0o777))
+            .unwrap();
+        assert!(
+            SlotLocks::open(&open)
+                .unwrap_err()
+                .contains("only it can write")
+        );
+        let l = SlotLocks::open(&dir.path().join("a/b")).unwrap();
+        let m = std::fs::metadata(l.dir()).unwrap();
+        assert_eq!(
+            std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o777,
+            0o700
+        );
     }
 
     #[test]
