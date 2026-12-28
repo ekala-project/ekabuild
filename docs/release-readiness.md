@@ -162,14 +162,23 @@ relocated store's physical paths, trend verdicts from too few samples);
 no ekabuild defect showed up in the soak itself. The owner-mode defects came
 from `vm-owner` (§4, §6).
 
-### 3.2 The 7-day run (started 2026-12-27)
+### 3.2 The 7-day run (restarted 2026-12-27 19:24)
 
 Approved by the user (Decision 37 (c)); it runs while the remaining M7 work
 continues, on a frozen snapshot so edits in the tree do not affect it.
 
-- **Started:** 2026-12-27T11:46:14-08:00; deadline 168 h later
-  (2027-01-03 ~11:50 -08:00), then the final deep check and `report.md`.
-- **Code:** snapshot of the tree at that time: base commit `12953b2` plus
+- **Current run:** started 2026-12-27T19:24:24-08:00 on commit `dba2294`
+  (`/tmp/ekabuild-soak-20261227b`, run directory
+  `~/.cache/ekabuild-soak/2026-12-27b/`); deadline 168 h later
+  (2027-01-03 ~19:30 -08:00). The user chose to restart it (2026-12-27) so
+  the soak covers the concern 240 durability fix and the new defaults
+  (`buildUsers = "subuid"`, Landlock filesystem rules opt-in). Paths below
+  that name `2026-12-27/` apply to `2026-12-27b/` for this run.
+- **First run (stopped):** 2026-12-27T11:46–19:20 on `78f746b`, 1,291
+  cycles, 7 faults (2 powercut, 2 powercut-build, restart, sigkill,
+  sigkill-substitute), no failures; logs kept in
+  `~/.cache/ekabuild-soak/2026-12-27-aborted-78f746b/`.
+- **Code of the first run:** snapshot of the tree at that time: base commit `12953b2` plus
   the uncommitted working tree, including Decision 37 (a) (`ekabuild-roots`
   on by default; the soak's `home` runs it) and (b) (`ekabuild rollback
   --to-nix`), and the other agents' M7d/M7e work in progress then. Frozen

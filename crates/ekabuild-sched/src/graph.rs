@@ -571,6 +571,46 @@ impl GraphState {
         });
     }
 
+    /// The derivations whose own goals failed among the nodes request `r`
+    /// has seen finish: builds (and orchestration nodes) that failed for a
+    /// reason of their own, not because a dependency failed or there was
+    /// nothing to substitute. These are where a request's dependency
+    /// failures come from (see `nodes::join_targets`).
+    pub(crate) fn failed_roots(&self, r: RequestId) -> BTreeSet<StorePath> {
+        use ekabuild_core::{BuildFailureStatus, BuildOutcome};
+        let mut roots = BTreeSet::new();
+        let Some(info) = self.requests.get(&r) else {
+            return roots;
+        };
+        for id in &info.seen {
+            let Some(e) = self.entries.get(id) else {
+                continue;
+            };
+            let drv = match &e.key {
+                NodeKey::Build { drv_path, .. }
+                | NodeKey::Output { drv_path, .. }
+                | NodeKey::Inline { drv_path, .. }
+                | NodeKey::Goal {
+                    drv: SingleDerivedPath::Opaque(drv_path),
+                    ..
+                } => drv_path,
+                _ => continue,
+            };
+            let out = e.tx.borrow();
+            if let Some(o) = out.as_deref()
+                && let Ok(res) = o
+                && let BuildOutcome::Failure(f) = &res.outcome
+                && !matches!(
+                    f.status,
+                    BuildFailureStatus::DependencyFailed | BuildFailureStatus::NoSubstituters
+                )
+            {
+                roots.insert(drv.clone());
+            }
+        }
+        roots
+    }
+
     pub(crate) fn live_nodes(&self) -> usize {
         self.entries.values().filter(|e| !e.finished).count()
     }

@@ -144,6 +144,172 @@ async fn join(deps: Vec<Dep>, keep_going: bool) -> Joined {
     Joined { results, error }
 }
 
+/// Bound on the derivations [`drv_distance`] reads.
+const DISTANCE_SCAN: usize = 4096;
+
+/// `Worker::run` over a request's top-level goals without `keep-going`
+/// (`Goal::join`, `nix:src/libstore/build/goal.cc:172-218`): the first top
+/// goal to fail cancels the others, and a cancelled goal has no result
+/// (`nix:src/libstore/build/entry-points.cc:105-115`), so the client
+/// reports only that failure (`build.sh`'s `cancelled-builds` check).
+///
+/// Which goal fails first is not a matter of timing upstream: one thread
+/// runs every goal, and a failure reaches the waiters of a goal one
+/// posted completion per hop (`Goal::finish`), so of the top goals that a
+/// failure dooms, the one with the fewest hops to it fails first and
+/// cancels the rest at once, while their own failures are still under
+/// way. Asking for `fast-fail` and `depends-on-fail` (which needs it), the
+/// top goal of `fast-fail` always fails first and `depends-on-fail` is
+/// cancelled. Here nodes are tasks on a multi-threaded runtime, and the
+/// node of `depends-on-fail` may finish first (concern 244). So when the
+/// first failure is a dependency failure, the request also waits for the
+/// unfinished top goals that are closer, in derivation edges, to a
+/// derivation whose goal failed of its own accord (a root, from
+/// [`graph::GraphState::failed_roots`]); the failure of the closest one
+/// (ties: the earlier target) is the one upstream reports. Those goals
+/// are already failing, without `keep-going`, so the wait is short. Only
+/// this request's view changes: shared nodes are left alone.
+async fn join_targets(
+    inner: &Arc<Inner>,
+    request: graph::RequestId,
+    deps: Vec<Dep>,
+    drvs: &[Option<StorePath>],
+) -> Joined {
+    let n = deps.len();
+    let mut results: Vec<Option<Shared>> = vec![None; n];
+    let mut done = vec![false; n];
+    // The failure to report, with its distance to a root (`usize::MAX`
+    // when it is not a dependency failure, or the distance is unknown,
+    // and so nothing else is waited for).
+    let mut first: Option<(usize, usize)> = None;
+    // Unfinished goals that would fail before it: (index, distance).
+    let mut closer: Vec<(usize, usize)> = Vec::new();
+    {
+        let mut pending: FuturesUnordered<_> = deps
+            .iter()
+            .enumerate()
+            .map(|(i, d)| {
+                let mut rx = d.receiver();
+                async move { (i, graph::wait_rx(&mut rx).await) }
+            })
+            .collect();
+        while let Some((i, r)) = pending.next().await {
+            done[i] = true;
+            let stop = r.as_deref().is_some_and(stops);
+            results[i] = r;
+            match first {
+                Some((f, fd)) => {
+                    let Some(pos) = closer.iter().position(|(j, _)| *j == i) else {
+                        continue;
+                    };
+                    let (_, d) = closer.swap_remove(pos);
+                    if stop && (d, i) < (fd, f) {
+                        first = Some((i, d));
+                        closer.retain(|&(j, dj)| (dj, j) < (d, i));
+                    }
+                }
+                None if stop => {
+                    let dependency_failed = matches!(
+                        results[i].as_deref(),
+                        Some(Ok(BuildResult {
+                            outcome: BuildOutcome::Failure(f),
+                            ..
+                        })) if f.status == BuildFailureStatus::DependencyFailed
+                    );
+                    let mut fd = usize::MAX;
+                    if dependency_failed
+                        && done.iter().any(|d| !d)
+                        && let Some(drv) = &drvs[i]
+                    {
+                        let roots = inner.graph.state.lock().failed_roots(request);
+                        if let Some(d) = drv_distance(inner, drv, &roots, usize::MAX).await {
+                            fd = d;
+                            for (j, dj) in drvs.iter().enumerate() {
+                                if done[j] {
+                                    continue;
+                                }
+                                let Some(dj) = dj else { continue };
+                                // Closer, or as close and an earlier target.
+                                let max = match (j < i, d) {
+                                    (true, d) => d,
+                                    (false, 0) => continue,
+                                    (false, d) => d - 1,
+                                };
+                                if let Some(dist) = drv_distance(inner, dj, &roots, max).await {
+                                    closer.push((j, dist));
+                                }
+                            }
+                        }
+                    }
+                    first = Some((i, fd));
+                }
+                None => {}
+            }
+            if first.is_some() && closer.is_empty() {
+                break;
+            }
+        }
+    }
+    let winner = first.map(|(i, _)| i);
+    for (i, d) in deps.iter().enumerate() {
+        if Some(i) == winner {
+            continue;
+        }
+        if !done[i] {
+            results[i] = d.peek();
+        }
+        if winner.is_some() && results[i].as_deref().is_some_and(stops) {
+            results[i] = None;
+        }
+    }
+    drop(deps);
+    let error = winner
+        .and_then(|i| results[i].as_deref())
+        .and_then(|o| o.as_ref().err().cloned());
+    Joined { results, error }
+}
+
+/// The fewest input-derivation edges from `from` to one of `roots`, if at
+/// most `max` (reading at most [`DISTANCE_SCAN`] derivations).
+async fn drv_distance(
+    inner: &Inner,
+    from: &StorePath,
+    roots: &BTreeSet<StorePath>,
+    max: usize,
+) -> Option<usize> {
+    if roots.is_empty() {
+        return None;
+    }
+    let mut seen: BTreeSet<StorePath> = BTreeSet::from([from.clone()]);
+    let mut level = vec![from.clone()];
+    let mut depth = 0;
+    while !level.is_empty() {
+        if level.iter().any(|d| roots.contains(d)) {
+            return Some(depth);
+        }
+        if depth >= max {
+            return None;
+        }
+        let mut next = Vec::new();
+        for d in &level {
+            if seen.len() >= DISTANCE_SCAN {
+                return None;
+            }
+            let Ok(drv) = inner.store.read_derivation(d).await else {
+                continue;
+            };
+            for i in drv.inputs.drvs.keys() {
+                if seen.insert(i.clone()) {
+                    next.push(i.clone());
+                }
+            }
+        }
+        level = next;
+        depth += 1;
+    }
+    None
+}
+
 // ---------------------------------------------------------------------
 // Creating nodes
 
@@ -335,6 +501,8 @@ pub(crate) async fn run_targets(
     let mut inline = Vec::new();
     // Per key: a result known without a node (`already_valid`).
     let mut ready: Vec<Option<BuildResult>> = Vec::new();
+    // Per node: the derivation the target builds, if any.
+    let mut drvs: Vec<Option<StorePath>> = Vec::new();
     let sd = inner.store_dir();
     for t in targets {
         let k = match t {
@@ -359,6 +527,14 @@ pub(crate) async fn run_targets(
             continue;
         }
         ready.push(None);
+        drvs.push(match t {
+            Target::Path(ekabuild_core::DerivedPath::Built {
+                drv_path: SingleDerivedPath::Opaque(p),
+                ..
+            })
+            | Target::Derivation { drv_path: p, .. } => Some(p.clone()),
+            _ => None,
+        });
         let dep = match t {
             Target::Path(ekabuild_core::DerivedPath::Opaque(p)) => {
                 inline.push(false);
@@ -394,7 +570,10 @@ pub(crate) async fn run_targets(
         };
         deps.push(dep);
     }
-    let joined = join(deps, profile.keep_going).await;
+    let joined = match parent {
+        Parent::Request(r) if !profile.keep_going => join_targets(inner, r, deps, &drvs).await,
+        _ => join(deps, profile.keep_going).await,
+    };
     let mut out = Vec::with_capacity(targets.len());
     let mut error = None;
     let mut from_nodes = joined.results.into_iter();

@@ -7,10 +7,11 @@ use std::time::Duration;
 
 use common::*;
 use ekabuild_core::{
-    BuildFailureStatus, BuildStatus, BuildSuccessStatus, DerivedPath, OutputsSpec,
+    BuildFailureStatus, BuildStatus, BuildSuccessStatus, DerivedPath, OutputsSpec, StorePath,
 };
 use ekabuild_sched::{
-    BuildEvent, BuildMode, RequestEvent, RequestOptions, Substitute, Target, build_paths_error,
+    BuildEvent, BuildMode, RequestEvent, RequestOptions, RequestResult, Substitute, Target,
+    build_paths_error,
 };
 
 const S: Duration = Duration::from_secs(1);
@@ -286,6 +287,75 @@ async fn top_level_goals_and_keep_going() {
     let e = build_paths_error(&store_dir(), &targets, &res).unwrap_err();
     assert_eq!(e.status, Some(BuildFailureStatus::PermanentFailure));
     assert!(plain(&e.msg).starts_with("Cannot build '"));
+}
+
+/// `build.sh`'s `cancelled-builds` check (concern 244): `slow`,
+/// `depends-on-slow`, `fast-fail` and `depends-on-fail` (which needs
+/// `fast-fail^out`), without `keep-going`. `all`: the targets are `^*` (as
+/// `nix flake check` asks), else `^out` (`nix build`), where the target
+/// `fast-fail^out` is the very goal `depends-on-fail` waits for.
+/// `fail_first`: `depends-on-fail`'s goal finishes before the top goal of
+/// `fast-fail` (whose start is held back by the store), as tasks on other
+/// threads may. Upstream reports only `fast-fail` either way.
+async fn cancelled_builds(all: bool, fail_first: bool) -> (World, RequestResult) {
+    let w = World::new(4);
+    let slow = w.store.drv("slow", &[], &[]);
+    let dslow = w.store.drv("depends-on-slow", &[&slow], &[]);
+    let fast = w.store.drv("fast-fail", &[], &[]);
+    let dfail = w.store.drv("depends-on-fail", &[&fast], &[]);
+    w.exec.set("slow", Behaviour::Ok(100 * S, vec![]));
+    w.exec.set("fast-fail", Behaviour::Fail(S, vec![]));
+    let target = |d: &StorePath| {
+        if all {
+            built(d)
+        } else {
+            Target::Path(DerivedPath::built(d.clone(), OutputsSpec::names(["out"])))
+        }
+    };
+    let mut targets = vec![target(&slow), target(&dslow), target(&fast), target(&dfail)];
+    if fail_first {
+        if all {
+            // The request's own validity check of `fast-fail.drv` goes
+            // first, then its top goal's, which is held back.
+            w.store.slow_once(&fast, 1, 10 * S);
+        } else {
+            // One goal serves both, so hold back the request instead,
+            // asking for `depends-on-fail` first.
+            targets.swap(2, 3);
+            w.store.slow_once(&fast, 0, 10 * S);
+        }
+    }
+    let res = w
+        .sched
+        .submit(request(targets, RequestOptions::default()))
+        .finish()
+        .await;
+    (w, res)
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelled_builds_are_not_failures() {
+    for all in [true, false] {
+        for fail_first in [false, true] {
+            let (w, res) = cancelled_builds(all, fail_first).await;
+            let res = res.unwrap();
+            let (fast, dfail) = if fail_first && !all { (3, 2) } else { (2, 3) };
+            let case = format!("all: {all}, fail_first: {fail_first}");
+            assert_eq!(
+                res[fast].as_ref().map(status),
+                Some(failed(BuildFailureStatus::PermanentFailure)),
+                "{case}"
+            );
+            assert!(plain(&msg(res[fast].as_ref().unwrap())).contains("fast-fail.drv"));
+            // Cancelled: no result, so the client reports no error.
+            assert_eq!(res[dfail], None, "{case}");
+            assert_eq!(res[0], None, "{case}");
+            assert_eq!(res[1], None, "{case}");
+            assert_eq!(w.stats().killed("slow"), 1, "{case}");
+            assert_eq!(w.stats().completed("depends-on-fail"), 0, "{case}");
+            assert_eq!(w.sched.live_goals(), 0, "{case}");
+        }
+    }
 }
 
 #[tokio::test(start_paused = true)]

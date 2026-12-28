@@ -8,7 +8,7 @@ items: [concerns.md](concerns.md). Readiness for real machines:
 [release-readiness.md](release-readiness.md).
 
 **In one line:** M0–M6 are done; M7 is partial. Before ekabuild runs on a real
-machine, the 7-day VM soak has to pass. It is running now and ends ~2027-01-03.
+machine, the 7-day VM soak has to pass. It is running now (restarted on `dba2294`) and ends ~2027-01-03 19:30 -08:00.
 
 ## What exists
 
@@ -101,13 +101,15 @@ Details: roadmap §5 M7 table.
 
 ### The 7-day soak (Decision 37 (c))
 
-The soak started 2026-12-27 at 11:46 -08:00. It runs for 168 h, until
-~2027-01-03 11:50 -08:00, then writes `report.md`. It runs on a frozen snapshot
-(`/tmp/ekabuild-soak-20261227`, commit `78f746b`), so edits to this tree do not
-affect it. At 12:03 it was running, at cycle 40, with no failures. To check:
+The soak restarted 2026-12-27 at 19:24 -08:00 on commit `dba2294`, at the
+user's request, to cover the concern 240 durability fix and the new defaults.
+It runs for 168 h, until ~2027-01-03 19:30 -08:00, then writes `report.md`. It
+runs on a frozen snapshot (`/tmp/ekabuild-soak-20261227b`), so edits to this
+tree do not affect it. The first run (on `78f746b`, 1,291 cycles, 7 faults, no
+failures) was stopped; its logs are in `2026-12-27-aborted-78f746b/`. To check:
 
 ```sh
-D=~/.cache/ekabuild-soak/2026-12-27
+D=~/.cache/ekabuild-soak/2026-12-27b
 kill -0 $(cat $D/soak.pid) && echo running
 wc -l $D/cycles.jsonl                 # cycles so far
 tail -n1 $D/cycles.jsonl | jq .       # last cycle: faults, checks, latency

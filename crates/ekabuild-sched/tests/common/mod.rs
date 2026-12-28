@@ -73,6 +73,10 @@ pub struct FakeStore {
     pub meta: Mutex<HashMap<StorePath, PathMeta>>,
     /// Build history (`placement-estimates = history`).
     pub history: Mutex<HistoryBook>,
+    /// One-shot delays of `is_valid` (to order the scheduler's tasks in a
+    /// test): per path, how many queries to answer at once first, and how
+    /// long the next one takes.
+    pub slow_once: Mutex<HashMap<StorePath, (usize, Duration)>>,
 }
 
 impl FakeStore {
@@ -82,6 +86,11 @@ impl FakeStore {
 
     pub fn add_valid(&self, p: &StorePath) {
         self.valid.lock().insert(p.clone());
+    }
+
+    /// Make the `is_valid` query of `p` after the next `skip` take `d`.
+    pub fn slow_once(&self, p: &StorePath, skip: usize, d: Duration) {
+        self.slow_once.lock().insert(p.clone(), (skip, d));
     }
 
     /// Add an input-addressed derivation `name` with output `out` (and
@@ -179,7 +188,30 @@ fn ready<T: Send + 'static>(t: T) -> BoxFuture<'static, T> {
 
 impl StoreView for FakeStore {
     fn is_valid(&self, path: &StorePath) -> BoxFuture<'static, StoreResult<bool>> {
-        ready(Ok(self.is_valid_now(path)))
+        let v = self.is_valid_now(path);
+        let delay = {
+            let mut slow = self.slow_once.lock();
+            match slow.get_mut(path) {
+                Some((0, d)) => {
+                    let d = *d;
+                    slow.remove(path);
+                    Some(d)
+                }
+                Some((skip, _)) => {
+                    *skip -= 1;
+                    None
+                }
+                None => None,
+            }
+        };
+        match delay {
+            Some(d) => async move {
+                tokio::time::sleep(d).await;
+                Ok(v)
+            }
+            .boxed(),
+            None => ready(Ok(v)),
+        }
     }
 
     fn read_derivation(&self, drv_path: &StorePath) -> BoxFuture<'static, StoreResult<Derivation>> {
