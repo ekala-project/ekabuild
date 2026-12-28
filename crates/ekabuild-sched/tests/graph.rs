@@ -1165,3 +1165,157 @@ async fn floating_ca_is_resolved() {
         .unwrap_err();
     assert!(e.contains("ca-derivations"), "{e}");
 }
+
+/// Concern 245 (Decision 38): with one slot, an executor that drops its
+/// grant when the builder exits does not free the slot for the next build
+/// before the outcome is in, so a build is not admitted until the one
+/// before it has registered its outputs.
+#[tokio::test(start_paused = true)]
+async fn the_slot_is_held_until_registration_completes() {
+    let w = World::new(1);
+    let a = w.store.drv("a", &[], &[]);
+    let b = w.store.drv("b", &[], &[]);
+    w.exec.set("a", Behaviour::DropThenOk(10 * S));
+    let h = w.sched.submit(request(
+        vec![built(&a), built(&b)],
+        RequestOptions::default(),
+    ));
+    let run = tokio::spawn(h.finish());
+    tokio::time::sleep(5 * S).await;
+    assert_eq!(*w.stats().started.lock(), vec!["a".to_owned()]);
+    assert_eq!(w.sched.pool().in_use().0, 1);
+    let res = run.await.unwrap().unwrap();
+    assert!(
+        res.iter()
+            .all(|r| r.as_ref().map(status) == Some(ok(BuildSuccessStatus::Built)))
+    );
+    assert_eq!(
+        *w.stats().started.lock(),
+        vec!["a".to_owned(), "b".to_owned()]
+    );
+    assert_eq!(w.sched.pool().in_use(), (0, 0));
+}
+
+/// `build.sh`'s `-j1` FOD block (`fod-failing.nix`): x1 fails in
+/// "registration" (a hash mismatch) after its builder exited. Upstream
+/// frees the slot only after the failure reached the waiting goals, which
+/// cancels the others without `keep-going`, so x2 never starts and only
+/// x1's failure is reported (concern 245). Directly as targets, and as
+/// inputs of x4 (whose input join cancels x3 once x2 failed).
+#[allow(clippy::unwrap_used)]
+async fn only_x1_fails(delay: Duration, settle: Duration) {
+    let w = World::new(1);
+    // As ekabuildd: builds that become ready together are admitted in
+    // rank (target) order.
+    let _ = w.exec.pool.clone().with_settle(settle);
+    let x1 = w.store.drv("x1", &[], &[]);
+    let x2 = w.store.drv("x2", &[], &[]);
+    let x3 = w.store.drv("x3", &[], &[]);
+    let x4 = w.store.drv("x4", &[&x2, &x3], &[]);
+    for x in ["x1", "x2", "x3"] {
+        w.exec.set(x, Behaviour::DropThenFail(delay));
+    }
+    let res = w
+        .sched
+        .submit(request(
+            vec![built(&x1), built(&x2), built(&x3), built(&x4)],
+            RequestOptions::default(),
+        ))
+        .finish()
+        .await
+        .unwrap();
+    assert_eq!(
+        res[0].as_ref().map(status),
+        Some(failed(BuildFailureStatus::HashMismatch)),
+        "{res:?} {:?}",
+        w.stats().started.lock()
+    );
+    assert_eq!(res[1..], [None, None, None]);
+    assert_eq!(*w.stats().started.lock(), vec!["x1".to_owned()]);
+    assert_eq!(w.sched.live_goals(), 0);
+    freed(&w).await;
+
+    // As inputs: x2 fails, x3 is never started.
+    let w = World::new(1);
+    let _ = w.exec.pool.clone().with_settle(settle);
+    let x2 = w.store.drv("x2", &[], &[]);
+    let x3 = w.store.drv("x3", &[], &[]);
+    let x4 = w.store.drv("x4", &[&x2, &x3], &[]);
+    for x in ["x2", "x3"] {
+        w.exec.set(x, Behaviour::DropThenFail(delay));
+    }
+    let res = w
+        .sched
+        .submit(request(vec![built(&x4)], RequestOptions::default()))
+        .finish()
+        .await
+        .unwrap();
+    assert_eq!(
+        res[0].as_ref().map(status),
+        Some(failed(BuildFailureStatus::DependencyFailed))
+    );
+    assert_eq!(*w.stats().started.lock(), vec!["x2".to_owned()]);
+    freed(&w).await;
+}
+
+/// The slot is free once the last hold is dropped (the last of the tasks
+/// the failure travelled through may drop it after the request ended).
+async fn freed(w: &World) {
+    for _ in 0..1000 {
+        if w.sched.pool().in_use() == (0, 0) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    panic!("the slot is still held: {:?}", w.sched.pool().in_use());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_registration_is_reported_before_another_build_starts() {
+    only_x1_fails(S, Duration::ZERO).await;
+    only_x1_fails(Duration::ZERO, Duration::ZERO).await;
+}
+
+/// The same on the multi-threaded runtime, where the failure travels
+/// through tasks on several threads (the order is not a matter of luck).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_registration_is_reported_first_on_many_threads() {
+    for _ in 0..50 {
+        only_x1_fails(Duration::ZERO, Duration::from_millis(20)).await;
+    }
+}
+
+/// With `keep-going` nothing is cancelled: the slot goes to the next
+/// build once the failure was seen, and every failure is reported.
+#[tokio::test(start_paused = true)]
+async fn keep_going_does_not_hold_the_slot() {
+    let w = World::new(1);
+    let x1 = w.store.drv("x1", &[], &[]);
+    let x2 = w.store.drv("x2", &[], &[]);
+    let x3 = w.store.drv("x3", &[], &[]);
+    let x4 = w.store.drv("x4", &[&x2, &x3], &[]);
+    for x in ["x1", "x2", "x3"] {
+        w.exec.set(x, Behaviour::DropThenFail(S));
+    }
+    let res = w
+        .sched
+        .submit(request(
+            vec![built(&x1), built(&x2), built(&x3), built(&x4)],
+            keep_going(),
+        ))
+        .finish()
+        .await
+        .unwrap();
+    let st: Vec<_> = res.iter().map(|r| r.as_ref().map(status)).collect();
+    assert_eq!(
+        st,
+        vec![
+            Some(failed(BuildFailureStatus::HashMismatch)),
+            Some(failed(BuildFailureStatus::HashMismatch)),
+            Some(failed(BuildFailureStatus::HashMismatch)),
+            Some(failed(BuildFailureStatus::DependencyFailed)),
+        ]
+    );
+    assert_eq!(w.stats().started.lock().len(), 3);
+    assert_eq!(w.sched.pool().in_use(), (0, 0));
+}

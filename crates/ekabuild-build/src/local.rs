@@ -18,10 +18,16 @@
 //!    `"\1"` + error) is consumed; the rest of the stream is the build log,
 //!    written raw to the [`LogFile`] and sent as [`BuildEvent::Log`]. The
 //!    scheduler parses lines, enforces the limits and keeps the tail;
-//! 4. when the builder exits the [`Grant`] is dropped (the slot is free
-//!    while outputs are registered); a failure keeps the build dir with
+//! 4. when the builder exits, a failure keeps the build dir with
 //!    `keep-failed` (not for builtins);
-//! 5. [`register_outputs`], then the `post-build-hook` (§7).
+//! 5. [`register_outputs`]; the [`Grant`] is held through it, as upstream
+//!    holds its build slot (`nix:src/libstore/build/derivation-building-goal.cc:613-621`),
+//!    and released before the `post-build-hook` (§7), which upstream also
+//!    runs under the slot: a hook that builds through this daemon must not
+//!    wait for the slot its own build holds (Decision 38, concern 245). On
+//!    a failure (a registration error such as an FOD hash mismatch
+//!    included) the grant is dropped with the run, and the scheduler keeps
+//!    the slot until the failure has reached the waiting goals.
 //!
 //! Messages for the client that do not come from the builder (the
 //! `keep-failed` note, registration errors logged by upstream, the
@@ -1811,8 +1817,8 @@ async fn run(inner: Arc<Inner>, job: BuildJob, grant: Grant, events: EventSink) 
     if let Some(h) = recursive_handle.take() {
         h.stop().await;
     }
-    // The builder is gone: free the slot before registration.
-    drop(grant);
+    // The builder is gone. The slot stays held through registration
+    // (Decision 38); see step 5 in the module docs.
 
     let report = Report::parse(&report_bytes).ok();
     let status = match (&report, exit) {
@@ -2080,6 +2086,10 @@ async fn run(inner: Arc<Inner>, job: BuildJob, grant: Grant, events: EventSink) 
         .iter()
         .map(|(n, r)| (n.clone(), r.value.clone()))
         .collect();
+
+    // Registered: free the slot before the post-build hook (Decision 38;
+    // upstream holds it through the hook too).
+    grant.release();
 
     // The post-build hook, also in check mode (with the existing outputs).
     if !settings.post_build_hook.is_empty() {

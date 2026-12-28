@@ -822,3 +822,139 @@ async fn repair_rebuilds_from_the_deriver() {
         "{log}"
     );
 }
+
+/// Decision 38 (concern 245): with `max-jobs = 1`, the slot is held through
+/// registration, so the next build starts only once the outputs of the one
+/// before are canonicalised (read-only), and released before the
+/// post-build hook, so a hook may wait for the next build (holding the slot
+/// through the hook, as upstream does, would deadlock here).
+#[tokio::test(flavor = "multi_thread")]
+async fn the_slot_is_held_through_registration_but_not_the_hook() {
+    let (Some(sleep), Some(mkdir)) = (tool("sleep"), tool("mkdir")) else {
+        eprintln!("no sleep or mkdir on PATH; skipping");
+        return;
+    };
+    let d = Daemon::start(&["--force-trusted"], "sandbox = false\nmax-jobs = 1\n");
+    let root = d.root();
+    let started = root.join("a-started");
+    let marker = root.join("b-ran");
+    let mut drvs = Drvs::new(d.store_dir.clone());
+    // Enough files that registering them takes a while.
+    let a = drvs.make(
+        "a",
+        &["out"],
+        &format!(
+            "echo > {}; {mkdir} $out; i=0; while [ $i -lt 5000 ]; do echo $i > $out/f$i; i=$((i+1)); done",
+            started.display()
+        ),
+        &[],
+    );
+    let a_out = d.store_dir.display(
+        &a.outputs["out"]
+            .path(&d.store_dir, "a", "out")
+            .unwrap()
+            .unwrap(),
+    );
+    let b = drvs.make(
+        "b",
+        &["out"],
+        &format!(
+            "[ -d {a_out} ] || {{ echo a is not built; exit 1; }}; \
+             for f in {a_out} {a_out}/*; do if [ -w $f ]; then echo $f is writable: a is not registered; exit 1; fi; done; \
+             echo > {}; echo b > $out",
+            marker.display()
+        ),
+        &[],
+    );
+    let hook = root.join("hook.sh");
+    std::fs::write(
+        &hook,
+        format!(
+            "#!{sh}\ncase $DRV_PATH in *-a.drv) i=0; while [ ! -e {m} ]; do i=$((i+1)); [ $i -gt 600 ] && {{ echo b never ran; exit 1; }}; {sleep} 0.05; done;; esac\n",
+            sh = sh(),
+            m = marker.display(),
+        ),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut c1 = d.connect().await;
+    c1.call(&set_options(&[("post-build-hook", hook.to_str().unwrap())]))
+        .await
+        .unwrap();
+    let a = drvs.add(&mut c1, a).await;
+    let mut c2 = d.connect().await;
+    c2.call(&set_options(&[("post-build-hook", hook.to_str().unwrap())]))
+        .await
+        .unwrap();
+    let b = drvs.add(&mut c2, b).await;
+    let ta = tokio::spawn(async move { build(&mut c1, vec![all(&a)], BuildMode::Normal).await });
+    // b is asked for only while a runs.
+    for _ in 0..600 {
+        if started.exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(started.exists(), "a never started");
+    let (rb, lb, _) = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        build(&mut c2, vec![all(&b)], BuildMode::Normal),
+    )
+    .await
+    .expect("b hangs");
+    assert!(
+        matches!(rb[0].result.outcome, BuildOutcome::Success(_)),
+        "{:?} {lb:?}",
+        rb[0].result
+    );
+    let (ra, la, _) = tokio::time::timeout(std::time::Duration::from_secs(60), ta)
+        .await
+        .expect("a hangs")
+        .unwrap();
+    assert!(
+        matches!(ra[0].result.outcome, BuildOutcome::Success(_)),
+        "{:?} {la:?}",
+        ra[0].result
+    );
+}
+
+/// `build.sh`'s `-j1` FOD block (concern 245): x1's hash mismatch is found
+/// in registration; the failure cancels x2 and x3 before the slot is free,
+/// so neither starts (upstream never prints `building '…-x2.drv'`) and only
+/// x1 fails.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_registration_cancels_the_next_build() {
+    let d = Daemon::start(&["--force-trusted"], "sandbox = false\nmax-jobs = 1\n");
+    let mut c = d.connect().await;
+    let mut drvs = Drvs::new(d.store_dir.clone());
+    let mut xs = Vec::new();
+    for n in ["x1", "x2", "x3"] {
+        let x = drvs.make_fixed(n, "wrong", &format!("printf {n} > $out"));
+        xs.push(drvs.add(&mut c, x).await);
+    }
+    let (r, _, texts) = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        build(&mut c, xs.iter().map(all).collect(), BuildMode::Normal),
+    )
+    .await
+    .expect("the build hangs");
+    assert_eq!(r.len(), 1, "{r:?}");
+    assert_eq!(r[0].path, all(&xs[0]));
+    let BuildOutcome::Failure(f) = &r[0].result.outcome else {
+        panic!("{r:?}")
+    };
+    assert!(
+        f.msg.contains("hash mismatch in fixed-output derivation"),
+        "{}",
+        f.msg
+    );
+    for x in &xs[1..] {
+        assert!(
+            !texts
+                .iter()
+                .any(|t| t.contains("building") && t.contains(&x.to_string())),
+            "{x} was started: {texts:?}"
+        );
+    }
+}

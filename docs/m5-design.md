@@ -131,7 +131,7 @@ pub trait RemoteExecutor: Send + Sync {
 ```
 
 - `ekabuild-sched` stays free of I/O. `PathInventory`, `StagingPlan`, `ExecStats` and the cost model are plain data in the new `sched::place` module. `ImportSink` is implemented by ekabuildd over its existing `NarIngest`/`CasSink` (`ekabuildd/src/subst.rs`), with the trust check of §5.
-- **The run contract changes.** "Inputs are valid locally" becomes "inputs are valid at home *or* at a holder named in the plan". Dropping the future still kills the build; the grant is still dropped at builder exit.
+- **The run contract changes.** "Inputs are valid locally" becomes "inputs are valid at home *or* at a holder named in the plan". Dropping the future still kills the build; the grant is still dropped at builder exit (since Decision 38 the scheduler keeps the slot until the run's outcome is in; see `Executor::run`).
 - **The scheduler holds a set of executors.** `Inner.executor: Arc<dyn Executor>` becomes an `ExecutorSet`: the local executor plus the daemon's machines, plus per-request machine sets (D3). `RequestOptions.builders` stops being a warning (Decision 27 ends; `msg::BUILDERS_IGNORED` is removed).
 
 ### 2.2 Connection layer (`ekabuild-peer::remote`)

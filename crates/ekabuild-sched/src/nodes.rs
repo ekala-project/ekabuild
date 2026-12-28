@@ -133,6 +133,10 @@ async fn join(deps: Vec<Dep>, keep_going: bool) -> Joined {
                 stopped = true;
                 break;
             }
+            if stop {
+                // `keep-going`: a failed build's slot is not held for us.
+                deps[i].consumed();
+            }
         }
     }
     for (i, d) in deps.iter().enumerate() {
@@ -574,6 +578,11 @@ pub(crate) async fn run_targets(
         Parent::Request(r) if !profile.keep_going => join_targets(inner, r, deps, &drvs).await,
         _ => join(deps, profile.keep_going).await,
     };
+    // The targets no longer wanted are detached: a failed build's slot
+    // may go to the next build in line (concern 245).
+    if let Parent::Request(r) = parent {
+        graph::with_state(&inner.graph, |st| st.joined(r));
+    }
     let mut out = Vec::with_capacity(targets.len());
     let mut error = None;
     let mut from_nodes = joined.results.into_iter();
@@ -2242,6 +2251,19 @@ async fn build_node(
                 }
             }
         };
+        // Held through registration (Decision 38): whenever the executor
+        // drops the grant, the slot stays taken until this latch goes,
+        // which for a failed build is once its failure has reached the
+        // goals waiting for it (below, and `graph` "Slot holds"). The
+        // local executor frees it itself before the post-build hook. Not
+        // for a hedged run (M7e): its first run may finish long before the
+        // race is decided, and must not keep that machine's slot idle.
+        let (grant, mut latch) = if hedgeable {
+            (grant, None)
+        } else {
+            let (g, l) = grant.latched();
+            (g, Some(l))
+        };
         let Some(exec) = set.get(idx) else {
             return Err("internal error: placement chose no executor".to_owned());
         };
@@ -2381,6 +2403,27 @@ async fn build_node(
             e.requeue();
         }
         let log_lines = policy.borrow().log_lines;
+        // A failure keeps the slot until it has reached the waiters; one
+        // retried on another machine (below) does not.
+        let retried = matches!(&res,
+            Monitored::Done(crate::RunOutcome::Failed(RunFailure::Other(o), _))
+                if o.status == BuildFailureStatus::TransientFailure
+                    && exec.remote().is_some()
+                    && transient < set.config().transient_retries);
+        if !retried
+            && matches!(
+                res,
+                Monitored::Done(crate::RunOutcome::Failed(..))
+                    | Monitored::TimedOut(..)
+                    | Monitored::LogLimit(..)
+            )
+        {
+            if let Some(l) = latch.take() {
+                graph::with_state(&cx.graph, |st| st.hold(cx.id, Arc::new(l)));
+            }
+        } else {
+            drop(latch.take());
+        }
         return Ok(match res {
             Monitored::Done(crate::RunOutcome::Registered(outs, timings)) => {
                 let took = started.elapsed();

@@ -93,7 +93,7 @@ There is one graph per daemon, shared by all sessions. Nodes are deduplicated by
 
 - `TokenPool { slots: max-jobs, cpu: build-cpus }`, daemon-wide. `build-cpus` is a new ekabuild setting, default `nproc` honouring the cgroup `cpu.max`.
 - Admission order: priority classes (requests blocking an evaluation, i.e. IFD, first; then interactive; then batch), then the longest remaining dependency chain, then FIFO with aging. `actBuildWaiting` carries a "why not placed" text (waiting for a slot, for CPU tokens, or for a lock).
-- The slot is released when the builder exits. Registration and the post-build hook run on a bounded pool afterwards, unlike upstream, which holds the slot through both (BE §9.1 item 5). The request still waits for them.
+- The slot is held through output registration, as upstream (`nix:src/libstore/build/derivation-building-goal.cc:613-621`), and released before the post-build hook (Decision 38, concern 245; this replaces the original plan of releasing it at builder exit, which let the next build start before a registration failure such as an FOD hash mismatch was known). Upstream also holds the slot through the hook; ekabuild does not, so that a hook which builds through the daemon (`nix copy $DRV_PATH^*`) cannot wait for the daemon-wide slot its own build holds. That is the remaining divergence; the request still waits for the hook. A failed build keeps its slot until the failure has reached the goals waiting for it and, without `keep-going`, cancelled the others, as upstream releases the slot only behind its posted notifications (`goal.cc:88-96`): `ekabuild-sched` latches every grant (`Grant::latched`) and passes the latch along the failure (`graph.rs` "Slot holds").
 - `max-substitution-jobs` is a separate daemon-wide semaphore, already in `ekabuild-subst`.
 
 **DECISION NEEDED (D4): what `cores` a builder gets.** The effective request `cores` is already clamped by `ekabuild-config` (`min(client, daemon)`, 0 = all). `build-cores.sh` requires `--cores 4` ⇒ `NIX_BUILD_CORES=4`, and `--cores 0` ⇒ a value > 0.
@@ -314,7 +314,7 @@ Everything above is safe Rust through rustix (`pivot_root`, `chroot`, mount, fso
 
 | Hook | Milestone | Behaviour |
 |---|---|---|
-| `post-build-hook` | **M3a** (`post-hook`, `ca/post-hook`) | Exact env: daemon env plus `DRV_PATH`, `OUT_PATHS` (sorted, space-separated), `NIX_CONFIG`. stdin `/dev/null`; output streamed as `resPostBuildLogLine`; runs as the daemon user, also in check mode, never for substitutions. A failure aborts the request with a plain `Error`, after the outputs are registered (`derivation-building-goal.cc:281-327`). Improvement: the build slot is released, while the request still waits |
+| `post-build-hook` | **M3a** (`post-hook`, `ca/post-hook`) | Exact env: daemon env plus `DRV_PATH`, `OUT_PATHS` (sorted, space-separated), `NIX_CONFIG`. stdin `/dev/null`; output streamed as `resPostBuildLogLine`; runs as the daemon user, also in check mode, never for substitutions. A failure aborts the request with a plain `Error`, after the outputs are registered (`derivation-building-goal.cc:281-327`). Improvement: the build slot is released before the hook (after registration, Decision 38), while the request still waits |
 | `diff-hook` (`run-diff-hook`) | **M3a**, with `--check` | Args `(path, path.check, drvPath, tmpDir)`, cwd `/`; failure only logged. Runs as the daemon uid (the build uid, here) |
 | `pre-build-hook` | **M3b** | `argv = [drvPath, chrootRoot]`; parses the `extra-sandbox-paths` block (`unix-derivation-builder.cc:441-467`). Meaningless without a chroot |
 
@@ -397,7 +397,7 @@ Each package has an exclusive file-ownership boundary.
 | Builder-contract drift (env order, `.attrs.json` formatting, `/etc` contents) silently breaks reproducibility | Probe drvs byte-diffed against C++ (§8 item 5a) in CI from the first sandbox commit |
 | Kernel/distro variance (AppArmor userns, Docker masked `/proc`, missing delegation) | Startup probe, precise errors, `sandbox-fallback` warnings, a CI matrix including an Ubuntu 24.04 VM |
 | Sandbox escape ⇒ store owner (§4.5) | Landlock, seccomp, NNP now; D3 (b) subuids next; document clearly |
-| Ingest CPU on every output delays the next build | The slot is released at builder exit; registration runs on its own pool; single-pass IA path |
+| Ingest CPU on every output delays the next build | Single-pass IA path. The slot is held through registration, as upstream (Decision 38: releasing it at builder exit let the next build start before a registration failure was known, concern 245), and released before the post-build hook |
 | Shared nodes with different per-request options (timeouts, fallback) | Explicit rules in §3.1, unit-tested |
 | M3 scope creep (orchestrator, pasta, jobserver) | Behind settings; the gates in §1 are the definition of done |
 

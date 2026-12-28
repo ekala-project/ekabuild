@@ -16,6 +16,21 @@
 //! a finished node only if every request it would serve has seen it, so a
 //! failure is not retried within a request (upstream keeps goals for the
 //! lifetime of its per-client `Worker`), but is retried for a newer one.
+//!
+//! **Slot holds** (concern 245, Decision 38). A failed build keeps its
+//! build slot ([`crate::SlotLatch`]) until the failure has reached the
+//! goals waiting for it, as upstream frees the slot only behind the
+//! notifications it posts (`nix:src/libstore/build/goal.cc:88-96`), so
+//! that without `keep-going` the next build in line is cancelled before it
+//! could be admitted (`build.sh`'s `-j1` "only x1 fails"). The hold
+//! travels with a stopping failure: when a node finishes with one, its
+//! holds go to every waiter (parent node or request) that still has an
+//! edge to it ([`Holds`]). A waiter that does not stop on it
+//! (`keep-going`) lets go at once ([`Dep::consumed`]); one that stops
+//! keeps it until it finishes itself, passing it on if that is a failure
+//! too, or is cancelled; a request keeps it until its top-level join has
+//! returned and detached the other targets. The holds are dropped (the
+//! slots freed) only after the aborts of the same state change.
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
@@ -220,6 +235,37 @@ impl Policy {
     }
 }
 
+/// A slot a failed build keeps while its failure travels (module docs).
+pub(crate) type Hold = Arc<crate::pool::SlotLatch>;
+
+/// The slot holds a waiter (node or request) carries.
+#[derive(Debug, Default)]
+pub(crate) struct Holds {
+    /// Received from a child that finished with a stopping failure, while
+    /// the edge to it is still there.
+    by_child: HashMap<NodeId, Vec<Hold>>,
+    /// The waiter's own (a build node's latch), or from children it has
+    /// let go of: kept until the waiter finishes.
+    kept: Vec<Hold>,
+}
+
+impl Holds {
+    /// The edge to `child` is gone: keep what came through it.
+    fn unlinked(&mut self, child: NodeId) {
+        if let Some(h) = self.by_child.remove(&child) {
+            self.kept.extend(h);
+        }
+    }
+
+    fn take_all(&mut self) -> Vec<Hold> {
+        let mut v = std::mem::take(&mut self.kept);
+        for (_, h) in self.by_child.drain() {
+            v.extend(h);
+        }
+        v
+    }
+}
+
 #[derive(Debug)]
 struct Entry {
     key: NodeKey,
@@ -241,6 +287,7 @@ struct Entry {
     rank: Vec<u64>,
     /// Children created so far (the next child's last rank component).
     nchild: u64,
+    holds: Holds,
 }
 
 #[derive(Debug)]
@@ -250,6 +297,7 @@ pub(crate) struct ReqInfo {
     seen: Vec<NodeId>,
     /// Top-level goals created so far.
     ntop: u64,
+    holds: Holds,
 }
 
 impl ReqInfo {
@@ -259,6 +307,7 @@ impl ReqInfo {
             events,
             seen: Vec::new(),
             ntop: 0,
+            holds: Holds::default(),
         }
     }
 }
@@ -280,6 +329,8 @@ pub(crate) struct GraphState {
     dirty: Vec<NodeId>,
     /// Tasks to abort once the lock is released.
     aborts: Vec<AbortHandle>,
+    /// Slot holds to drop once the lock is released, after the aborts.
+    releases: Vec<Hold>,
 }
 
 impl GraphState {
@@ -333,13 +384,14 @@ impl GraphState {
     /// Remove an unfinished node nobody wants. Its receivers see the
     /// channel close without a value.
     fn cancel(&mut self, id: NodeId) {
-        if let Some(e) = self.entries.remove(&id) {
+        if let Some(mut e) = self.entries.remove(&id) {
             if self.by_key.get(&e.key) == Some(&id) {
                 self.by_key.remove(&e.key);
             }
             if let Some(a) = e.abort {
                 self.aborts.push(a);
             }
+            self.releases.extend(e.holds.take_all());
         }
     }
 
@@ -377,6 +429,9 @@ impl GraphState {
     fn unlink(&mut self, parent: Parent, child: NodeId) {
         match parent {
             Parent::Request(r) => {
+                if let Some(info) = self.requests.get_mut(&r) {
+                    info.holds.unlinked(child);
+                }
                 if let Some(e) = self.entries.get_mut(&child)
                     && let Some(n) = e.top.get_mut(&r)
                 {
@@ -393,6 +448,9 @@ impl GraphState {
                 };
                 if let Some(i) = e.children.iter().position(|c| *c == child) {
                     e.children.swap_remove(i);
+                    if !e.children.contains(&child) {
+                        e.holds.unlinked(child);
+                    }
                     for r in self.reqs_of(parent) {
                         self.del_req(child, r);
                     }
@@ -482,7 +540,39 @@ impl GraphState {
                 }
             }
         }
+        let holds = e.holds.take_all();
+        let top: Vec<RequestId> = e.top.keys().copied().collect();
+        let stopping = match out.as_ref() {
+            Err(_) => true,
+            Ok(r) => matches!(&r.outcome,
+                ekabuild_core::BuildOutcome::Failure(f)
+                    if f.status != ekabuild_core::BuildFailureStatus::NoSubstituters),
+        };
         e.tx.send_replace(Some(out));
+        if stopping && !holds.is_empty() {
+            for p in self.entries.values_mut() {
+                if !p.finished && p.children.contains(&id) {
+                    p.holds
+                        .by_child
+                        .entry(id)
+                        .or_default()
+                        .extend(holds.iter().cloned());
+                }
+            }
+            for r in top {
+                if let Some(info) = self.requests.get_mut(&r) {
+                    info.holds
+                        .by_child
+                        .entry(id)
+                        .or_default()
+                        .extend(holds.iter().cloned());
+                }
+            }
+        }
+        self.releases.extend(holds);
+        let Some(e) = self.entries.get_mut(&id) else {
+            return;
+        };
         e.seen = e.reqs.keys().copied().collect();
         let seen: Vec<RequestId> = e.seen.iter().copied().collect();
         if seen.is_empty() {
@@ -498,9 +588,10 @@ impl GraphState {
 
     /// A request ended: forget it, and drop finished nodes only it kept.
     pub(crate) fn end_request(&mut self, r: RequestId) {
-        let Some(info) = self.requests.remove(&r) else {
+        let Some(mut info) = self.requests.remove(&r) else {
             return;
         };
+        self.releases.extend(info.holds.take_all());
         for id in info.seen {
             let Some(e) = self.entries.get_mut(&id) else {
                 continue;
@@ -611,6 +702,35 @@ impl GraphState {
         roots
     }
 
+    /// Keep `hold` until node `id` finishes (a failed build's latch).
+    pub(crate) fn hold(&mut self, id: NodeId, hold: Hold) {
+        match self.entries.get_mut(&id) {
+            Some(e) if !e.finished => e.holds.kept.push(hold),
+            _ => self.releases.push(hold),
+        }
+    }
+
+    /// `parent` saw `child`'s result and goes on without stopping
+    /// (`keep-going`): let go of what came with it.
+    fn consumed(&mut self, parent: Parent, child: NodeId) {
+        let holds = match parent {
+            Parent::Request(r) => self.requests.get_mut(&r).map(|i| &mut i.holds),
+            Parent::Node(p) => self.entries.get_mut(&p).map(|e| &mut e.holds),
+        };
+        if let Some(h) = holds.and_then(|h| h.by_child.remove(&child)) {
+            self.releases.extend(h);
+        }
+    }
+
+    /// Request `r`'s top-level join has returned (and detached the
+    /// targets it no longer wants): let go of its holds.
+    pub(crate) fn joined(&mut self, r: RequestId) {
+        if let Some(info) = self.requests.get_mut(&r) {
+            let h = info.holds.take_all();
+            self.releases.extend(h);
+        }
+    }
+
     pub(crate) fn live_nodes(&self) -> usize {
         self.entries.values().filter(|e| !e.finished).count()
     }
@@ -659,15 +779,22 @@ impl NodeCx {
 /// Run `f` on the state, then flush policy changes and abort cancelled
 /// tasks outside the lock.
 pub(crate) fn with_state<T>(graph: &Graph, f: impl FnOnce(&mut GraphState) -> T) -> T {
-    let (t, aborts) = {
+    let (t, aborts, releases) = {
         let mut st = graph.state.lock();
         let t = f(&mut st);
         st.flush_policies();
-        (t, std::mem::take(&mut st.aborts))
+        (
+            t,
+            std::mem::take(&mut st.aborts),
+            std::mem::take(&mut st.releases),
+        )
     };
     for a in aborts {
         a.abort();
     }
+    // Only now may a freed slot go to the next build in line: the goals
+    // this change cancelled are aborted and will not start it.
+    drop(releases);
     t
 }
 
@@ -692,7 +819,7 @@ impl Drop for EdgeGuard {
 #[derive(Debug)]
 pub(crate) struct Dep {
     rx: watch::Receiver<Option<Shared>>,
-    _edge: EdgeGuard,
+    edge: EdgeGuard,
 }
 
 impl Dep {
@@ -703,6 +830,15 @@ impl Dep {
 
     pub(crate) fn receiver(&self) -> watch::Receiver<Option<Shared>> {
         self.rx.clone()
+    }
+
+    /// The waiter saw this node's result and does not stop on it
+    /// (`keep-going`): any slot hold that came with it is let go.
+    pub(crate) fn consumed(&self) {
+        if let Some(child) = self.edge.child {
+            let parent = self.edge.parent;
+            with_state(&self.edge.graph, |st| st.consumed(parent, child));
+        }
     }
 
     /// The result if the node has finished.
@@ -739,7 +875,7 @@ pub(crate) fn depend(
                 st.link(parent, id);
                 return Dep {
                     rx,
-                    _edge: EdgeGuard {
+                    edge: EdgeGuard {
                         graph: Arc::clone(graph),
                         parent,
                         child: Some(id),
@@ -790,6 +926,7 @@ pub(crate) fn depend(
                 top: HashMap::new(),
                 rank: rank.clone(),
                 nchild: 0,
+                holds: Holds::default(),
             },
         );
         st.by_key.insert(key, id);
@@ -803,7 +940,7 @@ pub(crate) fn depend(
             st.cancel(id);
             return Dep {
                 rx,
-                _edge: EdgeGuard {
+                edge: EdgeGuard {
                     graph: Arc::clone(graph),
                     parent,
                     child: None,
@@ -829,7 +966,7 @@ pub(crate) fn depend(
         }
         Dep {
             rx,
-            _edge: EdgeGuard {
+            edge: EdgeGuard {
                 graph: Arc::clone(graph),
                 parent,
                 child: Some(id),

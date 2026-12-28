@@ -384,6 +384,13 @@ pub enum Behaviour {
     /// Register the outputs at once, then finish after this long (a
     /// `post-build-hook` running after registration).
     RegisteredThen(Duration),
+    /// The builder exits at once and the grant is dropped, then
+    /// "registration" fails after this long (an FOD hash mismatch), as an
+    /// executor that frees its slot at builder exit would (concern 245).
+    DropThenFail(Duration),
+    /// The builder exits at once and the grant is dropped, then the
+    /// outputs are registered after this long.
+    DropThenOk(Duration),
 }
 
 #[derive(Debug, Default)]
@@ -518,7 +525,7 @@ impl Executor for FakeExecutor {
             done: false,
         };
         async move {
-            let _grant = grant;
+            let mut grant = Some(grant);
             events.send(BuildEvent::Started {
                 machine: String::new(),
             });
@@ -582,6 +589,28 @@ impl Executor for FakeExecutor {
                 Behaviour::Burst(n) => {
                     events.log(vec![b'x'; n]);
                     tokio::time::sleep(Duration::from_secs(1)).await;
+                    RunOutcome::Registered(register(), timings)
+                }
+                Behaviour::DropThenFail(d) => {
+                    drop(grant.take());
+                    if !d.is_zero() {
+                        tokio::time::sleep(d).await;
+                    }
+                    RunOutcome::Failed(
+                        RunFailure::Other(ekabuild_core::BuildFailure {
+                            status: BuildFailureStatus::HashMismatch,
+                            msg: format!(
+                                "hash mismatch in fixed-output derivation '{}'",
+                                job.drv.name
+                            ),
+                            is_non_deterministic: false,
+                        }),
+                        timings,
+                    )
+                }
+                Behaviour::DropThenOk(d) => {
+                    drop(grant.take());
+                    tokio::time::sleep(d).await;
                     RunOutcome::Registered(register(), timings)
                 }
                 Behaviour::RegisteredThen(d) => {

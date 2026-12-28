@@ -268,3 +268,35 @@ fn everything_wanted_is_built() {
         assert_eq!(w.stats().peak.load(Ordering::SeqCst), 2);
     });
 }
+
+/// A latched grant (concern 245, Decision 38): dropping it parks the slot
+/// until the latch goes; `release` frees it at once.
+#[tokio::test(start_paused = true)]
+async fn latched_grants_park_their_slot() {
+    let pool = TokenPool::new(1, 1);
+    let g = pool.acquire(pool.ticket(), Priority::Interactive, 0).await;
+    let (g, latch) = g.latched();
+    drop(g);
+    assert_eq!(pool.in_use(), (1, 1));
+    let pool2 = pool.clone();
+    let waiter = tokio::spawn(async move {
+        let t = pool2.ticket();
+        pool2.acquire(t, Priority::Interactive, 0).await
+    });
+    tokio::task::yield_now().await;
+    assert_eq!(pool.waiting(), 1);
+    drop(latch);
+    let next = waiter.await.unwrap();
+    assert_eq!(pool.in_use(), (1, 1));
+
+    // `release` ignores the latch; a drop after the latch went frees too.
+    let (next, latch) = next.latched();
+    next.release();
+    assert_eq!(pool.in_use(), (0, 0));
+    drop(latch);
+    let g = pool.acquire(pool.ticket(), Priority::Interactive, 0).await;
+    let (g, latch) = g.latched();
+    drop(latch);
+    drop(g);
+    assert_eq!(pool.in_use(), (0, 0));
+}

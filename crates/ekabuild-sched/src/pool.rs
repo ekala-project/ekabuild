@@ -143,18 +143,73 @@ impl Default for Ticket {
 }
 
 /// An admitted build: one slot and [`Grant::cores`] CPU tokens. Dropping
-/// it returns them (the executor drops it when the builder exits).
+/// it returns them, unless the scheduler [latched](Grant::latched) it:
+/// then a drop parks the slot until the [`SlotLatch`] goes too, while
+/// [`Grant::release`] frees it at once (concern 245, Decision 38).
 #[derive(Debug)]
 pub struct Grant {
     pool: Arc<Mutex<PoolState>>,
     cores: u32,
     live: bool,
+    latch: Option<Arc<Mutex<LatchState>>>,
+}
+
+/// The scheduler's side of a [latched](Grant::latched) grant. While it is
+/// alive, dropping the [`Grant`] only parks the slot; dropping the latch
+/// frees a parked slot (and makes later drops of the grant free it at
+/// once). The scheduler keeps it until a failed build's outcome has
+/// reached the goals waiting for it, as upstream releases its slot only
+/// after posting the notifications (`nix:src/libstore/build/goal.cc:88-96`).
+#[derive(Debug)]
+pub struct SlotLatch(Arc<Mutex<LatchState>>);
+
+#[derive(Debug, Default)]
+struct LatchState {
+    /// The latch was dropped: grants release at once.
+    open: bool,
+    parked: Option<Grant>,
+}
+
+impl Drop for SlotLatch {
+    fn drop(&mut self) {
+        let parked = {
+            let mut st = self.0.lock();
+            st.open = true;
+            st.parked.take()
+        };
+        drop(parked);
+    }
 }
 
 impl Grant {
+    fn new(pool: &Arc<Mutex<PoolState>>, cores: u32) -> Self {
+        Self {
+            pool: Arc::clone(pool),
+            cores,
+            live: true,
+            latch: None,
+        }
+    }
+
     /// CPU tokens held, the build's `NIX_BUILD_CORES`.
     pub fn cores(&self) -> u32 {
         self.cores
+    }
+
+    /// Tie the release of this grant to a [`SlotLatch`]: until the latch
+    /// is dropped, dropping the grant (or the executor's run future that
+    /// owns it) parks the slot instead of freeing it.
+    pub fn latched(mut self) -> (Grant, SlotLatch) {
+        let st = Arc::new(Mutex::new(LatchState::default()));
+        self.latch = Some(Arc::clone(&st));
+        (self, SlotLatch(st))
+    }
+
+    /// Free the slot and CPU tokens now, whether or not the grant is
+    /// latched: the local executor calls this once the outputs are
+    /// registered, before the post-build hook (Decision 38).
+    pub fn release(mut self) {
+        self.latch = None;
     }
 }
 
@@ -162,6 +217,14 @@ impl Drop for Grant {
     fn drop(&mut self) {
         if !self.live {
             return;
+        }
+        if let Some(latch) = self.latch.take() {
+            let mut st = latch.lock();
+            if !st.open {
+                st.parked = Some(Grant::new(&self.pool, self.cores));
+                self.live = false;
+                return;
+            }
         }
         self.live = false;
         let pool = Arc::clone(&self.pool);
@@ -198,11 +261,7 @@ fn dispatch(pool: &Arc<Mutex<PoolState>>, st: &mut PoolState) {
         let cores = want.min(share).max(1);
         st.used_slots += 1;
         st.used_cpus += cores;
-        let grant = Grant {
-            pool: Arc::clone(pool),
-            cores,
-            live: true,
-        };
+        let grant = Grant::new(pool, cores);
         if let Err(mut g) = w.tx.send(grant) {
             // The waiter went away; undo without re-entering the lock.
             g.live = false;
@@ -333,11 +392,7 @@ impl TokenPool {
         let cores = want.min(free).max(1);
         st.used_slots += 1;
         st.used_cpus += cores;
-        Grant {
-            pool: Arc::clone(&self.state),
-            cores,
-            live: true,
-        }
+        Grant::new(&self.state, cores)
     }
 
     /// Admit at once if a slot is free and nobody waits, else `None`: a
@@ -354,11 +409,7 @@ impl TokenPool {
         let cores = want.min(free).max(1);
         st.used_slots += 1;
         st.used_cpus += cores;
-        Some(Grant {
-            pool: Arc::clone(&self.state),
-            cores,
-            live: true,
-        })
+        Some(Grant::new(&self.state, cores))
     }
 
     /// Wait for admission. `cores` is the build's effective `cores`

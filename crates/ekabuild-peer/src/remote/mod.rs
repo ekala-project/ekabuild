@@ -919,7 +919,9 @@ impl Core {
             }
             break res;
         };
-        // The builder has exited.
+        // The builder has exited (and the remote has registered the
+        // outputs). The scheduler keeps the slot until this run's outcome
+        // is in (Decision 38): a latched grant only parks it here.
         drop(grant.take());
         self.record_build(&job.drv_path, moved);
         let t = timings(started, Some(&result.timings));

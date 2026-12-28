@@ -356,11 +356,22 @@ pub trait Executor: Send + Sync + 'static {
 
     /// Run `job`. Its inputs are valid at home, or (remote executors) at
     /// a holder named in `job.staging`, which the executor makes present
-    /// first. The executor drops `grant` when the builder exits, so that
-    /// output registration and the post-build hook do not hold a slot.
-    /// The local executor registers the outputs, runs the post-build hook
-    /// and deletes present-but-invalid outputs first, as upstream's local
-    /// builder does. Dropping the future kills the build.
+    /// first. The slot is held through output registration, as upstream
+    /// holds it (Decision 38, concern 245): the scheduler [latches](Grant::latched)
+    /// `grant`, so whenever the executor drops it, the slot stays taken
+    /// until the run's outcome is in, and for a failure until it has
+    /// reached the goals waiting for it (not for a hedged run, M7e, whose
+    /// first run must not keep its slot idle while the race goes on). The local executor registers the
+    /// outputs, then [releases](Grant::release) the grant and runs the
+    /// post-build hook (upstream holds the slot through the hook too; a
+    /// hook building through the daemon must not wait for its own
+    /// build's slot), and deletes present-but-invalid outputs first, as
+    /// upstream's local builder does. A remote executor's slot (the
+    /// machine's `maxJobs`) is likewise held until the remote's result
+    /// and output path infos are in; copying the outputs home is not under
+    /// any slot (lazy, `docs/m5-design.md` §4.2), whereas upstream's
+    /// `build-remote` holds the machine's slot lock through the copy.
+    /// Dropping the future kills the build.
     fn run(&self, job: BuildJob, grant: Grant, events: EventSink)
     -> BoxFuture<'static, RunOutcome>;
 }
