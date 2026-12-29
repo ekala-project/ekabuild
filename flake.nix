@@ -290,7 +290,31 @@
           # the unit's namespace only.
           grep -q '^ReadWritePaths=/nix/store$' $out/ekabuild.service
           grep -q '^BindPaths=/run/ekabuild-store-rw:/nix/store$' $out/ekabuild.service
-          grep -q 'remount,bind,rw /run/ekabuild-store-rw' ${units."ekabuild-store-rw.service".unit}/ekabuild-store-rw.service
+          rw=${units."ekabuild-store-rw.service".unit}/ekabuild-store-rw.service
+          grep -q 'remount,bind,rw /run/ekabuild-store-rw' $rw
+          # Concern 256: the idmapped root-owned view (`ownerStoreView`,
+          # the default here), before sysinit.target, never bounced by a
+          # switch, required by the daemon; no tmpfiles rule on the store.
+          view=${units."ekabuild-store-view.service".unit}/ekabuild-store-view.service
+          cp $view $out/
+          for l in DefaultDependencies=false Requires=ekabuild-store-rw.service X-RestartIfChanged=false \
+                   Type=oneshot RemainAfterExit=true Conflicts=shutdown.target; do
+            grep -qx "$l" $view || { echo "ekabuild-store-view.service lacks $l"; exit 1; }
+          done
+          grep -q '^Before=.*sysinit.target' $view
+          grep -q '^After=.*ekabuild-store-rw.service' $view
+          grep -q '^ExecStart=.*ekabuild-store-view start$' $view
+          grep -q '^ExecStop=.*ekabuild-store-view stop$' $view
+          grep -qx 'DefaultDependencies=false' $rw
+          grep -qx 'X-RestartIfChanged=false' $rw
+          grep -q '^Requires=.*ekabuild-store-view.service' $out/ekabuild.service
+          grep -q '^After=.*ekabuild-store-view.service' $out/ekabuild.service
+          script=$(sed -n 's/^ExecStart=\(.*\) start$/\1/p' $view)
+          grep -q 'X-mount.idmap=' $script
+          grep -q 'make-private' $script
+          ${pkgs.bash}/bin/bash -n $script
+          test "${toString units."ekabuild-store-view.service".wantedBy}" = sysinit.target
+          ! grep -q '^d /nix/store ' ${pkgs.writeText "tmpfiles-rules" (nixpkgs.lib.concatLines eval.config.systemd.tmpfiles.rules)}
         '';
 
       # M7a WP4: `buildUsers = "subuid"` with AppArmor and the roots daemon

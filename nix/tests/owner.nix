@@ -41,6 +41,11 @@
 #    --repair` through ekabuild (paths the C++ GC removed are invalidated),
 #    and build again, locally and remotely.
 #
+# Owner mode runs with the module's default `ownerStoreView = "idmapped"`
+# (concern 256): outside the daemon the store shows as root:root, on disk
+# (`/run/ekabuild-store-rw`, the daemon's namespace) it is the daemon
+# user's; the rollback's switch removes the view before the `chown`.
+#
 # Needs KVM: `nix build .#checks.<system>.vm-owner -L`.
 {
   lib,
@@ -219,6 +224,31 @@ testers.runNixOSTest {
       def du(path):
           return int(home.succeed(f"(du -sb {path} 2>/dev/null || echo 0) | cut -f1").split()[0])
 
+      def top_store_opts():
+          # Per-mount options of the topmost mount on /nix/store.
+          return home.succeed("awk '$5 == \"/nix/store\" { o = $6 } END { print o }' /proc/self/mountinfo").strip()
+
+      def owners(paths, base="/nix/store"):
+          names = " ".join(base + "/" + p.split("/")[-1] for p in paths)
+          return set(home.succeed(f"stat -c %U:%G {names}").split())
+
+      def view_checks(paths):
+          # Concern 256: the idmapped read-only view shows the daemon's
+          # files as root's to root and users; on disk (the daemon's
+          # writable view) they are the daemon user's.
+          opts = top_store_opts().split(",")
+          assert "idmapped" in opts and "ro" in opts, opts
+          assert owners(paths) == {"root:root"}, owners(paths)
+          names = " ".join(paths)
+          assert home.succeed(f"su alice -c 'stat -c %U:%G {names}'").split() == ["root:root"] * len(paths)
+          assert owners(paths, "/run/ekabuild-store-rw") == {"ekabuild:ekabuild"}, owners(paths, "/run/ekabuild-store-rw")
+          pid = home.succeed("systemctl show -p MainPID --value ekabuild.service").strip()
+          if pid != "0":
+              got = home.succeed(f"nsenter -t {pid} -m stat -c %U:%G {names}").split()
+              assert got == ["ekabuild:ekabuild"] * len(paths), got
+          home.succeed("systemctl is-active ekabuild-store-view.service")
+          home.fail("touch /nix/store/.root-write-test")
+
       def nix_db_digest():
           # Contents of C++'s DB and WAL (Decision 12: ekabuild never writes them).
           return home.succeed("cd /nix/var/nix/db && sha256sum db.sqlite; sha256sum db.sqlite-wal 2>/dev/null || true")
@@ -308,7 +338,7 @@ testers.runNixOSTest {
       with subtest("takeover: chown, switch, import, fence"):
           takeover()
           owner_checks(cpp_rooted)
-          home.succeed(f"test \"$(stat -c %U {cpp_rooted})\" = ekabuild")
+          view_checks([cpp_rooted])
 
       with subtest("owner era: local, remote (concern 170) and untrusted builds"):
           eka_local = build("ekaLocal", root="/var/lib/owner-roots/eka-local")
@@ -318,8 +348,8 @@ testers.runNixOSTest {
           # builder's store.)
           builder.succeed(f"test -e {eka_remote}")
           builder.fail(f"test -e {eka_local}")
-          for p in [eka_local, eka_remote]:
-              home.succeed(f"test \"$(stat -c %U {p})\" = ekabuild")
+          # New outputs show as root's at once, outside the daemon.
+          view_checks([eka_local, eka_remote])
           info = json.loads(must(f"nix path-info --json {eka_remote}"))
           sigs = (info[eka_remote] if isinstance(info, dict) else info[0])["signatures"]
           assert any(s.startswith("builder-1:") for s in sigs), sigs
@@ -402,10 +432,19 @@ testers.runNixOSTest {
           home.succeed(f"{BASE}/bin/switch-to-configuration test >&2")
           home.fail("systemctl is-active ekabuild.service")
           assert big_lock_holders() == [], big_lock_holders()
+          # The switch removed the idmapped view (and the writable one):
+          # the store shows its real owner until the chown.
+          assert "idmapped" not in top_store_opts().split(","), top_store_opts()
+          home.fail("systemctl is-active ekabuild-store-view.service ekabuild-store-rw.service")
+          home.fail("mountpoint -q /run/ekabuild-store-rw")
+          assert owners([eka_local, cpp_rooted]) == {"ekabuild:ekabuild"}, owners([eka_local, cpp_rooted])
           home.succeed(
               rw_store(f"chown -R root:root /nix/store && chown {store_owner} /nix/store && chmod 1775 /nix/store"),
               "chown -R --from=ekabuild root:root /nix/var/nix",
           )
+          assert owners([eka_local, cpp_rooted, eka_ca]) == {"root:root"}, owners([eka_local, cpp_rooted, eka_ca])
+          assert home.succeed("stat -c %U:%G /nix/store").strip() == store_owner
+          home.fail("find /nix/store -xdev ! -user root -print -quit | grep .")
           home.succeed(f"nix-store --load-db < {export}/validity.dump")
           print(must(f"nix store copy-sigs --all -s file://{export}/cache 2>&1"))
           # --load-db drops the CA fields of ekabuild-era paths: C++ does
@@ -464,6 +503,7 @@ testers.runNixOSTest {
           must(f"nix path-info {cpp_window} {on_eka} {eka_local} >&2")
           home.fail(f"nix path-info {eka_remote} 2>/dev/null")
           owner_checks(cpp_rooted)
+          view_checks([cpp_window, on_eka, eka_local])
           again = build("ekaRemote", extra="--argstr salt again")
           builder.succeed(f"test -e {again}")
           local = build("ekaLocal", extra="--argstr salt again")

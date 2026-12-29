@@ -16,23 +16,27 @@
 # - the caches serve an ekabuild-era path and no longer serve a C++-era
 #   path ekabuild collected (harmonia 3.x reads C++'s frozen db.sqlite
 #   directly: the known failure, concern 255, asserted so a change shows);
-# - programs that check the owner of store files they read: OpenSSH (so
-#   `nix copy` *from* the owner fails before connecting) and logrotate fail,
-#   sudo works (concern 256, asserted); then a prototype fix, an idmapped
-#   read-only view of /nix/store (daemon uid/gid -> 0) over which they all
-#   work while the daemon writes through its own unmapped view;
+# - programs that check the owner of store files they read: OpenSSH (root
+#   and users, so `nix copy` *from* the owner) and logrotate work over the
+#   module's default idmapped view (`ownerStoreView = "idmapped"`, concern
+#   256: the store shows as root:root to root and users, new paths at once,
+#   while the daemon's namespace and `/run/ekabuild-store-rw` show the
+#   daemon user); in a mount namespace without the view they fail (the
+#   control), sudo works either way;
 # - `cachix watch-store`'s trigger: `<path>.lock` removed once the path is
 #   valid, for builds, adds and copies (an inotify watcher);
 # - `nix copy` to and from `client` (a stock NixOS) over ssh-ng:// and
 #   ssh://, both directions (unsigned paths need --no-check-sigs, as in
 #   the C++-era control);
 # - `nix-store --optimise`, `--verify --check-contents`, `nix why-depends`,
-#   `nix path-info --closure-size`, `nix profile install` (root, and alice
+#   `nix path-info --closure-size`, substitution from a signed `file://`
+#   cache, `nix profile install` (root, and alice
 #   in her 0700 home), a legacy `profiles/per-user/alice` profile, Hydra's
 #   regular-file GC roots, `nix-collect-garbage -d`;
 # - `nixos-rebuild switch`'s steps (`nix-env -p .../profiles/system --set`,
 #   `switch-to-configuration boot`) into the owner configuration, a reboot
-#   into it (tmpfiles on the daemon-owned layout), and the caches again.
+#   into it (tmpfiles on the daemon-owned layout, the view mounted again
+#   before sysinit.target), and the caches and ssh again.
 #
 # Needs KVM: `nix build .#checks.<system>.vm-owner-tooling -L`.
 {
@@ -297,22 +301,62 @@ testers.runNixOSTest {
               record(s, era, ok[s], f"{path}: narinfo={'yes' if ni else 'no'} signed={signed} fetched={got} {out.strip()[-200:] if not got else ""}")
           return ok
 
-      def strict_owner_tools(era):
+      def strict_owner_tools(era, without_view=False):
           # Programs that refuse files in /nix/store not owned by root:
           # OpenSSH (an `Include`d config file; NixOS includes systemd's
           # ssh-proxy config from the store), logrotate (its config); sudo
-          # (plugin owner checks) as a control that passes.
+          # (plugin owner checks) as a control that passes. `without_view`:
+          # in a mount namespace where the idmapped view is unmounted, so
+          # the store shows its real owner (the daemon user).
+          def run(cmd):
+              if without_view:
+                  cmd = "unshare -m sh -c " + shlex.quote("umount -l /nix/store && " + cmd)
+              return home.execute(cmd + " </dev/null 2>&1")
           res = {}
-          rc, out = home.execute("ssh -o BatchMode=yes root@client true </dev/null 2>&1 | tr -d '\\r'; exit ''${PIPESTATUS[0]}")
-          res["ssh (root)"] = (rc == 0, out.strip()[-200:])
-          rc, out = home.execute("su - alice -c 'sudo -n true' </dev/null 2>&1")
+          rc, out = run("ssh -o BatchMode=yes root@client true")
+          res["ssh (root)"] = (rc == 0, out.replace("\r", "").strip()[-200:])
+          # A user's ssh reads the same system config (`-G`: parse only).
+          rc, out = run("su - alice -c 'ssh -G client >/dev/null'")
+          res["ssh (user)"] = (rc == 0, out.strip()[-200:])
+          rc, out = run("su - alice -c 'sudo -n true'")
           res["sudo"] = (rc == 0, out.strip()[-200:])
-          rc, _ = home.execute("systemctl start logrotate.service")
-          out = home.succeed("journalctl -b -u logrotate.service --no-pager | tail -n 3")
+          if without_view:
+              # The unit's own command line, in the namespace.
+              cmd = home.succeed("systemctl show -P ExecStart logrotate.service | sed -n 's/.*argv\\[\\]=\\([^;]*\\);.*/\\1/p'").strip()
+              rc, out = run(cmd)
+          else:
+              rc, _ = home.execute("systemctl start logrotate.service")
+              out = home.succeed("journalctl -b -u logrotate.service --no-pager | tail -n 3")
           res["logrotate"] = (rc == 0, out.strip()[-200:])
           for k, (ok, d) in res.items():
-              record(k, era, ok, d)
+              record(k + (" (no view)" if without_view else ""), era, ok, d)
           return {k: ok for k, (ok, _) in res.items()}
+
+      def top_store_opts():
+          # Per-mount options of the topmost mount on /nix/store.
+          return home.succeed("awk '$5 == \"/nix/store\" { o = $6 } END { print o }' /proc/self/mountinfo").strip()
+
+      def owners(paths, base="/nix/store"):
+          names = " ".join(base + "/" + p.split("/")[-1] for p in paths)
+          return home.succeed(f"stat -c %U:%G {names}").split()
+
+      def view_checks(paths):
+          # Concern 256: the read-only idmapped view shows the daemon's
+          # files as root's, to root and to users; on disk (the daemon's
+          # writable view, and its namespace) they are the daemon user's.
+          opts = top_store_opts().split(",")
+          assert "idmapped" in opts and "ro" in opts, opts
+          home.succeed("systemctl is-active ekabuild-store-view.service")
+          n = len(paths)
+          assert owners(paths) == ["root:root"] * n, owners(paths)
+          names = " ".join(paths)
+          assert home.succeed(f"su - alice -c 'stat -c %U:%G {names}'").split() == ["root:root"] * n
+          assert owners(paths, "/run/ekabuild-store-rw") == ["ekabuild:ekabuild"] * n, owners(paths, "/run/ekabuild-store-rw")
+          pid = home.succeed("systemctl show -p MainPID --value ekabuild.service").strip()
+          if pid != "0":
+              got = home.succeed(f"nsenter -t {pid} -m stat -c %U:%G {names}").split()
+              assert got == ["ekabuild:ekabuild"] * n, got
+          home.fail("touch /nix/store/.root-write-test")
 
       def big_lock_holders():
           ino = home.succeed("stat -c %i /nix/var/nix/db/big-lock").strip()
@@ -387,6 +431,11 @@ testers.runNixOSTest {
           assert " 0 failed" in out, out
           home.succeed(f"{SPEC}/bin/switch-to-configuration test >&2")
           owner_up()
+          # The switch mounted the root-owned view (before the daemon's
+          # namespace was made).
+          view_checks([cpp_rooted, cpp_added])
+          print(home.succeed("findmnt -o TARGET,SOURCE,PROPAGATION,VFS-OPTIONS -T /nix/store; findmnt -o TARGET,PROPAGATION,VFS-OPTIONS /run/ekabuild-store-rw; stat -c '%n %U:%G %a' /nix/store /run/ekabuild-store-rw"))
+          print(home.succeed("journalctl -b -u ekabuild-store-view.service --no-pager"))
           home.succeed("systemctl start nix-serve.service harmonia1.service")
           legacy_after = home.succeed("stat -c '%n %U:%G %a' /nix/var/nix/profiles/per-user/alice /nix/var/nix/gcroots/per-user/alice /nix/var/nix/gcroots/hydra")
           assert legacy_after == legacy_before, (legacy_before, legacy_after)
@@ -395,8 +444,9 @@ testers.runNixOSTest {
       with subtest("owner era: building, profiles, roots"):
           eka = build(home, "eka", root="/var/lib/eka")
           eka_top = build(home, "eka-top", dep=eka, root="/var/lib/eka-top")
-          home.succeed(f"test \"$(stat -c %U {eka})\" = ekabuild")
           eka_added = must(home, "echo eka-added > /tmp/eka-added && nix-store --add /tmp/eka-added").strip()
+          # New paths show as root's to others at once.
+          view_checks([eka, eka_top, eka_added])
           # nix profile, as root (profiles/per-user/root) and as alice
           # (~/.local/state, 0700 home: the roots daemon resolves it).
           prof_root = build(home, "prof-root")
@@ -449,15 +499,27 @@ testers.runNixOSTest {
           before = home.succeed(f"stat -c %i {eka}/same {eka_top}/same").split()
           out = must(home, "nix-store --optimise 2>&1")
           print(out)
-          after = home.succeed(f"stat -c '%i %U %a %h' {eka}/same {eka_top}/same").splitlines()
+          rw = "/run/ekabuild-store-rw"
+          after = home.succeed(f"stat -c '%i %U %a %h' {rw}/{eka.split('/')[-1]}/same {rw}/{eka_top.split('/')[-1]}/same").splitlines()
           print(before, after)
           assert after[0].split()[0] == after[1].split()[0], after
           assert after[0].split()[1:3] == ["ekabuild", "444"], after
-          home.succeed("test \"$(stat -c %U /nix/store/.links)\" = ekabuild")
+          home.succeed(f"test \"$(stat -c %U {rw}/.links)\" = ekabuild")
+          # ...shown as root's outside.
+          assert home.succeed(f"stat -c %U:%G {eka}/same /nix/store/.links").split() == ["root:root"] * 2
           record("nix-store --optimise", "owner", True, f"{after[0]}")
           out = must(home, "nix-store --verify --check-contents 2>&1")
           assert "modified" not in out and "error" not in out.lower(), out
           record("nix-store --verify --check-contents", "owner", True)
+          # Substitution by ekabuildd from a signed file:// cache.
+          sub = build(home, "subst")
+          must(home, f"nix copy --to 'file:///var/lib/tooling-cache?secret-key=/etc/tooling/cache.sec' {sub} >&2")
+          must(home, f"nix-store --delete {sub} >&2")
+          home.fail(f"test -e {sub}")
+          must(home, f"nix-store -r {sub} --option substituters file:///var/lib/tooling-cache >&2")
+          view_checks([sub])
+          must(home, f"nix-store --verify-path {sub}")
+          record("substitution (file:// cache)", "owner", True)
 
       with subtest("owner era: binary caches"):
           ok = caches_serve("owner", eka)
@@ -488,56 +550,45 @@ testers.runNixOSTest {
           rc, out = client.execute(f"nix copy --to ssh-ng://root@home {c1} 2>&1")
           assert rc != 0 and "lacks a signature by a trusted key" in out, (rc, out)
           must(client, f"nix copy --no-check-sigs --to ssh-ng://root@home {c1} >&2")
-          home.succeed(f"test \"$(stat -c %U {c1})\" = ekabuild")
+          view_checks([c1])
           must(home, f"nix path-info {c1} >&2")
           record("nix copy --to ssh-ng://<owner>", "owner", True)
           # home -> client over ssh://: home's `nix-store --serve`.
           must(client, f"nix copy --no-check-sigs --from ssh://root@home {eka_top} >&2")
           client.succeed(f"test -e {eka}/name && nix-store --verify-path {eka_top}")
           record("nix copy --from ssh://<owner>", "owner", True)
-          # home as the client: to and from a stock store.
-          # ...fails before any ekabuild code runs: root's ssh refuses its
-          # config (below).
-          rc, out = home.execute(f"nix copy --no-check-sigs --to ssh-ng://root@client {cpp_rooted} </dev/null 2>&1")
-          assert rc != 0 and "failed to start SSH connection" in out, out
+          # home as the client: to and from a stock store (root's ssh reads
+          # its store-linked config through the root-owned view).
+          for cmd in [f"nix copy --no-check-sigs --to ssh-ng://root@client {cpp_rooted}",
+                      f"nix copy --no-check-sigs --from ssh://root@client {c2}",
+                      f"nix copy --no-check-sigs --from ssh-ng://root@client {c2}"]:
+              must(home, f"{cmd} </dev/null >&2")
+              record(f"home (owner) as client: {cmd.split(' ')[3]} {cmd.split(' ')[4]}", "owner", True)
+          client.succeed(f"nix-store --verify-path {cpp_rooted}")
+          view_checks([c2])
 
       with subtest("owner era: programs that want root-owned store files"):
           ok = strict_owner_tools("owner")
           print(ok)
-          # The known failures (privilege-model §6.1, concern 256).
-          assert not ok["ssh (root)"] and not ok["logrotate"] and ok["sudo"], ok
-
-      with subtest("owner era: an idmapped /nix/store view (prototype)"):
-          def idmap_prototype():
-              # Present the daemon user's files as root's on the system's view of
-              # /nix/store (on-disk uid/gid 400 -> 0), as upstream's layout; the
-              # daemon keeps its own unmapped writable view (ekabuild-store-rw).
-              home.succeed("mount --make-private /run/ekabuild-store-rw")
-              home.succeed("mount --bind -o ro,X-mount.idmap='u:400:0:1 g:400:0:1' /nix/store /nix/store")
-              print(home.succeed(f"findmnt -o TARGET,PROPAGATION,OPTIONS -T /nix/store; findmnt -o TARGET,PROPAGATION,OPTIONS -T /run/ekabuild-store-rw; stat -c '%n %U:%G %a' /nix/store {eka} {eka}/name"))
-              home.succeed(f"test \"$(stat -c %U:%G {eka}/name)\" = root:root")
-              ok = strict_owner_tools("owner, idmapped store view")
-              # A running daemon's namespace receives the new mount over its
-              # writable /nix/store (propagation): its namespace must be set
-              # up after the idmapped view, as a unit ordered after it would.
-              home.succeed("systemctl restart ekabuild.service")
-              must(home, "nix store ping >&2")
-              # The daemon still writes through its own view.
-              idm = build(home, "idmapped")
-              home.succeed(f"test \"$(stat -c %U {idm}/name)\" = root")
-              pid = home.succeed("systemctl show -p MainPID --value ekabuild.service").strip()
-              print(home.succeed(f"nsenter -t {pid} -m stat -c '%n %U' /nix/store/ {idm}"))
-              must(home, "nix-store --verify --check-contents >&2")
-              for cmd in [f"nix copy --no-check-sigs --to ssh-ng://root@client {cpp_rooted}",
-                          f"nix copy --no-check-sigs --from ssh://root@client {c2}",
-                          f"nix copy --no-check-sigs --from ssh-ng://root@client {c2}"]:
-                  rc, out = home.execute(f"{cmd} </dev/null 2>&1 | tr -d '\\r\\033'; exit ''${{PIPESTATUS[0]}}")
-                  record(f"home (owner, idmapped view) as client: {cmd.split(' ')[3]} {cmd.split(' ')[4]}", "owner", rc == 0, out.strip()[-300:])
-              client.succeed(f"nix-store --verify-path {cpp_rooted}")
-              home.succeed(f"test \"$(nsenter -t {pid} -m stat -c %U {c2})\" = ekabuild")
-              assert all(ok.values()), ok
-          idmap_prototype()
+          # Concern 256, fixed by the idmapped view: all work.
+          assert all(ok.values()), ok
+          # The control: without the view (a private mount namespace with it
+          # unmounted) they refuse the daemon-owned store files.
+          ok = strict_owner_tools("owner", without_view=True)
+          print(ok)
+          assert not ok["ssh (root)"] and not ok["ssh (user)"] and not ok["logrotate"] and ok["sudo"], ok
+          rc, out = home.execute("unshare -m sh -c 'umount -l /nix/store && ssh -G client' 2>&1 >/dev/null")
+          assert "Bad owner or permissions" in out, out
           record("idmapped /nix/store view (concern 256)", "owner", True)
+
+      with subtest("owner era: the view across daemon restarts"):
+          # A restarted daemon's namespace is made with the view below its
+          # own writable bind: it still writes, and others see root.
+          home.succeed("systemctl restart ekabuild.service")
+          must(home, "nix store ping >&2")
+          idm = build(home, "idmapped")
+          view_checks([idm])
+          must(home, "nix-store --verify --check-contents >&2")
 
       with subtest("owner era: cachix watch-store's trigger"):
           # Built, added, copied in over ssh-ng:// and ssh://: each path's
@@ -559,13 +610,22 @@ testers.runNixOSTest {
           print(out)
           assert "nsafe path transition" not in out, out
           print(home.succeed("systemctl --failed --no-legend || true"))
-          home.fail("systemctl is-failed ekabuild.service ekabuild-roots.socket ekabuild-store-rw.service")
+          home.fail("systemctl is-failed ekabuild.service ekabuild-roots.socket ekabuild-store-rw.service ekabuild-store-view.service systemd-tmpfiles-setup.service")
+          # The view is back from early boot, before the daemon's namespace.
+          print(home.succeed("journalctl -b -u ekabuild-store-view.service -u ekabuild-store-rw.service --no-pager; systemd-analyze critical-chain ekabuild-store-view.service || true"))
+          view_checks([cpp_rooted, eka, c1])
+          ok = strict_owner_tools("owner, after reboot")
+          assert all(ok.values()), ok
           must(home, "nix-store --gc >&2")
           for p in [cpp_rooted, eka, eka_top, prof_root, prof_alice, legacy, hydra_out, spec]:
               home.succeed(f"test -e {p}")
           after_reboot = build(home, "after-reboot")
           for s in ["nix-serve.service", "harmonia1.service", "harmonia.socket"]:
               home.wait_for_unit(s)
+          view_checks([after_reboot])
+          # ssh from the owner after the reboot.
+          must(home, f"nix copy --no-check-sigs --to ssh-ng://root@client {after_reboot} </dev/null >&2")
+          client.succeed(f"nix-store --verify-path {after_reboot}")
           ok = caches_serve("owner, after reboot", after_reboot, servers=("nix-serve", "harmonia1"))
           assert all(ok.values()), ok
           print(home.succeed("stat -c '%n %U:%G %a' /nix/store /nix/var/nix /nix/var/nix/profiles /nix/var/nix/gcroots /nix/var/nix/gcroots/booted-system"))

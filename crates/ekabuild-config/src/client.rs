@@ -171,25 +171,18 @@ pub fn apply_client_options(
     s.keep_failed = opts.keep_failed;
     s.keep_going = opts.keep_going;
     s.fallback = opts.try_fallback;
-    // Decision 40 (c) (replaces Decision 28): a trusted client's
-    // `max-jobs` is its request's share of the daemon-wide pool, at most
-    // N local builds at once and N as its weight when slots are contended
-    // (`ekabuild-sched` pool docs); it is clamped to the daemon's below,
-    // so it can never raise the global limit. C++ clients always send the
-    // fixed field (their own `max-jobs`, default 1; `remote-store.cc:150`
-    // erases it from the overrides map), so a trusted client gets exactly
-    // the per-request limit upstream's `Worker` would apply. An untrusted
-    // client's value is ignored (Decision 40 (c); upstream applies the
-    // fixed field for every client, `daemon.cc:241`, and restricts only
-    // the overrides map), except 0, which only takes local builds away
-    // ("no local builds", Decision 22).
-    s.max_jobs = if opts.max_build_jobs == 0 {
-        0
-    } else if trusted {
-        sat32(opts.max_build_jobs)
-    } else {
-        daemon.max_jobs
-    };
+    // Decision 40 (c) (replaces Decision 28; corrected 2026-12-28): a
+    // client's `max-jobs` is its request's share of the daemon-wide pool,
+    // at most N local builds at once and N as its weight when slots are
+    // contended (`ekabuild-sched` pool docs); it is clamped to the
+    // daemon's below, so it can never raise the global limit. As upstream,
+    // the fixed field applies for every client, trusted or not
+    // (`nix:src/libstore/daemon.cc:241`); only the overrides map is
+    // restricted. C++ clients always send it (their own `max-jobs`,
+    // default 1; `remote-store.cc:150` erases it from the overrides map),
+    // so every client gets exactly the per-request limit upstream's
+    // `Worker` would apply; 0 means no local builds (Decision 22).
+    s.max_jobs = sat32(opts.max_build_jobs);
     // `time_t` on the daemon side.
     s.max_silent_time = i64::try_from(opts.max_silent_time).unwrap_or(i64::MAX);
     s.cores = sat32(opts.build_cores);
@@ -398,8 +391,8 @@ mod tests {
         assert!(s.settings.keep_failed && s.settings.keep_going && s.settings.fallback);
         assert!(!s.settings.substitute);
         assert_eq!(
-            s.settings.max_jobs, 8,
-            "an untrusted client's non-zero max-jobs is ignored (Decision 40 (c))"
+            s.settings.max_jobs, 3,
+            "an untrusted client's max-jobs is its share, as upstream (Decision 40 (c))"
         );
         assert_eq!(s.settings.cores, 2);
         assert_eq!(s.settings.max_silent_time, 60);
@@ -637,21 +630,19 @@ mod tests {
     fn decision_22_max_jobs() {
         let d = daemon();
         let mut o = opts(&[]);
-        // Untrusted: the fixed field's non-zero values are ignored
-        // (Decision 40 (c)); the request gets the daemon's max-jobs.
-        for v in [1, 2, 100] {
-            o.max_build_jobs = v;
-            let s = apply_client_options(&d, &o, false);
-            assert_eq!(s.settings.max_jobs, 8);
-            assert!(s.ignored.is_empty());
-            assert!(!s.local_builds_disabled());
-        }
-        // Trusted: the fixed field is the request's share, clamped to the
-        // daemon's (a `-j1` C++ client gets 1).
-        for (v, want) in [(1, 1), (3, 3), (8, 8), (100, 8)] {
-            o.max_build_jobs = v;
-            let s = apply_client_options(&d, &o, true);
-            assert_eq!(s.settings.max_jobs, want, "trusted -j{v}");
+        // Trusted or not, the fixed field is the request's share, clamped
+        // to the daemon's (a `-j1` C++ client gets 1), as upstream applies
+        // it for every client (Decision 40 (c), corrected 2026-12-28).
+        for trusted in [false, true] {
+            for (v, want) in [(1, 1), (2, 2), (3, 3), (8, 8), (100, 8)] {
+                o.max_build_jobs = v;
+                let s = apply_client_options(&d, &o, trusted);
+                assert_eq!(s.settings.max_jobs, want, "trusted {trusted} -j{v}");
+                assert!(!s.local_builds_disabled());
+                let clamped =
+                    (v > 8).then_some(("max-jobs", &IgnoreReason::Clamped { effective: 8 }));
+                assert_eq!(reasons(&s), clamped.into_iter().collect::<Vec<_>>());
+            }
         }
         // `auto` is the daemon's max-jobs, whatever the CPU count.
         let s = apply_client_options(&d, &opts(&[("max-jobs", "auto")]), true);
@@ -680,7 +671,10 @@ mod tests {
         assert!(s.local_builds_disabled());
         // Untrusted: the map entry is restricted, the fixed field applies.
         let s = apply_client_options(&d, &opts(&[("max-jobs", "0")]), false);
-        assert_eq!(s.settings.max_jobs, 8);
+        assert_eq!(s.settings.max_jobs, 1);
+        assert_eq!(reasons(&s), [("max-jobs", &IgnoreReason::Restricted)]);
+        let s = apply_client_options(&d, &opts(&[("max-jobs", "auto")]), false);
+        assert_eq!(s.settings.max_jobs, 1);
         assert_eq!(reasons(&s), [("max-jobs", &IgnoreReason::Restricted)]);
         // A daemon with max-jobs = 0 stays at 0.
         let mut d0 = d.clone();
@@ -696,12 +690,15 @@ mod tests {
         {
             d.cores = daemon_cores;
             o.build_cores = client;
-            let s = apply_client_options(&d, &o, true);
-            assert_eq!(
-                u64::from(s.settings.cores),
-                want,
-                "client {client} daemon {daemon_cores}"
-            );
+            // The fixed field, as upstream, for every client.
+            for trusted in [false, true] {
+                let s = apply_client_options(&d, &o, trusted);
+                assert_eq!(
+                    u64::from(s.settings.cores),
+                    want,
+                    "client {client} daemon {daemon_cores} trusted {trusted}"
+                );
+            }
         }
         d.cores = 4;
         let s = apply_client_options(&d, &opts(&[("cores", "32")]), true);

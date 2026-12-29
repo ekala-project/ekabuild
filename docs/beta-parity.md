@@ -27,7 +27,9 @@ Classes:
 - **X (stale):** already fixed or obsolete. The row can be closed.
 
 Counts: **B 7 existing rows + 4 new = 11 rows** (13 B items, since 25 splits
-into three), **N 18 + 5 new**, **D 84**, **X 7**.
+into three), **N 18 + 5 new**, **D 84**, **X 7**. Found after the triage
+(owner-mode tooling, `vm-owner-tooling`): 256 (B, fixed 2026-12-28) and
+255 (N, decided 2026-12-28).
 
 ## 1. Definition of beta parity (exit criteria)
 
@@ -72,6 +74,17 @@ into three), **N 18 + 5 new**, **D 84**, **X 7**.
 | 12 | 235 | **Done (2026-12-28) except CAS byte progress (N: 235).** Substitution progress: no `resProgress` on the worker-level `actCopyPaths` and no `resSetExpected` totals, so the progress bar has no "x/y copied, N MiB DL". No `actFileTransfer`, no byte progress for CAS downloads, and warnings from other threads are not captured. | Port `Worker::updateProgress`: count substitutions per request, and send `setExpected(actCopyPath)` from the `QueryMissing` sizes and `setExpected(actFileTransfer)`. Nest `actFileTransfer` under `actCopyPath`. | S–M | none |
 | 13 | 99 | The nixpkgs leaf sample has 83 packages, not the design's ~200 (exit criterion 2). | Extend `conformance/difftest/nixpkgs-sample.nix` and run `nix run .#difftest-nixpkgs`. | M | network; another agent is working on the nixpkgs difftest |
 
+Found after the triage: **256** (B for owner mode on NixOS): the OpenSSH
+client (root and users, so `nix copy` and remote builds *from* the machine)
+and logrotate refuse store files not owned by root, and the daemon user owns
+them (Decision 23). **Fixed 2026-12-28** (user decision): the module's
+`ownerStoreView = "idmapped"` (the default in owner mode on `/nix/store`,
+kernel ≥ 5.12) mounts a read-only idmapped view of the store early in boot
+that shows the daemon's files as `root:root` to everything but ekabuildd,
+which writes through its own unmapped view. Tested in `vm-owner-tooling`
+(ssh, logrotate, builds, substitution, GC, optimise, verify, a reboot) and
+`vm-owner` (takeover, rollback, forward again).
+
 The exit criteria also need the suite items in §1: `orchestrator-post-hook`
 (item 5). The four `local-store-only` xfails stay as known differences
 (N: 69).
@@ -96,7 +109,7 @@ blocks.
 | 66 | Activities: `expected` in `actBuilds` ("x/y built") counts builds once seen waiting or running; upstream counts `DerivationGoal`s from their creation (also of outputs then substituted), so it shows e.g. `0/3` where ekabuildd shows `0/1`, and may end at `2/3` where ekabuildd ends at `2/2`. `actCopyPaths` counts downloads from their start. Everything else in the activity tree matches upstream (`conformance/activity`, flake check `activity-ekabuild`). |
 | 235 | A failed HTTP transfer (a narinfo 404) shows no `actFileTransfer` (upstream: one or none, depending on timing). CAS (chunked) downloads, off by default, show no byte progress. |
 | 76 | GC progress lines (`finding garbage collector roots...`, `deleting garbage...`, the hard-linking note) go to the daemon log, not the client. |
-| 86 | Fixed by Decision 40 (c): a trusted client's `-jN` is a per-request share of the daemon-wide pool (at most N local builds, contended slots in proportion to N); `build.sh`'s `-j1` block passes without the harness restart. Remaining difference: an untrusted client's N > 0 is ignored (upstream applies the fixed `SetOptions` field for every client), and a build several requests share counts against only one of them (the one with the lowest `used / N`). |
+| 86 | Fixed by Decision 40 (c): a client's `-jN` is a per-request share of the daemon-wide pool (at most N local builds, contended slots in proportion to N); `build.sh`'s `-j1` block passes without the harness restart. As upstream, the fixed `SetOptions` fields (`max-jobs`, `cores`, …) apply for untrusted clients too (corrected 2026-12-28; `nix:src/libstore/daemon.cc:235-245`), only the overrides map is restricted. Remaining difference: a build several requests share counts against only one of them (the one with the lowest `used / N`). |
 | 141 | Placement choices for remote builders. A `--check` of an output held only on a remote builder (h) is untested. (j) is fixed (`ekabuild-sched/src/msg.rs`). |
 | 151 | A relocated-store `--stdio` server serves one option set at a time. Sessions with other options wait up to 300 s. |
 | 165 | Two lock tables: a client add or remote import of a floating-CA path can race a local registration of the same path (`ca-derivations` only, an experimental feature). |
@@ -108,6 +121,7 @@ blocks.
 | 252 (new) | Settings parsed but ignored or different: `download-speed`, `user-agent-suffix`, `http2`/`http3`, `build-hook` (empty does not disable offloading), `build-poll-interval`, `auto-allocate-uids`/`start-id`/`id-count` (replaced by `build-uid-broker`), `allow-symlinked-store`, `warn-large-path-threshold`, `plugin-files`. In builtins, `download-attempts` is read under its alias, not its canonical key, so it is always 5. Client `connect-timeout` and other transfer overrides do not reach substitution. `builders-use-substitutes` is daemon-wide. |
 | 253 (new) | `ekabuildd` CLI: upstream's LegacyArgs flags (`-j`, `--cores`, `--timeout`, `-K`, `--<setting>`, `--extra-<setting>`, …) are rejected. `--store` takes only local or daemon stores, and the nix.conf `store` setting is not read. The store-URI parameter `read-only` (and `trusted`, `priority`, `path-info-cache-size`, …) is warned about and ignored, so `--store 'local?read-only=true'` serves read-write. |
 | 25 (c) | `s3://`: SSO profiles and role assumption from a profile (`role_arn` with `source_profile` or `credential_source`) are not implemented (a warning, then the next provider; upstream's aws-c-auth supports both). Static credentials are re-read per request (upstream: once per process). A narinfo `URL` with a query keeps the cache's S3 parameters (upstream then drops them and falls back to `us-east-1` on AWS). |
+| 255 | harmonia ≥ 3 (`services.harmonia` in current nixpkgs) cannot serve an owner-mode store: it reads C++ Nix's `db.sqlite` itself, which ekabuild never writes (Decision 12), so ekabuild-era paths are missing and collected paths keep stale narinfos. Workaround: nix-serve (`services.nix-serve`) or harmonia 1.x, which ask the daemon (both tested in `vm-owner-tooling`). Decided as a known difference (user, 2026-12-28). |
 | 254 (new) | Default `extra-platforms` lacks upstream's `x86_64-v{1..4}-linux` levels. Default `system-features` lacks `uid-range` (accepted only with `subuid`). |
 
 ## 4. D: deferred until after the beta

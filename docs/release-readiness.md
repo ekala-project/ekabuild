@@ -251,6 +251,9 @@ Keep a root shell open throughout. Commands as root.
       settings = { extra-trusted-users = [ "root" "@wheel" ]; build-users-group = ""; };
       # Runtime and permanent roots come from `ekabuild-roots`, on by
       # default (`rootsDaemon`, Decision 37 (a)).
+      # The store shows as root:root to all but the daemon (§4.6); the
+      # default with a kernel >= 5.12.
+      ownerStoreView = "idmapped";
     };
   };
   ```
@@ -285,22 +288,28 @@ Keep a root shell open throughout. Commands as root.
   hook go in the `ekabuild` user's `~/.ssh` (`/nix/var/nix/ekabuild/.ssh`).
   Proxies (`networking.proxy`), `nix.envVars` and `CURL_CA_BUNDLE` reach the
   daemon as they reach nix-daemon (concern 246).
-- The module handles three NixOS specifics (concerns 219, 220): a writable
-  view of the read-only `/nix/store` bound into the daemon's namespace only
-  (`ekabuild-store-rw.service`), the daemon user in `nixbld` (a root C++
-  `LocalStore` re-owns the store dir before the fence stops it), and a build
-  dir of its own (`/nix/var/nix/ekabuild-builds`).
-- **ssh and logrotate break** once the store is owned by `ekabuild`: they
-  refuse config files in the store not owned by root (§4.6, concern 256).
-  Keep console access, set `programs.ssh.systemd-ssh-proxy.enable = false`
-  (or apply §4.6's root-owned view after the switch), and expect
-  `logrotate.service` to fail until then.
+- The module handles four NixOS specifics (concerns 219, 220, 256): a
+  writable view of the read-only `/nix/store` bound into the daemon's
+  namespace only (`ekabuild-store-rw.service`), a read-only idmapped view
+  that shows the daemon-owned store as `root:root` to everything else
+  (`ekabuild-store-view.service`, §4.6), the daemon user in `nixbld` (a root
+  C++ `LocalStore` re-owns the store dir before the fence stops it), and a
+  build dir of its own (`/nix/var/nix/ekabuild-builds`).
+- **ssh and logrotate** refuse config files in the store not owned by root
+  (concern 256). The idmapped view (`ownerStoreView = "idmapped"`, the
+  default) fixes both; it needs Linux ≥ 5.12 and a file system with
+  idmapped mounts (ext4, xfs, btrfs, f2fs, tmpfs ≥ 6.3, zfs ≥ 2.2). Check
+  first: `uname -r` and `stat -f -c %T /nix/store`. Between the takeover's
+  `chown` and the switch (§4.2), and between the rollback's switch and its
+  `chown` (§4.3), no view is mounted and ssh *from* the machine fails: keep
+  a root shell or console open, run each block in one go.
 - **Long-lived daemon clients**: stopping `nix-daemon.service` leaves the
   workers of connected clients running (`KillMode=process`), and they hold
   `big-lock`. Stop services that keep a daemon connection (nix-serve,
   harmonia 1.x, hydra-queue-runner, `cachix watch-store`, …) for the
   takeover; they reconnect to ekabuildd afterwards. A harmonia ≥ 3 cache
-  must be replaced (§4.6).
+  must be replaced by nix-serve or harmonia 1.x (§4.6, known difference
+  255).
 - Disk: the takeover ingests every path into ekabuild's CAS
   (`/nix/var/nix/ekabuild/cas`) where it lies (no copy of the trees, no
   NAR round trip); the CAS is compressed and deduplicated, measured at
@@ -327,6 +336,8 @@ chown -R --from=root ekabuild:ekabuild /nix/var/nix
 # after an interruption. Prints the paths it could not adopt.
 runuser -u ekabuild -- ekabuild-store-check import-nix-db
 /run/current-system/specialisation/ekabuild/bin/switch-to-configuration test
+systemctl status ekabuild-store-view.service   # active; else see §4.6
+stat -c %U:%G /run/current-system/sw/bin/bash   # root:root (the view)
 nix store ping --store daemon
 nix path-info --store daemon --all | wc -l     # must equal the C++ count:
 nix path-info --extra-experimental-features read-only-local-store --store 'local?read-only=true' --all | wc -l
@@ -356,6 +367,9 @@ runuser -u ekabuild -- ekabuild-store-check export-validity --to $EXPORT
 systemctl stop ekabuild.socket ekabuild.service
 cat /proc/locks | grep ":$(stat -c %i /nix/var/nix/db/big-lock) " && echo "STOP: big-lock still held"
 /run/booted-system/bin/switch-to-configuration test        # or the base generation's
+# The switch removed the idmapped view (§4.6): the chown below must see the
+# real owners, or it would write the daemon's ids through the view's map.
+awk '$5 == "/nix/store" && $6 ~ /idmapped/' /proc/self/mountinfo | grep -q . && echo "STOP: idmapped view still mounted"
 unshare -m sh -c 'mount -o remount,rw,bind /nix/store && chown -R root:root /nix/store && chown root:nixbld /nix/store && chmod 1775 /nix/store'
 chown -R --from=ekabuild root:root /nix/var/nix    # what ekabuild owns; user-owned dirs stay
 nix-store --load-db < $EXPORT/validity.dump
@@ -422,18 +436,18 @@ a window with no builds. An interrupted import is rerun and resumes.
 From `vm-owner-tooling` (`nix/tests/owner-tooling.nix`), which runs this
 guide's takeover with the tools installed; details and sources in
 [privilege-model.md §6.1](../research/privilege-model.md). Two system
-programs do check that store files are root-owned and **break in owner
-mode** (concern 256): read this before switching a machine you reach over
-ssh.
+programs check that store files are root-owned (concern 256); the module's
+root-owned view (below, on by default) keeps them working. One cache server
+does not work (harmonia ≥ 3, known difference 255).
 
 | Tool | Status |
 |---|---|
-| **OpenSSH client** (root and users; so `nix copy`/remote builds *from* this machine, `git` over ssh) | **broken**: `Bad owner or permissions on /nix/store/…/20-systemd-ssh-proxy.conf` (NixOS's `/etc/ssh/ssh_config` includes it from the store; a home-manager `~/.ssh/config` is a store link too). Incoming ssh (sshd) works. Workaround: `programs.ssh.systemd-ssh-proxy.enable = false` and no store-linked `~/.ssh/config`; fix: the root-owned view below |
-| **logrotate** | **broken**: refuses its config (`file owner is wrong`); logs are not rotated. Fix: the view below |
+| OpenSSH client (root and users; so `nix copy`/remote builds *from* this machine, `git` over ssh) | good with the root-owned view (VM: root, a user, `nix copy` over `ssh://` and `ssh-ng://` both ways, after a reboot). Without it (`ownerStoreView = "none"`): `Bad owner or permissions on /nix/store/…/20-systemd-ssh-proxy.conf` (NixOS's `/etc/ssh/ssh_config` includes it from the store; a home-manager `~/.ssh/config` is a store link too); then set `programs.ssh.systemd-ssh-proxy.enable = false` and avoid a store-linked `~/.ssh/config`. Incoming ssh (sshd) works either way |
+| logrotate | good with the root-owned view (VM). Without it: refuses its config (`file owner is wrong`), logs are not rotated |
 | sudo | good (VM) |
 | nix-serve (`services.nix-serve`) | good (VM): signed narinfos, NARs, ekabuild-era paths, after a reboot |
 | harmonia 1.x | good (VM) |
-| **harmonia ≥ 3 (`services.harmonia` in current nixpkgs)** | **broken**: reads `/nix/var/nix/db/db.sqlite` itself, which ekabuild never writes; ekabuild-era paths are missing and collected paths keep stale narinfos. Use nix-serve or harmonia 1.x (concern 255) |
+| **harmonia ≥ 3 (`services.harmonia` in current nixpkgs)** | **known difference** (concern 255, decided 2026-12-28): it reads `/nix/var/nix/db/db.sqlite` itself, which ekabuild never writes; ekabuild-era paths are missing and collected paths keep stale narinfos. Workaround: serve the store with nix-serve (`services.nix-serve`) or harmonia 1.x (a daemon client, e.g. from nixos-24.11), both good in the VM |
 | `nix copy` over `ssh-ng://` and `ssh://`, both directions, owner as client or server | good (VM) |
 | `nix-store --verify --check-contents`, `--optimise`, `nix why-depends`, `nix path-info --closure-size` | good (VM) |
 | `nix profile install` (root, users), legacy `profiles/per-user/<user>`, `nix-collect-garbage -d` | good (VM) |
@@ -442,19 +456,40 @@ ssh.
 | `cachix push` | expected good (source: daemon for path info, NAR from the files); not run, needs the cachix service |
 | Hydra | expected good (source: everything through the daemon, roots in `gcroots/hydra` honoured); use `extra-trusted-users` (§4.1) and stop the queue runner for the takeover |
 
-**Root-owned view (prototype, concern 256).** Tested by hand in
-`vm-owner-tooling`, not yet a module option; it fixes ssh and logrotate.
-After the switch (ekabuild running), as root:
+**Root-owned view (`ownerStoreView`, concern 256).** In owner mode on
+`/nix/store` with a kernel ≥ 5.12 the module mounts, early in boot (before
+`sysinit.target`), a read-only idmapped bind over `/nix/store`
+(`ekabuild-store-view.service`) that shows the daemon's files as
+`root:root`, as upstream's layout, to everything but ekabuildd; ekabuildd
+writes through its own unmapped view (`/run/ekabuild-store-rw`), and new
+paths show as root's at once. Details: [privilege-model.md
+§6.1](../research/privilege-model.md). To check it:
 
 ```sh
-mount --make-private /run/ekabuild-store-rw
-mount --bind -o ro,X-mount.idmap="u:$(id -u ekabuild):0:1 g:$(id -g ekabuild):0:1" /nix/store /nix/store
-systemctl restart ekabuild.service   # its namespace must not see the new mount
-stat -c %U:%G /run/current-system/sw/bin/bash   # root:root
+systemctl status ekabuild-store-view.service
+findmnt -o TARGET,VFS-OPTIONS --mountpoint /nix/store   # the last line: ro,…,idmapped
+stat -c %U:%G /run/current-system/sw/bin/bash             # root:root
+stat -c %U:%G /run/ekabuild-store-rw/$(basename $(readlink -f /run/current-system))   # ekabuild:ekabuild (on disk)
 ```
 
-It does not survive a reboot; `umount /nix/store` (once) removes it, and
-it must be gone before the rollback's `chown` (§4.3).
+- It needs Linux ≥ 5.12 and a file system with idmapped mounts (ext4,
+  xfs, btrfs, f2fs, tmpfs ≥ 6.3, zfs ≥ 2.2; not 9p or NFS). If the mount is
+  refused the unit fails with the kernel, the file system and the hint to
+  set `services.ekabuild.ownerStoreView = "none"`, and ekabuildd, which
+  requires the view, does not start. With `"none"`, ssh and logrotate fail
+  as in the table.
+- `ekabuild.service` requires the view and starts after it; restarting the
+  view restarts the daemon, and **stopping the view stops the daemon** (and
+  releases the fence). A switch never re-mounts it.
+- The rollback (§4.3) removes it: switching to a configuration without
+  `services.ekabuild` stops the unit (`umount -l /nix/store`, only if the
+  top mount there is idmapped), and the store then shows its real owner,
+  `ekabuild`, until the guide's `chown` makes it `root`'s again. The guide's
+  check (`STOP: idmapped view still mounted`) guards that `chown`: through
+  the view, `chown root` would write the daemon's ids. Forward again (§4.4),
+  the switch mounts it again.
+- `/run/ekabuild-store-rw` is a writable view of the store in the host
+  namespace (as before); only root and the daemon user can write through it.
 
 ## 5. Upgrade guarantees
 
@@ -490,12 +525,13 @@ upgrade on a soaked store.
 | # | Concern | Why it blocks | Bar |
 |---|---|---|---|
 | — | The 7-day soak (§3). | Decision 36 | must |
-| 256 | ssh (client) and logrotate refuse store files not owned by root: broken in owner mode on NixOS until the root-owned store view (prototyped, §4.6) is in the module. | Dev-machine usability | must |
-| 255 | harmonia ≥ 3 reads `db.sqlite` and cannot serve an owner-mode store (nix-serve and harmonia 1.x can). | Binary cache hosts | should |
 | 234 | `PrivateTmp` on ekabuildd and the roots daemon hides indirect roots under `/tmp`: their `gcroots/auto` links look dangling, are removed and the paths collected. | GC safety | should |
 | 172 | iptables fault cases and `verified` pairs untested in VMs. | Peers only | should |
 | 235 | Rest of 39: worker-level substitution progress, `actFileTransfer`, CAS byte progress, warnings from other threads. | Operability | nice |
 
+Closed on 2026-12-28: 256 (ssh and logrotate in owner mode: the module's
+root-owned idmapped view, `ownerStoreView`, §4.6) and 255 (harmonia ≥ 3:
+decided as a known difference, workaround nix-serve or harmonia 1.x).
 Closed on 2026-12-27: 223 (the GC rule for unreadable roots: a reader
 that bypasses permission checks, i.e. `ekabuild-roots`, logs and skips a
 root even it cannot read, as upstream's root daemon does; an unprivileged

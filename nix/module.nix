@@ -56,6 +56,12 @@
 #   roots-daemon` instead (runtime roots only); `rootsDaemon.enable =
 #   false` none (the daemon then scans `/proc` itself, seeing only its own
 #   user's processes).
+# - Owner store views (concerns 219, 256): ekabuildd writes the store
+#   through `/run/ekabuild-store-rw` (`ekabuild-store-rw.service`, bound
+#   over the store in its namespace only); with `ownerStoreView =
+#   "idmapped"` (the default on /nix/store) everyone else sees a read-only
+#   idmapped view showing the daemon's files as root's
+#   (`ekabuild-store-view.service`, before sysinit.target).
 #
 # Usage from the flake: `imports = [ ekabuild.nixosModules.default ];`
 # (which sets `package`).
@@ -174,8 +180,100 @@ let
   # remounts that one writable (a per-mount flag: the global /nix/store
   # stays read-only), and the daemon unit binds it over the store.
   roNixStore = lib.elem "ro" (config.boot.nixStoreMountOpts or [ ]);
-  storeRwView = cfg.coexistence == "owner" && cfg.storeDir == "/nix/store" && roNixStore;
+  # The root-owned view (concern 256): an idmapped read-only bind over the
+  # store for everyone but the daemon, which then always needs its own
+  # writable view (also without nix.readOnlyStore).
+  storeView = cfg.coexistence == "owner" && cfg.ownerStoreView == "idmapped";
+  storeRwView =
+    cfg.coexistence == "owner" && ((cfg.storeDir == "/nix/store" && roNixStore) || storeView);
   storeRwDir = "/run/ekabuild-store-rw";
+  # Idmapped mounts: Linux 5.12 (mount_setattr(2), MOUNT_ATTR_IDMAP).
+  idmapKernel = lib.versionAtLeast config.boot.kernelPackages.kernel.version "5.12";
+
+  # `ekabuild-store-view {start,stop}`: the idmapped view of the store.
+  # The map swaps the daemon's uid/gid with root's (on disk -> shown:
+  # daemon -> 0, 0 -> daemon) and keeps every other id (nixbld, build
+  # uids) as it is, so the map is a bijection: every file has a shown
+  # owner and root's writes through a writable remount of the view (a C++
+  # `LocalStore` re-owning the store dir before the fence stops it) land
+  # as the daemon's ids on disk.
+  storeViewScript = pkgs.writeShellScript "ekabuild-store-view" ''
+    set -euo pipefail
+    export PATH=${
+      lib.makeBinPath [
+        pkgs.coreutils
+        pkgs.util-linux
+        pkgs.gawk
+        pkgs.getent
+      ]
+    }
+    store=${lib.escapeShellArg cfg.storeDir}
+    rw=${lib.escapeShellArg storeRwDir}
+
+    # Whether the topmost mount on $store has per-mount option $1 (an
+    # idmapped one shows `idmapped` in mountinfo, Linux >= 5.12).
+    top_has() {
+      awk -v m="$store" -v w="$1" '$5 == m { o = $6 } END { exit !index("," o ",", "," w ",") }' /proc/self/mountinfo
+    }
+
+    # X-mount.idmap entries (type:on-disk:shown:count) for one id type.
+    map_ids() {
+      local t=$1 i=$2 m
+      m="$t:$i:0:1 $t:0:$i:1"
+      if [ "$i" -gt 1 ]; then m="$m $t:1:1:$((i - 1))"; fi
+      echo "$m $t:$((i + 1)):$((i + 1)):$((4294967294 - i))"
+    }
+
+    case "''${1:-}" in
+      start)
+        uid=$(id -u ${lib.escapeShellArg cfg.user})
+        gid=$(getent group ${lib.escapeShellArg cfg.group} | cut -d: -f3)
+        if [ -z "$gid" ] || [ "$uid" = 0 ] || [ "$gid" = 0 ]; then
+          echo "ekabuild-store-view: the daemon user ${cfg.user}:${cfg.group} must exist and not be root (uid $uid, gid '$gid')" >&2
+          exit 1
+        fi
+        if top_has idmapped; then
+          echo "ekabuild-store-view: $store already has an idmapped view"
+          exit 0
+        fi
+        if ! findmnt --mountpoint "$rw" >/dev/null; then
+          echo "ekabuild-store-view: $rw is not mounted (ekabuild-store-rw.service)" >&2
+          exit 1
+        fi
+        # The store dir as upstream shows it, root-owned 1775: on disk the
+        # daemon's (NixOS stage 2 re-owns it to 0:30000 at every boot).
+        chown "$uid" "$rw"
+        chmod 1775 "$rw"
+        # Otherwise the view, mounted over $store, also propagates over the
+        # daemon's writable view (a bind of the same mount, same peer group).
+        mount --make-private "$rw"
+        if ! err=$(mount --bind -o "ro,X-mount.idmap=$(map_ids u "$uid") $(map_ids g "$gid")" "$store" "$store" 2>&1); then
+          echo "ekabuild-store-view: cannot mount an idmapped view of $store: $err" >&2
+          echo "ekabuild-store-view: idmapped mounts need Linux >= 5.12 (running $(uname -r)) and support in the file system (here $(stat -f -c %T "$store"); ext4, xfs, btrfs, f2fs, tmpfs >= 6.3 and zfs >= 2.2 have it, 9p, NFS and overlayfs before 6.x do not)." >&2
+          echo "ekabuild-store-view: set services.ekabuild.ownerStoreView = \"none\" to run without it (ssh and logrotate then refuse store files, docs/concerns.md 256)." >&2
+          exit 1
+        fi
+        shown=$(stat -c %u "$store")
+        if [ "$shown" != 0 ] || ! top_has ro; then
+          umount -l "$store"
+          echo "ekabuild-store-view: the view shows $store as owned by uid $shown (want 0, read-only): removed" >&2
+          exit 1
+        fi
+        echo "ekabuild-store-view: $store is shown root-owned (daemon ids $uid:$gid <-> 0:0); ekabuildd writes through $rw"
+        ;;
+      stop)
+        # Lazily: programs started since boot hold files open through the
+        # view; new lookups see the store as it is on disk.
+        if top_has idmapped; then
+          umount -l "$store"
+        fi
+        ;;
+      *)
+        echo "usage: ekabuild-store-view start|stop" >&2
+        exit 2
+        ;;
+    esac
+  '';
 
   # The deepest directory containing every writable path. Materialisation
   # stages inside the store dir itself (`tmp-ekabuild-*`, concern 57), but
@@ -439,6 +537,46 @@ in
         `isolated` (a private store), `owner` (ekabuild owns the shared
         store and fences C++ Nix out), `guest` (read-only next to a running
         nix-daemon) or `auto`. See research/coexistence.md §3.3.
+      '';
+    };
+
+    ownerStoreView = lib.mkOption {
+      type = lib.types.enum [
+        "idmapped"
+        "none"
+      ];
+      default =
+        if
+          cfg.coexistence == "owner"
+          && cfg.storeDir == "/nix/store"
+          && idmapKernel
+          && !(config.boot.isContainer or false)
+        then
+          "idmapped"
+        else
+          "none";
+      defaultText = lib.literalMD ''
+        `"idmapped"` in owner mode on `/nix/store` with a kernel ≥ 5.12
+        (not in containers), else `"none"`
+      '';
+      description = ''
+        How the daemon-owned store looks to everything but the daemon, in
+        `owner` mode (concern 256). With `idmapped`, a root oneshot
+        (`ekabuild-store-view.service`, early in boot, before
+        `sysinit.target`) mounts a read-only idmapped bind over the store
+        that shows the daemon user's files as `root:root` (on-disk daemon
+        ids and root's swapped, every other id unchanged), as upstream's
+        layout: programs that refuse store files not owned by root (the
+        OpenSSH client's `Include`d configs, logrotate) work again.
+        ekabuildd writes through its own unmapped view
+        (`/run/ekabuild-store-rw`, bound over the store in its namespace
+        only), and new paths show as root-owned to others at once.
+        Needs Linux ≥ 5.12 and a file system with idmapped mounts (ext4,
+        xfs, btrfs, f2fs, tmpfs ≥ 6.3, zfs ≥ 2.2); otherwise the unit
+        fails with that message and ekabuildd, which requires it, does
+        not start. Stopping the unit (switching to a configuration
+        without it, as the rollback does) stops ekabuildd and removes the
+        view. `none`: the store shows its real owner, the daemon user.
       '';
     };
 
@@ -841,6 +979,10 @@ in
             message = "services.ekabuild.subUidRange: the range wraps around the 32-bit id space.";
           }
           {
+            assertion = cfg.ownerStoreView == "none" || cfg.coexistence == "owner";
+            message = "services.ekabuild.ownerStoreView = \"idmapped\" needs coexistence = \"owner\" (only an owner re-owns the store).";
+          }
+          {
             assertion = badRelays == [ ];
             message = "services.ekabuild.peer.relays: ${lib.concatStringsSep ", " badRelays}: want \"none\", \"default\" or http(s) URLs.";
           }
@@ -937,30 +1079,33 @@ in
         # The daemon user owns everything it writes (privilege-model.md
         # §5.5 steps 3-4). `d` adjusts mode and ownership of existing
         # directories; contents keep their owners.
-        systemd.tmpfiles.rules = [
-          "d ${cfg.storeDir} 1775 ${cfg.user} ${cfg.group} -"
-          "d ${cfg.stateDir} 0755 ${cfg.user} ${cfg.group} -"
-          "d ${cfg.ekabuildStateDir} 0700 ${cfg.user} ${cfg.group} -"
-          "d ${cfg.ekabuildStateDir}/tmp 0700 ${cfg.user} ${cfg.group} 10d"
-          # The daemon user's home: ssh keys, known_hosts and config for
-          # remote builders (ssh runs as this user).
-          "d ${cfg.ekabuildStateDir}/.ssh 0700 ${cfg.user} ${cfg.group} -"
-          "d ${cfg.logDir} 0755 ${cfg.user} ${cfg.group} -"
-          "d ${cfg.logDir}/drvs 0755 ${cfg.user} ${cfg.group} -"
-          # The node key's directory (ekabuildd refuses a key others may read).
-          "d ${cfg.ekabuildStateDir}/peer 0700 ${cfg.user} ${cfg.group} -"
-        ]
-        ++ map (d: "d ${cfg.stateDir}/${d} 0755 ${cfg.user} ${cfg.group} -") stateSubdirs
-        ++ lib.optionals (cfg.coexistence == "owner") [
-          # The fence opens db/big-lock O_RDWR (`ekabuild-coexist::Fence`),
-          # and never creates it.
-          # Owned by the daemon user like stateDir itself: systemd-tmpfiles
-          # refuses a root-owned dir under a user-owned one ("unsafe path
-          # transition") and would not create big-lock.
-          "d ${cfg.stateDir}/db 0755 ${cfg.user} ${cfg.group} -"
-          "f ${cfg.stateDir}/db/big-lock 0600 ${cfg.user} ${cfg.group} -"
-          "z ${cfg.stateDir}/db/big-lock 0600 ${cfg.user} ${cfg.group} -"
-        ];
+        # With the idmapped view the store dir shows as root's and is
+        # read-only to tmpfiles: `ekabuild-store-view` owns it instead.
+        systemd.tmpfiles.rules =
+          lib.optional (!storeView) "d ${cfg.storeDir} 1775 ${cfg.user} ${cfg.group} -"
+          ++ [
+            "d ${cfg.stateDir} 0755 ${cfg.user} ${cfg.group} -"
+            "d ${cfg.ekabuildStateDir} 0700 ${cfg.user} ${cfg.group} -"
+            "d ${cfg.ekabuildStateDir}/tmp 0700 ${cfg.user} ${cfg.group} 10d"
+            # The daemon user's home: ssh keys, known_hosts and config for
+            # remote builders (ssh runs as this user).
+            "d ${cfg.ekabuildStateDir}/.ssh 0700 ${cfg.user} ${cfg.group} -"
+            "d ${cfg.logDir} 0755 ${cfg.user} ${cfg.group} -"
+            "d ${cfg.logDir}/drvs 0755 ${cfg.user} ${cfg.group} -"
+            # The node key's directory (ekabuildd refuses a key others may read).
+            "d ${cfg.ekabuildStateDir}/peer 0700 ${cfg.user} ${cfg.group} -"
+          ]
+          ++ map (d: "d ${cfg.stateDir}/${d} 0755 ${cfg.user} ${cfg.group} -") stateSubdirs
+          ++ lib.optionals (cfg.coexistence == "owner") [
+            # The fence opens db/big-lock O_RDWR (`ekabuild-coexist::Fence`),
+            # and never creates it.
+            # Owned by the daemon user like stateDir itself: systemd-tmpfiles
+            # refuses a root-owned dir under a user-owned one ("unsafe path
+            # transition") and would not create big-lock.
+            "d ${cfg.stateDir}/db 0755 ${cfg.user} ${cfg.group} -"
+            "f ${cfg.stateDir}/db/big-lock 0600 ${cfg.user} ${cfg.group} -"
+            "z ${cfg.stateDir}/db/big-lock 0600 ${cfg.user} ${cfg.group} -"
+          ];
 
         systemd.sockets.ekabuild = {
           description = "ekabuild daemon socket";
@@ -1337,7 +1482,18 @@ in
       (lib.mkIf storeRwView {
         systemd.services.ekabuild-store-rw = {
           description = "Writable view of the read-only /nix/store for ekabuild";
-          before = [ "ekabuild.service" ];
+          # Early (the idmapped view needs it before sysinit.target), and
+          # never bounced by a switch: a stop would stop ekabuild.service,
+          # which requires it, and release the fence (concern 222).
+          unitConfig.DefaultDependencies = false;
+          after = [ "local-fs.target" ];
+          before = [
+            "sysinit.target"
+            "shutdown.target"
+            "ekabuild.service"
+          ];
+          conflicts = [ "shutdown.target" ];
+          restartIfChanged = false;
           unitConfig.RequiresMountsFor = [ cfg.storeDir ];
           serviceConfig = {
             Type = "oneshot";
@@ -1347,12 +1503,60 @@ in
               "${pkgs.util-linux}/bin/mount --bind ${cfg.storeDir} ${storeRwDir}"
               "${pkgs.util-linux}/bin/mount -o remount,bind,rw ${storeRwDir}"
             ];
-            ExecStop = "${pkgs.util-linux}/bin/umount ${storeRwDir}";
+            # At shutdown systemd's own mount unit for it may unmount it
+            # first; lazily, as it is the daemon's view of the store.
+            ExecStop = "${pkgs.runtimeShell} -c '${pkgs.util-linux}/bin/mountpoint -q ${storeRwDir} && ${pkgs.util-linux}/bin/umount -l ${storeRwDir} || true'";
           };
         };
         systemd.services.ekabuild = {
           requires = [ "ekabuild-store-rw.service" ];
           after = [ "ekabuild-store-rw.service" ];
+        };
+      })
+
+      # The root-owned view (concern 256, `ownerStoreView`). Mounted before
+      # sysinit.target, so every service, login and timer sees it from
+      # boot on; mount propagation shows it to namespaces made earlier
+      # too. ekabuild.service requires it and is ordered after it, so the
+      # daemon's namespace is always set up after the view exists (its own
+      # writable bind then lies on top; a view mounted under a running
+      # daemon would propagate over that and fail its writes with EROFS),
+      # and a restart of the view restarts the daemon too.
+      (lib.mkIf storeView {
+        systemd.services.ekabuild-store-view = {
+          description = "Root-owned (idmapped) view of the ekabuild-owned ${cfg.storeDir}";
+          wantedBy = [ "sysinit.target" ];
+          requires = [ "ekabuild-store-rw.service" ];
+          after = [
+            "ekabuild-store-rw.service"
+            "local-fs.target"
+            # The daemon user and group, when not created by activation.
+            "systemd-sysusers.service"
+            "userborn.service"
+          ];
+          before = [
+            "sysinit.target"
+            "shutdown.target"
+            "ekabuild.service"
+          ];
+          conflicts = [ "shutdown.target" ];
+          unitConfig = {
+            DefaultDependencies = false;
+            RequiresMountsFor = [ cfg.storeDir ];
+          };
+          # A switch never re-mounts it (that would stop the daemon); a
+          # configuration without it stops it (the rollback).
+          restartIfChanged = false;
+          serviceConfig = {
+            Type = "oneshot";
+            RemainAfterExit = true;
+            ExecStart = "${storeViewScript} start";
+            ExecStop = "${storeViewScript} stop";
+          };
+        };
+        systemd.services.ekabuild = {
+          requires = [ "ekabuild-store-view.service" ];
+          after = [ "ekabuild-store-view.service" ];
         };
       })
 

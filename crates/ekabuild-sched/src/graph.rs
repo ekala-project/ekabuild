@@ -30,7 +30,10 @@
 //! keeps it until it finishes itself, passing it on if that is a failure
 //! too, or is cancelled; a request keeps it until its top-level join has
 //! returned and detached the other targets. The holds are dropped (the
-//! slots freed) only after the aborts of the same state change.
+//! slots freed) only once every task cancelled so far has stopped: an
+//! abort only takes effect at the task's next yield, and a task that is
+//! being polled on another thread when it is aborted would otherwise
+//! still take the freed slot and start its build ([`with_state`]).
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
@@ -251,6 +254,14 @@ impl Policy {
     }
 }
 
+/// A node's task: the handle that aborts it, and a receiver that closes
+/// once the task's future is gone (completed or dropped by the abort).
+#[derive(Debug)]
+struct Task {
+    abort: AbortHandle,
+    alive: watch::Receiver<()>,
+}
+
 /// A slot a failed build keeps while its failure travels (module docs).
 pub(crate) type Hold = Arc<crate::pool::SlotLatch>;
 
@@ -289,7 +300,7 @@ struct Entry {
     /// One element per live edge (a multiset).
     children: Vec<NodeId>,
     tx: watch::Sender<Option<Shared>>,
-    abort: Option<AbortHandle>,
+    abort: Option<Task>,
     finished: bool,
     seen: BTreeSet<RequestId>,
     policy: Option<watch::Sender<Policy>>,
@@ -345,6 +356,9 @@ pub(crate) struct GraphState {
     dirty: Vec<NodeId>,
     /// Tasks to abort once the lock is released.
     aborts: Vec<AbortHandle>,
+    /// Aborted tasks that may still be running (their `alive` receivers):
+    /// a slot hold is dropped only once all of them have stopped.
+    stopping: Vec<watch::Receiver<()>>,
     /// Slot holds to drop once the lock is released, after the aborts.
     releases: Vec<Hold>,
 }
@@ -404,8 +418,9 @@ impl GraphState {
             if self.by_key.get(&e.key) == Some(&id) {
                 self.by_key.remove(&e.key);
             }
-            if let Some(a) = e.abort {
-                self.aborts.push(a);
+            if let Some(t) = e.abort {
+                self.aborts.push(t.abort);
+                self.stopping.push(t.alive);
             }
             self.releases.extend(e.holds.take_all());
         }
@@ -805,24 +820,44 @@ impl NodeCx {
 }
 
 /// Run `f` on the state, then flush policy changes and abort cancelled
-/// tasks outside the lock.
+/// tasks outside the lock. Slot holds let go of are dropped once every
+/// cancelled task has stopped (module docs, "Slot holds").
 pub(crate) fn with_state<T>(graph: &Graph, f: impl FnOnce(&mut GraphState) -> T) -> T {
-    let (t, aborts, releases) = {
+    let (t, aborts, releases, stopping) = {
         let mut st = graph.state.lock();
         let t = f(&mut st);
         st.flush_policies();
-        (
-            t,
-            std::mem::take(&mut st.aborts),
-            std::mem::take(&mut st.releases),
-        )
+        // Forget the cancelled tasks that have stopped.
+        st.stopping.retain(|a| a.has_changed().is_ok());
+        let releases = std::mem::take(&mut st.releases);
+        let stopping = if releases.is_empty() {
+            Vec::new()
+        } else {
+            st.stopping.clone()
+        };
+        (t, std::mem::take(&mut st.aborts), releases, stopping)
     };
     for a in aborts {
         a.abort();
     }
-    // Only now may a freed slot go to the next build in line: the goals
-    // this change cancelled are aborted and will not start it.
-    drop(releases);
+    // Only now may a freed slot go to the next build in line, and only
+    // once the goals cancelled so far are gone: `abort` does not stop a
+    // task that is being polled on another thread, which could otherwise
+    // still be admitted into the freed slot and start its build (as
+    // upstream, which removes cancelled goals before it frees the slot,
+    // `nix:src/libstore/build/goal.cc:88-96`).
+    if releases.is_empty() || stopping.is_empty() {
+        drop(releases);
+    } else if let Ok(rt) = tokio::runtime::Handle::try_current() {
+        rt.spawn(async move {
+            for mut a in stopping {
+                while a.changed().await.is_ok() {}
+            }
+            drop(releases);
+        });
+    } else {
+        drop(releases);
+    }
     t
 }
 
@@ -985,12 +1020,17 @@ pub(crate) fn depend(
         };
         let g = Arc::clone(graph);
         let fut = make(cx);
+        let (alive_tx, alive) = watch::channel(());
         let task = tokio::spawn(async move {
+            let _alive = alive_tx;
             let out = fut.await;
             with_state(&g, |st| st.finish(id, Arc::new(out)));
         });
         if let Some(e) = st.entries.get_mut(&id) {
-            e.abort = Some(task.abort_handle());
+            e.abort = Some(Task {
+                abort: task.abort_handle(),
+                alive,
+            });
         }
         Dep {
             rx,
@@ -1001,4 +1041,89 @@ pub(crate) fn depend(
             },
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+    use crate::pool::{Priority, Ticket, TokenPool};
+
+    /// A cancelled node whose task is being polled on another thread when
+    /// it is aborted keeps running until its next yield. A slot hold let
+    /// go of meanwhile must stay taken until that task has stopped, or the
+    /// task could still be admitted into the slot and start its build
+    /// (the "only x1 fails" race behind concern 245, Decision 38).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_hold_outlives_the_cancelled_tasks() {
+        let graph = Arc::new(Graph::default());
+        let (events, _rx) = mpsc::unbounded_channel();
+        let r: RequestId = 1;
+        graph
+            .state
+            .lock()
+            .requests
+            .insert(r, ReqInfo::new(RequestOptions::default(), events));
+        let pool = TokenPool::new(1, 1);
+        let grant = pool.acquire(Ticket::new(), Priority::Interactive, 0).await;
+        let (grant, latch) = grant.latched();
+        // The failed build's executor dropped its grant: parked.
+        drop(grant);
+        assert_eq!(pool.in_use().0, 1);
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let (seen_tx, seen_rx) = std::sync::mpsc::channel::<u32>();
+        let p = pool.clone();
+        let key = NodeKey::Build {
+            drv_path: StorePath::from_base_name("g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-x2").unwrap(),
+            mode: BuildMode::Normal,
+        };
+        let dep = depend(
+            &graph,
+            Parent::Request(r),
+            key,
+            None,
+            Box::new(move |_cx| {
+                Box::pin(async move {
+                    // Mid-poll on a worker thread while it is cancelled.
+                    entered_tx.send(()).unwrap();
+                    go_rx.recv().unwrap();
+                    // What a waiting build would find now.
+                    seen_tx.send(p.in_use().0).unwrap();
+                    futures::future::pending::<Outcome>().await
+                })
+            }),
+        );
+        tokio::task::spawn_blocking(move || entered_rx.recv().unwrap())
+            .await
+            .unwrap();
+        graph
+            .state
+            .lock()
+            .requests
+            .get_mut(&r)
+            .unwrap()
+            .holds
+            .kept
+            .push(Arc::new(latch));
+        // The request detaches the target (aborting its task), then lets go
+        // of its holds.
+        drop(dep);
+        with_state(&graph, |st| st.joined(r));
+        go_tx.send(()).unwrap();
+        let seen = tokio::task::spawn_blocking(move || seen_rx.recv().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(seen, 1, "the slot was freed while a cancelled task ran");
+        // Once the task has stopped, the slot is free.
+        for _ in 0..1000 {
+            if pool.in_use() == (0, 0) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        panic!("the slot is still held: {:?}", pool.in_use());
+    }
 }
