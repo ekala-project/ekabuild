@@ -92,7 +92,7 @@ pub use executor::{
 };
 pub use locks::{PathLockGuard, PathLocks};
 pub use place::{ExecutorSet, MachineSpec, PlaceConfig, Remotes, StagingPlan};
-pub use pool::{Grant, Priority, SlotLatch, Ticket, TokenPool};
+pub use pool::{Grant, Priority, Share, SlotLatch, Ticket, TokenPool};
 pub use store::{
     Clock, StoreResult, StoreView, SubstFailure, SubstOutcome, Substitute, SystemClock,
 };
@@ -117,8 +117,12 @@ pub struct RequestOptions {
     pub fallback: bool,
     /// `substitute`.
     pub use_substitutes: bool,
-    /// Only 0 ("no local builds for this request") is honoured per
-    /// request; concurrency is limited by the daemon-wide pool.
+    /// The request's share of the daemon-wide local pool (Decision 40
+    /// (c), [`TokenPool`] docs): at most this many of its local builds run
+    /// at once (capped by the pool's `max-jobs`), and contended slots are
+    /// divided among requests in proportion to it. 0 = no local builds for
+    /// this request; `u32::MAX` (the default) = no client value, i.e. the
+    /// pool's `max-jobs`.
     pub max_jobs: u32,
     /// Effective `cores`: the most a build of this request asks for at
     /// admission (0 = all of `build-cpus`).
@@ -151,7 +155,7 @@ impl Default for RequestOptions {
             keep_going: false,
             fallback: false,
             use_substitutes: true,
-            max_jobs: 1,
+            max_jobs: u32::MAX,
             cores: 0,
             max_silent_time: 0,
             build_timeout: 0,

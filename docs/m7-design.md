@@ -132,7 +132,7 @@ About 80 concerns are open. Most are recorded choices or accepted divergences: 3
 | Test debt | 113 (flaky recursive sandbox test), 137 (difftest client), 170 (owner mode on a shared store untested), 172 (iptables faults, `verified` pairs), 4–7, 140/143 (dev shell gone) | Fix or quarantine 113; VM-test owner-mode orchestration and §8.1 faults; repair CLAUDE.md's check command (the `gcc-wrapper` path is gone) | must (113, 170, 140), should (rest) |
 | Roadmap open item 5 | Does tooling (Hydra, nix-serve, harmonia, cachix push) assume a root-owned `/nix/store`? | Check each against an `ekabuild`-owned store in the soak VM, offline where the tool is in the pin | should |
 
-**Left open on purpose** (recorded divergences, no M7 work): 3 (include cycles), 8 (error framing on bad payloads), 10 (`QueryActiveBuilds` from untrusted clients), 44 and 46 (mirrored upstream quirks), 86 (client `-jN`, Decision 28), 102 and 112 (frozen-format and client simplifications), and the M5/M6 choice notes (141, 145, 154–157, 165–169, 174, 177, 179). The soak reopens any of them that it trips over.
+**Left open on purpose** (recorded divergences, no M7 work): 3 (include cycles), 8 (error framing on bad payloads), 10 (`QueryActiveBuilds` from untrusted clients), 44 and 46 (mirrored upstream quirks), 86 (client `-jN`, Decision 28; fixed 2026-12-28 by Decision 40 (c)), 102 and 112 (frozen-format and client simplifications), and the M5/M6 choice notes (141, 145, 154–157, 165–169, 174, 177, 179). The soak reopens any of them that it trips over.
 
 **Peer and lease exposure** follows from M7a and the `pasta` row: once both land, M6 §8.4's two caveats (shared build uid; FODs refused without `pasta`) are lifted together, and `vm-lease` gains a cross-slot tampering case.
 

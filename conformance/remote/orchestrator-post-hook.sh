@@ -2,9 +2,10 @@
 
 # The post-build-hook half of build-remote-input-addressed.sh, with the
 # daemon as the orchestrator: the hook runs on the builder and on the host
-# for each of the four derivations. ekabuildd does not run the host's
-# hook for remote builds yet: with lazy copy-back (Decision 8) most
-# outputs never come home (xfail in expectations.toml).
+# for each of the four derivations. ekabuildd runs the host's hook for a
+# remote build at home after copying its outputs back, as upstream's
+# build-remote does: a post-build-hook turns lazy copy-back (Decision 8)
+# off for the builds it runs for (docs/m5-design.md §4.2).
 
 source common.sh
 

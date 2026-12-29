@@ -485,6 +485,75 @@ fn netrc_is_never_sent_over_plain_http() {
     );
 }
 
+/// `s3://` URLs: rewritten to the endpoint (path-style), signed with the
+/// context's credentials for the URL's region, anonymous without.
+#[test]
+fn s3_urls() {
+    use ekabuild_subst::s3::sigv4;
+    let srv = Server::start(vec![("/bucket/dir/obj.txt", vec![ok(b"from s3")])]);
+    let fx = Fx::new();
+    let url = format!(
+        "s3://bucket/dir/obj.txt?endpoint={}&region=eu-central-1",
+        srv.base
+    );
+    let ctx = Context {
+        aws_credentials: Some(ekabuild_builtins::AwsCredentials {
+            access_key_id: "AKID".into(),
+            secret_access_key: "SECRET".into(),
+            session_token: Some("TOK".into()),
+        }),
+        ..fixed_ctx(false)
+    };
+    let r = fx.fetch(&[("url", &url), FOD], Some(&ctx));
+    assert!(r.ok(), "{}", r.stderr);
+    assert_eq!(std::fs::read(fx.out()).unwrap(), b"from s3");
+    let seen = srv.seen.lock().unwrap()[0].clone();
+    assert_eq!(seen.path, "/bucket/dir/obj.txt");
+    let h = &seen.headers;
+    assert_eq!(h["x-amz-security-token"], "TOK");
+    assert_eq!(h["x-amz-content-sha256"], sigv4::EMPTY_SHA256);
+    // The signature, recomputed from what the server received.
+    let target = reqwest::Url::parse(&format!("http://{}{}", h["host"], seen.path)).unwrap();
+    let signed: Vec<(String, String)> =
+        ["x-amz-content-sha256", "x-amz-date", "x-amz-security-token"]
+            .iter()
+            .map(|k| ((*k).to_owned(), h[*k].clone()))
+            .collect();
+    let expected = sigv4::authorization(
+        &sigv4::SignedRequest {
+            method: "GET",
+            url: &target,
+            headers: &signed,
+            payload_hash: sigv4::EMPTY_SHA256,
+        },
+        "AKID",
+        "SECRET",
+        "eu-central-1",
+        "s3",
+        &h["x-amz-date"],
+    );
+    assert_eq!(h["authorization"], expected);
+    std::fs::remove_file(fx.out()).unwrap();
+
+    // No credentials: anonymous.
+    let r = fx.fetch(&[("url", &url), FOD], Some(&fixed_ctx(false)));
+    assert!(r.ok(), "{}", r.stderr);
+    assert!(
+        !srv.seen.lock().unwrap()[1]
+            .headers
+            .contains_key("authorization")
+    );
+
+    // A bucket without a key is not an object.
+    let r = fx.fetch(&[("url", "s3://bucket"), FOD], None);
+    assert_eq!(r.code, Some(1));
+    assert!(
+        r.plain_stderr().contains("missing or invalid key"),
+        "{}",
+        r.stderr
+    );
+}
+
 #[test]
 fn unsupported_schemes() {
     let fx = Fx::new();

@@ -42,7 +42,7 @@ impl Launcher {
         let child = Command::new("/proc/self/exe")
             .arg(LAUNCH_ARG)
             .arg(&spec.path)
-            .args(crate::pasta::args(me.unsigned_abs()))
+            .args(crate::pasta::args(me.unsigned_abs(), &spec.tcp_ns))
             .env_clear()
             .current_dir("/")
             .stdin(Stdio::piped())

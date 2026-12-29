@@ -13,10 +13,15 @@
 //!   substitution with signature checks, fallback and verification before
 //!   anything is committed to a [`NarSink`].
 //!
+//! - [`store_source`]: other stores as substituters (`ssh-ng://`,
+//!   `ssh://`, `daemon`, local stores), through a daemon-provided
+//!   [`StoreConnector`].
+//! - [`s3`]: `s3://` caches (SigV4 signing, AWS credential chain).
 //! - [`cas`]: chunk-level substitution from ekacas cache v1 caches
 //!   (`docs/m4-design.md`), into a [`CasSink`], with per-path fallback to
 //!   the NAR.
 
+pub mod activity;
 pub mod cache;
 pub mod cache_info;
 pub mod cas;
@@ -26,9 +31,12 @@ pub mod error;
 mod hashing;
 pub mod narinfo;
 pub mod narinfo_cache;
+pub mod netrc;
 mod pipeline;
+pub mod s3;
 pub mod signing;
 pub mod sink;
+pub mod store_source;
 pub mod substituter;
 pub mod transfer;
 
@@ -44,6 +52,7 @@ pub use sink::{
     CasPathInfo, CasSession, CasSink, CommitWait, CopyProgress, LOCAL_SOURCE, NarIngest, NarSink,
     ObjectKey, RenderedNar, TreeAdopt, VerifiedNar, VerifiedRecord, VerifiedTree,
 };
+pub use store_source::{StoreConnector, StoreSource, StoreSourceError};
 pub use substituter::{
     RealisationSearch, SubstShared, SubstitutablePathInfo, SubstituteOutcome, Substituted,
     Substituter,

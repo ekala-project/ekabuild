@@ -21,6 +21,30 @@
 //! `slots - 1` tokens more than `cpus` rather than leave slots idle behind
 //! a build that took every CPU (a jobserver, D4 (c), would let it give
 //! them back).
+//!
+//! **Request shares (Decision 40 (c), concern 86).** A waiter may carry
+//! [`Share`]s: one per client request interested in the build, with that
+//! request's `max-jobs` N as both its cap and its weight (a request without
+//! a client value uses the global `max-jobs`). Every admitted build is
+//! *attributed* to exactly one of its shares, and a share never has more
+//! than `min(N, slots)` builds attributed at once, so a `-j1` request runs
+//! its local builds one at a time (as upstream's per-`Worker` semaphore,
+//! `nix:src/libstore/build/worker.cc`), while the pool's own `slots` and
+//! CPU tokens stay the only global bound. A waiter whose every share is at
+//! its cap is skipped; a waiter without shares is not limited per request.
+//!
+//! The attribution rule, deterministic and stateless: among the waiter's
+//! shares below their cap, the one with the smallest normalised usage
+//! `used / weight` (ties: the larger weight, then the smaller account id,
+//! which is the older request). A build two requests share is thus
+//! charged to the one with more room, and stays charged to it until the
+//! grant is released, even if that request goes away first.
+//!
+//! The admission order becomes: priority class after aging, then the
+//! normalised usage of the share the build would be charged to (lowest
+//! first, so free slots go to waiting requests in proportion to their N:
+//! weighted fair share), then rank, then FIFO. With one request, or
+//! without shares, this is the order above.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -71,12 +95,41 @@ impl Priority {
 /// Default aging interval: a waiter moves up one class per minute.
 pub const DEFAULT_AGING: Duration = Duration::from_secs(60);
 
+/// A client request's share of a pool (module docs, Decision 40 (c)).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Share {
+    /// Identifies the request (the scheduler's request id).
+    pub account: u64,
+    /// The request's `max-jobs` N: at most this many builds attributed to
+    /// it at once (further capped by the pool's slots), and its weight
+    /// when slots are contended. 0 never admits.
+    pub jobs: u32,
+}
+
+/// `used / weight`, compared as a fraction (weight ≥ 1).
+#[derive(Debug, Clone, Copy)]
+struct Norm {
+    used: u32,
+    weight: u32,
+}
+
+impl Norm {
+    fn cmp(self, o: Norm) -> std::cmp::Ordering {
+        (u64::from(self.used) * u64::from(o.weight))
+            .cmp(&(u64::from(o.used) * u64::from(self.weight)))
+            // Ties: the larger weight first.
+            .then(o.weight.cmp(&self.weight))
+    }
+}
+
 #[derive(Debug)]
 struct Waiter {
     seq: u64,
     class: Priority,
     since: Instant,
     cores: u32,
+    /// Sorted by account; empty = not limited per request.
+    shares: Vec<Share>,
     tx: oneshot::Sender<Grant>,
 }
 
@@ -93,9 +146,60 @@ struct PoolState {
     settle: Duration,
     /// Told when a slot is released or the limits change (placement ticks).
     listeners: Vec<Arc<watch::Sender<u64>>>,
+    /// Builds attributed to each request share (only non-zero entries).
+    accounts: std::collections::HashMap<u64, u32>,
 }
 
 impl PoolState {
+    /// The share a build of `shares` would be charged to now, with its
+    /// normalised usage: `None` if every share is at its cap. A waiter
+    /// without shares is charged to nobody (`Some(None)`).
+    fn charge(&self, shares: &[Share]) -> Option<(Option<u64>, Norm)> {
+        if shares.is_empty() {
+            return Some((
+                None,
+                Norm {
+                    used: 0,
+                    weight: u32::MAX,
+                },
+            ));
+        }
+        let mut best: Option<(u64, Norm)> = None;
+        for sh in shares {
+            let cap = sh.jobs.min(self.slots);
+            let used = self.accounts.get(&sh.account).copied().unwrap_or(0);
+            if used >= cap {
+                continue;
+            }
+            let n = Norm { used, weight: cap };
+            let better = match &best {
+                None => true,
+                Some((a, b)) => n.cmp(*b).then(sh.account.cmp(a)).is_lt(),
+            };
+            if better {
+                best = Some((sh.account, n));
+            }
+        }
+        best.map(|(a, n)| (Some(a), n))
+    }
+
+    fn charge_account(&mut self, account: Option<u64>) {
+        if let Some(a) = account {
+            *self.accounts.entry(a).or_insert(0) += 1;
+        }
+    }
+
+    fn uncharge_account(&mut self, account: Option<u64>) {
+        if let Some(a) = account
+            && let std::collections::hash_map::Entry::Occupied(mut e) = self.accounts.entry(a)
+        {
+            *e.get_mut() = e.get().saturating_sub(1);
+            if *e.get() == 0 {
+                e.remove();
+            }
+        }
+    }
+
     fn notify(&self) {
         for l in &self.listeners {
             l.send_modify(|n| *n = n.wrapping_add(1));
@@ -150,6 +254,8 @@ impl Default for Ticket {
 pub struct Grant {
     pool: Arc<Mutex<PoolState>>,
     cores: u32,
+    /// The request share this build is charged to (module docs).
+    account: Option<u64>,
     live: bool,
     latch: Option<Arc<Mutex<LatchState>>>,
 }
@@ -182,10 +288,11 @@ impl Drop for SlotLatch {
 }
 
 impl Grant {
-    fn new(pool: &Arc<Mutex<PoolState>>, cores: u32) -> Self {
+    fn new(pool: &Arc<Mutex<PoolState>>, cores: u32, account: Option<u64>) -> Self {
         Self {
             pool: Arc::clone(pool),
             cores,
+            account,
             live: true,
             latch: None,
         }
@@ -221,7 +328,7 @@ impl Drop for Grant {
         if let Some(latch) = self.latch.take() {
             let mut st = latch.lock();
             if !st.open {
-                st.parked = Some(Grant::new(&self.pool, self.cores));
+                st.parked = Some(Grant::new(&self.pool, self.cores, self.account));
                 self.live = false;
                 return;
             }
@@ -231,24 +338,33 @@ impl Drop for Grant {
         let mut st = pool.lock();
         st.used_slots -= 1;
         st.used_cpus -= self.cores;
+        st.uncharge_account(self.account);
         dispatch(&pool, &mut st);
         st.notify();
     }
 }
 
-/// Serve the queue while a slot and a CPU token are free.
+/// Serve the queue while a slot is free and some waiter's request has
+/// room under its share (module docs).
 fn dispatch(pool: &Arc<Mutex<PoolState>>, st: &mut PoolState) {
     while st.used_slots < st.slots && !st.queue.is_empty() {
         let now = Instant::now();
-        let Some(best) = st
+        let Some((best, account)) = st
             .queue
             .iter()
             .enumerate()
-            .min_by_key(|(_, w)| {
-                let rank = st.ranks.get(&w.seq).map_or(&[u64::MAX][..], Vec::as_slice);
-                order_key(w.class, w.since, rank, w.seq, now, st.aging)
+            .filter_map(|(i, w)| st.charge(&w.shares).map(|(a, n)| (i, w, a, n)))
+            .min_by(|(_, a, _, an), (_, b, _, bn)| {
+                let key = |w: &Waiter| {
+                    let rank = st.ranks.get(&w.seq).map_or(&[u64::MAX][..], Vec::as_slice);
+                    order_key(w.class, w.since, rank, w.seq, now, st.aging)
+                };
+                let (ka, kb) = (key(a), key(b));
+                ka.0.cmp(&kb.0)
+                    .then(an.cmp(*bn))
+                    .then((ka.1, ka.2).cmp(&(kb.1, kb.2)))
             })
-            .map(|(i, _)| i)
+            .map(|(i, _, a, _)| (i, a))
         else {
             return;
         };
@@ -261,12 +377,14 @@ fn dispatch(pool: &Arc<Mutex<PoolState>>, st: &mut PoolState) {
         let cores = want.min(share).max(1);
         st.used_slots += 1;
         st.used_cpus += cores;
-        let grant = Grant::new(pool, cores);
+        st.charge_account(account);
+        let grant = Grant::new(pool, cores, account);
         if let Err(mut g) = w.tx.send(grant) {
             // The waiter went away; undo without re-entering the lock.
             g.live = false;
             st.used_slots -= 1;
             st.used_cpus -= cores;
+            st.uncharge_account(account);
         }
     }
 }
@@ -300,6 +418,7 @@ impl TokenPool {
                 ranks: std::collections::HashMap::new(),
                 settle: Duration::ZERO,
                 listeners: Vec::new(),
+                accounts: std::collections::HashMap::new(),
             })),
         }
     }
@@ -352,6 +471,16 @@ impl TokenPool {
         (st.used_slots, st.used_cpus)
     }
 
+    /// Builds currently charged to request share `account`.
+    pub fn charged(&self, account: u64) -> u32 {
+        self.state
+            .lock()
+            .accounts
+            .get(&account)
+            .copied()
+            .unwrap_or(0)
+    }
+
     /// Builds waiting for admission.
     pub fn waiting(&self) -> usize {
         self.state.lock().queue.len()
@@ -371,8 +500,15 @@ impl TokenPool {
     /// Why a build would not be admitted right now (`actBuildWaiting`
     /// text), or `None` if it would be.
     pub fn wait_reason(&self) -> Option<&'static str> {
+        self.wait_reason_for(&[])
+    }
+
+    /// [`TokenPool::wait_reason`] for a build with these request
+    /// [`Share`]s: a build whose requests are all at their `max-jobs` also
+    /// waits for a free build slot (theirs).
+    pub fn wait_reason_for(&self, shares: &[Share]) -> Option<&'static str> {
         let st = self.state.lock();
-        if st.used_slots >= st.slots {
+        if st.used_slots >= st.slots || st.charge(shares).is_none() {
             Some("waiting for a free build slot")
         } else if !st.queue.is_empty() {
             Some("waiting for earlier builds to be admitted")
@@ -392,7 +528,7 @@ impl TokenPool {
         let cores = want.min(free).max(1);
         st.used_slots += 1;
         st.used_cpus += cores;
-        Grant::new(&self.state, cores)
+        Grant::new(&self.state, cores, None)
     }
 
     /// Admit at once if a slot is free and nobody waits, else `None`: a
@@ -409,12 +545,29 @@ impl TokenPool {
         let cores = want.min(free).max(1);
         st.used_slots += 1;
         st.used_cpus += cores;
-        Some(Grant::new(&self.state, cores))
+        Some(Grant::new(&self.state, cores, None))
     }
 
     /// Wait for admission. `cores` is the build's effective `cores`
     /// setting (0 = all). Cancel-safe: dropping the future leaves the queue.
+    /// Not limited per request: see [`TokenPool::acquire_shared`].
     pub async fn acquire(&self, ticket: Ticket, class: Priority, cores: u32) -> Grant {
+        self.acquire_shared(ticket, class, cores, &[]).await
+    }
+
+    /// [`TokenPool::acquire`] for a build wanted by the requests in
+    /// `shares` (module docs, Decision 40 (c)): admitted only while one of
+    /// them is below its `max-jobs`, and charged to one of those.
+    pub async fn acquire_shared(
+        &self,
+        ticket: Ticket,
+        class: Priority,
+        cores: u32,
+        shares: &[Share],
+    ) -> Grant {
+        let mut shares = shares.to_vec();
+        shares.sort_unstable();
+        shares.dedup_by_key(|s| s.account);
         let (rx, settle) = {
             let mut st = self.state.lock();
             let (tx, rx) = oneshot::channel();
@@ -423,6 +576,7 @@ impl TokenPool {
                 class,
                 since: ticket.since,
                 cores,
+                shares,
                 tx,
             });
             let settle = st.settle;

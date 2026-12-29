@@ -139,21 +139,6 @@ fn default_system_features() -> BTreeSet<String> {
 }
 
 /// A helper binary: `$<env>`, else next to this executable, else `PATH`.
-/// `ssl-cert-file`'s default when neither the setting nor
-/// `NIX_SSL_CERT_FILE`/`SSL_CERT_FILE` names one: the first accessible
-/// system bundle (`nix:src/libstore/filetransfer.cc`,
-/// `getDefaultSSLCertFile`). Without it `builtin:fetchurl` (stdenv's
-/// bootstrap sources) had no TLS roots under a cleared environment.
-fn default_ssl_cert_file() -> Option<PathBuf> {
-    [
-        "/etc/ssl/certs/ca-certificates.crt",
-        "/nix/var/nix/profiles/default/etc/ssl/certs/ca-bundle.crt",
-    ]
-    .into_iter()
-    .map(PathBuf::from)
-    .find(|p| std::fs::metadata(p).is_ok())
-}
-
 fn helper_binary(env: &str, name: &str) -> PathBuf {
     if let Some(p) = std::env::var_os(env).filter(|v| !v.is_empty()) {
         return PathBuf::from(p);
@@ -197,46 +182,92 @@ fn build_cpus(s: &DaemonSettings) -> u32 {
 /// The daemon's signing keys (`secret-key-files`).
 #[derive(Default)]
 pub(crate) struct KeySigner {
-    keys: Vec<SecretKey>,
+    files: Vec<PathBuf>,
     store_dir: ekabuild_core::StoreDir,
 }
 
 impl KeySigner {
     pub(crate) fn load(s: &DaemonSettings, store_dir: ekabuild_core::StoreDir) -> Self {
-        let mut keys = Vec::new();
-        for f in &s.secret_key_files {
-            match std::fs::read_to_string(f) {
-                Ok(t) => match SecretKey::parse(t.trim()) {
-                    Ok(k) => keys.push(k),
-                    Err(e) => eprintln!("warning: secret key file '{f}': {e}"),
-                },
-                Err(e) => eprintln!("warning: reading secret key file '{f}': {e}"),
-            }
+        Self {
+            files: s.secret_key_files.iter().map(PathBuf::from).collect(),
+            store_dir,
         }
-        Self { keys, store_dir }
+    }
+
+    /// Warn (daemon log) about key files this daemon cannot use. Upstream
+    /// has no such check; it is here because ekabuildd runs unprivileged
+    /// (Decision 23), so a root-only key that `nix-daemon` could read now
+    /// fails every build that registers outputs (concern 247).
+    pub(crate) fn warn_unusable(&self) {
+        for f in &self.files {
+            let why = match std::fs::read_to_string(f) {
+                Err(e) => strerror(&e),
+                Ok(t) => match SecretKey::parse(t.trim()) {
+                    Ok(_) => continue,
+                    Err(e) => e.to_string(),
+                },
+            };
+            tracing::warn!(
+                "secret key file '{}' is unusable by this daemon ({why}); builds will fail \
+                 to register outputs until 'secret-key-files' is fixed",
+                f.display()
+            );
+        }
+    }
+
+    /// The keys, read now as upstream's `signPathInfo` does
+    /// (`nix:src/libstore/store-api.cc`: `SecretKey(readFile(file))` for
+    /// every file at every signature): an unreadable file is upstream's
+    /// `SysError` `opening file "…": <strerror>`, a bad key an `Error`.
+    fn keys(&self) -> Result<Vec<SecretKey>, String> {
+        self.files
+            .iter()
+            .map(|f| {
+                let shown = ekabuild_build::register::magenta(ekabuild_build::register::path_fmt(
+                    f.display(),
+                ));
+                let text = std::fs::read_to_string(f)
+                    .map_err(|e| format!("opening file {shown}: {}", strerror(&e)))?;
+                SecretKey::parse(text.trim()).map_err(|e| format!("secret key file {shown}: {e}"))
+            })
+            .collect()
+    }
+}
+
+/// The `strerror` text of an I/O error, without Rust's ` (os error N)`.
+fn strerror(e: &std::io::Error) -> String {
+    let s = e.to_string();
+    match (e.raw_os_error(), s.rfind(" (os error ")) {
+        (Some(_), Some(i)) => s[..i].to_owned(),
+        _ => s,
     }
 }
 
 impl Signer for KeySigner {
-    fn sign_path(&self, info: &mut ValidPathInfo) {
-        if self.keys.is_empty() {
-            return;
+    fn sign_path(&self, info: &mut ValidPathInfo) -> Result<(), String> {
+        if self.files.is_empty() {
+            return Ok(());
         }
         let fp = keys::fingerprint(&self.store_dir, info);
-        for k in &self.keys {
+        for k in self.keys()? {
             info.info
                 .sigs
-                .insert(ekabuild_subst::signing::sign_detached(k, fp.as_bytes()));
+                .insert(ekabuild_subst::signing::sign_detached(&k, fp.as_bytes()));
         }
+        Ok(())
     }
 
-    fn sign_realisation(&self, r: &mut Realisation) {
+    fn sign_realisation(&self, r: &mut Realisation) -> Result<(), String> {
+        if self.files.is_empty() {
+            return Ok(());
+        }
         let fp = keys::realisation_fingerprint(&r.id, &r.value);
-        for k in &self.keys {
+        for k in self.keys()? {
             r.value
                 .signatures
-                .insert(ekabuild_subst::signing::sign_detached(k, fp.as_bytes()));
+                .insert(ekabuild_subst::signing::sign_detached(&k, fp.as_bytes()));
         }
+        Ok(())
     }
 }
 
@@ -254,6 +285,13 @@ impl BuildHost for Host {
     fn signer(&self) -> &dyn Signer {
         &self.signer
     }
+}
+
+/// `NIX_CONFIG` for the post-build hook: the session's effective settings,
+/// as upstream's `globalConfig.toKeyValue()`
+/// (`nix:src/libstore/build/derivation-building-goal.cc`, `runPostBuildHook`).
+pub(crate) fn hook_nix_config(s: &DaemonSettings) -> String {
+    s.to_key_value()
 }
 
 /// `NIX_REMOTE` for hooks: this daemon's socket, unless the daemon's own
@@ -597,9 +635,11 @@ pub(crate) fn init(daemon: &Arc<Daemon>) -> Builds {
     // order (e.g. the first of several targets with `-j1`).
     let pool =
         TokenPool::new(s.max_jobs, build_cpus(s)).with_settle(std::time::Duration::from_millis(50));
+    let signer = KeySigner::load(s, daemon.store_dir().clone());
+    signer.warn_unusable();
     let host = Arc::new(Host {
         daemon: Arc::clone(daemon),
-        signer: KeySigner::load(s, daemon.store_dir().clone()),
+        signer,
     });
     let uids = daemon
         .uid_broker
@@ -1162,7 +1202,7 @@ fn job_settings(cx: &RequestCx<'_>) -> JobSettings {
         filter_syscalls: other_bool(s, "filter-syscalls", true),
         allow_new_privileges: other_bool(s, "allow-new-privileges", false),
         landlock_filesystem: other_bool(s, "sandbox-landlock-filesystem", false),
-        nix_config: String::new(),
+        nix_config: hook_nix_config(s),
         builtins: BuiltinSettings {
             hashed_mirrors: other_list(s, "hashed-mirrors")
                 .map(|l| l.into_iter().collect())
@@ -1172,19 +1212,21 @@ fn job_settings(cx: &RequestCx<'_>) -> JobSettings {
                     .map(PathBuf::from)
                     .unwrap_or_else(|| cx.daemon.paths.conf_dir.join("netrc")),
             ),
-            ssl_cert_file: other(s, "ssl-cert-file")
-                .map(str::trim)
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-                .or_else(|| std::env::var_os("NIX_SSL_CERT_FILE").map(PathBuf::from))
-                .or_else(|| std::env::var_os("SSL_CERT_FILE").map(PathBuf::from))
-                .or_else(default_ssl_cert_file),
+            // Without it `builtin:fetchurl` (stdenv's bootstrap sources)
+            // had no TLS roots under a cleared environment.
+            ssl_cert_file: ekabuild_subst::transfer::ssl_cert_file(
+                other(s, "ssl-cert-file"),
+                |k| std::env::var(k).ok(),
+            ),
             user_agent_suffix: other(s, "user-agent-suffix").unwrap_or("").to_owned(),
             connect_timeout_secs: s.connect_timeout,
             stalled_download_timeout_secs: num("stalled-download-timeout").unwrap_or(0),
             download_attempts: num("download-attempts")
                 .and_then(|n| u32::try_from(n).ok())
                 .unwrap_or(0),
+            aws_credentials: Some(ekabuild_build::local::AwsResolver(Arc::new(
+                s3_fetchurl_credentials,
+            ))),
         },
         roots: Some(Arc::new(move |paths: &[StorePath]| roots.add_all(paths))),
         signer: Some(Arc::new(KeySigner::load(s, cx.daemon.store_dir().clone()))),
@@ -1262,18 +1304,54 @@ struct BuildAct {
     children: HashMap<u64, ActivityId>,
 }
 
+/// Upstream `Worker`'s counters of builds or substitutions:
+/// `expected` are those known and not finished (the progress shows
+/// `expected + done`).
+#[derive(Debug, Default, Clone, Copy)]
+struct Counts {
+    done: u64,
+    expected: u64,
+    running: u64,
+    failed: u64,
+}
+
+impl Counts {
+    fn fields(&self) -> Vec<Field> {
+        vec![
+            Field::Int(self.done),
+            Field::Int(self.expected + self.done),
+            Field::Int(self.running),
+            Field::Int(self.failed),
+        ]
+    }
+}
+
 /// The activities of one request (`Worker`'s `act`, `actDerivations`,
-/// `actSubstitutions`, plus one per build).
+/// `actSubstitutions`, plus one per build), and the substituter's
+/// (downloads, concerns 39 and 235) through a [`log::Forwarder`].
 struct Activities<'a> {
     logger: &'a Logger,
     mode: BuildMode,
     store_dir: &'a ekabuild_core::StoreDir,
     top: Vec<ActivityId>,
+    realise_act: ActivityId,
     builds_act: ActivityId,
+    copies_act: ActivityId,
     builds: BTreeMap<StorePath, BuildAct>,
     waiting: HashMap<StorePath, ActivityId>,
-    /// `[done, expected, running, failed]` of `actBuilds`.
-    progress: [u64; 4],
+    /// Builds that count as expected (seen waiting or running, not
+    /// finished), and those running.
+    pending: BTreeSet<StorePath>,
+    running: BTreeSet<StorePath>,
+    /// `actBuilds` (`doneBuilds`, `expectedBuilds`, …).
+    build_counts: Counts,
+    /// `actCopyPaths` (`doneSubstitutions`, …).
+    subst_counts: Counts,
+    /// `expectedNarSize`/`doneNarSize`, `expectedDownloadSize`/
+    /// `doneDownloadSize`.
+    nar_size: [u64; 2],
+    download_size: [u64; 2],
+    fwd: log::Forwarder,
 }
 
 impl<'a> Activities<'a> {
@@ -1291,32 +1369,143 @@ impl<'a> Activities<'a> {
         let copies = logger
             .start_activity(Verbosity::Error, ActivityType::COPY_PATHS, "", vec![], 0)
             .await;
-        Self {
+        let acts = Self {
             logger,
             mode,
             store_dir,
             top: vec![copies, builds, realise],
+            realise_act: realise,
             builds_act: builds,
+            copies_act: copies,
             builds: BTreeMap::new(),
             waiting: HashMap::new(),
-            progress: [0; 4],
+            pending: BTreeSet::new(),
+            running: BTreeSet::new(),
+            build_counts: Counts::default(),
+            subst_counts: Counts::default(),
+            nar_size: [0; 2],
+            download_size: [0; 2],
+            fwd: log::Forwarder::new(logger),
+        };
+        acts.update_progress().await;
+        acts
+    }
+
+    /// `Worker::updateProgress`
+    /// (`nix:src/libstore/include/nix/store/build/worker.hh`): the
+    /// progress of `actBuilds` and `actCopyPaths`, and the expected
+    /// download and NAR sizes on `actRealise`.
+    async fn update_progress(&self) {
+        let l = self.logger;
+        l.result(
+            self.builds_act,
+            ResultType::PROGRESS,
+            self.build_counts.fields(),
+        )
+        .await;
+        l.result(
+            self.copies_act,
+            ResultType::PROGRESS,
+            self.subst_counts.fields(),
+        )
+        .await;
+        for (ty, [expected, done]) in [
+            (ActivityType::FILE_TRANSFER, self.download_size),
+            (ActivityType::COPY_PATH, self.nar_size),
+        ] {
+            l.result(
+                self.realise_act,
+                ResultType::SET_EXPECTED,
+                vec![Field::Int(ty.0), Field::Int(expected + done)],
+            )
+            .await;
         }
     }
 
-    async fn update_progress(&self) {
-        let [done, expected, running, failed] = self.progress;
-        self.logger
-            .result(
-                self.builds_act,
-                ResultType::PROGRESS,
-                vec![
-                    Field::Int(done),
-                    Field::Int(expected + done),
-                    Field::Int(running),
-                    Field::Int(failed),
-                ],
-            )
-            .await;
+    /// A substituter event (`log::ClientEvent`): forwarded, and counted
+    /// as upstream's `StoreObjectSubstitutionGoal` does: a download is
+    /// expected and running while it runs, then done (its sizes move to
+    /// the done sizes) or failed.
+    async fn subst_event(&mut self, ev: log::ClientEvent) {
+        let Some(note) = self.fwd.handle(ev).await else {
+            return;
+        };
+        let c = &mut self.subst_counts;
+        match note {
+            log::CopyNote::Started {
+                nar_size,
+                file_size,
+            } => {
+                c.expected += 1;
+                c.running += 1;
+                self.nar_size[0] += nar_size;
+                self.download_size[0] += file_size;
+            }
+            log::CopyNote::Done {
+                ok,
+                nar_size,
+                file_size,
+            } => {
+                c.expected = c.expected.saturating_sub(1);
+                c.running = c.running.saturating_sub(1);
+                self.nar_size[0] = self.nar_size[0].saturating_sub(nar_size);
+                self.download_size[0] = self.download_size[0].saturating_sub(file_size);
+                if ok {
+                    c.done += 1;
+                    self.nar_size[1] += nar_size;
+                    self.download_size[1] += file_size;
+                } else {
+                    c.failed += 1;
+                }
+            }
+        }
+        self.update_progress().await;
+    }
+
+    /// A build becomes known (waiting or running): it counts as
+    /// expected (upstream's `DerivationGoal`s count from their creation).
+    async fn expect_build(&mut self, drv: &StorePath) {
+        if self.pending.insert(drv.clone()) {
+            self.build_counts.expected += 1;
+            self.update_progress().await;
+        }
+    }
+
+    /// The build ended (`DerivationBuildingGoal::init` after
+    /// `tryToBuild`): its activities stop, then it counts as done
+    /// (`Built`) or failed (other than `DependencyFailed`).
+    async fn build_finished(
+        &mut self,
+        drv: &StorePath,
+        status: Result<ekabuild_core::BuildSuccessStatus, BuildFailureStatus>,
+    ) {
+        self.stop_waiting(drv).await;
+        let mut lines = Vec::new();
+        if let Some(b) = self.builds.get_mut(drv) {
+            b.parser.finish(&mut lines);
+        }
+        self.lines(drv, lines).await;
+        if let Some(b) = self.builds.remove(drv) {
+            for (_, c) in b.children {
+                self.logger.stop_activity(c).await;
+            }
+            if b.id != 0 {
+                self.logger.stop_activity(b.id).await;
+            }
+        }
+        let c = &mut self.build_counts;
+        if self.running.remove(drv) {
+            c.running = c.running.saturating_sub(1);
+        }
+        if self.pending.remove(drv) {
+            c.expected = c.expected.saturating_sub(1);
+        }
+        match status {
+            Ok(ekabuild_core::BuildSuccessStatus::Built) => c.done += 1,
+            Ok(_) | Err(BuildFailureStatus::DependencyFailed) => {}
+            Err(_) => c.failed += 1,
+        }
+        self.update_progress().await;
     }
 
     async fn stop_waiting(&mut self, drv: &StorePath) {
@@ -1328,6 +1517,7 @@ impl<'a> Activities<'a> {
     async fn event(&mut self, drv: StorePath, ev: BuildEvent) {
         match ev {
             BuildEvent::Waiting(reason) => {
+                self.expect_build(&drv).await;
                 self.stop_waiting(&drv).await;
                 // Upstream shows only lock waits (`lvlWarn`); slot waits
                 // are not reported.
@@ -1349,9 +1539,15 @@ impl<'a> Activities<'a> {
                 self.waiting.insert(drv, id);
             }
             BuildEvent::Started { machine } => {
+                self.expect_build(&drv).await;
                 self.stop_waiting(&drv).await;
                 if let Some(old) = self.builds.remove(&drv) {
-                    self.logger.stop_activity(old.id).await;
+                    for (_, c) in old.children {
+                        self.logger.stop_activity(c).await;
+                    }
+                    if old.id != 0 {
+                        self.logger.stop_activity(old.id).await;
+                    }
                 }
                 let shown = self.store_dir.display(&drv);
                 let text = match self.mode {
@@ -1375,16 +1571,19 @@ impl<'a> Activities<'a> {
                     )
                     .await;
                 self.builds.insert(
-                    drv,
+                    drv.clone(),
                     BuildAct {
                         id,
                         parser: BuildLogParser::new(),
                         children: HashMap::new(),
                     },
                 );
-                self.progress[2] += 1;
+                if self.running.insert(drv) {
+                    self.build_counts.running += 1;
+                }
                 self.update_progress().await;
             }
+            BuildEvent::Finished(status) => self.build_finished(&drv, status).await,
             BuildEvent::Log(data) => {
                 let Some(b) = self.builds.get_mut(&drv) else {
                     return;
@@ -1527,7 +1726,7 @@ impl<'a> Activities<'a> {
                 })
                 .collect()
         };
-        let parent = self.builds.get(drv).map_or(0, |b| b.id);
+        let build_act = self.builds.get(drv).map_or(0, |b| b.id);
         match get_s("action")? {
             "start" => {
                 let ty = get_u("type")?;
@@ -1541,6 +1740,20 @@ impl<'a> Activities<'a> {
                 let id = get_u("id")?;
                 let fields = fields()?;
                 let text = get_s("text")?.to_owned();
+                // A builder's activities are children of its `actBuild`
+                // (`handleJSONLogMessage`). The executor may say otherwise
+                // (`parent` 0: the post-build hook's `actPostBuildHook`
+                // has none, as upstream's `PostBuildHookState`).
+                let parent = match obj.get("parent").and_then(serde_json::Value::as_u64) {
+                    Some(0) if trusted => 0,
+                    Some(p) if trusted => self
+                        .builds
+                        .get(drv)
+                        .and_then(|b| b.children.get(&p))
+                        .copied()
+                        .unwrap_or(build_act),
+                    _ => build_act,
+                };
                 let aid = self
                     .logger
                     .start_activity(level, ActivityType(ty), &text, fields, parent)
@@ -1597,7 +1810,7 @@ impl<'a> Activities<'a> {
     }
 
     /// Flush every build's last line and stop all activities.
-    async fn finish(mut self, results: Option<&[Option<BuildResult>]>) {
+    async fn finish(mut self) {
         let drvs: Vec<StorePath> = self.builds.keys().cloned().collect();
         for drv in drvs {
             let mut lines = Vec::new();
@@ -1610,13 +1823,8 @@ impl<'a> Activities<'a> {
         for id in waiting {
             self.logger.stop_activity(id).await;
         }
-        let started = self.builds.values().filter(|b| b.id != 0).count() as u64;
-        let failed = results.map_or(0, |r| {
-            r.iter()
-                .flatten()
-                .filter(|r| matches!(r.outcome, ekabuild_core::BuildOutcome::Failure(_)))
-                .count() as u64
-        });
+        // Builds without a `Finished` (cancelled): stopped now.
+        let stopped = !self.builds.is_empty();
         for b in std::mem::take(&mut self.builds).into_values() {
             for (_, c) in b.children {
                 self.logger.stop_activity(c).await;
@@ -1625,15 +1833,11 @@ impl<'a> Activities<'a> {
                 self.logger.stop_activity(b.id).await;
             }
         }
-        if started > 0 {
-            self.progress = [
-                started.saturating_sub(failed.min(started)),
-                0,
-                0,
-                failed.min(started),
-            ];
+        if stopped || !self.running.is_empty() {
+            self.build_counts.running = 0;
             self.update_progress().await;
         }
+        self.fwd.finish().await;
         for id in self.top {
             self.logger.stop_activity(id).await;
         }
@@ -1655,8 +1859,9 @@ pub(crate) async fn run(
     }
     let mut handle = builds.scheduler.submit(req);
     let mut acts = Activities::new(&op.logger, mode, cx.daemon.store_dir()).await;
-    // Substitution warnings, errors and downloads, live (concern 39).
-    let live = log::LiveForward::start(&cx.subst.log, &op.logger);
+    // Substitution warnings, errors and downloads, live (concerns 39,
+    // 235), counted with the builds.
+    let (tap, mut subst_rx) = log::Tap::attach(&cx.subst.log);
     let mut result = Err("internal error: the request ended without a result".to_owned());
     // `Worker::run`: give the store a chance to collect garbage every 10
     // seconds while the request runs (`min-free`, `crate::autogc`).
@@ -1664,6 +1869,11 @@ pub(crate) async fn run(
     auto_gc.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         let ev = tokio::select! {
+            biased;
+            Some(ev) = subst_rx.recv() => {
+                acts.subst_event(ev).await;
+                continue;
+            }
             ev = handle.next_event() => ev,
             _ = auto_gc.tick() => {
                 let (d, s) = (Arc::clone(cx.daemon), Arc::clone(cx.settings));
@@ -1691,8 +1901,11 @@ pub(crate) async fn run(
             }
         }
     }
-    live.finish().await;
-    acts.finish(result.as_ref().ok().map(Vec::as_slice)).await;
+    tap.detach();
+    while let Some(ev) = subst_rx.recv().await {
+        acts.subst_event(ev).await;
+    }
+    acts.finish().await;
     forward_captured(op, &cx.subst.log).await;
     let results = result.map_err(OpError::new)?;
     // Keep what the client asked for alive until it is done with it.
@@ -1855,4 +2068,14 @@ pub(crate) fn derivation_target(
         drv_path,
         drv: Arc::new(drv),
     })
+}
+
+/// The daemon's AWS credentials for an `s3://` URL of `builtin:fetchurl`
+/// (upstream's `preResolveAwsCredentials`: the URL's `profile` and
+/// `region`; errors mean anonymous).
+fn s3_fetchurl_credentials(url: &str) -> Option<ekabuild_build::local::AwsCredentials> {
+    let u = ekabuild_subst::s3::S3Url::parse(url, true).ok()?;
+    let c = ekabuild_subst::s3::CredentialProvider::global()
+        .get_blocking(u.profile.as_deref(), u.region.as_deref())?;
+    Some((c.access_key_id, c.secret_access_key, c.session_token))
 }

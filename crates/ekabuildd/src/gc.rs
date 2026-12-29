@@ -336,6 +336,64 @@ pub(crate) fn schedule_compaction(d: &Arc<Daemon>, req: CompactRequest) {
     tracing::debug!(?r, pending, "CAS compaction requested");
 }
 
+/// `gc-reserved-space` (default 8 MiB;
+/// `nix:src/libstore/include/nix/store/local-settings.hh`).
+fn reserved_size(s: &ekabuild_config::DaemonSettings) -> u64 {
+    s.other
+        .get("gc-reserved-space")
+        .and_then(|v| {
+            ekabuild_config::settings::parse_int::<u64>("gc-reserved-space", v.trim()).ok()
+        })
+        .unwrap_or(8 << 20)
+}
+
+/// The disk-full reserve: `<ekabuild state dir>/reserved`, next to
+/// ekabuild's database (upstream: `<state>/db/reserved`, next to
+/// `db.sqlite`).
+pub(crate) fn reserved_path(d: &Daemon) -> std::path::PathBuf {
+    d.store.state_dir().join("reserved")
+}
+
+/// Upstream's `LocalStore` constructor (`nix:src/libstore/local-store.cc`):
+/// a database cannot commit on a full disk, which would stop the garbage
+/// collector when it is needed most, so `gc-reserved-space` bytes are kept
+/// in a file that a deleting GC removes first. (Re)created when it is
+/// missing or of another size, with `posix_fallocate`, else written out;
+/// errors are ignored, as upstream. Not in guest mode (no GC).
+pub(crate) fn reserve_space(d: &Daemon) {
+    if d.gc_interop().is_none() {
+        return;
+    }
+    let size = reserved_size(&d.settings);
+    let path = reserved_path(d);
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() == size) {
+        return;
+    }
+    let res = (|| -> std::io::Result<()> {
+        use std::io::Write as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(&path)?;
+        if rustix::fs::fallocate(&f, rustix::fs::FallocateFlags::empty(), 0, size).is_err() {
+            let chunk = vec![b'X'; (size as usize).min(1 << 20)];
+            let mut left = size;
+            while left > 0 {
+                let n = left.min(chunk.len() as u64) as usize;
+                f.write_all(&chunk[..n])?;
+                left -= n as u64;
+            }
+        }
+        f.set_len(size)
+    })();
+    if let Err(e) = res {
+        tracing::debug!("reserving {size} bytes in '{}': {e}", path.display());
+    }
+}
+
 /// `CollectGarbage` (op 20). Blocking. Returns the results and, after a
 /// deleting run, what to ask of the CAS compactor
 /// ([`schedule_compaction`], once the reply is sent).
@@ -393,14 +451,24 @@ pub(crate) fn collect_garbage(
     // liveness only, unless the session turned `cas-cold-tier` off.
     let view = GcView::new(d).with_cold_tier(action == GcAction::DeleteDead && s.cas_cold_tier);
     let gc = GarbageCollector::new(&view, &d.gc_layout, &d.temp_roots, settings);
-    let r: GcResults = gc
-        .collect_garbage(&GcOptions {
-            action,
-            ignore_liveness: false,
-            paths_to_delete,
-            max_freed: opts.max_freed,
-        })
-        .map_err(gc_err)?;
+    let deleting = matches!(action, GcAction::DeleteDead | GcAction::DeleteSpecific);
+    // `collectGarbage` (`nix:src/libstore/gc.cc`): free the reserve before
+    // anything else, so that the database can commit the deletions on a
+    // full disk. Upstream's next `LocalStore` (the next connection) makes
+    // it again; here the end of the run does.
+    if deleting {
+        let _ = std::fs::remove_file(reserved_path(d));
+    }
+    let r = gc.collect_garbage(&GcOptions {
+        action,
+        ignore_liveness: false,
+        paths_to_delete,
+        max_freed: opts.max_freed,
+    });
+    if deleting {
+        reserve_space(d);
+    }
+    let r: GcResults = r.map_err(gc_err)?;
     // After the path-level run (and outside `gc.lock`): CAS objects are
     // never roots or paths, and compaction never changes what is valid.
     drop(_builds);

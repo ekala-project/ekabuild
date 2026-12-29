@@ -953,8 +953,24 @@ impl OpHandler for Session {
         op: &OpContext,
         targets: Vec<DerivedPath>,
     ) -> OpResult<MissingInfo> {
-        self.with_subst(op, move |cx| cx.query_missing(targets))
-            .await
+        // `Store::queryMissing` (`nix:src/libstore/misc.cc`): an
+        // `actUnknown` activity around the lookups (not their parent).
+        use ekabuild_wire::daemon::{ActivityType, Verbosity};
+        let act = op
+            .logger
+            .start_activity(
+                Verbosity::Debug,
+                ActivityType::UNKNOWN,
+                "querying info about missing paths",
+                Vec::new(),
+                0,
+            )
+            .await;
+        let r = self
+            .with_subst(op, move |cx| cx.query_missing(targets))
+            .await;
+        op.logger.stop_activity(act).await;
+        r
     }
 
     async fn query_derivation_output_map(

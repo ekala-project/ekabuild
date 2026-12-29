@@ -10,7 +10,8 @@
     # nixos-24.11 (final), for the M5 client matrix only (docs/m5-design.md
     # §8.2, D4, Decision 33): `nixVersions.nix_2_18` (2.18.9) and
     # `nix_2_24` (2.24.14), substituted once from cache.nixos.org. The
-    # main nixpkgs pin no longer has them. Never used by anything else.
+    # main nixpkgs pin no longer has them. Also harmonia 1.0.2 for
+    # `vm-owner-tooling` (a daemon client). Never used by anything else.
     nixpkgs-old-nix.url = "github:NixOS/nixpkgs/50ab793786d9de88ee30ec4e4c24fb4236fc2674";
   };
 
@@ -39,6 +40,14 @@
         pkgs.callPackage ./nix/difftest.nix {
           upstream = nix-upstream.packages.${system};
           ekabuild = self.packages.${system}.ekabuild;
+        };
+
+      # The activity-stream comparison (nix/activity.nix, concerns 66, 235).
+      activityFor =
+        pkgs:
+        pkgs.callPackage ./nix/activity.nix {
+          upstream = nix-upstream.packages.${pkgs.stdenv.hostPlatform.system};
+          ekabuild = self.packages.${pkgs.stdenv.hostPlatform.system}.ekabuild;
         };
 
       vmTestsFor =
@@ -76,6 +85,14 @@
           # VM's real /nix/store; takeover from, rollback to and forward
           # again from the C++ nix-daemon; remote builds from the owner.
           owner = pkgs.callPackage ./nix/tests/owner.nix { inherit (args) module; };
+          # Roadmap §7 open item 5: harmonia, nix-serve, `nix copy` over
+          # ssh, profiles, Hydra-style roots and a reboot on an owner-mode
+          # store (research/privilege-model.md §6.1).
+          owner-tooling = pkgs.callPackage ./nix/tests/owner-tooling.nix {
+            inherit (args) module;
+            # harmonia 1.0.2 (a daemon client), the workaround for 3.x.
+            harmoniaDaemonClient = nixpkgs-old-nix.legacyPackages.${system}.harmonia;
+          };
           # The soak (docs/m7-design.md §3.3): long-running, driven outside
           # the build sandbox (`nix run .#soak`); `soak` shares the host's
           # channel fixture, `soak-smoke` uses only the VM's own closure.
@@ -215,6 +232,8 @@
                 services.ekabuild = {
                   enable = true;
                   coexistence = "owner";
+                  # Concern 25 (c): AWS credentials for `s3://`.
+                  extraCredentials.aws-credentials = "/root/.aws/credentials";
                 };
                 fileSystems."/" = {
                   device = "none";
@@ -258,6 +277,15 @@
           grep -q '^DelegateSubgroup=supervisor' $out/ekabuild.service
           grep -q 'ekabuildd --coexistence owner' $out/ekabuild.service
           grep -q '^ListenStream=/nix/var/nix/daemon-socket/socket' $out/ekabuild.socket
+          # Concern 247: root-only secrets through LoadCredential=, with
+          # nix-daemon's default netrc; concern 246: nix-daemon's environment.
+          grep -qx 'LoadCredential=netrc:/etc/nix/netrc' $out/ekabuild.service
+          grep -qx 'SetCredential=netrc:#missing' $out/ekabuild.service
+          grep -qx 'netrc-file = /run/credentials/ekabuild.service/netrc' $out/nix.conf
+          grep -q '^Environment="CURL_CA_BUNDLE=/nix/store/.*/ca-bundle.crt"' $out/ekabuild.service
+          grep -qx 'LoadCredential=aws-credentials:/root/.aws/credentials' $out/ekabuild.service
+          grep -qx 'Environment="AWS_SHARED_CREDENTIALS_FILE=/run/credentials/ekabuild.service/aws-credentials"' $out/ekabuild.service
+          ! grep -q AWS_CONFIG_FILE $out/ekabuild.service
           # NixOS's read-only /nix/store: a writable view bound over it in
           # the unit's namespace only.
           grep -q '^ReadWritePaths=/nix/store$' $out/ekabuild.service
@@ -486,6 +514,14 @@
       });
 
       apps = forAllSystems (pkgs: {
+        # nix run .#activity -- [--candidate cpp] [--keep] [--out DIR]
+        # `nix build --log-format internal-json` activity streams of the
+        # same requests, C++ daemon vs ekabuildd (conformance/activity).
+        activity = {
+          type = "app";
+          program = pkgs.lib.getExe (activityFor pkgs).wrapper;
+          meta.description = "Activity streams: the C++ daemon vs ekabuildd";
+        };
         # nix run .#difftest -- [--candidate cpp] [--probe NAME] …
         difftest = {
           type = "app";
@@ -882,6 +918,11 @@
           # C++ daemons must agree and meet the corpus expectations.
           difftest-control = (difftestFor pkgs).check { };
 
+          # Activity streams (progress bar, nix-output-monitor), C++ vs
+          # C++ (harness self-check) and C++ vs ekabuildd (concerns 66, 235).
+          activity-control = (activityFor pkgs).check { };
+          activity-ekabuild = (activityFor pkgs).check { candidate = "ekabuild"; };
+
           # The C++ daemon vs ekabuildd, unsandboxed.
           difftest-ekabuild = (difftestFor pkgs).check { candidate = "ekabuild"; };
 
@@ -974,6 +1015,10 @@
           # daemon, remote builds from the owner, rollback and forward again
           # (the procedure of docs/release-readiness.md).
           vm-owner = vm.owner;
+          # common tooling on an owner-mode store: binary caches (harmonia
+          # 3.x fails by design: it reads db.sqlite), `nix copy` over ssh,
+          # optimise, profiles, Hydra-style roots, a reboot into owner mode.
+          vm-owner-tooling = vm.owner-tooling;
 
           # The peer difftest (M6 gate): every probe built on two
           # ekabuildd peers over iroh vs the C++ daemon locally; outputs,

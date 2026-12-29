@@ -162,6 +162,8 @@ the user's step.
 
 ### Open concerns by severity
 
+**Beta triage (Decision 39, 2026-12-28):** [beta-parity.md](beta-parity.md) defines beta parity and classifies every open concern as beta blocker, known difference, deferred or stale (B/N/D/X).
+
 There are 102 rows marked Open in [concerns.md](concerns.md), plus 8 marked
 "Partly fixed". Most of them record choices or accepted divergences.
 

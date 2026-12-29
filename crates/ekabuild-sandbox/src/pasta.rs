@@ -10,15 +10,22 @@
 //! the LAN work as for any host process. Not reachable, unlike with the
 //! host's namespace:
 //!
-//! - the host's loopback services (`127.0.0.0/8`, `::1`): no port is
-//!   forwarded from the namespace's loopback (`-T none -U none`) and the
-//!   gateway is not mapped to the host's loopback (`--map-host-loopback
-//!   none`), nor the namespace's own address to the host's
-//!   (`--map-guest-addr none`). The one exception is DNS: queries to
-//!   [`DNS_FORWARD`] go to the host's first resolver, even a loopback one
-//!   such as systemd-resolved's `127.0.0.53` (`--dns-forward`), and the
-//!   chroot's `/etc/resolv.conf` names it instead of loopback resolvers
-//!   ([`resolv_conf`]);
+//! - the host's loopback services (`127.0.0.0/8`, `::1`): the gateway is
+//!   not mapped to the host's loopback (`--map-host-loopback none`), nor
+//!   the namespace's own address to the host's (`--map-guest-addr none`),
+//!   and no UDP port is forwarded from the namespace's loopback (`-U
+//!   none`). Two exceptions. DNS: queries to [`DNS_FORWARD`] go to the
+//!   host's first resolver, even a loopback one such as systemd-resolved's
+//!   `127.0.0.53` (`--dns-forward`), and the chroot's `/etc/resolv.conf`
+//!   names it instead of loopback resolvers ([`resolv_conf`]). Proxies
+//!   (Decision 40 (a), concern 249): the TCP ports of loopback proxies
+//!   named in the daemon's proxy environment ([`PastaSpec::tcp_ns`],
+//!   [`proxy_ports`]) are forwarded from the namespace's loopback to the
+//!   host's (`-T PORT,…`; `pasta` connects to the same loopback address
+//!   and family on the host, so `127.0.0.1`, `127.0.0.2` and `::1` keep
+//!   meaning what they mean there), as upstream FODs, which share the
+//!   host's network namespace, reach a local proxy. Every other TCP port
+//!   stays unforwarded (`-T none` without proxies);
 //! - abstract unix sockets of the host (the CVE-2024-27297/CVE-2025-46416
 //!   channel): they are per network namespace;
 //! - the host's own address on its outbound interface, which the namespace
@@ -70,6 +77,98 @@ pub struct PastaSpec {
     /// with `EACCES`.
     #[serde(default)]
     pub block_private: bool,
+    /// TCP ports forwarded from the namespace's loopback to the host's
+    /// (`pasta -T`): the loopback proxies of the daemon's environment
+    /// and of the build's `impureEnvVars` ([`proxy_ports`]; Decision 40
+    /// (a)). Empty: none (`-T none`). The egress rules of
+    /// [`PastaSpec::block_private`] do not affect them: the builder
+    /// connects to its own loopback, which the local routing table serves
+    /// before any rule, and `pasta` makes the connection on the host.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tcp_ns: Vec<u16>,
+}
+
+/// The proxy variables whose loopback ports are forwarded (Decision 40
+/// (a)): those curl and most fetchers read, in both cases, as
+/// `nix:src/libcmd/network-proxy.cc` (without `no_proxy`, which names no
+/// proxy); `nix:src/libexpr/fetchurl.nix` and nixpkgs' fetchers pass them
+/// as `impureEnvVars`.
+pub const PROXY_VARS: [&str; 8] = [
+    "http_proxy",
+    "HTTP_PROXY",
+    "https_proxy",
+    "HTTPS_PROXY",
+    "all_proxy",
+    "ALL_PROXY",
+    "ftp_proxy",
+    "FTP_PROXY",
+];
+
+/// The TCP ports to forward for `vars` (name, value pairs, e.g. the
+/// daemon's environment): for each [`PROXY_VARS`] entry whose value is a
+/// proxy URL on a loopback host ([`loopback_proxy_ports`]). Sorted,
+/// without duplicates; other variables and non-UTF-8 values are ignored.
+pub fn proxy_ports<K, V>(vars: impl IntoIterator<Item = (K, V)>) -> Vec<u16>
+where
+    K: AsRef<std::ffi::OsStr>,
+    V: AsRef<std::ffi::OsStr>,
+{
+    let mut ports: Vec<u16> = vars
+        .into_iter()
+        .filter(|(k, _)| k.as_ref().to_str().is_some_and(|k| PROXY_VARS.contains(&k)))
+        .filter_map(|(_, v)| v.as_ref().to_str().map(loopback_proxy_ports))
+        .flatten()
+        .collect();
+    ports.sort_unstable();
+    ports.dedup();
+    ports
+}
+
+/// The ports of a proxy URL (`[SCHEME://][USER[:PASS]@]HOST[:PORT][/…]`)
+/// if its host is `localhost` or a loopback address (`127.0.0.0/8`,
+/// `[::1]`, `[::ffff:127.x.y.z]`), else none. Without a port: what the
+/// clients that read these variables assume, so both where they differ
+/// (curl takes 1080 for every proxy scheme but `https` (443); Python and
+/// Go take the scheme's own port, 80 for `http`).
+pub fn loopback_proxy_ports(url: &str) -> Vec<u16> {
+    let url = url.trim();
+    let (scheme, rest) = match url.split_once("://") {
+        Some((s, r)) => (s.to_ascii_lowercase(), r),
+        None => ("http".to_owned(), url),
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let hostport = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let (host, port) = if let Some(v6) = hostport.strip_prefix('[') {
+        let Some((h, after)) = v6.split_once(']') else {
+            return Vec::new();
+        };
+        (h, after.strip_prefix(':'))
+    } else {
+        match hostport.rsplit_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (hostport, None),
+        }
+    };
+    let loopback = host.trim_end_matches('.').eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.to_canonical().is_loopback());
+    if !loopback {
+        return Vec::new();
+    }
+    match port.filter(|p| !p.is_empty()) {
+        Some(p) => p
+            .parse::<u16>()
+            .ok()
+            .filter(|&p| p != 0)
+            .into_iter()
+            .collect(),
+        None => match scheme.as_str() {
+            "https" => vec![443],
+            "http" => vec![80, 1080],
+            _ => vec![1080],
+        },
+    }
 }
 
 /// The `pasta` to use: the `pasta-path` setting if set, else the daemon's
@@ -107,19 +206,29 @@ fn is_executable(p: &Path) -> bool {
 }
 
 /// `pasta`'s arguments to attach to the user and network namespaces of
-/// `pid` (see the module docs for each option).
-pub fn args(pid: u32) -> Vec<OsString> {
+/// `pid`, forwarding the TCP ports `tcp_ns` from the namespace's loopback
+/// to the host's (see the module docs for each option).
+pub fn args(pid: u32, tcp_ns: &[u16]) -> Vec<OsString> {
+    let tcp_ns = if tcp_ns.is_empty() {
+        "none".to_owned()
+    } else {
+        tcp_ns
+            .iter()
+            .map(u16::to_string)
+            .collect::<Vec<_>>()
+            .join(",")
+    };
     [
         "--config-net",
         "--quiet",
-        // Nothing forwarded in either direction between the namespace's
-        // and the host's loopback, or into the namespace.
+        // Nothing forwarded into the namespace, nor from the namespace's
+        // loopback to the host's but the proxies' TCP ports.
         "-t",
         "none",
         "-u",
         "none",
         "-T",
-        "none",
+        &tcp_ns,
         "-U",
         "none",
         // The gateway and the namespace's own address are what they say,
@@ -182,8 +291,61 @@ mod tests {
     }
 
     #[test]
+    fn proxy_ports_of_loopback_proxies() {
+        for (url, ports) in [
+            ("http://127.0.0.1:3128", &[3128][..]),
+            ("http://127.0.0.1:3128/", &[3128]),
+            ("127.0.0.1:3128", &[3128]),
+            ("http://user:p%40ss@localhost:8080", &[8080]),
+            ("socks5h://LOCALHOST.:1081", &[1081]),
+            ("http://[::1]:3129", &[3129]),
+            ("http://[::ffff:127.0.0.1]:3130", &[3130]),
+            ("http://127.1.2.3:3131", &[3131]),
+            ("  http://127.0.0.1:3132  ", &[3132]),
+            ("http://localhost", &[80, 1080]),
+            ("https://localhost/", &[443]),
+            ("socks5://127.0.0.1", &[1080]),
+            ("http://localhost:", &[80, 1080]),
+            ("http://10.0.0.1:3128", &[]),
+            ("http://proxy.example:3128", &[]),
+            ("http://localhost.example:3128", &[]),
+            ("http://[fe80::1]:3128", &[]),
+            ("http://127.0.0.1:0", &[]),
+            ("http://127.0.0.1:99999", &[]),
+            ("http://[::1", &[]),
+            ("", &[]),
+        ] {
+            assert_eq!(loopback_proxy_ports(url), ports, "{url}");
+        }
+    }
+
+    #[test]
+    fn proxy_ports_of_an_environment() {
+        let env = [
+            ("http_proxy", "http://127.0.0.1:3128"),
+            ("HTTPS_PROXY", "http://127.0.0.1:3128"),
+            ("all_proxy", "socks5://[::1]:1080"),
+            ("FTP_PROXY", "http://localhost:2121"),
+            ("ftp_proxy", "http://192.168.1.1:2122"),
+            ("no_proxy", "http://127.0.0.1:1"),
+            ("HOME", "http://127.0.0.1:2"),
+        ];
+        assert_eq!(proxy_ports(env), [1080, 2121, 3128]);
+        assert!(proxy_ports([("PATH", "/bin")]).is_empty());
+    }
+
+    #[test]
+    fn forwarded_ports() {
+        let a = args(7, &[1080, 3128]);
+        let s: Vec<_> = a.iter().map(|x| x.to_str().unwrap()).collect();
+        let i = s.iter().position(|x| *x == "-T").unwrap();
+        assert_eq!(s[i + 1], "1080,3128");
+        assert_eq!(s.iter().filter(|x| **x == "-T").count(), 1);
+    }
+
+    #[test]
     fn arguments() {
-        let a = args(42);
+        let a = args(42, &[]);
         assert_eq!(a.last().unwrap(), "42");
         let s: Vec<_> = a.iter().map(|x| x.to_str().unwrap()).collect();
         for (opt, v) in [

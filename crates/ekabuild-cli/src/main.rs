@@ -50,8 +50,8 @@ endpoint of an ekabuild/ekapkgs-serve cache (`https://host`). For S3 or R2, \
 push to a directory and mirror it, e.g. `aws s3 sync DIR s3://bucket`.
 
 Path metadata comes from the daemon at $NIX_DAEMON_SOCKET_PATH; contents are \
-read from the store directory ($NIX_STORE_DIR, default /nix/store; under \
-DIR with --store-root). A rerun \
+read from the store directory ($NIX_STORE_DIR, default /nix/store; \
+DIR/nix/store with --store-root). A rerun \
 resumes an interrupted push.")]
     Push(PushArgs),
     /// Show the daemon's build machines: slots, health, inventory and
@@ -144,7 +144,8 @@ struct PushArgs {
     #[arg(long, value_name = "FILE")]
     token_file: Option<PathBuf>,
     /// Read path contents from the store relocated under DIR (as
-    /// `--store local?root=DIR`): `DIR/$NIX_STORE_DIR/<name>`.
+    /// `--store local?root=DIR`): `DIR/nix/store/<name>`, whatever
+    /// `$NIX_STORE_DIR` is (upstream's `realStoreDir`).
     #[arg(long, value_name = "DIR")]
     store_root: Option<PathBuf>,
     /// zstd level of the published records and manifests (1-22; the

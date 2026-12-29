@@ -21,8 +21,8 @@ use std::time::Duration;
 use bytes::Bytes;
 use ekabuild_core::derivation::{BasicDerivation, DerivationOptions};
 use ekabuild_core::{
-    BuildFailure, BuildFailureStatus, BuildTimings, StorePath, UnkeyedRealisation,
-    UnkeyedValidPathInfo,
+    BuildFailure, BuildFailureStatus, BuildSuccessStatus, BuildTimings, StorePath,
+    UnkeyedRealisation, UnkeyedValidPathInfo,
 };
 use futures::future::BoxFuture;
 use futures::stream::BoxStream;
@@ -200,6 +200,13 @@ pub enum BuildEvent {
     Json(LogJson),
     /// `actBuildWaiting`: why the build is not running yet.
     Waiting(String),
+    /// The build node ended with this status (after registration and the
+    /// post-build hook). Sent by the scheduler, never by executors: the
+    /// end of upstream's `DerivationBuildingGoal::tryToBuild`, where its
+    /// `actBuild` activity stops and `Worker::updateProgress` counts the
+    /// build as done or failed (`derivation-building-goal.cc`, `init`).
+    /// Not sent for a cancelled build.
+    Finished(Result<BuildSuccessStatus, BuildFailureStatus>),
 }
 
 /// Where an executor sends a build's [`BuildEvent`]s.
@@ -374,6 +381,27 @@ pub trait Executor: Send + Sync + 'static {
     /// Dropping the future kills the build.
     fn run(&self, job: BuildJob, grant: Grant, events: EventSink)
     -> BoxFuture<'static, RunOutcome>;
+
+    /// The client's `post-build-hook` for a build that ran on a remote
+    /// executor, run here at home: asked of the local executor, which
+    /// reads the hook from the job's `context`. `None` when no hook is
+    /// set (the default). Upstream runs the hook after `build-remote` has
+    /// copied the outputs back and they are valid locally
+    /// (`nix:src/libstore/build/derivation-building-goal.cc:990-1017`),
+    /// so the scheduler copies `outputs` home first: a hook disables lazy
+    /// copy-back for the builds it runs for (`docs/m5-design.md` §4.2).
+    /// The slots are free by then (Decision 38). A failure fails the
+    /// build, as for a local build.
+    fn post_build_hook(
+        &self,
+        drv_path: &StorePath,
+        context: Option<&JobContext>,
+        outputs: &[StorePath],
+        events: EventSink,
+    ) -> Option<BoxFuture<'static, Result<(), RunFailure>>> {
+        let _ = (drv_path, context, outputs, events);
+        None
+    }
 }
 
 /// Why a fetch from a remote failed.

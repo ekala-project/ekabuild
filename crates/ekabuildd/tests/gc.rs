@@ -560,3 +560,26 @@ async fn auto_gc_on_low_free_space() {
     let _ = add_text(&mut c, "again", "still low", &[]).await;
     assert_eq!(alive(&d), left);
 }
+
+/// Concern 202: `gc-reserved-space` bytes are kept in a file next to the
+/// database and freed by a deleting GC before it deletes anything
+/// (upstream `reservedPath`, `nix:src/libstore/gc.cc`), then reserved again.
+#[tokio::test(flavor = "multi_thread")]
+async fn gc_frees_the_reserved_space_first() {
+    let d = Daemon::start(&["--force-trusted"], "gc-reserved-space = 64K\n");
+    let reserved = d.root().join("var/nix/ekabuild/reserved");
+    let m = std::fs::metadata(&reserved).unwrap();
+    assert_eq!(m.len(), 64 << 10);
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(m.permissions().mode() & 0o777, 0o600);
+    // Mark it: a file of the right size is kept as it is.
+    std::fs::write(&reserved, vec![b'Y'; 64 << 10]).unwrap();
+    let mut c = d.connect().await;
+    collect(&mut c, &gc(GcAction::ReturnDead, None, u64::MAX)).await;
+    assert!(std::fs::read(&reserved).unwrap().iter().all(|b| *b == b'Y'));
+    // A deleting GC removed it (and made it anew).
+    collect(&mut c, &gc(GcAction::DeleteDead, None, u64::MAX)).await;
+    let after = std::fs::read(&reserved).unwrap();
+    assert_eq!(after.len(), 64 << 10);
+    assert!(after.iter().all(|b| *b != b'Y'));
+}

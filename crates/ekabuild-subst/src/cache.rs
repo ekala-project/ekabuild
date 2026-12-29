@@ -1,4 +1,6 @@
-//! One binary cache: `http(s)://` (`HttpBinaryCacheStore`), `file://`
+//! One binary cache: `http(s)://` (`HttpBinaryCacheStore`), `s3://`
+//! (`S3BinaryCacheStore`: an HTTP cache whose requests are signed,
+//! [`crate::s3`]), `file://`
 //! (`LocalBinaryCacheStore`), read-only, or ekabuild's
 //! `ekacas+file:///<state dir>`: another ekabuild store on this host, read
 //! through its DB and packs as an ekacas cache v1
@@ -39,6 +41,7 @@ use crate::cache_info::{CACHE_INFO_FILE, CacheInfo};
 use crate::cas::local::{Item, LayoutSource, read_range};
 use crate::error::SubstError;
 use crate::narinfo::{NarInfo, narinfo_file_for};
+use crate::store_source::{StoreConnector, StoreSource, StoreSourceError};
 
 /// Where a binary cache keeps the build-trace entry of `id`
 /// (`BinaryCacheStore::makeRealisationPath`).
@@ -66,6 +69,18 @@ enum Backend {
     Local {
         state_dir: PathBuf,
         source: tokio::sync::OnceCell<Arc<LayoutSource>>,
+    },
+    /// Another store (`ssh-ng://`, `ssh://`, `daemon`, `unix://`, a local
+    /// store at another root; [`crate::store_source`]), opened through
+    /// the connector on the first [`BinaryCache::ensure_init`].
+    Store {
+        /// The URI for the connector (with the store's own parameters).
+        store: String,
+        /// The narinfo-cache key: `store` (the human-readable URI drops
+        /// parameters such as `root`).
+        key: Arc<str>,
+        connector: Arc<dyn StoreConnector>,
+        source: tokio::sync::OnceCell<Arc<dyn StoreSource>>,
     },
 }
 
@@ -119,16 +134,37 @@ impl BinaryCache {
         transfer: Arc<Transfer>,
         disable_for: Duration,
     ) -> Result<Self, SubstError> {
+        Self::parse_with(uri, transfer, disable_for, None)
+    }
+
+    /// Like [`BinaryCache::parse`]; a store URI (`ssh-ng://`, `daemon`, a
+    /// path, …; [`crate::store_source::is_store_uri`]) is opened through
+    /// `stores`, and without one is an error.
+    pub fn parse_with(
+        uri: &str,
+        transfer: Arc<Transfer>,
+        disable_for: Duration,
+        stores: Option<&Arc<dyn StoreConnector>>,
+    ) -> Result<Self, SubstError> {
         let bad = |reason: &str| SubstError::BadUri {
             uri: uri.to_owned(),
             reason: reason.to_owned(),
         };
+        if crate::store_source::is_store_uri(uri) {
+            let Some(connector) = stores else {
+                return Err(bad(
+                    "substituting from this type of store is not supported here",
+                ));
+            };
+            return Self::parse_store(uri, transfer, disable_for, connector.clone());
+        }
         // `ekacas+file:///state`: parsed as the `file://` URL it wraps.
         let (local, plain) = match uri.strip_prefix(LOCAL_CAS_SCHEME_PREFIX) {
             Some(rest) if rest.starts_with("file:") => (true, rest),
             _ => (false, uri),
         };
         let mut url = Url::parse(plain).map_err(|e| bad(&e.to_string()))?;
+        let is_s3 = url.scheme() == "s3";
         let mut params = CacheParams::default();
         for (k, v) in url.query_pairs() {
             let num = |v: &str| v.parse::<u64>().map_err(|_| bad(&format!("invalid {k}")));
@@ -162,6 +198,25 @@ impl BinaryCache {
                     params.retry.delay_rate_limited = Some(Duration::from_millis(num(&v)?))
                 }
                 "retry-max-delay" => params.retry.max_delay = Some(Duration::from_millis(num(&v)?)),
+                // `HttpBinaryCacheStoreConfig::tlsCert`/`tlsKey`
+                // (`nix:src/libstore/include/nix/store/http-binary-cache-store.hh`):
+                // absolute paths.
+                "tls-certificate" | "tls-private-key" => {
+                    let p = PathBuf::from(&*v);
+                    if !p.is_absolute() {
+                        return Err(bad(&format!("{k}: not an absolute path: '{v}'")));
+                    }
+                    if k == "tls-certificate" {
+                        params.retry.client_cert.cert = Some(p);
+                    } else {
+                        params.retry.client_cert.key = Some(p);
+                    }
+                }
+                // `S3BinaryCacheStoreConfig`: read by `S3Url::parse`
+                // below, or only used for uploads.
+                k if is_s3
+                    && (crate::s3::S3_URI_PARAMS.contains(&k)
+                        || crate::s3::S3_UPLOAD_PARAMS.contains(&k)) => {}
                 other => warn!("ignoring unknown setting '{other}' of substituter '{uri}'"),
             }
         }
@@ -190,6 +245,23 @@ impl BinaryCache {
             "file" => Backend::File {
                 root: url.to_file_path().map_err(|()| bad("not a local path"))?,
             },
+            // An HTTP cache at the bucket's `https://` URL whose requests
+            // are signed (`S3BinaryCacheStore`, [`crate::s3`]).
+            "s3" => {
+                let s3 = crate::s3::S3Url::parse(plain, false).map_err(|e| bad(&e))?;
+                let mut base = s3.to_https_url().map_err(|e| bad(&e))?;
+                base.set_query(None);
+                if !base.path().ends_with('/') {
+                    let p = format!("{}/", base.path());
+                    base.set_path(&p);
+                }
+                params.retry.s3 = Some(crate::s3::S3Signing {
+                    base: base.clone(),
+                    region: s3.signing_region().to_owned(),
+                    profile: s3.profile.clone(),
+                });
+                Backend::Http { base }
+            }
             s => return Err(bad(&format!("unsupported scheme '{s}'"))),
         };
         Ok(Self {
@@ -203,13 +275,78 @@ impl BinaryCache {
         })
     }
 
+    /// A store used as a substituter ([`Backend::Store`]): the
+    /// substituter's own parameters (`priority`, `want-mass-query`,
+    /// `trusted`, `store`) are read here, every other one is the store's.
+    fn parse_store(
+        uri: &str,
+        transfer: Arc<Transfer>,
+        disable_for: Duration,
+        connector: Arc<dyn StoreConnector>,
+    ) -> Result<Self, SubstError> {
+        let bad = |reason: &str| SubstError::BadUri {
+            uri: uri.to_owned(),
+            reason: reason.to_owned(),
+        };
+        let (shown, store, query) = crate::store_source::split_store_uri(uri);
+        let mut params = CacheParams::default();
+        for (k, v) in query {
+            match &*k {
+                "priority" => {
+                    params.priority = Some(v.parse().map_err(|_| bad("invalid priority"))?)
+                }
+                "want-mass-query" => {
+                    params.want_mass_query =
+                        Some(parse_bool(&v).ok_or_else(|| bad("invalid want-mass-query"))?)
+                }
+                "trusted" => {
+                    params.trusted = parse_bool(&v).ok_or_else(|| bad("invalid trusted"))?
+                }
+                "store" => {
+                    if v.is_empty() {
+                        return Err(bad("setting 'store' is a path and paths cannot be empty"));
+                    }
+                    let dir = ekabuild_config::paths::canon_path(Path::new(&v))
+                        .ok_or_else(|| bad(&format!("not an absolute path: '{v}'")))?;
+                    let dir = dir.to_str().ok_or_else(|| bad("store dir is not UTF-8"))?;
+                    params.store_dir = Some(StoreDir::new(dir));
+                }
+                _ => {}
+            }
+        }
+        Ok(Self {
+            uri: Arc::from(shown),
+            backend: Backend::Store {
+                key: Arc::from(store.as_str()),
+                store,
+                connector,
+                source: tokio::sync::OnceCell::new(),
+            },
+            params,
+            transfer,
+            disable_for,
+            state: Mutex::new(State::default()),
+            init: tokio::sync::Mutex::new(()),
+        })
+    }
+
     /// The URI without parameters (`getHumanReadableURI`).
     pub fn uri(&self) -> &str {
         &self.uri
     }
 
+    /// The key of this cache's entries in the narinfo cache.
     pub(crate) fn uri_arc(&self) -> &Arc<str> {
-        &self.uri
+        match &self.backend {
+            Backend::Store { key, .. } => key,
+            _ => &self.uri,
+        }
+    }
+
+    /// Whether this is another store rather than a binary cache
+    /// ([`crate::store_source`]).
+    pub fn is_store(&self) -> bool {
+        matches!(self.backend, Backend::Store { .. })
     }
 
     pub fn params(&self) -> &CacheParams {
@@ -279,10 +416,43 @@ impl BinaryCache {
         st.disabled = Some((Instant::now() + self.disable_for, e.to_string()));
     }
 
+    /// A store that could not be reached is disabled like an HTTP cache
+    /// with a transfer error (upstream's `RemoteStore` fails every later
+    /// operation once a connection failed). Returns the error.
+    fn store_err(&self, e: StoreSourceError) -> SubstError {
+        if e.connect && !self.disable_for.is_zero() {
+            let mut st = self.state.lock();
+            if st.disabled.is_none() {
+                error!(
+                    "disabling substituter '{}' for {} seconds",
+                    self.uri,
+                    self.disable_for.as_secs()
+                );
+                st.disabled = Some((Instant::now() + self.disable_for, e.message.clone()));
+            }
+        }
+        TransferError::new(TransferErrorKind::Misc, self.uri.to_string(), e.message).into()
+    }
+
+    /// The opened source of a store substituter.
+    fn store_source(&self) -> Result<Arc<dyn StoreSource>, SubstError> {
+        match &self.backend {
+            Backend::Store { source, .. } => source
+                .get()
+                .cloned()
+                .ok_or_else(|| self.local_err("", "not initialised".to_owned())),
+            _ => Err(self.local_err("", "not a store".to_owned())),
+        }
+    }
+
     fn http_url(&self, base: &Url, rel: &str) -> Result<Url, SubstError> {
-        base.join(rel).map_err(|e| SubstError::BadUri {
+        let url = base.join(rel).map_err(|e| SubstError::BadUri {
             uri: format!("{base}{rel}"),
             reason: e.to_string(),
+        })?;
+        Ok(match &self.params.retry.s3 {
+            Some(s3) => s3.object_url(url),
+            None => url,
         })
     }
 
@@ -326,6 +496,7 @@ impl BinaryCache {
                     }
                 }
             }
+            Backend::Store { .. } => Err(self.local_err(rel, "a store has no files".to_owned())),
             Backend::Local { .. } => {
                 let src = self.local_source()?;
                 let rel2 = rel.to_owned();
@@ -423,6 +594,24 @@ impl BinaryCache {
         if fresh(&self.state.lock()) {
             return Ok(());
         }
+        if let Backend::Store {
+            store,
+            connector,
+            source,
+            ..
+        } = &self.backend
+        {
+            // No `nix-cache-info`: `StoreConfig`'s defaults, unless the
+            // URI overrides them. The store dir is ours or `?store=`.
+            let src = source.get_or_try_init(|| async {
+                connector
+                    .open(store, store_dir)
+                    .map_err(|e| self.local_err("", e))
+            });
+            src.await?;
+            self.state.lock().info = Some((Instant::now(), Arc::new(CacheInfo::default())));
+            return Ok(());
+        }
         if let Backend::Local { state_dir, source } = &self.backend {
             let (dir, sd) = (state_dir.clone(), store_dir.clone());
             source
@@ -485,6 +674,15 @@ impl BinaryCache {
         store_dir: &StoreDir,
         path: &StorePath,
     ) -> Result<Option<NarInfo>, SubstError> {
+        if self.is_store() {
+            self.check_enabled()?;
+            let src = self.store_source()?;
+            let info = src
+                .query_path_info(path)
+                .await
+                .map_err(|e| self.store_err(e))?;
+            return Ok(info.map(|info| store_narinfo(path, info)));
+        }
         let file = narinfo_file_for(path);
         let Some(bytes) = self.get_small(&file).await? else {
             return Ok(None);
@@ -505,6 +703,14 @@ impl BinaryCache {
         &self,
         id: &DrvOutput,
     ) -> Result<Option<UnkeyedRealisation>, SubstError> {
+        if self.is_store() {
+            self.check_enabled()?;
+            let src = self.store_source()?;
+            return src
+                .query_realisation(id)
+                .await
+                .map_err(|e| self.store_err(e));
+        }
         let file = realisation_file_for(id);
         let Some(bytes) = self.get_small(&file).await? else {
             return Ok(None);
@@ -552,6 +758,7 @@ impl BinaryCache {
             ),
             Backend::File { .. } => "file".to_owned(),
             Backend::Local { .. } => "local".to_owned(),
+            Backend::Store { key, .. } => format!("store:{key}"),
         }
     }
 
@@ -584,6 +791,7 @@ impl BinaryCache {
                     Err(e) => Err(e.into()),
                 }
             }
+            Backend::Store { .. } => Err(self.local_err(rel, "a store has no files".to_owned())),
             Backend::Local { .. } => {
                 let src = self.local_source()?;
                 let rel2 = rel.to_owned();
@@ -657,6 +865,18 @@ impl BinaryCache {
                     }
                 }
             }
+            Backend::Store { .. } => {
+                let src = self.store_source()?;
+                let path = rel
+                    .strip_prefix(STORE_NAR_URL_PREFIX)
+                    .and_then(|b| StorePath::from_base_name(b).ok())
+                    .ok_or_else(|| self.local_err(rel, "not a store path".to_owned()))?;
+                match src.nar_from_path(&path, tx).await {
+                    Ok(n) => Ok(n),
+                    Err(_) if tx.is_closed() => Err(SubstError::Cancelled),
+                    Err(e) => Err(self.store_err(e)),
+                }
+            }
             Backend::Local { .. } => {
                 let src = self.local_source()?;
                 let rel2 = rel.to_owned();
@@ -726,6 +946,26 @@ impl BinaryCache {
             }
         }
     }
+}
+
+/// The `URL` of the NAR of a path from a store substituter: the prefix
+/// and the path's base name (never fetched as a file).
+const STORE_NAR_URL_PREFIX: &str = "store-nar/";
+
+/// The narinfo standing for `info` of `path` from a store substituter: an
+/// uncompressed NAR without `FileHash`/`FileSize`, as upstream's
+/// `copyStorePath` has only the `ValidPathInfo` (whose `ultimate` and
+/// registration time a copy never keeps).
+fn store_narinfo(path: &StorePath, info: ekabuild_core::UnkeyedValidPathInfo) -> NarInfo {
+    let info = ekabuild_core::ValidPathInfo {
+        path: path.clone(),
+        info,
+    };
+    NarInfo::from_path_info(
+        &info,
+        format!("{STORE_NAR_URL_PREFIX}{path}"),
+        crate::compression::Compression::None,
+    )
 }
 
 /// A `Write` into a channel of `Bytes`, counting what it sent (NARs from

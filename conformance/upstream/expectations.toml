@@ -69,7 +69,7 @@
 "orchestrator-content-addressed-floating" = "pass"
 "orchestrator-input-addressed" = "pass"
 "orchestrator-lazy-copy-back" = "pass"
-"orchestrator-post-hook" = { xfail = "M5: ekabuildd does not run the host's post-build-hook for remote builds (with lazy copy-back, intermediates never come home)" }
+"orchestrator-post-hook" = "pass"
 "orchestrator-test-daemon-remotes" = "pass"
 "orchestrator-trustless" = "pass"
 "orchestrator-trustless-should-fail" = "pass"
@@ -244,8 +244,8 @@
 "nix-build" = "pass"
 "nix-channel" = "pass"
 "nix-collect-garbage-d" = "pass"
-"nix-copy-ssh" = { xfail = "local-store-only: --substitute-on-destination with `substituters = local`, the C++ store behind the daemon" }
-"nix-copy-ssh-ng" = { xfail = "local-store-only: --substitute-on-destination with `substituters = local`, the C++ store behind the daemon" }
+"nix-copy-ssh" = { xfail = "local-store-only: the ssh:// remote is the C++ `nix-store --serve`; its --substitute-on-destination with `substituters = local` reads the C++ local store's db.sqlite, which ekabuild never writes" }
+"nix-copy-ssh-ng" = "pass"
 "nix-daemon-acceptor-trust" = "pass"
 "nix-daemon-stdio-trust" = "pass"
 "nix-profile" = "pass"

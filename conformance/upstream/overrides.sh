@@ -34,9 +34,9 @@ startDaemon() {
     rm -f "$NIX_DAEMON_SOCKET_PATH"
     # shellcheck disable=SC2086
     # `_EKABUILD_DAEMON_EXTRA_CONFIG` (ekabuild backend only) is daemon-side
-    # nix.conf text, e.g. `max-jobs`: under Decision 22 a client's
-    # `--max-jobs N` cannot raise the daemon-wide limit, so the daemon gets
-    # the admin-set value a real deployment would have.
+    # nix.conf text, e.g. `max-jobs`: a client's `--max-jobs N` is only a
+    # share of the daemon-wide limit (Decisions 22, 40 (c)) and cannot raise
+    # it, so the daemon gets the admin-set value a real deployment would have.
     NIX_CONFIG="${NIX_CONFIG-}${_EKABUILD_DAEMON_EXTRA_CONFIG:+
 $_EKABUILD_DAEMON_EXTRA_CONFIG}" \
     PATH=$DAEMON_PATH nix --log-format raw daemon ${_EKABUILD_DAEMON_FLAGS-} 2>> "$TEST_ROOT/daemon-log" &

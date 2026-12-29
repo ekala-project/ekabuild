@@ -158,9 +158,8 @@ impl Daemon {
     /// Where the store's paths are on disk.
     pub fn real_store_dir(&self) -> PathBuf {
         if self.relocated {
-            self.root()
-                .join("chroot")
-                .join(self.store_dir.as_str().trim_start_matches('/'))
+            // `realStoreDir` of `local?root=…`, whatever the store dir.
+            self.root().join("chroot/nix/store")
         } else {
             PathBuf::from(self.store_dir.as_str())
         }

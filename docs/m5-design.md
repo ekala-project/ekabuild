@@ -264,7 +264,7 @@ B = (j has requested outputs and lies on the critical path) ? out_bytes_est / bw
   - each machine has `maxJobs` slots and `cpus = maxJobs`;
   - `cores` for a remote job is the request's effective `cores` (0 means the remote decides), passed as `--option cores`.
   - Upstream's `max-jobs` likewise limits only local builds.
-- **Client limits.** A client's `max-jobs` other than 0 is ignored (Decision 28). `max-jobs = 0` removes local only. The Decision 22 guarantee therefore holds unchanged: no client can oversubscribe any machine.
+- **Client limits.** A client's `max-jobs` other than 0 is ignored (Decision 28; since 2026-12-28 Decision 40 (c): a trusted client's N is its request's share of the *local* pool only, never of a remote machine's slots). `max-jobs = 0` removes local only. The Decision 22 guarantee therefore holds unchanged: no client can oversubscribe any machine.
 - **Fairness.**
   - Within one daemon, every request's jobs share one queue order, so a large request cannot starve an interactive one on remote slots either.
   - Across several orchestrators sharing a stock builder there is no arbitration in M5: the builder's own `max-jobs` queues the surplus. ekabuildd builders apply Decision 6's simple policy: local clients first, FIFO across remote orchestrators, `remote-orchestrator-max-slots` cap.
@@ -290,11 +290,12 @@ How each source moves:
 A remote output is fetched home when, and only when, there is **home demand**:
 - (a) it is a target of a request: `BuildPaths*` must return with the outputs valid locally, which is the client contract;
 - (b) a consumer is placed on the local executor;
-- (c) `keep-intermediates` asks for it.
+- (c) `keep-intermediates` asks for it;
+- (d) the build's requester set a `post-build-hook`: upstream runs the hook at home for a remote build only after `build-remote` copied the outputs back, with `DRV_PATH`, `OUT_PATHS` and the hook's environment as for a local build (`nix:src/libstore/build/derivation-building-goal.cc:990-1017`), so the hook may read them. With a hook, the scheduler copies the build's outputs (and their remote-only references) home as soon as the remote's result is in, then runs the hook (`Executor::post_build_hook`, asked of the local executor, which owns the hook settings): **a hook turns lazy copy-back off for the builds it runs for** (correctness over transfer savings, Decision 39). The slots are free by then (Decision 38: the machine's slot is released when the remote's path infos are in), and the outputs are valid before the hook runs, so a hook that asks the daemon for `$DRV_PATH^*` is answered at once (`already_valid`, concern 236). A failing hook fails the build as for a local build (upstream throws from `runPostBuildHook`); its outputs stay valid. A copy-back that loses the build's own outputs is a run lost after the build (re-placed), one that loses a remote-only reference rebuilds its producer, and a refused import fails the build with the check's reason.
 
 | `keep-intermediates` | Behaviour |
 |---|---|
-| `none` (default) | only (a) and (b) |
+| `none` (default) | only (a), (b) and (d) |
 | `small` | also every output with `narSize ≤ keep-intermediates-max-size` (default 16 MiB), in the background |
 | `all` | every remote output, in the background (upstream-like local store contents, without the critical-path cost) |
 

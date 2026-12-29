@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use common::*;
 use ekabuild_core::{BuildStatus, BuildSuccessStatus};
-use ekabuild_sched::{Priority, RequestOptions, TokenPool};
+use ekabuild_sched::{Priority, RequestOptions, Share, TokenPool};
 use proptest::prelude::*;
 
 fn rt() -> tokio::runtime::Runtime {
@@ -152,6 +152,8 @@ struct Case {
     requests: Vec<Vec<usize>>,
     /// Requests start this many seconds apart.
     stagger: u64,
+    /// Per request: its `max-jobs` share (`u32::MAX` = no client value).
+    jobs: Vec<u32>,
 }
 
 fn case() -> impl Strategy<Value = Case> {
@@ -165,8 +167,9 @@ fn case() -> impl Strategy<Value = Case> {
             })
             .collect::<Vec<_>>();
         let requests = proptest::collection::vec(proptest::collection::vec(0..n, 1..=4), 1..=4);
-        (Just(max_jobs), nodes, requests, 0u64..=3).prop_map(
-            |(max_jobs, nodes, requests, stagger)| {
+        let jobs = proptest::collection::vec(prop_oneof![1u32..=5, Just(u32::MAX)], 4);
+        (Just(max_jobs), nodes, requests, 0u64..=3, jobs).prop_map(
+            |(max_jobs, nodes, requests, stagger, jobs)| {
                 let nodes = nodes
                     .into_iter()
                     .enumerate()
@@ -182,6 +185,7 @@ fn case() -> impl Strategy<Value = Case> {
                     nodes,
                     requests,
                     stagger,
+                    jobs,
                 }
             },
         )
@@ -205,6 +209,7 @@ fn run_case(c: &Case) -> Result<(), TestCaseError> {
             let targets = r.iter().map(|&i| built(&drvs[i])).collect();
             let opts = RequestOptions {
                 keep_going: k % 2 == 0,
+                max_jobs: c.jobs[k],
                 ..RequestOptions::default()
             };
             handles.push(w.sched.submit(request(targets, opts)));
@@ -219,6 +224,10 @@ fn run_case(c: &Case) -> Result<(), TestCaseError> {
         }
         let peak = w.stats().peak.load(Ordering::SeqCst);
         prop_assert!(peak <= c.max_jobs as usize, "peak {peak} > {}", c.max_jobs);
+        // A lone request never runs more than its share.
+        if c.requests.len() == 1 {
+            prop_assert!(peak <= c.jobs[0] as usize, "peak {peak} > -j{}", c.jobs[0]);
+        }
         // Everything wanted was built exactly once.
         for i in 0..c.nodes.len() {
             let name = format!("n{i}");
@@ -299,4 +308,248 @@ async fn latched_grants_park_their_slot() {
     drop(latch);
     drop(g);
     assert_eq!(pool.in_use(), (0, 0));
+}
+
+fn share(account: u64, jobs: u32) -> Share {
+    Share { account, jobs }
+}
+
+/// Spawn a waiter for `shares` that records `name` when admitted and
+/// keeps its grant until told to drop it.
+fn waiter(
+    pool: &TokenPool,
+    name: &'static str,
+    shares: Vec<Share>,
+    order: &Arc<parking_lot::Mutex<Vec<&'static str>>>,
+) -> (
+    tokio::task::JoinHandle<()>,
+    tokio::sync::oneshot::Sender<()>,
+) {
+    let pool = pool.clone();
+    let order = Arc::clone(order);
+    let ticket = pool.ticket();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let h = tokio::spawn(async move {
+        let g = pool
+            .acquire_shared(ticket, Priority::Interactive, 1, &shares)
+            .await;
+        order.lock().push(name);
+        let _ = rx.await;
+        drop(g);
+    });
+    (h, tx)
+}
+
+async fn settle() {
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+}
+
+/// Decision 40 (c): a request's `max-jobs` N caps its concurrent builds in
+/// the daemon-wide pool, even with free slots.
+#[tokio::test(start_paused = true)]
+async fn request_share_caps_its_builds() {
+    let pool = TokenPool::new(4, 4);
+    let order = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let (_h1, d1) = waiter(&pool, "a1", vec![share(1, 1)], &order);
+    let (_h2, _d2) = waiter(&pool, "a2", vec![share(1, 1)], &order);
+    settle().await;
+    assert_eq!(*order.lock(), ["a1"]);
+    assert_eq!(pool.in_use().0, 1);
+    assert_eq!(pool.charged(1), 1);
+    assert_eq!(
+        pool.wait_reason_for(&[share(1, 1)]),
+        Some("waiting for a free build slot")
+    );
+    assert_eq!(
+        pool.wait_reason_for(&[share(2, 1)]),
+        Some("waiting for earlier builds to be admitted")
+    );
+    // Another request is not held back by it.
+    let (_h3, _d3) = waiter(&pool, "b1", vec![share(2, 4)], &order);
+    settle().await;
+    assert_eq!(*order.lock(), ["a1", "b1"]);
+    // -j1: the next build of the request starts when its first ends.
+    d1.send(()).unwrap();
+    settle().await;
+    assert_eq!(*order.lock(), ["a1", "b1", "a2"]);
+    assert_eq!(pool.charged(1), 1);
+    assert_eq!(pool.in_use().0, 2);
+    // A share of 0 is never admitted; a share above the pool's max-jobs
+    // is held to it.
+    assert_eq!(
+        pool.wait_reason_for(&[share(3, 0)]),
+        Some("waiting for a free build slot")
+    );
+}
+
+/// Contended slots go to waiting requests in proportion to their N:
+/// `-j1` and `-j3` on a pool of 4 run 1 and 3 builds; a slot a request
+/// frees goes back to the request with the lowest `used / N`.
+#[tokio::test(start_paused = true)]
+async fn contended_slots_are_shared_by_weight() {
+    let pool = TokenPool::new(4, 4);
+    // Hold every slot (not charged to a request) while both queue up.
+    let mut blockers = Vec::new();
+    for _ in 0..4 {
+        blockers.push(pool.acquire(pool.ticket(), Priority::Interactive, 1).await);
+    }
+    let order = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let mut done = std::collections::HashMap::new();
+    // Interleaved arrival, A (N=1) first each time.
+    for (a, b) in [("a1", "b1"), ("a2", "b2"), ("a3", "b3"), ("a4", "b4")] {
+        let (_, da) = waiter(&pool, a, vec![share(1, 1)], &order);
+        let (_, db) = waiter(&pool, b, vec![share(2, 3)], &order);
+        done.insert(a, da);
+        done.insert(b, db);
+    }
+    settle().await;
+    assert!(order.lock().is_empty());
+    for _ in 0..4 {
+        drop(blockers.pop());
+        settle().await;
+    }
+    // 0/1 vs 0/3: tie, the larger weight first; then A (0/1 < 1/3); then
+    // B while A is at its cap.
+    assert_eq!(*order.lock(), ["b1", "a1", "b2", "b3"]);
+    assert_eq!((pool.charged(1), pool.charged(2)), (1, 3));
+    // B frees a slot: A is at its cap, so B gets it back.
+    done.remove("b1").unwrap().send(()).unwrap();
+    settle().await;
+    assert_eq!(order.lock().last(), Some(&"b4"));
+    // A frees its slot: A has the lowest usage, 0/1 vs 3/3.
+    done.remove("a1").unwrap().send(()).unwrap();
+    settle().await;
+    assert_eq!(order.lock().last(), Some(&"a2"));
+    assert_eq!((pool.charged(1), pool.charged(2)), (1, 3));
+    assert_eq!(pool.in_use().0, 4);
+}
+
+/// Without caps binding (N=2 and N=4 on a pool of 4, sum 6 > 4), the
+/// slots are split about 2:4, i.e. 1 and 3 when they are all contended.
+#[tokio::test(start_paused = true)]
+async fn uncapped_shares_split_by_weight() {
+    let pool = TokenPool::new(4, 4);
+    let mut blockers = Vec::new();
+    for _ in 0..4 {
+        blockers.push(pool.acquire(pool.ticket(), Priority::Interactive, 1).await);
+    }
+    let order = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let mut keep = Vec::new();
+    for (a, b) in [("a1", "b1"), ("a2", "b2"), ("a3", "b3"), ("a4", "b4")] {
+        keep.push(waiter(&pool, a, vec![share(1, 2)], &order));
+        keep.push(waiter(&pool, b, vec![share(2, 4)], &order));
+    }
+    settle().await;
+    drop(blockers);
+    settle().await;
+    assert_eq!(*order.lock(), ["b1", "a1", "b2", "b3"]);
+    assert_eq!((pool.charged(1), pool.charged(2)), (1, 3));
+}
+
+/// A build two requests want is charged to the one with the lowest
+/// normalised usage, so a request at its cap does not block it.
+#[tokio::test(start_paused = true)]
+async fn shared_builds_are_charged_to_the_request_with_room() {
+    let pool = TokenPool::new(4, 4);
+    let order = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let (_h1, _d1) = waiter(&pool, "a", vec![share(1, 1)], &order);
+    settle().await;
+    let (_h2, d2) = waiter(&pool, "ab", vec![share(1, 1), share(2, 2)], &order);
+    settle().await;
+    assert_eq!(*order.lock(), ["a", "ab"]);
+    assert_eq!((pool.charged(1), pool.charged(2)), (1, 1));
+    d2.send(()).unwrap();
+    settle().await;
+    assert_eq!((pool.charged(1), pool.charged(2)), (1, 0));
+    // Both below their caps with equal usage 0/… : the larger weight.
+    let pool = TokenPool::new(4, 4);
+    let (_h3, _d3) = waiter(&pool, "c", vec![share(5, 3), share(4, 2)], &order);
+    settle().await;
+    assert_eq!((pool.charged(4), pool.charged(5)), (0, 1));
+}
+
+/// The global `max-jobs` holds whatever the shares: two requests of
+/// N = 4 on a pool of 2 run 2 builds between them.
+#[tokio::test(start_paused = true)]
+async fn shares_never_exceed_the_pool() {
+    let pool = TokenPool::new(2, 2);
+    let order = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let mut keep = Vec::new();
+    for (i, n) in ["a1", "b1", "a2", "b2", "a3"].into_iter().enumerate() {
+        let acct = if i % 2 == 0 { 1 } else { 2 };
+        keep.push(waiter(&pool, n, vec![share(acct, 4)], &order));
+    }
+    settle().await;
+    assert_eq!(pool.in_use(), (2, 2));
+    assert_eq!(order.lock().len(), 2);
+    assert_eq!((pool.charged(1), pool.charged(2)), (1, 1));
+}
+
+/// Through the scheduler: a `-j1` request builds its independent
+/// derivations one at a time on a pool of 4 (upstream build.sh's `-j1`
+/// block, concern 86); `-j1` and `-j3` together run 1 + 3.
+#[test]
+fn request_max_jobs_through_the_scheduler() {
+    rt().block_on(async {
+        let w = World::new(4);
+        let drvs: Vec<_> = (0..4)
+            .map(|i| {
+                let n = format!("x{i}");
+                w.exec
+                    .set(&n, Behaviour::Ok(Duration::from_secs(10), vec![]));
+                w.store.drv(&n, &[], &[])
+            })
+            .collect();
+        let one = RequestOptions {
+            max_jobs: 1,
+            keep_going: true,
+            ..RequestOptions::default()
+        };
+        let res = w
+            .sched
+            .submit(request(drvs.iter().map(built).collect(), one.clone()))
+            .finish()
+            .await
+            .unwrap();
+        assert!(res.iter().all(|r| r.is_some()));
+        assert_eq!(w.stats().peak.load(Ordering::SeqCst), 1);
+
+        let w = World::new(4);
+        let mk = |p: &str| -> Vec<_> {
+            (0..6)
+                .map(|i| {
+                    let n = format!("{p}{i}");
+                    w.exec
+                        .set(&n, Behaviour::Ok(Duration::from_secs(10), vec![]));
+                    w.store.drv(&n, &[], &[])
+                })
+                .collect()
+        };
+        let (a, b) = (mk("a"), mk("b"));
+        let three = RequestOptions {
+            max_jobs: 3,
+            ..one.clone()
+        };
+        let ha = w.sched.submit(request(a.iter().map(built).collect(), one));
+        let hb = w
+            .sched
+            .submit(request(b.iter().map(built).collect(), three));
+        let count = |p: &str| {
+            w.stats()
+                .started
+                .lock()
+                .iter()
+                .filter(|n| n.starts_with(p))
+                .count()
+        };
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!((count("a"), count("b")), (1, 3));
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        assert_eq!((count("a"), count("b")), (2, 6));
+        ha.finish().await.unwrap();
+        hb.finish().await.unwrap();
+        assert_eq!(w.stats().peak.load(Ordering::SeqCst), 4);
+    });
 }

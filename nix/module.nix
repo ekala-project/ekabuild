@@ -90,11 +90,82 @@ let
     ''
     + lib.concatStrings (
       lib.mapAttrsToList (k: v: "${k} = ${renderValue v}\n") (
-        lib.filterAttrs (_: v: v != null) cfg.settings
+        lib.filterAttrs (_: v: v != null) cfg.settings // credentialSettings
       )
     )
     + cfg.extraConfig
   );
+
+  # Root-only files (concern 247): nix-daemon runs as root and reads
+  # `secret-key-files` and `netrc-file` itself; the unprivileged daemon
+  # gets them from systemd's `LoadCredential=` (copied, readable only by
+  # the service, in `/run/credentials/ekabuild.service`), and its nix.conf
+  # names those copies. Each has a `SetCredential=` fallback (`#missing`),
+  # so a missing file is not a start failure: a missing netrc means no
+  # credentials (curl's `CURL_NETRC_OPTIONAL`), a missing key fails builds
+  # when they sign (upstream reads keys at signing time).
+  credentialsDir = "/run/credentials/ekabuild.service";
+  # A setting as the daemon would see it: `services.ekabuild.settings`, else
+  # (with `includeNixConf`) `nix.settings`.
+  effective =
+    name:
+    if (cfg.settings.${name} or null) != null then
+      cfg.settings.${name}
+    else if cfg.includeNixConf then
+      config.nix.settings.${name} or null
+    else
+      null;
+  asPaths =
+    v:
+    if v == null then
+      [ ]
+    else
+      lib.filter (x: x != "") (
+        lib.concatMap (x: lib.splitString " " (toString x)) (lib.toList v)
+      );
+  secretKeyFiles = asPaths (effective "secret-key-files");
+  # Unset: nix-daemon's default, `/etc/nix/netrc` (`$NIX_CONF_DIR/netrc`;
+  # ekabuild's own NIX_CONF_DIR is /etc/ekabuild).
+  netrcFile =
+    let
+      v = asPaths (effective "netrc-file");
+    in
+    if v == [ ] then "/etc/nix/netrc" else lib.head v;
+  keyCredentials = lib.imap0 (i: f: {
+    name = "secret-key-${toString i}";
+    path = f;
+  }) secretKeyFiles;
+  fileCredentials =
+    lib.optionals cfg.loadCredentials (keyCredentials ++ [
+      {
+        name = "netrc";
+        path = netrcFile;
+      }
+    ])
+    ++ lib.mapAttrsToList (name: path: {
+      inherit name;
+      path = toString path;
+    }) cfg.extraCredentials;
+  credentialSettings = lib.optionalAttrs cfg.loadCredentials (
+    {
+      netrc-file = "${credentialsDir}/netrc";
+    }
+    // lib.optionalAttrs (secretKeyFiles != [ ]) {
+      secret-key-files = map (c: "${credentialsDir}/${c.name}") keyCredentials;
+    }
+  );
+
+  # `s3://` substituters and `builtin:fetchurl` (concern 25 (c)): the AWS
+  # shared files as `extraCredentials` named `aws-credentials` and
+  # `aws-config` are what the daemon's credential chain reads
+  # (`AWS_SHARED_CREDENTIALS_FILE`, `AWS_CONFIG_FILE`); `envVars` win.
+  awsCredentialEnv =
+    lib.optionalAttrs (cfg.extraCredentials ? aws-credentials) {
+      AWS_SHARED_CREDENTIALS_FILE = "${credentialsDir}/aws-credentials";
+    }
+    // lib.optionalAttrs (cfg.extraCredentials ? aws-config) {
+      AWS_CONFIG_FILE = "${credentialsDir}/aws-config";
+    };
 
   ownerTakesNixDaemon = cfg.coexistence == "owner" && config.nix.enable;
 
@@ -456,6 +527,63 @@ in
       '';
     };
 
+    loadCredentials = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = ''
+        Read `secret-key-files` and `netrc-file` (from {option}`settings`,
+        else from {option}`nix.settings` with {option}`includeNixConf`;
+        `netrc-file` defaults to nix-daemon's `/etc/nix/netrc`) with
+        systemd's `LoadCredential=`, so files only root can read work as
+        they do for the root-run nix-daemon, and point the daemon's
+        nix.conf at the copies in `/run/credentials/ekabuild.service`. A
+        missing file is replaced by one holding `#missing` (no netrc entries; not a valid key, so signing fails as upstream's would). Changes to the files take
+        effect when the daemon restarts. Off: the daemon user must be able
+        to read the files itself, or outputs fail to be signed.
+      '';
+    };
+
+    extraCredentials = lib.mkOption {
+      type = lib.types.attrsOf (lib.types.either lib.types.str lib.types.path);
+      default = { };
+      example = {
+        aws-credentials = "/root/.aws/credentials";
+      };
+      description = ''
+        Further files for `LoadCredential=` (`name = path`), e.g. what a
+        `post-build-hook` needs. The daemon, its hooks and builders that
+        `impure-env` passes it to see `$CREDENTIALS_DIRECTORY` (here
+        `/run/credentials/ekabuild.service`), where each is readable by the
+        daemon user only; a hook uploading to S3 can set
+        `AWS_SHARED_CREDENTIALS_FILE=$CREDENTIALS_DIRECTORY/aws-credentials`.
+        The hook runs as the daemon user, never as root.
+
+        AWS credentials for `s3://` substituters and `builtin:fetchurl`:
+        an entry named `aws-credentials` (an AWS shared credentials file,
+        e.g. `/root/.aws/credentials`) sets the daemon's
+        `AWS_SHARED_CREDENTIALS_FILE` to its copy, and one named
+        `aws-config` (`/root/.aws/config`) sets `AWS_CONFIG_FILE`; the
+        substituter's `profile` parameter (else `AWS_PROFILE`, else
+        `default`) picks the section, as with nix-daemon. Static keys in
+        {option}`envVars` (`AWS_ACCESS_KEY_ID`, …) take precedence, and
+        override these variables. Without either, the daemon user's
+        `~/.aws` (under {option}`ekabuildStateDir`) is read.
+      '';
+    };
+
+    envVars = lib.mkOption {
+      type = lib.types.attrs;
+      default = config.nix.envVars or { };
+      defaultText = lib.literalExpression "config.nix.envVars";
+      description = ''
+        Environment of the daemon, as {option}`nix.envVars` is for
+        nix-daemon. As there, `networking.proxy.envVars` and
+        `CURL_CA_BUNDLE = security.pki.caBundle` are added; the proxy
+        variables reach substitution and (through `impureEnvVars`)
+        `builtin:fetchurl`, read as libcurl does.
+      '';
+    };
+
     includeNixConf = lib.mkOption {
       type = lib.types.bool;
       default = config.nix.enable;
@@ -739,6 +867,13 @@ in
             imported only when signed by a key in trusted-public-keys or builderKeys (give builders
             secret-key-files), unless a machine is marked builderTrust = "trusted-unsigned" (Decision 33).
           ''
+          ++ lib.optional ((effective "post-build-hook") != null && (effective "post-build-hook") != "") ''
+            services.ekabuild: the post-build-hook runs as the '${cfg.user}' user, not root (README
+            Decision 23): it cannot read root's files (~/.aws, root-only keys). Give it what it needs
+            with services.ekabuild.extraCredentials (LoadCredential=, read from $CREDENTIALS_DIRECTORY)
+            and services.ekabuild.envVars; `nix copy` in the hook gets the daemon's settings in
+            NIX_CONFIG, with secret-key-files and netrc-file pointing at the loaded credentials.
+          ''
           ++ lib.optional (writableRoot == "/") ''
             services.ekabuild: storeDir, stateDir, logDir and ekabuildStateDir share no parent
             directory, so the unit gets one ReadWritePaths= bind mount each; ekabuild's rename(2)
@@ -865,9 +1000,22 @@ in
           # A peer endpoint must listen before any client connects, so a
           # peering daemon starts at boot instead of on socket activation.
           wantedBy = lib.mkIf peering [ "multi-user.target" ];
-          # ssh for `ssh://` and `ssh-ng://` machines.
-          path = [ config.programs.ssh.package ];
-          environment = {
+          # ssh for `ssh://` and `ssh-ng://` machines and substituters;
+          # getent for user and group names through NSS (concern 20).
+          path = [
+            config.programs.ssh.package
+            pkgs.getent
+          ];
+          # As nixpkgs' nix-daemon.nix: `nix.envVars`, the CA bundle and the
+          # proxy (concern 246); ekabuild's own variables win.
+          environment =
+            awsCredentialEnv
+            // cfg.envVars
+            // {
+              CURL_CA_BUNDLE = config.security.pki.caBundle;
+            }
+            // config.networking.proxy.envVars
+            // {
             NIX_STORE_DIR = cfg.storeDir;
             NIX_STATE_DIR = cfg.stateDir;
             NIX_LOG_DIR = cfg.logDir;
@@ -881,6 +1029,11 @@ in
             NIX_USER_CONF_FILES = "";
           };
           serviceConfig = {
+            # Root-only secrets (concern 247): see `credentialSettings`.
+            LoadCredential = map (c: "${c.name}:${c.path}") fileCredentials;
+            # systemd refuses an empty value; a netrc comment (no
+            # credentials), and for a key no valid key.
+            SetCredential = map (c: "${c.name}:#missing") fileCredentials;
             # As root ("+"): the key file may be root-only; the copy is the
             # daemon user's, 0600, as `load_node_key` requires.
             ExecStartPre = lib.mkIf (cfg.peer.nodeKeyFile != null) [

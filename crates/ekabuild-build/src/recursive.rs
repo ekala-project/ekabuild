@@ -369,7 +369,9 @@ pub fn check_submitted_outputs(
             },
             value: UnkeyedRealisation::new(path.clone()),
         };
-        signer.sign_realisation(&mut r);
+        signer
+            .sign_realisation(&mut r)
+            .map_err(RegisterError::Other)?;
         realisations.push(r.clone());
         built.insert(name.clone(), r);
     }

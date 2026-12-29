@@ -62,6 +62,7 @@ use crate::narinfo_cache::{Lookup, NarInfoCache};
 use crate::pipeline::{self, ChannelReader, Expected};
 use crate::signing::{PublicKeys, TrustPolicy, is_content_addressed};
 use crate::sink::{CasSink, LOCAL_SOURCE, NarIngest, NarSink, VerifiedNar};
+use crate::store_source::StoreConnector;
 use crate::transfer::Transfer;
 
 /// Paths whose narinfos are looked up at once by the batch queries.
@@ -128,6 +129,9 @@ pub struct SubstShared {
     jobs: Arc<Semaphore>,
     narinfos: Arc<NarInfoCache>,
     cas: Arc<CasState>,
+    /// Opens stores used as substituters (`ssh-ng://`, `daemon`, …);
+    /// without one they are warned about and skipped.
+    stores: Option<Arc<dyn StoreConnector>>,
 }
 
 impl SubstShared {
@@ -145,7 +149,15 @@ impl SubstShared {
             jobs: Arc::new(Semaphore::new(config.max_substitution_jobs.max(1))),
             narinfos: Arc::new(narinfo_cache(config)),
             cas: Arc::new(CasState::new(cas)),
+            stores: None,
         })
+    }
+
+    /// Substitute from stores too (`ssh-ng://`, `ssh://`, `daemon`,
+    /// `unix://`, local stores at another root), opened through `stores`
+    /// ([`crate::store_source`]).
+    pub fn set_store_connector(&mut self, stores: Arc<dyn StoreConnector>) {
+        self.stores = Some(stores);
     }
 
     /// Counters of the daemon-wide CAS object fetcher.
@@ -213,7 +225,7 @@ impl fmt::Debug for Substituter {
 async fn blocking<T: Send + 'static>(
     f: impl FnOnce() -> Result<T, SubstError> + Send + 'static,
 ) -> Result<T, SubstError> {
-    tokio::task::spawn_blocking(f)
+    tokio::task::spawn_blocking(crate::activity::on_thread(f))
         .await
         .map_err(|e| SubstError::Sink(Box::new(e)))?
 }
@@ -237,7 +249,12 @@ impl Substituter {
             .substituters
             .iter()
             .filter_map(|u| {
-                match BinaryCache::parse(u, shared.transfer.clone(), config.disable_after_error) {
+                match BinaryCache::parse_with(
+                    u,
+                    shared.transfer.clone(),
+                    config.disable_after_error,
+                    shared.stores.as_ref(),
+                ) {
                     Ok(c) => Some(Arc::new(c)),
                     Err(e) => {
                         warn!("{e}");
@@ -393,7 +410,23 @@ impl Substituter {
             Lookup::Present(n) => Some(n),
             Lookup::Absent => None,
             Lookup::Unknown => {
-                let r = cache.get_narinfo(sd, path).await?.map(Arc::new);
+                // `BinaryCacheStore::queryPathInfoUncached`
+                // (`nix:src/libstore/binary-cache-store.cc`): an
+                // `actQueryPathInfo` parenting the narinfo download.
+                let act = (!cache.is_store()).then(|| {
+                    let shown = sd.display(path);
+                    crate::activity::Activity::start(
+                        crate::activity::LVL_TALKATIVE,
+                        crate::activity::ACT_QUERY_PATH_INFO,
+                        || format!("querying info about '{shown}' on '{}'", cache.uri()),
+                        || vec![shown.as_str().into(), cache.uri().into()],
+                    )
+                });
+                let parent = act.as_ref().map_or(0, crate::activity::Activity::id);
+                let r = crate::activity::with_parent(parent, cache.get_narinfo(sd, path))
+                    .await?
+                    .map(Arc::new);
+                drop(act);
                 if persistent {
                     inner.narinfos.insert_persistent(
                         cache.uri_arc(),
@@ -989,17 +1022,44 @@ impl Substituter {
                     .await
                     .map_err(|_| SubstError::Cancelled)?;
                 info!("copying path '{shown}' from '{}'", cache.uri());
-                let progress = sink.copy_started(&path, cache.uri(), info.info.nar_size);
-                match &cand {
+                let file_size = match &cand {
+                    Cand::Nar(ni) => Some(ni.file_size).filter(|n| *n > 0),
+                    Cand::Cas(..) => None,
+                };
+                let nar_size = info.info.nar_size;
+                let progress = sink.copy_started(&path, cache.uri(), nar_size, file_size);
+                let handle = progress.clone();
+                // The downloads are children of the `actCopyPath`
+                // (`copyStorePath`'s `PushActivity`).
+                let parent = progress.as_ref().map_or(0, |p| p.activity());
+                let r = match &cand {
                     Cand::Nar(ni) => {
-                        self.fetch_into(cache, ni, info, &sink, Some((job, gate_rx)), progress)
-                            .await
+                        let f =
+                            self.fetch_into(cache, ni, info, &sink, Some((job, gate_rx)), progress);
+                        crate::activity::with_parent(parent, f).await
                     }
                     Cand::Cas(m, a, cs) => {
-                        self.fetch_cas(&caches, cache, m, a, cs, &sink, job, (early_rx, gate_rx))
-                            .await
+                        let f = self.fetch_cas(
+                            &caches,
+                            cache,
+                            m,
+                            a,
+                            cs,
+                            &sink,
+                            job,
+                            (early_rx, gate_rx),
+                        );
+                        let r = crate::activity::with_parent(parent, f).await;
+                        if let (Some(h), Ok(SubstituteOutcome::Substituted(_))) = (&handle, &r) {
+                            h.progress(nar_size, nar_size);
+                        }
+                        r
                     }
+                };
+                if let (Some(h), Ok(SubstituteOutcome::Substituted(_))) = (&handle, &r) {
+                    h.succeeded();
                 }
+                r
             };
             let (refs_res, fetched) = tokio::join!(refs_done, fetch);
             match refs_res {
@@ -1496,22 +1556,24 @@ impl Substituter {
         let (tx, rx) = mpsc::channel::<io::Result<Bytes>>(CHANNEL_DEPTH);
         let (s, i) = (sink.clone(), info.clone());
         type Verified = Option<(VerifiedNar, Box<dyn NarIngest>)>;
-        let pipe = tokio::task::spawn_blocking(move || -> Result<Verified, SubstError> {
-            let Some(ingest) = s.begin(&i).map_err(SubstError::Sink)? else {
-                return Ok(None);
-            };
-            let ingest: Box<dyn NarIngest> = match progress {
-                Some(progress) => Box::new(crate::sink::CountingIngest {
-                    inner: ingest,
-                    progress,
-                    done: 0,
-                    total: i.info.nar_size,
-                    last: std::time::Instant::now(),
-                }),
-                None => ingest,
-            };
-            pipeline::run_verified(ChannelReader::new(rx), &exp, ingest).map(Some)
-        });
+        let pipe = tokio::task::spawn_blocking(crate::activity::on_thread(
+            move || -> Result<Verified, SubstError> {
+                let Some(ingest) = s.begin(&i).map_err(SubstError::Sink)? else {
+                    return Ok(None);
+                };
+                let ingest: Box<dyn NarIngest> = match progress {
+                    Some(progress) => Box::new(crate::sink::CountingIngest {
+                        inner: ingest,
+                        progress,
+                        done: 0,
+                        total: i.info.nar_size,
+                        last: std::time::Instant::now(),
+                    }),
+                    None => ingest,
+                };
+                pipeline::run_verified(ChannelReader::new(rx), &exp, ingest).map(Some)
+            },
+        ));
         let download = async {
             let r = cache.stream_file(&ni.url, &tx).await;
             if let Err(e) = &r {

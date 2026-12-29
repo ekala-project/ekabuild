@@ -4,12 +4,16 @@
 //! ```text
 //! ekabuild-conformance compare [--control] <testlog.json> <expectations.toml>
 //! ekabuild-conformance seed <testlog.json> [<previous-expectations.toml>]
+//! ekabuild-conformance activities [--root DIR] <reference.log> <candidate.log>
 //! ```
 //!
 //! `compare` exits 1 on any mismatch (unexpected failure, pass or skip, or a
 //! test that is new or missing) and 2 on usage or input errors. With
 //! `--control` (the C++ daemon), `xfail` entries must pass. `seed` prints
-//! `[suite]` tables for a new expectations file to stdout.
+//! `[suite]` tables for a new expectations file to stdout. `activities`
+//! compares two `--log-format internal-json` streams structurally
+//! ([`ekabuild_conformance::activity`], `conformance/activity/run.sh`) and
+//! exits 1 when they differ.
 
 use std::collections::BTreeMap;
 use std::process::ExitCode;
@@ -18,7 +22,8 @@ use ekabuild_conformance::{compare, for_control, parse_expectations, parse_testl
 
 const USAGE: &str = "usage:
   ekabuild-conformance compare [--control] <testlog.json> <expectations.toml>
-  ekabuild-conformance seed <testlog.json> [<previous-expectations.toml>]";
+  ekabuild-conformance seed <testlog.json> [<previous-expectations.toml>]
+  ekabuild-conformance activities [--root DIR] <reference.log> <candidate.log>";
 
 fn read(path: &str) -> Result<String, String> {
     std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))
@@ -57,6 +62,26 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
             };
             print!("{}", seed(&outcomes, &previous));
             Ok(ExitCode::SUCCESS)
+        }
+        ["activities", rest @ ..] => {
+            let (root, files) = match rest {
+                ["--root", root, files @ ..] => (Some(*root), files),
+                files => (None, files),
+            };
+            let [reference, candidate] = files else {
+                return Err(USAGE.to_owned());
+            };
+            let parse = |p: &str| {
+                ekabuild_conformance::activity::parse(&read(p)?, root)
+                    .map_err(|e| format!("{p}: {e}"))
+            };
+            let d = ekabuild_conformance::activity::compare(&parse(reference)?, &parse(candidate)?);
+            print!("{}", ekabuild_conformance::activity::render(&d));
+            Ok(if d.is_empty() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            })
         }
         _ => Err(USAGE.to_owned()),
     }

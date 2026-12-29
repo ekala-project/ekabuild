@@ -2,12 +2,16 @@
 //! the first `machine` entry whose name equals the host, else `default`.
 //! Tokens are separated by whitespace and may be double-quoted (curl ≥
 //! 7.84); `macdef` bodies run to the next blank line.
+//!
+//! Used by substituters (`netrc-file`, as upstream's
+//! `CURLOPT_NETRC_FILE`/`CURL_NETRC_OPTIONAL` in
+//! `nix:src/libstore/filetransfer.cc`) and by `builtin:fetchurl`.
 
 /// Credentials for one host.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Credentials {
-    pub(crate) login: String,
-    pub(crate) password: String,
+pub struct Credentials {
+    pub login: String,
+    pub password: String,
 }
 
 #[derive(Debug, Default)]
@@ -75,7 +79,7 @@ fn tokens(s: &str) -> Vec<String> {
 }
 
 /// The credentials `netrc` holds for `host`, if any.
-pub(crate) fn lookup(netrc: &str, host: &str) -> Option<Credentials> {
+pub fn lookup(netrc: &str, host: &str) -> Option<Credentials> {
     let toks = tokens(netrc);
     let mut entries: Vec<Entry> = Vec::new();
     let mut it = toks.into_iter();

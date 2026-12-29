@@ -576,7 +576,9 @@ pub(crate) fn prepare_add_unchecked(
     info: &ValidPathInfo,
 ) -> Result<Prepared, OpError> {
     roots.add(&info.path);
-    let guard = daemon.path_lock(&info.path);
+    let guard = daemon
+        .path_lock(&info.path)
+        .with_lock_file(&daemon.store_dir_path);
     if daemon.is_valid(&info.path)? {
         return Ok(Prepared::Valid);
     }
@@ -701,7 +703,8 @@ impl AddBatch {
                 self.commit(daemon)?;
                 daemon.path_lock(&info.path)
             }
-        };
+        }
+        .with_lock_file(&daemon.store_dir_path);
         if daemon.is_valid(&info.path)? {
             return Ok(());
         }
@@ -904,7 +907,9 @@ pub(crate) fn add_dump(
     };
     let mut info = ca_info(daemon, name, method, hash, references)?;
     roots.add(&info.path);
-    let _guard = daemon.path_lock(&info.path);
+    let _guard = daemon
+        .path_lock(&info.path)
+        .with_lock_file(&daemon.store_dir_path);
     if daemon.is_valid(&info.path)?
         && let Some(rec) = daemon.valid_record(&info.path)?
     {
@@ -1001,7 +1006,9 @@ pub(crate) fn add_tree(
     if let Some(v) = valid(&info)? {
         return Ok(TreeAdded::Valid(v));
     }
-    let _guard = daemon.path_lock(&info.path);
+    let _guard = daemon
+        .path_lock(&info.path)
+        .with_lock_file(&daemon.store_dir_path);
     if let Some(v) = valid(&info)? {
         return Ok(TreeAdded::Valid(v));
     }

@@ -73,6 +73,10 @@ testers.runNixOSTest {
         extra-sandbox-paths = [ "/nix/store" ];
         # `use-cgroups` is on by default in the module.
         build-memory-max = "96M";
+        # Root-only (concern 247): loaded with LoadCredential=; the netrc
+        # does not exist (an empty one stands in).
+        secret-key-files = [ "/etc/ekabuild-test-secrets/key" ];
+        netrc-file = "/etc/ekabuild-test-secrets/netrc";
       };
     };
     virtualisation.memorySize = 1536;
@@ -111,6 +115,12 @@ testers.runNixOSTest {
         return f"su - alice -c {json.dumps(env + ' ' + cmd)}"
 
     machine.wait_for_unit("sockets.target")
+    # A signing key only root can read, made before the daemon starts.
+    machine.succeed(
+        "mkdir -p -m 0700 /etc/ekabuild-test-secrets && "
+        "NIX_CONFIG='experimental-features = nix-command' "
+        "nix key generate-secret --key-name ekabuild-test-1 > /etc/ekabuild-test-secrets/key && "
+        "chmod 0600 /etc/ekabuild-test-secrets/key")
     machine.succeed("systemctl is-active ekabuild.socket")
     # Socket activation: nothing runs until the first connection.
     machine.fail("systemctl is-active ekabuild.service")
@@ -156,6 +166,12 @@ testers.runNixOSTest {
         assert built["cpuUser"] >= 0.5, built
         assert "cpuSystem" in built, built
         out = built["outputs"]["out"]
+        # Signed with the root-only key (LoadCredential=, concern 247).
+        sigs = machine.succeed(f"{env} nix path-info --sigs {out}")
+        assert "ekabuild-test-1:" in sigs, sigs
+        machine.succeed("test -s /run/credentials/ekabuild.service/secret-key-0")
+        # The missing netrc: SetCredential='s stand-in.
+        machine.succeed("test \"$(cat /run/credentials/ekabuild.service/netrc)\" = '#missing'")
         text = machine.succeed(f"cat {out}")
         # The builder's cgroup namespace is rooted at its own cgroup.
         assert text.splitlines()[0] == "cgroup=0::/", text

@@ -177,7 +177,13 @@ async fn accept(daemon: &Daemon, l: &Listener) -> std::io::Result<Conn> {
                         continue;
                     }
                 };
-                let id = crate::peer::identity(&cred);
+                let groups = crate::peer::listed_groups(&daemon.settings);
+                let Ok(id) =
+                    tokio::task::spawn_blocking(move || crate::peer::identity(&cred, &groups))
+                        .await
+                else {
+                    continue;
+                };
                 match daemon.settings.authorize(&id) {
                     Ok(t) => {
                         let trusted = t == ekabuild_config::Trust::Trusted;

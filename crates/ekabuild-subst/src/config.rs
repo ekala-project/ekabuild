@@ -6,7 +6,7 @@ use std::time::Duration;
 use ekabuild_config::DaemonSettings;
 use ekabuild_core::StoreDir;
 
-use crate::transfer::TransferSettings;
+use crate::transfer::{ProxyEnv, TransferSettings, ssl_cert_file};
 
 /// Everything the [`Substituter`](crate::Substituter) needs.
 #[derive(Debug, Clone)]
@@ -88,6 +88,11 @@ impl SubstConfig {
             retry_max_delay: ms("filetransfer-retry-max-delay", d.retry_max_delay),
             retry_jitter: parse_other(s, "filetransfer-retry-jitter").unwrap_or(d.retry_jitter),
             http_connections: parse_other(s, "http-connections").unwrap_or(d.http_connections),
+            netrc_file: Some(netrc_file(s, |k| std::env::var(k).ok())),
+            ca_file: ssl_cert_file(s.other.get("ssl-cert-file").map(String::as_str), |k| {
+                std::env::var(k).ok()
+            }),
+            proxies: ProxyEnv::from_env(),
             ..d
         };
         Self {
@@ -104,6 +109,20 @@ impl SubstConfig {
             transfer,
             ..Self::default()
         }
+    }
+}
+
+/// `netrc-file`: the setting, else `$NIX_CONF_DIR/netrc` (`nixConfDir()`,
+/// `nix:src/libstore/include/nix/store/filetransfer.hh`).
+pub fn netrc_file(s: &DaemonSettings, env: impl Fn(&str) -> Option<String>) -> PathBuf {
+    match s.other.get("netrc-file").map(|v| v.trim()) {
+        Some(v) if !v.is_empty() => PathBuf::from(v),
+        _ => PathBuf::from(
+            env("NIX_CONF_DIR")
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| ekabuild_config::paths::DEFAULT_CONF_DIR.to_owned()),
+        )
+        .join("netrc"),
     }
 }
 
@@ -129,5 +148,34 @@ mod tests {
         assert_eq!(c.transfer.attempts, 2);
         assert_eq!(c.transfer.connect_timeout, Duration::from_secs(15));
         assert_eq!(c.substituters, vec!["https://cache.nixos.org/".to_owned()]);
+    }
+
+    #[test]
+    fn netrc_and_ssl_cert_file() {
+        let mut s = DaemonSettings::default();
+        let none = |_: &str| None;
+        assert_eq!(netrc_file(&s, none), PathBuf::from("/etc/nix/netrc"));
+        let conf = |k: &str| (k == "NIX_CONF_DIR").then(|| "/t/etc".to_owned());
+        assert_eq!(netrc_file(&s, conf), PathBuf::from("/t/etc/netrc"));
+        s.other.insert("netrc-file".into(), "/run/n".into());
+        assert_eq!(netrc_file(&s, conf), PathBuf::from("/run/n"));
+
+        // The setting wins over the environment; `NIX_SSL_CERT_FILE` over
+        // `SSL_CERT_FILE`; empty variables are ignored; an empty setting
+        // means none.
+        let env = |k: &str| match k {
+            "NIX_SSL_CERT_FILE" => Some(String::new()),
+            "SSL_CERT_FILE" => Some("/b".to_owned()),
+            _ => None,
+        };
+        assert_eq!(ssl_cert_file(Some("/a"), env), Some(PathBuf::from("/a")));
+        assert_eq!(ssl_cert_file(Some(" "), env), None);
+        assert_eq!(ssl_cert_file(None, env), Some(PathBuf::from("/b")));
+        let both = |k: &str| match k {
+            "NIX_SSL_CERT_FILE" => Some("/n".to_owned()),
+            "SSL_CERT_FILE" => Some("/b".to_owned()),
+            _ => None,
+        };
+        assert_eq!(ssl_cert_file(None, both), Some(PathBuf::from("/n")));
     }
 }

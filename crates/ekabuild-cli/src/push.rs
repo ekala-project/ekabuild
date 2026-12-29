@@ -73,7 +73,8 @@ pub(crate) struct Options {
     pub(crate) socket: PathBuf,
     pub(crate) store_dir: StoreDir,
     /// Where the store is on disk, as upstream's `local?root=`: path
-    /// contents are read from `<store_root><store_dir>/<name>`. `None`
+    /// contents are read from `<store_root>/nix/store/<name>`
+    /// (its `realStoreDir`, whatever the logical store dir). `None`
     /// reads them at the logical store dir.
     pub(crate) store_root: Option<PathBuf>,
     pub(crate) token_file: Option<PathBuf>,
@@ -313,7 +314,9 @@ fn prepare(
         return Err(Error::new(format!("'{full}': narHash is not SHA-256")));
     }
     let on_disk = match store_root {
-        Some(root) => root.join(full.trim_start_matches('/')),
+        // `realStoreDir` of `local?root=DIR`: `DIR/nix/store`, whatever
+        // the logical store dir (`nix:src/libstore/include/nix/store/local-fs-store.hh`).
+        Some(root) => root.join("nix/store").join(path.base_name()),
         None => PathBuf::from(&full),
     };
     let d = decompose(objects, &on_disk, nar_dir)?;

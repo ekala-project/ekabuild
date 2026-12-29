@@ -436,6 +436,67 @@ Out of scope: kernel LPE from a builder (the userns attack surface is the same i
 ## 6. Open questions
 
 - The Ubuntu 24.04 GitHub runner userns setting, and current Docker/podman defaults: verify on real runners before promising C for CI (network use needs approval).
-- Whether any common tooling (Hydra, nix-serve, harmonia, cachix push) checks `/nix/store` owner == 0. Not checked.
+- ~~Whether any common tooling (Hydra, nix-serve, harmonia, cachix push) checks `/nix/store` owner == 0.~~ Resolved (2026-12-28): §6.1.
 - Lix's current privilege stance: needs a source check.
 - The cost of tier-3 streaming for `nix copy` of large closures (measure against Determinate's parallel-import numbers).
+
+### 6.1 Common tooling on an owner-mode store (roadmap §7 item 5, resolved 2026-12-28)
+
+None of the four named tools checks that `/nix/store` is owned by uid 0;
+what matters for them is whether they go **through the daemon** or read
+**C++ Nix's own state** (its `db.sqlite`, its `.lock` files, its worker
+processes). But two system programs **do** check the owner of files they
+read from the store, and fail on a daemon-owned store (concern 256): OpenSSH
+and logrotate. Checked in
+`vm-owner-tooling` (`nix/tests/owner-tooling.nix`: a disk-image NixOS
+machine taken over as in docs/release-readiness.md §4.2, plus a stock
+`client` VM) and, where not run, from the source of the nixpkgs pin
+(`c8f9065`).
+
+| Tool | Result | Why | Workaround / fix |
+|---|---|---|---|
+| **OpenSSH client** (`ssh`, so also `nix copy`/remote builds over ssh *from* the owner machine, git over ssh, …) | **Fails** (VM): `Bad owner or permissions on /nix/store/…-systemd-261.1/lib/systemd/ssh_config.d/20-systemd-ssh-proxy.conf`; every ssh as root (and as any user) exits before connecting | `readconf.c` requires a config file it reads with permission checks to be owned by root or the user and not group/world-writable. NixOS's `/etc/ssh/ssh_config` `Include`s systemd's ssh-proxy config from the store (`programs.ssh.systemd-ssh-proxy.enable`, default on); a home-manager `~/.ssh/config` is a store symlink too. With the store owned by `ekabuild`, both are "bad owner" | `programs.ssh.systemd-ssh-proxy.enable = false` for the system config; no workaround for a store-linked `~/.ssh/config` except copying it. The fix is a root-owned view of the store (concern 256: idmapped mount, prototyped in the VM, below) |
+| **logrotate** (`services.logrotate`) | **Fails** (VM): `Ignoring /nix/store/…-logrotate.conf because the file owner is wrong (should be root or user with uid 0)`; the unit fails, no log is rotated | logrotate refuses config files not owned by root | concern 256 |
+| sudo (`security.sudo`) | Works (VM), control | NixOS's sudo does not trip its plugin owner check here | — |
+| nix-serve 0.2 (`services.nix-serve`) | **Works** (VM): narinfo signed with the module's key, NAR fetched and verified by a stock client, ekabuild-era paths served, collected paths 404, also after a reboot | `Nix::Store->new()` with `NIX_REMOTE=daemon` for path info, `nix store dump-path` for NARs: all through ekabuildd | — |
+| harmonia 3.2 (`services.harmonia`, the pin) | **Fails** (VM): C++-era paths are served, ekabuild-era paths are 404, and a C++-era path ekabuild collected still gets a narinfo but no NAR | harmonia ≥ 3 never talks to a daemon: it opens `/nix/var/nix/db/db.sqlite` read-only (`harmonia-cache/src/store.rs`, `nix_db_path`) and reads NARs from the files. ekabuild never writes that DB (Decision 12): it is frozen at the takeover | nix-serve, or harmonia 1.x (below); a fix needs an upstream-schema mirror DB kept by ekabuild (concern 255) |
+| harmonia 1.0.2 (nixos-24.11) | **Works** (VM), as nix-serve | links `libnixstore` (`openStore()` → daemon) | the workaround for 3.x |
+| `nix copy --to ssh-ng://` / `--from ssh://` | **Works** (VM), all four directions: stock client → owner (`nix-daemon --stdio` on the owner forwards to ekabuildd because of `store = daemon`), owner → stock client over `ssh://` (`nix-store --serve`), owner as the client to and from a stock store | everything through the daemon; paths arrive owned by `ekabuild`. An unsigned path is refused without `--no-check-sigs` ("lacks a signature by a trusted key"), exactly as by the C++ daemon in the C++-era control | — |
+| `nix-store --verify --check-contents`, `--optimise`, `nix why-depends [--precise]`, `nix path-info --closure-size` | **Work** (VM): optimise hardlinks identical files through `.links` (owned by `ekabuild`, mode 0444 kept); closure size = Σ narSize | daemon ops / client-side reads of world-readable files | — |
+| `nix profile install` (root, and a user with a 0700 home), legacy `profiles/per-user/<user>` profiles, `nix-env -p /nix/var/nix/profiles/system --set`, `switch-to-configuration boot`, reboot, `nix-collect-garbage -d` | **Work** (VM) after the guide fix below; GC keeps every generation and user profile (0700 homes through `ekabuild-roots`) | profiles are client-side symlinks (root writes into the daemon-owned `profiles/`); roots are walked by the daemon | **Fixed:** the takeover's `chown -R ekabuild /nix/var/nix` re-owned user-owned dirs (legacy `profiles/per-user/alice`, `gcroots/per-user/alice`, Hydra's `gcroots/hydra`), so `nix-env` as that user failed with EACCES; the guide and `vm-owner` now use `chown -R --from=root` (and `--from=ekabuild` on rollback) |
+| `cachix watch-store` / `watch-exec` | **Fixed** (VM, emulated trigger) | they push a path when `/nix/store/<path>.lock` is deleted (inotify, `cachix:src/Cachix/Client/WatchStore.hs`). ekabuildd created those files only for local builds; adds (`nix copy`, `nix-store --add`, `AddToStoreNar`) and substitutions took an in-memory lock only, so cachix never saw them | `PathGuard::with_lock_file` (`ekabuildd/src/state.rs`): the add and substitution locks create `<path>.lock` and delete it after registration, as upstream's `PathLocks`; unit test plus the VM's inotify watcher (valid when the lock goes) |
+| `cachix push` | **Expected to work** (source; not run: it needs the cachix API and S3 presigned uploads, no offline mock) | path info from the store (`hercules-ci-cnix-store`, `openStore()` → daemon with `store = daemon`), the NAR serialised from the files (`hnix-store-nar`, world-readable). `cachix use` treats a *writable* `/nix/store` as a single-user install; NixOS's read-only bind mount keeps it multi-user, as before | — |
+| Hydra (not run; source of the pin) | **Expected to work** with one configuration caveat | queue runner, evaluator and web all use `NIX_REMOTE=daemon` (`hydra.nix`); NARs via `nix-store --dump`; roots are empty regular files named after the path in `gcroots/hydra` (2775 hydra:hydra) or symlinks from `nix-eval-jobs --gc-roots-dir` — both kinds are honoured by ekabuild's GC (`ekabuild-gc/src/roots.rs`, regular-file roots tested in the VM) | Hydra's module adds `trusted-users = hydra-queue-runner` to `/etc/nix/nix.conf`; `services.ekabuild.settings.trusted-users` would *replace* it (later assignment wins): use `extra-trusted-users` there. Its `hydra-queue-runner` keeps daemon connections: stop it before a takeover (below) |
+
+**A root-owned view of a daemon-owned store (prototype, concern 256).**
+The failures above are about the *owner shown* to readers, not about
+who can write. An idmapped mount fixes them without giving the daemon any
+privilege: over NixOS's read-only bind of `/nix/store`, a second read-only
+bind with `X-mount.idmap='u:<ekabuild uid>:0:1 g:<ekabuild gid>:0:1'`
+(kernel ≥ 5.12; ext4, btrfs, xfs) shows every daemon-owned file as
+`root:root`, with the store's modes, while ekabuildd keeps writing through
+its own unmapped view (`/run/ekabuild-store-rw`, which must first be made
+`--make-private`, and the daemon's mount namespace must be set up after
+the idmapped mount: a running daemon receives the new mount over its
+writable `/nix/store` by propagation and fails with EROFS until restarted).
+In `vm-owner-tooling`: ssh as root, logrotate and sudo work again, the
+daemon builds (new outputs appear root-owned outside, `ekabuild`-owned
+inside its namespace), `nix copy` from the owner over ssh/ssh-ng works and
+`--verify --check-contents` passes. Not yet in the module (ordering at
+boot before anything reads the store, rollback, the C++ fence's own
+`LocalStore` re-owning the store dir).
+
+Two operational findings, both in the dev-machine guide:
+
+- **Long-lived daemon clients block the takeover.** `nix-daemon.service`
+  has `KillMode=process`: stopping it leaves the workers of connected
+  clients running (6 in the VM with nix-serve and harmonia 1.x), holding a
+  shared `big-lock`, so `pgrep -x nix-daemon` never empties. Stop such
+  services (nix-serve, harmonia 1.x, hydra-queue-runner, `cachix
+  watch-store`, …) before the takeover; they reconnect to ekabuildd after.
+- **`nixos-rebuild` and reboots** into the owner configuration work: the
+  system profile is written as root through the daemon, the boot loader is
+  installed, and after a reboot ekabuildd holds the fence, nix-daemon stays
+  masked and systemd-tmpfiles reports no unsafe path transition on the
+  daemon-owned `/nix/var/nix` (NixOS's own `L+ gcroots/booted-system root`
+  rule included).

@@ -22,9 +22,14 @@
 //! - TLS roots: exactly the `ssl-cert-file` contents from the context (none
 //!   if it was unreadable, as upstream's empty CA file); without a context,
 //!   the native roots.
+//! - `s3://` URLs (`FileTransferRequest::setupForS3`): rewritten to the
+//!   bucket's `https://` URL ([`ekabuild_subst::s3::S3Url`]) and, with the
+//!   daemon's pre-resolved credentials from the context, signed with
+//!   SigV4 for the URL's `region` (else sent anonymously).
 //! - Proxies come from the impure `http_proxy`/`https_proxy`/`all_proxy`/
 //!   `no_proxy` variables, which `<nix/fetchurl.nix>` lists in
-//!   `impureEnvVars`.
+//!   `impureEnvVars`, read as libcurl reads them
+//!   ([`ekabuild_subst::transfer::ProxyEnv`]: `HTTP_PROXY` is ignored).
 //!
 //! The output hash is checked by output registration, not here.
 
@@ -36,12 +41,12 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use ekabuild_subst::Compression;
+use ekabuild_subst::{Compression, netrc};
 use reqwest::{StatusCode, Url, header};
 
 use crate::attrs::Attrs;
 use crate::error::{Error, hl, hl_path};
-use crate::{Context, nar, netrc};
+use crate::{Context, nar};
 
 /// The builtin.
 pub fn run(attrs: &Attrs, ctx: Option<&Context>) -> Result<(), Error> {
@@ -178,6 +183,7 @@ const RETRY_MAX_DELAY: Duration = Duration::from_secs(60);
 /// A `FileTransfer` for one builtin run.
 struct Downloader {
     netrc: Option<String>,
+    aws: Option<ekabuild_subst::s3::Credentials>,
     ca_file: Option<Option<String>>,
     user_agent: String,
     connect_timeout: Duration,
@@ -202,6 +208,13 @@ impl Downloader {
         }
         Ok(Self {
             netrc: ctx.and_then(|c| c.netrc.clone()),
+            aws: ctx.and_then(|c| c.aws_credentials.as_ref()).map(|a| {
+                ekabuild_subst::s3::Credentials {
+                    access_key_id: a.access_key_id.clone(),
+                    secret_access_key: a.secret_access_key.clone(),
+                    session_token: a.session_token.clone(),
+                }
+            }),
             ca_file: ctx.map(|c| c.ca_file.clone()),
             user_agent,
             connect_timeout: secs(ctx.map_or(0, |c| c.connect_timeout_secs)),
@@ -236,7 +249,16 @@ impl Downloader {
                     .map_err(|_| unable("Couldn't read a file:// file (37)".into()))?;
                 Ok(Box::new(f))
             }
-            "http" | "https" => self.open_http(parsed),
+            "http" | "https" => self.open_http(parsed, None),
+            "s3" => {
+                let s3 = ekabuild_subst::s3::S3Url::parse(url, true).map_err(Error::new)?;
+                let https = s3.to_https_url().map_err(Error::new)?;
+                let signing = self
+                    .aws
+                    .clone()
+                    .map(|c| (c, s3.signing_region().to_owned()));
+                self.open_http(https, signing)
+            }
             other => Err(unable(format!(
                 "Protocol \"{other}\" not supported or disabled in libcurl (1)"
             ))),
@@ -249,6 +271,9 @@ impl Downloader {
             .connect_timeout(self.connect_timeout)
             .redirect(reqwest::redirect::Policy::limited(10))
             .tcp_keepalive(Duration::from_secs(30));
+        // The build's environment, where `impureEnvVars` put the daemon's
+        // proxy variables; read as libcurl does.
+        b = ekabuild_subst::transfer::ProxyEnv::from_env().apply(b)?;
         if let Some(ca) = &self.ca_file {
             b = b.tls_built_in_root_certs(false);
             if let Some(pem) = ca {
@@ -263,12 +288,17 @@ impl Downloader {
             .map_err(|e| format!("cannot create HTTP client: {}", error_chain(&e)))
     }
 
-    fn open_http(&self, url: Url) -> Result<Box<dyn Read + Send>, Error> {
+    fn open_http(
+        &self,
+        url: Url,
+        s3: Option<(ekabuild_subst::s3::Credentials, String)>,
+    ) -> Result<Box<dyn Read + Send>, Error> {
         let shown = url.to_string();
         let unable =
             |why: String| Error::new(format!("unable to download '{}': {why}", hl(&shown)));
         let client = self.client().map_err(unable)?;
         let creds = match (&self.netrc, url.scheme(), url.host_str()) {
+            _ if s3.is_some() => None,
             (Some(n), "https", Some(host)) if url.username().is_empty() => netrc::lookup(n, host),
             _ => None,
         };
@@ -277,6 +307,7 @@ impl Downloader {
             client,
             url,
             creds,
+            s3,
             stalled: self.stalled_timeout,
             attempts: self.attempts,
         };
@@ -344,6 +375,8 @@ struct Job {
     client: reqwest::Client,
     url: Url,
     creds: Option<netrc::Credentials>,
+    /// Sign as S3 (SigV4) with these credentials for this region.
+    s3: Option<(ekabuild_subst::s3::Credentials, String)>,
     stalled: Duration,
     attempts: u32,
 }
@@ -387,6 +420,17 @@ impl Job {
             .header(header::ACCEPT_ENCODING, "br, gzip, zstd");
         if let Some(c) = &self.creds {
             req = req.basic_auth(&c.login, Some(&c.password));
+        }
+        if let Some((creds, region)) = &self.s3 {
+            for (k, v) in ekabuild_subst::s3::sigv4::s3_headers(
+                "GET",
+                &self.url,
+                creds,
+                region,
+                std::time::SystemTime::now(),
+            ) {
+                req = req.header(k, v);
+            }
         }
         let resp = match tokio::time::timeout(self.stalled, req.send()).await {
             Err(_) => {

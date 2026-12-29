@@ -94,9 +94,11 @@ pub struct PostBuildHook<'a> {
     pub extra_env: &'a [(String, String)],
 }
 
-/// The activity text of the hook (`running post-build-hook '%s'`).
+/// The activity text of the hook: upstream's plain `fmt("running
+/// post-build-hook '%s'", hook)` (no colour, unlike a `HintFmt`;
+/// `PostBuildHookState`, `nix:src/libstore/build/derivation-building-goal.cc`).
 pub fn post_build_hook_text(hook: &str) -> String {
-    format!("running post-build-hook '{}'", magenta(hook))
+    format!("running post-build-hook '{hook}'")
 }
 
 /// Run the hook, blocking. Each output line (without its `\n`; a last

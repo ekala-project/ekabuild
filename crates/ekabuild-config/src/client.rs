@@ -171,14 +171,22 @@ pub fn apply_client_options(
     s.keep_failed = opts.keep_failed;
     s.keep_going = opts.keep_going;
     s.fallback = opts.try_fallback;
-    // Decision 22: the fixed `max-jobs` field is always sent (C++ clients
-    // erase it from the overrides map, `remote-store.cc:150`), so the
-    // daemon cannot tell an explicit `-j1` from the default 1. Only 0
-    // ("no local builds") is honoured; any other value defers to the
-    // daemon-wide limit. An explicit `max-jobs` override (trusted, non-C++
-    // clients) is still applied and clamped below.
+    // Decision 40 (c) (replaces Decision 28): a trusted client's
+    // `max-jobs` is its request's share of the daemon-wide pool, at most
+    // N local builds at once and N as its weight when slots are contended
+    // (`ekabuild-sched` pool docs); it is clamped to the daemon's below,
+    // so it can never raise the global limit. C++ clients always send the
+    // fixed field (their own `max-jobs`, default 1; `remote-store.cc:150`
+    // erases it from the overrides map), so a trusted client gets exactly
+    // the per-request limit upstream's `Worker` would apply. An untrusted
+    // client's value is ignored (Decision 40 (c); upstream applies the
+    // fixed field for every client, `daemon.cc:241`, and restricts only
+    // the overrides map), except 0, which only takes local builds away
+    // ("no local builds", Decision 22).
     s.max_jobs = if opts.max_build_jobs == 0 {
         0
+    } else if trusted {
+        sat32(opts.max_build_jobs)
     } else {
         daemon.max_jobs
     };
@@ -208,6 +216,11 @@ pub fn apply_client_options(
             ignore(IgnoreReason::PluginFiles);
         } else if trusted || untrusted_allowed(name, value) {
             match resolve(name) {
+                // Decision 40 (c): a client's `max-jobs = auto` is the
+                // daemon's `max-jobs`, not the daemon host's CPU count.
+                Some((info, _)) if info.name == "max-jobs" && value.trim() == "auto" => {
+                    s.max_jobs = daemon.max_jobs;
+                }
                 Some((info, append)) if info.scope == Scope::Store => {
                     if let Err(e) = s.set_resolved(info, value, append) {
                         ignore(IgnoreReason::InvalidValue(e.to_string()));
@@ -386,7 +399,7 @@ mod tests {
         assert!(!s.settings.substitute);
         assert_eq!(
             s.settings.max_jobs, 8,
-            "non-zero fixed max-jobs defers to the daemon"
+            "an untrusted client's non-zero max-jobs is ignored (Decision 40 (c))"
         );
         assert_eq!(s.settings.cores, 2);
         assert_eq!(s.settings.max_silent_time, 60);
@@ -624,8 +637,8 @@ mod tests {
     fn decision_22_max_jobs() {
         let d = daemon();
         let mut o = opts(&[]);
-        // The fixed field: any non-zero value (the client default is 1)
-        // defers to the daemon-wide limit.
+        // Untrusted: the fixed field's non-zero values are ignored
+        // (Decision 40 (c)); the request gets the daemon's max-jobs.
         for v in [1, 2, 100] {
             o.max_build_jobs = v;
             let s = apply_client_options(&d, &o, false);
@@ -633,6 +646,17 @@ mod tests {
             assert!(s.ignored.is_empty());
             assert!(!s.local_builds_disabled());
         }
+        // Trusted: the fixed field is the request's share, clamped to the
+        // daemon's (a `-j1` C++ client gets 1).
+        for (v, want) in [(1, 1), (3, 3), (8, 8), (100, 8)] {
+            o.max_build_jobs = v;
+            let s = apply_client_options(&d, &o, true);
+            assert_eq!(s.settings.max_jobs, want, "trusted -j{v}");
+        }
+        // `auto` is the daemon's max-jobs, whatever the CPU count.
+        let s = apply_client_options(&d, &opts(&[("max-jobs", "auto")]), true);
+        assert_eq!(s.settings.max_jobs, 8);
+        assert!(s.ignored.is_empty());
         // An explicit override is clamped and reported (not to the client).
         let s = apply_client_options(&d, &opts(&[("max-jobs", "100")]), true);
         assert_eq!(s.settings.max_jobs, 8);

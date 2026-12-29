@@ -6,6 +6,8 @@
 //! `conformance/upstream/expectations.toml`. See
 //! `research/conformance-testing.md` §1.8.
 
+pub mod activity;
+
 use std::collections::BTreeMap;
 use std::fmt::{self, Write as _};
 

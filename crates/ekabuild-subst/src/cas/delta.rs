@@ -111,7 +111,7 @@ fn target_chunks(m: &PathManifest, target: BlobDigest, size: u64) -> Option<Vec<
 async fn blocking<T: Send + 'static>(
     f: impl FnOnce() -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
-    tokio::task::spawn_blocking(f)
+    tokio::task::spawn_blocking(crate::activity::on_thread(f))
         .await
         .map_err(|e| e.to_string())
         .and_then(|r| r)

@@ -245,7 +245,10 @@ Keep a root shell open throughout. Commands as root.
       enable = true;
       coexistence = "owner";
       buildUsers = "subuid";
-      settings = { trusted-users = [ "root" "@wheel" ]; build-users-group = ""; };
+      # extra-: the daemon's nix.conf starts with `!include /etc/nix/nix.conf`,
+      # and a plain `trusted-users` would replace what services add there
+      # (Hydra's `hydra-queue-runner`, §4.6).
+      settings = { extra-trusted-users = [ "root" "@wheel" ]; build-users-group = ""; };
       # Runtime and permanent roots come from `ekabuild-roots`, on by
       # default (`rootsDaemon`, Decision 37 (a)).
     };
@@ -263,11 +266,41 @@ Keep a root shell open throughout. Commands as root.
   checks) and `CAP_SYS_PTRACE` (other users' `/proc/<pid>`), on a
   read-only file system, without network. With it turned off, move such
   links under a readable directory or remove them before collecting.
+- **Root-only secrets and hooks** (concern 247): nix-daemon is root and
+  reads `secret-key-files` and `netrc-file` (usually `/etc/nix/netrc`,
+  0600) itself. The module loads them with systemd `LoadCredential=`
+  (`loadCredentials`, on by default: from `services.ekabuild.settings`,
+  else `nix.settings`; `netrc-file` defaults to nix-daemon's
+  `/etc/nix/netrc`), and the daemon's nix.conf names the copies in
+  `/run/credentials/ekabuild.service`. Restart `ekabuild.service` after
+  changing a key or netrc. A missing file is replaced by a `#missing` stand-in; a key the
+  daemon cannot use fails every build when it signs, as upstream (and is
+  logged at startup). The `post-build-hook` runs as the `ekabuild` user,
+  never as root, with the daemon's environment and settings (`NIX_CONFIG`):
+  root's `~/.aws`, ssh keys or tokens are out of its reach. Give it what it
+  needs without privilege: `services.ekabuild.extraCredentials` (e.g.
+  `{ aws = "/root/.aws/credentials"; }`, then
+  `AWS_SHARED_CREDENTIALS_FILE=$CREDENTIALS_DIRECTORY/aws` in the hook) and
+  `services.ekabuild.envVars`; ssh keys for `nix copy --to ssh-ng://` in the
+  hook go in the `ekabuild` user's `~/.ssh` (`/nix/var/nix/ekabuild/.ssh`).
+  Proxies (`networking.proxy`), `nix.envVars` and `CURL_CA_BUNDLE` reach the
+  daemon as they reach nix-daemon (concern 246).
 - The module handles three NixOS specifics (concerns 219, 220): a writable
   view of the read-only `/nix/store` bound into the daemon's namespace only
   (`ekabuild-store-rw.service`), the daemon user in `nixbld` (a root C++
   `LocalStore` re-owns the store dir before the fence stops it), and a build
   dir of its own (`/nix/var/nix/ekabuild-builds`).
+- **ssh and logrotate break** once the store is owned by `ekabuild`: they
+  refuse config files in the store not owned by root (§4.6, concern 256).
+  Keep console access, set `programs.ssh.systemd-ssh-proxy.enable = false`
+  (or apply §4.6's root-owned view after the switch), and expect
+  `logrotate.service` to fail until then.
+- **Long-lived daemon clients**: stopping `nix-daemon.service` leaves the
+  workers of connected clients running (`KillMode=process`), and they hold
+  `big-lock`. Stop services that keep a daemon connection (nix-serve,
+  harmonia 1.x, hydra-queue-runner, `cachix watch-store`, …) for the
+  takeover; they reconnect to ekabuildd afterwards. A harmonia ≥ 3 cache
+  must be replaced (§4.6).
 - Disk: the takeover ingests every path into ekabuild's CAS
   (`/nix/var/nix/ekabuild/cas`) where it lies (no copy of the trees, no
   NAR round trip); the CAS is compressed and deduplicated, measured at
@@ -278,10 +311,13 @@ Keep a root shell open throughout. Commands as root.
 ```sh
 nixos-rebuild boot   # the specialisation exists in the current generation
 systemctl stop nix-daemon.socket nix-daemon.service
+systemctl stop nix-serve.service   # and other long-lived daemon clients (§4.1)
 pgrep -x nix-daemon && echo "wait: C++ workers still running"   # repeat until empty
 # NixOS bind-mounts /nix/store read-only; chown in a private namespace:
 unshare -m sh -c 'mount -o remount,rw,bind /nix/store && chown -R ekabuild:ekabuild /nix/store'
-chown -R ekabuild:ekabuild /nix/var/nix
+# Root-owned entries only: user-owned dirs (legacy profiles/per-user/<user>,
+# gcroots/per-user/<user>, Hydra's gcroots/hydra) keep their owners (§4.6).
+chown -R --from=root ekabuild:ekabuild /nix/var/nix
 # Import every C++-valid path in place, as the daemon user (concern 210):
 # db.sqlite is read read-only with its WAL (no checkpoint needed), every
 # tree is hashed and ingested into the CAS where it lies and registered
@@ -294,6 +330,7 @@ runuser -u ekabuild -- ekabuild-store-check import-nix-db
 nix store ping --store daemon
 nix path-info --store daemon --all | wc -l     # must equal the C++ count:
 nix path-info --extra-experimental-features read-only-local-store --store 'local?read-only=true' --all | wc -l
+systemctl start nix-serve.service  # what you stopped above
 ```
 
 Until the import has finished, ekabuildd refuses deleting GCs
@@ -320,7 +357,7 @@ systemctl stop ekabuild.socket ekabuild.service
 cat /proc/locks | grep ":$(stat -c %i /nix/var/nix/db/big-lock) " && echo "STOP: big-lock still held"
 /run/booted-system/bin/switch-to-configuration test        # or the base generation's
 unshare -m sh -c 'mount -o remount,rw,bind /nix/store && chown -R root:root /nix/store && chown root:nixbld /nix/store && chmod 1775 /nix/store'
-chown -R root:root /nix/var/nix
+chown -R --from=ekabuild root:root /nix/var/nix    # what ekabuild owns; user-owned dirs stay
 nix-store --load-db < $EXPORT/validity.dump
 nix store copy-sigs --all -s file://$EXPORT/cache        # signatures back (C++ writes them)
 # CA fields (and ultimate, registration times, realisations) of
@@ -380,6 +417,45 @@ scales with the store's bytes (every file is read once and hashed); plan
 for about half the store's size free in `/nix/var/nix/ekabuild/cas` and for
 a window with no builds. An interrupted import is rerun and resumes.
 
+### 4.6 Tools known to work in owner mode
+
+From `vm-owner-tooling` (`nix/tests/owner-tooling.nix`), which runs this
+guide's takeover with the tools installed; details and sources in
+[privilege-model.md §6.1](../research/privilege-model.md). Two system
+programs do check that store files are root-owned and **break in owner
+mode** (concern 256): read this before switching a machine you reach over
+ssh.
+
+| Tool | Status |
+|---|---|
+| **OpenSSH client** (root and users; so `nix copy`/remote builds *from* this machine, `git` over ssh) | **broken**: `Bad owner or permissions on /nix/store/…/20-systemd-ssh-proxy.conf` (NixOS's `/etc/ssh/ssh_config` includes it from the store; a home-manager `~/.ssh/config` is a store link too). Incoming ssh (sshd) works. Workaround: `programs.ssh.systemd-ssh-proxy.enable = false` and no store-linked `~/.ssh/config`; fix: the root-owned view below |
+| **logrotate** | **broken**: refuses its config (`file owner is wrong`); logs are not rotated. Fix: the view below |
+| sudo | good (VM) |
+| nix-serve (`services.nix-serve`) | good (VM): signed narinfos, NARs, ekabuild-era paths, after a reboot |
+| harmonia 1.x | good (VM) |
+| **harmonia ≥ 3 (`services.harmonia` in current nixpkgs)** | **broken**: reads `/nix/var/nix/db/db.sqlite` itself, which ekabuild never writes; ekabuild-era paths are missing and collected paths keep stale narinfos. Use nix-serve or harmonia 1.x (concern 255) |
+| `nix copy` over `ssh-ng://` and `ssh://`, both directions, owner as client or server | good (VM) |
+| `nix-store --verify --check-contents`, `--optimise`, `nix why-depends`, `nix path-info --closure-size` | good (VM) |
+| `nix profile install` (root, users), legacy `profiles/per-user/<user>`, `nix-collect-garbage -d` | good (VM) |
+| `nixos-rebuild switch`/`boot` into the owner configuration, reboot | good (VM: `nix-env -p …/system --set`, `switch-to-configuration boot`, reboot; no tmpfiles warnings) |
+| `cachix watch-store` / `watch-exec` | good after the `.lock` fix (VM: its inotify trigger, emulated) |
+| `cachix push` | expected good (source: daemon for path info, NAR from the files); not run, needs the cachix service |
+| Hydra | expected good (source: everything through the daemon, roots in `gcroots/hydra` honoured); use `extra-trusted-users` (§4.1) and stop the queue runner for the takeover |
+
+**Root-owned view (prototype, concern 256).** Tested by hand in
+`vm-owner-tooling`, not yet a module option; it fixes ssh and logrotate.
+After the switch (ekabuild running), as root:
+
+```sh
+mount --make-private /run/ekabuild-store-rw
+mount --bind -o ro,X-mount.idmap="u:$(id -u ekabuild):0:1 g:$(id -g ekabuild):0:1" /nix/store /nix/store
+systemctl restart ekabuild.service   # its namespace must not see the new mount
+stat -c %U:%G /run/current-system/sw/bin/bash   # root:root
+```
+
+It does not survive a reboot; `umount /nix/store` (once) removes it, and
+it must be gone before the rollback's `chown` (§4.3).
+
 ## 5. Upgrade guarantees
 
 `conformance/upgrade/run.sh` builds ekabuild at three earlier commits from
@@ -414,6 +490,8 @@ upgrade on a soaked store.
 | # | Concern | Why it blocks | Bar |
 |---|---|---|---|
 | — | The 7-day soak (§3). | Decision 36 | must |
+| 256 | ssh (client) and logrotate refuse store files not owned by root: broken in owner mode on NixOS until the root-owned store view (prototyped, §4.6) is in the module. | Dev-machine usability | must |
+| 255 | harmonia ≥ 3 reads `db.sqlite` and cannot serve an owner-mode store (nix-serve and harmonia 1.x can). | Binary cache hosts | should |
 | 234 | `PrivateTmp` on ekabuildd and the roots daemon hides indirect roots under `/tmp`: their `gcroots/auto` links look dangling, are removed and the paths collected. | GC safety | should |
 | 172 | iptables fault cases and `verified` pairs untested in VMs. | Peers only | should |
 | 235 | Rest of 39: worker-level substitution progress, `actFileTransfer`, CAS byte progress, warnings from other threads. | Operability | nice |

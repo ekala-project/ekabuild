@@ -85,7 +85,7 @@ use ekabuild_sandbox::{
 };
 use ekabuild_sched::{
     BuildEvent, BuildJob, BuildMode as SchedMode, BuiltOutputs, EventSink, Executor, ExecutorId,
-    Grant, JobShape, Rejection, RunFailure, RunOutcome, TokenPool,
+    Grant, JobContext, JobShape, Rejection, RunFailure, RunOutcome, TokenPool,
 };
 use ekabuild_store::Store;
 use futures::future::BoxFuture;
@@ -147,7 +147,36 @@ pub struct BuiltinSettings {
     pub connect_timeout_secs: u64,
     pub stalled_download_timeout_secs: u64,
     pub download_attempts: u32,
+    /// Resolves the daemon's AWS credentials for an `s3://` `url`, which
+    /// the builtin cannot do in the sandbox (upstream's
+    /// `preResolveAwsCredentials`, `nix:src/libstore/unix/build/unix-derivation-builder.cc`).
+    pub aws_credentials: Option<AwsResolver>,
 }
+
+/// AWS credentials (access key id, secret key, session token).
+pub type AwsCredentials = (String, String, Option<String>);
+
+/// See [`BuiltinSettings::aws_credentials`]: from an `s3://` URL to its
+/// credentials, `None` for anonymous access.
+#[derive(Clone)]
+pub struct AwsResolver(pub Arc<AwsResolveFn>);
+
+/// The function of an [`AwsResolver`].
+pub type AwsResolveFn = dyn Fn(&str) -> Option<AwsCredentials> + Send + Sync;
+
+impl std::fmt::Debug for AwsResolver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AwsResolver")
+    }
+}
+
+impl PartialEq for AwsResolver {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for AwsResolver {}
 
 /// Temp-roots paths in the requesting client's session (blocking).
 pub type RootsFn = Arc<dyn Fn(&[StorePath]) + Send + Sync>;
@@ -450,6 +479,26 @@ impl Executor for LocalExecutor {
         let inner = Arc::clone(&self.inner);
         Box::pin(async move { run(inner, job, grant, events).await })
     }
+
+    fn post_build_hook(
+        &self,
+        drv_path: &StorePath,
+        context: Option<&JobContext>,
+        outputs: &[StorePath],
+        events: EventSink,
+    ) -> Option<BoxFuture<'static, Result<(), RunFailure>>> {
+        let settings = context.and_then(|c| c.get::<Arc<JobSettings>>().cloned())?;
+        if settings.post_build_hook.is_empty() {
+            return None;
+        }
+        let c = &self.inner.config;
+        let drv_shown = c.store_dir.display(drv_path);
+        let out_paths = outputs.iter().map(|p| c.store_dir.display(p)).collect();
+        let hook_env = c.hook_env.clone();
+        Some(Box::pin(async move {
+            post_build_hook(&settings, drv_shown, out_paths, hook_env, events).await
+        }))
+    }
 }
 
 fn now() -> i64 {
@@ -638,6 +687,7 @@ struct Prepared {
 fn fod_pasta(
     c: &LocalConfig,
     settings: &JobSettings,
+    impure_env_vars: &BTreeSet<String>,
     pdrv: &str,
     events: &EventSink,
 ) -> Result<Option<ekabuild_sandbox::pasta::PastaSpec>, RunFailure> {
@@ -645,9 +695,16 @@ fn fod_pasta(
         return Ok(None);
     }
     if let Some(path) = &c.pasta {
+        let peer = settings.fod_network == FodNetwork::PastaRequired;
         return Ok(Some(ekabuild_sandbox::pasta::PastaSpec {
             path: path.clone(),
-            block_private: settings.fod_network == FodNetwork::PastaRequired,
+            block_private: peer,
+            tcp_ns: proxy_forwards(
+                std::env::vars_os(),
+                impure_env_vars,
+                &settings.impure_env,
+                peer,
+            ),
         }));
     }
     if settings.fod_network == FodNetwork::Auto {
@@ -672,6 +729,38 @@ fn fod_pasta(
         ),
     );
     Ok(None)
+}
+
+/// The TCP ports `pasta` forwards from the build's loopback to the host's
+/// (Decision 40 (a), concern 249): those of the loopback proxies in the
+/// daemon's environment (`daemon_env`) and, for the daemon's own builds,
+/// in the `impure-env` values the build gets through `impureEnvVars` (as
+/// `nix:src/libstore/unix/build/unix-derivation-builder.cc`
+/// `initEnv`). A derivation's own `http_proxy` attribute forwards
+/// nothing, and a peer's or lease's `impure-env` cannot open the lender's
+/// loopback.
+fn proxy_forwards<K, V>(
+    daemon_env: impl IntoIterator<Item = (K, V)>,
+    impure_env_vars: &BTreeSet<String>,
+    impure_env: &BTreeMap<String, String>,
+    peer: bool,
+) -> Vec<u16>
+where
+    K: AsRef<std::ffi::OsStr>,
+    V: AsRef<std::ffi::OsStr>,
+{
+    use ekabuild_sandbox::pasta::proxy_ports;
+    let mut ports = proxy_ports(daemon_env);
+    if !peer {
+        ports.extend(proxy_ports(
+            impure_env
+                .iter()
+                .filter(|(k, _)| impure_env_vars.contains(*k)),
+        ));
+        ports.sort_unstable();
+        ports.dedup();
+    }
+    ports
 }
 
 /// Steps 1–2 (blocking).
@@ -757,7 +846,7 @@ fn prepare(
     }
     // `fod-network` (Decision 27): a fixed-output or impure build's network.
     let pasta = if use_chroot && !drv_type.is_sandboxed() {
-        fod_pasta(c, settings, &pdrv, events)?
+        fod_pasta(c, settings, &options.impure_env_vars, &pdrv, events)?
     } else {
         None
     };
@@ -1319,6 +1408,20 @@ fn builtin_context(drv: &BasicDerivation, s: &BuiltinSettings) -> Result<String,
         }
     }
     let read = |p: &Option<PathBuf>| p.as_ref().and_then(|p| std::fs::read_to_string(p).ok());
+    // Only for an `s3://` `url` in the environment, as upstream.
+    let aws = drv
+        .env
+        .get(b"url".as_slice())
+        .and_then(|u| u.to_str())
+        .filter(|u| u.starts_with("s3://"))
+        .and_then(|u| (s.aws_credentials.as_ref()?.0)(u))
+        .map(|(id, secret, token)| {
+            serde_json::json!({
+                "access_key_id": id,
+                "secret_access_key": secret,
+                "session_token": token,
+            })
+        });
     Ok(serde_json::json!({
         "version": 1,
         "fixed_output": fixed,
@@ -1330,6 +1433,7 @@ fn builtin_context(drv: &BasicDerivation, s: &BuiltinSettings) -> Result<String,
         "connect_timeout_secs": s.connect_timeout_secs,
         "stalled_download_timeout_secs": s.stalled_download_timeout_secs,
         "download_attempts": s.download_attempts,
+        "aws_credentials": aws,
     })
     .to_string())
 }
@@ -2111,62 +2215,80 @@ async fn run(inner: Arc<Inner>, job: BuildJob, grant: Grant, events: EventSink) 
                 .map(|r: &UnkeyedRealisation| c.store_dir.display(&r.out_path))
                 .collect()
         };
-        let hook = settings.post_build_hook.clone();
-        let drv_shown = c.store_dir.display(&job.drv_path);
-        let nix_config = settings.nix_config.clone();
-        let hook_env = c.hook_env.clone();
-        let events2 = events.clone();
-        let r = tokio::task::spawn_blocking(move || {
-            let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-            events2.send(BuildEvent::Json(
-                serde_json::json!({
-                    "action": "start",
-                    "id": id,
-                    "level": LVL_TALKATIVE,
-                    "type": ACT_POST_BUILD_HOOK,
-                    "text": crate::hooks::post_build_hook_text(&hook),
-                    "fields": [drv_shown.clone()],
-                    "parent": 0,
-                })
-                .to_string(),
-            ));
-            let h = PostBuildHook {
-                hook: &hook,
-                drv_path: &drv_shown,
-                out_paths,
-                nix_config: &nix_config,
-                extra_env: &hook_env,
-            };
-            let r = run_post_build_hook(&h, &mut |line| {
-                events2.send(BuildEvent::Json(
-                    serde_json::json!({
-                        "action": "result",
-                        "id": id,
-                        "type": RES_POST_BUILD_LOG_LINE,
-                        "fields": [line],
-                    })
-                    .to_string(),
-                ));
-            });
-            events2.send(BuildEvent::Json(
-                serde_json::json!({"action": "stop", "id": id}).to_string(),
-            ));
-            r
-        })
-        .await;
-        match r {
-            Ok(Ok(())) => {}
-            Ok(Err(m)) => return RunOutcome::Failed(misc(m), timings_cpu(start, cg_stats)),
-            Err(e) => {
-                return RunOutcome::Failed(
-                    misc(format!("internal error: {e}")),
-                    timings_cpu(start, cg_stats),
-                );
-            }
+        if let Err(f) = post_build_hook(
+            &settings,
+            c.store_dir.display(&job.drv_path),
+            out_paths,
+            c.hook_env.clone(),
+            events.clone(),
+        )
+        .await
+        {
+            return RunOutcome::Failed(f, timings_cpu(start, cg_stats));
         }
     }
 
     RunOutcome::Registered(built, timings_cpu(start, cg_stats))
+}
+
+/// Run `settings`' post-build hook (not empty) for `drv_shown` with
+/// `out_paths` (printed), streaming its output as an `actPostBuildHook`
+/// activity to `events`. A failing hook fails the build (upstream throws
+/// from `runPostBuildHook`, `derivation-building-goal.cc:160-166`; the
+/// outputs stay valid). Shared by local builds and, through
+/// [`Executor::post_build_hook`], remote ones.
+async fn post_build_hook(
+    settings: &JobSettings,
+    drv_shown: String,
+    out_paths: Vec<String>,
+    hook_env: Vec<(String, String)>,
+    events: EventSink,
+) -> Result<(), RunFailure> {
+    let hook = settings.post_build_hook.clone();
+    let nix_config = settings.nix_config.clone();
+    let r = tokio::task::spawn_blocking(move || {
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        events.send(BuildEvent::Json(
+            serde_json::json!({
+                "action": "start",
+                "id": id,
+                "level": LVL_TALKATIVE,
+                "type": ACT_POST_BUILD_HOOK,
+                "text": crate::hooks::post_build_hook_text(&hook),
+                "fields": [drv_shown.clone()],
+                "parent": 0,
+            })
+            .to_string(),
+        ));
+        let h = PostBuildHook {
+            hook: &hook,
+            drv_path: &drv_shown,
+            out_paths,
+            nix_config: &nix_config,
+            extra_env: &hook_env,
+        };
+        let r = run_post_build_hook(&h, &mut |line| {
+            events.send(BuildEvent::Json(
+                serde_json::json!({
+                    "action": "result",
+                    "id": id,
+                    "type": RES_POST_BUILD_LOG_LINE,
+                    "fields": [line],
+                })
+                .to_string(),
+            ));
+        });
+        events.send(BuildEvent::Json(
+            serde_json::json!({"action": "stop", "id": id}).to_string(),
+        ));
+        r
+    })
+    .await;
+    match r {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(m)) => Err(misc(m)),
+        Err(e) => Err(misc(format!("internal error: {e}"))),
+    }
 }
 
 /// The bytes of a [`ByteString`] as a lossy string (for messages).
@@ -2207,5 +2329,69 @@ async fn send_with_fds(
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
             Err(e) => return Err(e),
         }
+    }
+}
+
+#[cfg(test)]
+mod proxy_tests {
+    use super::*;
+
+    #[test]
+    fn proxy_forwards_daemon_env_and_impure_env() {
+        let daemon = [
+            ("http_proxy", "http://127.0.0.1:3128"),
+            ("HTTPS_PROXY", "http://proxy.example:8080"),
+            ("PATH", "/bin"),
+        ];
+        let vars = BTreeSet::from(["https_proxy".to_owned(), "all_proxy".to_owned()]);
+        let impure = BTreeMap::from([
+            ("https_proxy".to_owned(), "http://localhost:8443".to_owned()),
+            // Not in the build's `impureEnvVars`: not passed, not forwarded.
+            ("ftp_proxy".to_owned(), "http://127.0.0.1:2121".to_owned()),
+        ]);
+        assert_eq!(proxy_forwards(daemon, &vars, &impure, false), [3128, 8443]);
+        // Peers' and leases' builds: the lender's own environment only.
+        assert_eq!(proxy_forwards(daemon, &vars, &impure, true), [3128]);
+        let none: [(&str, &str); 0] = [];
+        assert!(proxy_forwards(none, &vars, &BTreeMap::new(), false).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod builtin_context_tests {
+    use super::*;
+
+    fn drv(url: &str) -> BasicDerivation {
+        BasicDerivation {
+            name: "f".into(),
+            outputs: BTreeMap::new(),
+            inputs: Default::default(),
+            platform: "x86_64-linux".to_owned().into(),
+            builder: "builtin:fetchurl".to_owned().into(),
+            args: Vec::new(),
+            env: [("url".to_owned().into(), url.to_owned().into())].into(),
+            structured_attrs: None,
+        }
+    }
+
+    /// AWS credentials are resolved for an `s3://` `url` only.
+    #[test]
+    fn aws_credentials_for_s3_urls() {
+        let s = BuiltinSettings {
+            aws_credentials: Some(AwsResolver(Arc::new(|u: &str| {
+                assert!(u.starts_with("s3://b/k"));
+                Some(("AK".into(), "SK".into(), None))
+            }))),
+            ..BuiltinSettings::default()
+        };
+        let ctx = |url: &str| -> serde_json::Value {
+            let line = builtin_context(&drv(url), &s).unwrap_or_else(|_| panic!("context"));
+            serde_json::from_str(&line).unwrap_or_default()
+        };
+        assert_eq!(
+            ctx("s3://b/k?region=x")["aws_credentials"],
+            serde_json::json!({"access_key_id": "AK", "secret_access_key": "SK", "session_token": null})
+        );
+        assert!(ctx("https://b/k")["aws_credentials"].is_null());
     }
 }

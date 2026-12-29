@@ -1103,6 +1103,48 @@ async fn rejected_imports_fail_with_the_reason() {
     assert!(!f.store.is_valid_now(&out_path("x", "out")));
 }
 
+/// With a `post-build-hook`, a remote build's outputs come home before the
+/// hook runs at home (upstream's `build-remote` copies them back first),
+/// intermediates too; a failing hook fails the build, its outputs valid.
+#[tokio::test(start_paused = true)]
+async fn post_build_hook_copies_outputs_home_first() {
+    let store = Arc::new(FakeStore::default());
+    let r1 = FakeRemote::new("r1", 1, 4.0);
+    let f = Fleet::new(0, vec![r1], store);
+    *f.local.hook.lock() = Some(false);
+    let x = f.store.drv("x", &[], &[]);
+    let y = f.store.drv("y", &[&x], &[]);
+    assert_eq!(f.build(&[&y], no_local()).await, vec![BUILT]);
+    assert!(f.store.is_valid_now(&out_path("x", "out")));
+    assert!(f.store.is_valid_now(&out_path("y", "out")));
+    assert_eq!(
+        *f.local.hook_runs.lock(),
+        vec![
+            (x.clone(), vec![out_path("x", "out")], true),
+            (y.clone(), vec![out_path("y", "out")], true),
+        ]
+    );
+
+    *f.local.hook.lock() = Some(true);
+    let z = f.store.drv("z", &[], &[]);
+    let res = f
+        .sched
+        .submit(request(vec![built(&z)], no_local()))
+        .finish()
+        .await
+        .unwrap();
+    let r = res[0].as_ref().unwrap();
+    assert_eq!(
+        r.status(),
+        BuildStatus::Failure(BuildFailureStatus::MiscFailure)
+    );
+    let ekabuild_core::BuildOutcome::Failure(fl) = &r.outcome else {
+        panic!()
+    };
+    assert_eq!(fl.msg, "program \"hook\" failed with exit code 1");
+    assert!(f.store.is_valid_now(&out_path("z", "out")));
+}
+
 /// A remote `TransientFailure` is retried on another machine,
 /// `remote-transient-retries` times.
 #[tokio::test(start_paused = true)]

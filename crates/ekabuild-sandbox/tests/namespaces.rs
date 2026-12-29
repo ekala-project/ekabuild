@@ -858,6 +858,25 @@ fn add_address_to_lo(addr: [u8; 4]) {
     assert_eq!(err, 0, "RTM_NEWADDR: errno {}", -err);
 }
 
+/// A listener on `addr` counting its connections (a local proxy).
+fn proxy_listener(addr: &str) -> (u16, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    use std::io::Write;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let l = std::net::TcpListener::bind(addr).unwrap();
+    let local = l.local_addr().unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let h = Arc::clone(&hits);
+    std::thread::spawn(move || {
+        for mut c in l.incoming().flatten() {
+            h.fetch_add(1, Ordering::SeqCst);
+            let _ = writeln!(c, "proxy-{}", local.ip());
+        }
+    });
+    let port = local.port();
+    (port, hits)
+}
+
 fn pasta_inner(pasta: &Path, port: u16) {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -874,6 +893,21 @@ fn pasta_inner(pasta: &Path, port: u16) {
             }
         }
     });
+    // Local proxies (Decision 40 (a), concern 249): an IPv4 and an IPv6
+    // one on the host's loopback, named by the proxy variables, so their
+    // ports are forwarded. `q` is named by none, so it stays closed.
+    let (v4, v4_hits) = proxy_listener("127.0.0.1:0");
+    let (v6, v6_hits) = proxy_listener("[::1]:0");
+    let proxy_env = [
+        ("http_proxy", format!("http://127.0.0.1:{v4}")),
+        ("ALL_PROXY", format!("socks5h://[::1]:{v6}")),
+        // Not loopback: nothing forwarded for it.
+        ("https_proxy", "http://10.77.0.1:3128".to_owned()),
+    ];
+    let forwards = ekabuild_sandbox::pasta::proxy_ports(proxy_env.clone());
+    let mut want = vec![v4, v6];
+    want.sort_unstable();
+    assert_eq!(forwards, want);
     let script = format!(
         r#"
         if exec 3<>/dev/tcp/198.51.100.1/{port}; then
@@ -886,6 +920,11 @@ fn pasta_inner(pasta: &Path, port: u16) {
         for to in 127.0.0.1/{q} 198.51.100.1/{q} 10.77.0.2/{q}; do
           (exec 3<>/dev/tcp/$to) 2>/dev/null && echo "$to=open" || echo "$to=closed"
         done
+        echo "proxy=$http_proxy $ALL_PROXY"
+        for to in 127.0.0.1/{v4} ::1/{v6} 127.0.0.1/{v6} ::1/{v4}; do
+          l=none; {{ exec 3<>/dev/tcp/$to && read -r l <&3; }} 2>/dev/null
+          echo "$to=$l"
+        done
         echo "ifaces=$(tail -n +3 /proc/net/dev | wc -l)"
         loopback=no
         while read -r k v; do
@@ -895,10 +934,13 @@ fn pasta_inner(pasta: &Path, port: u16) {
     "#
     );
     let mut spec = sb.spec(&script, false);
+    spec.env
+        .extend(proxy_env.iter().map(|(k, v)| (k.into(), v.into())));
     if let Isolation::Namespaces(ns) = &mut spec.isolation {
         ns.pasta = Some(ekabuild_sandbox::pasta::PastaSpec {
             path: pasta.to_owned(),
             block_private: false,
+            tcp_ns: forwards.clone(),
         });
     }
     let out = run(&spec);
@@ -909,6 +951,41 @@ fn pasta_inner(pasta: &Path, port: u16) {
         assert_eq!(f[&format!("{to}/{q}")], "closed", "{output}");
     }
     assert!(!reached.load(Ordering::SeqCst), "{output}");
+    // The proxies' ports reach the host's loopback, each on its own
+    // address family: the other family's port is forwarded too, but
+    // nothing listens there on the host, so `pasta` drops the connection.
+    assert_eq!(
+        f["proxy"],
+        format!("http://127.0.0.1:{v4} socks5h://[::1]:{v6}"),
+        "{output}"
+    );
+    assert_eq!(f[&format!("127.0.0.1/{v4}")], "proxy-127.0.0.1", "{output}");
+    assert_eq!(f[&format!("::1/{v6}")], "proxy-::1", "{output}");
+    for to in [format!("127.0.0.1/{v6}"), format!("::1/{v4}")] {
+        assert!(!f[&to].starts_with("proxy"), "{to}: {output}");
+    }
+    assert_eq!(v4_hits.load(Ordering::SeqCst), 1, "{output}");
+    assert_eq!(v6_hits.load(Ordering::SeqCst), 1, "{output}");
+    // Without proxy variables, nothing is forwarded.
+    let mut spec = sb.spec(
+        &format!(
+            "for to in 127.0.0.1/{v4} ::1/{v6}; do \
+               (exec 3<>/dev/tcp/$to) 2>/dev/null && echo \"$to=open\" || echo \"$to=closed\"; \
+             done"
+        ),
+        false,
+    );
+    if let Isolation::Namespaces(ns) = &mut spec.isolation {
+        ns.pasta = Some(ekabuild_sandbox::pasta::PastaSpec {
+            path: pasta.to_owned(),
+            block_private: false,
+            tcp_ns: Vec::new(),
+        });
+    }
+    let plain = ok(&run(&spec));
+    let g = fields(&plain);
+    assert_eq!(g[&format!("127.0.0.1/{v4}")], "closed", "{plain}");
+    assert_eq!(g[&format!("::1/{v6}")], "closed", "{plain}");
     // `lo` and pasta's tap; no other host interface.
     assert_eq!(f["ifaces"], "2", "{output}");
     assert_eq!(f["loopback-resolver"], "no", "{output}");
@@ -951,22 +1028,35 @@ fn pasta_inner(pasta: &Path, port: u16) {
           echo "http=failed"
         fi
         for to in 10.77.0.1/{q} 10.77.0.9/{q} 192.168.1.1/80 169.254.169.254/80 fd00::1/80 \
-                  64:ff9b::a00:1/80 203.0.113.7/{pq}; do
+                  64:ff9b::a00:1/80 203.0.113.7/{pq} 127.0.0.1/{q}; do
           e=$( (exec 3<>/dev/tcp/$to) 2>&1 ) && e=": open"
           echo "$to=${{e##*: }}"
         done
+        l=none; {{ exec 3<>/dev/tcp/127.0.0.1/{v4} && read -r l <&3; }} 2>/dev/null
+        echo "proxy=$l"
     "#
     );
     let mut spec = sb.spec(&script, false);
+    spec.env
+        .extend(proxy_env.iter().map(|(k, v)| (k.into(), v.into())));
     if let Isolation::Namespaces(ns) = &mut spec.isolation {
         ns.pasta = Some(ekabuild_sandbox::pasta::PastaSpec {
             path: pasta.to_owned(),
             block_private: true,
+            tcp_ns: forwards.clone(),
         });
     }
     let output = ok(&run(&spec));
     let f = fields(&output);
     assert_eq!(f["http"], "hello-from-the-network", "{output}");
+    // The lender's local proxy works under the egress rules too; its
+    // other loopback services do not.
+    assert_eq!(f["proxy"], "proxy-127.0.0.1", "{output}");
+    assert_eq!(
+        f[&format!("127.0.0.1/{q}")],
+        "Connection refused",
+        "{output}"
+    );
     for to in [
         format!("10.77.0.1/{q}"),
         format!("10.77.0.9/{q}"),

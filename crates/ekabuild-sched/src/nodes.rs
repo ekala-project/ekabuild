@@ -2174,7 +2174,6 @@ async fn build_node(
                 if let Some(e) = &entry {
                     e.assign(idx);
                 }
-                pool.set_rank(ticket, cx.rank.clone());
                 if exec.remote().is_none() && !home_missing.is_empty() {
                     // Home demand (b): a consumer placed at home.
                     let paths: Vec<StorePath> = home_missing.iter().cloned().collect();
@@ -2196,10 +2195,22 @@ async fn build_node(
                     }
                 }
             }
-            if let Some(reason) = pool.wait_reason() {
+            // Decision 40 (c): on the local pool, each interested request
+            // runs at most its `max-jobs` builds and contended slots are
+            // shared in proportion to them; remote machines keep only
+            // their own `max-jobs` (upstream's `-jN` limits local builds).
+            let shares: &[crate::pool::Share] = if exec.remote().is_none() {
+                &p.shares
+            } else {
+                &[]
+            };
+            // Again on every pass: leaving the queue (a policy change, which
+            // the requests' shares make more frequent) forgets the rank.
+            pool.set_rank(ticket, cx.rank.clone());
+            if let Some(reason) = pool.wait_reason_for(shares) {
                 cx.emit(&BuildEvent::Waiting(reason.to_owned()));
             }
-            let acq = pool.acquire(ticket, p.priority, p.cores);
+            let acq = pool.acquire_shared(ticket, p.priority, p.cores, shares);
             tokio::pin!(acq);
             loop {
                 tokio::select! {
@@ -2513,6 +2524,74 @@ async fn build_node(
                             .unwrap_or_else(|| UnkeyedRealisation::new(o.path.clone())),
                     );
                 }
+                // The client's `post-build-hook` runs at home, with the
+                // outputs valid here, as after upstream's `build-remote`
+                // (`derivation-building-goal.cc:990-1017`): with a hook,
+                // the outputs are copied back now instead of lazily. The
+                // slots are free (Decision 38), and the outputs are valid
+                // before the hook runs, so a hook asking the daemon for
+                // them is answered at once (`already_valid`, concern 236).
+                let paths: Vec<StorePath> = outs.values().map(|o| o.path.clone()).collect();
+                let context = policy.borrow().context.clone();
+                let (hook_events, hook_rx) = EventSink::channel();
+                if let Some(hook) =
+                    set.local()
+                        .post_build_hook(&drv_path, context.as_ref(), &paths, hook_events)
+                {
+                    match inner.executors.materialise(&inner.store, &paths).await {
+                        Ok(()) => {}
+                        Err(crate::place::MaterialiseError::Error(e)) => return Err(e),
+                        Err(crate::place::MaterialiseError::Rejected(why)) => {
+                            return Ok(failure(BuildFailureStatus::MiscFailure, why));
+                        }
+                        // This build's own outputs are gone with their
+                        // holder: a run lost after the build (re-placed).
+                        Err(crate::place::MaterialiseError::Lost(l))
+                            if l.iter().any(|(_, o)| {
+                                o.as_ref().is_some_and(|o| o.drv_path == drv_path)
+                            }) =>
+                        {
+                            let l = Lost::new(
+                                LostAt::AfterBuild,
+                                "its outputs could not be copied back for the post-build hook",
+                            );
+                            set.lost(idx);
+                            lost += 1;
+                            if lost > inner.config.max_lost_retries {
+                                return Ok(failure(
+                                    BuildFailureStatus::TransientFailure,
+                                    lost_msg(&l),
+                                ));
+                            }
+                            cx.warn(&format!("{}; retrying", lost_msg(&l)));
+                            continue;
+                        }
+                        // Remote-only references whose holders are gone:
+                        // their producers are rebuilt.
+                        Err(crate::place::MaterialiseError::Lost(_)) => {
+                            if let Some(f) =
+                                ensure_home(&inner, Parent::Node(cx.id), &paths, Some(&drv_path))
+                                    .await?
+                            {
+                                return Ok(f);
+                            }
+                        }
+                    }
+                    if let Err(f) = forward_events(&cx, hook, hook_rx).await {
+                        let f = match f {
+                            RunFailure::Other(f) => f,
+                            RunFailure::Builder { builder_status, .. } => BuildFailure {
+                                status: BuildFailureStatus::MiscFailure,
+                                msg: builder_status,
+                                is_non_deterministic: false,
+                            },
+                        };
+                        return Ok(BuildResult {
+                            outcome: BuildOutcome::Failure(f),
+                            timings,
+                        });
+                    }
+                }
                 BuildResult {
                     outcome: BuildOutcome::Success(BuildSuccess {
                         status: BuildSuccessStatus::Built,
@@ -2596,6 +2675,28 @@ async fn build_node(
                 timings,
             },
         });
+    }
+}
+
+/// Run `fut` (a post-build hook run at home), passing what it reports on
+/// `rx` to the node's requests.
+async fn forward_events(
+    cx: &NodeCx,
+    fut: futures::future::BoxFuture<'static, Result<(), RunFailure>>,
+    mut rx: tokio::sync::mpsc::UnboundedReceiver<BuildEvent>,
+) -> Result<(), RunFailure> {
+    let mut fut = fut;
+    loop {
+        tokio::select! {
+            biased;
+            r = &mut fut => {
+                while let Ok(ev) = rx.try_recv() {
+                    cx.emit(&ev);
+                }
+                return r;
+            }
+            Some(ev) = rx.recv() => cx.emit(&ev),
+        }
     }
 }
 

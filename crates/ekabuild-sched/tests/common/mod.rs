@@ -18,9 +18,9 @@ use ekabuild_core::{
 use ekabuild_sched::place::{BuildRecord, HistoryBook, HistoryKey, HistoryRows, PathMeta};
 use ekabuild_sched::{
     BuildEvent, BuildJob, BuildMode, BuildRequest, Clock, EventSink, Executor, ExecutorId, Grant,
-    JobShape, Lost, LostAt, Rejection, RequestOptions, RunFailure, RunOutcome, SchedConfig,
-    Scheduler, StoreResult, StoreView, SubstFailure, SubstOutcome, Substitute, Target, TokenPool,
-    TrustClass,
+    JobContext, JobShape, Lost, LostAt, Rejection, RequestOptions, RunFailure, RunOutcome,
+    SchedConfig, Scheduler, StoreResult, StoreView, SubstFailure, SubstOutcome, Substitute, Target,
+    TokenPool, TrustClass,
 };
 use futures::FutureExt;
 use futures::future::BoxFuture;
@@ -438,6 +438,10 @@ impl Drop for RunGuard {
     }
 }
 
+/// A post-build hook run: the derivation, its outputs, and whether they
+/// were all valid at home.
+pub type HookRun = (StorePath, Vec<StorePath>, bool);
+
 #[derive(Debug)]
 pub struct FakeExecutor {
     pub pool: TokenPool,
@@ -446,6 +450,11 @@ pub struct FakeExecutor {
     pub stats: Arc<Stats>,
     pub features: BTreeSet<String>,
     pub lost: Mutex<HashMap<String, usize>>,
+    /// A `post-build-hook` for remote builds: `Some(fail)`.
+    pub hook: Mutex<Option<bool>>,
+    /// Its runs: the derivation, its outputs, and whether they were all
+    /// valid at home when it ran.
+    pub hook_runs: Arc<Mutex<Vec<HookRun>>>,
 }
 
 impl FakeExecutor {
@@ -458,6 +467,8 @@ impl FakeExecutor {
             // As upstream's default `system-features` with `ca-derivations`.
             features: BTreeSet::from(["ca-derivations".to_owned()]),
             lost: Mutex::new(HashMap::new()),
+            hook: Mutex::new(None),
+            hook_runs: Arc::default(),
         })
     }
 
@@ -632,6 +643,36 @@ impl Executor for FakeExecutor {
             out
         }
         .boxed()
+    }
+
+    fn post_build_hook(
+        &self,
+        drv_path: &StorePath,
+        _context: Option<&JobContext>,
+        outputs: &[StorePath],
+        events: EventSink,
+    ) -> Option<BoxFuture<'static, Result<(), RunFailure>>> {
+        let fail = (*self.hook.lock())?;
+        let store = Arc::clone(&self.store);
+        let (drv_path, outputs) = (drv_path.clone(), outputs.to_vec());
+        let hook_runs = Arc::clone(&self.hook_runs);
+        Some(
+            async move {
+                let home = outputs.iter().all(|p| store.is_valid_now(p));
+                events.log("hook ran\n");
+                hook_runs.lock().push((drv_path, outputs, home));
+                if fail {
+                    Err(RunFailure::Other(ekabuild_core::BuildFailure {
+                        status: BuildFailureStatus::MiscFailure,
+                        msg: "program \"hook\" failed with exit code 1".into(),
+                        is_non_deterministic: false,
+                    }))
+                } else {
+                    Ok(())
+                }
+            }
+            .boxed(),
+        )
     }
 }
 

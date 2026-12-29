@@ -184,8 +184,10 @@ impl NixPaths {
     /// Serve the local store rooted at `root` (upstream
     /// `LocalFSStoreConfig` with `root`, `nix:src/libstore/local-fs-store.cc`):
     /// the state dir becomes `<root>/nix/var/nix`, the log dir
-    /// `<root>/nix/var/log/nix`, the store paths live in `<root><store dir>`
-    /// (the logical store dir is unchanged), and ekabuild's state is
+    /// `<root>/nix/var/log/nix`, the store paths live in `<root>/nix/store`
+    /// (`realStoreDir`; also when `store` names another logical store dir,
+    /// `nix:src/libstore/include/nix/store/local-fs-store.hh`), the logical
+    /// store dir is unchanged unless `store` is given, and ekabuild's state is
     /// `<state>/ekabuild` (`EKABUILD_STATE_DIR` belongs to the daemon's own
     /// store, not to this one). `state`, `log`, `real` and `store` override
     /// these as upstream's store parameters of the same names.
@@ -214,13 +216,12 @@ impl NixPaths {
             Some(p) => canon("log", PathBuf::from(p))?,
             None => root.join("nix/var/log/nix"),
         };
-        let real = params.get("real").map(PathBuf::from).unwrap_or_else(|| {
-            root.join(
-                Path::new(self.store_dir.as_str())
-                    .strip_prefix("/")
-                    .unwrap_or(Path::new(self.store_dir.as_str())),
-            )
-        });
+        // `realStoreDir` defaults to `<root>/nix/store` whatever `store`
+        // says: only the logical store dir follows `?store=`.
+        let real = match params.get("real") {
+            Some(p) => canon("real", PathBuf::from(p))?,
+            None => root.join("nix/store"),
+        };
         self.ekabuild_state_dir = state.join("ekabuild");
         self.state_dir = state;
         self.real_store_dir = Some(real);
@@ -399,5 +400,76 @@ mod tests {
         );
         assert!(canon_path(Path::new("")).is_none());
         assert!(canon_path(Path::new("a/b")).is_none());
+    }
+
+    fn params(kv: &[(&str, &str)]) -> std::collections::BTreeMap<String, String> {
+        kv.iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect()
+    }
+
+    /// `nix:src/libstore-tests/local-fs-store.cc` `getStateDir_withRoot`
+    /// and the `root` defaults of `local-fs-store.hh`.
+    #[test]
+    fn relocate_root_defaults() {
+        let mut p = resolve(&[("NIX_STATE_DIR", "/s"), ("NIX_LOG_DIR", "/l")]).unwrap();
+        p.relocate(Path::new("/foo/bar/"), &params(&[])).unwrap();
+        assert_eq!(p.store_dir.as_str(), "/nix/store");
+        assert_eq!(p.state_dir, Path::new("/foo/bar/nix/var/nix"));
+        assert_eq!(p.log_dir, Path::new("/foo/bar/nix/var/log/nix"));
+        assert_eq!(
+            p.real_store_dir.as_deref(),
+            Some(Path::new("/foo/bar/nix/store"))
+        );
+        assert_eq!(
+            p.ekabuild_state_dir,
+            Path::new("/foo/bar/nix/var/nix/ekabuild")
+        );
+    }
+
+    /// `realStoreDir` is `<root>/nix/store` whatever `?store=` says (an
+    /// earlier version used `<root><store dir>`).
+    #[test]
+    fn relocate_root_with_other_store_dir() {
+        let mut p = resolve(&[("NIX_STORE_DIR", "/env/store")]).unwrap();
+        p.relocate(Path::new("/r"), &params(&[("store", "/other//store/")]))
+            .unwrap();
+        assert_eq!(p.store_dir.as_str(), "/other/store");
+        assert_eq!(p.real_store_dir.as_deref(), Some(Path::new("/r/nix/store")));
+        assert_eq!(p.state_dir, Path::new("/r/nix/var/nix"));
+        // `NIX_STORE_DIR` (the global `store` default) does not move it either.
+        let mut p = resolve(&[("NIX_STORE_DIR", "/env/store")]).unwrap();
+        p.relocate(Path::new("/r"), &params(&[])).unwrap();
+        assert_eq!(p.store_dir.as_str(), "/env/store");
+        assert_eq!(p.real_store_dir.as_deref(), Some(Path::new("/r/nix/store")));
+    }
+
+    /// `state`, `log` and `real` override the root's defaults
+    /// (`getStateDir_explicitSetting`), canonicalised as `AbsolutePath`.
+    #[test]
+    fn relocate_explicit_settings() {
+        let mut p = resolve(&[]).unwrap();
+        p.relocate(
+            Path::new("/r"),
+            &params(&[
+                ("state", "/custom/state/"),
+                ("log", "/custom/./log"),
+                ("real", "/custom/x/../real"),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(p.state_dir, Path::new("/custom/state"));
+        assert_eq!(p.ekabuild_state_dir, Path::new("/custom/state/ekabuild"));
+        assert_eq!(p.log_dir, Path::new("/custom/log"));
+        assert_eq!(p.real_store_dir.as_deref(), Some(Path::new("/custom/real")));
+        assert_eq!(p.store_dir.as_str(), "/nix/store");
+        for k in ["state", "log", "real", "store"] {
+            let mut p = resolve(&[]).unwrap();
+            assert!(
+                p.relocate(Path::new("/r"), &params(&[(k, "rel/dir")]))
+                    .is_err(),
+                "{k}"
+            );
+        }
     }
 }

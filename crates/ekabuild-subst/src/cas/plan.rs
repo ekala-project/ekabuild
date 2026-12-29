@@ -145,7 +145,7 @@ fn inline_record(key: ObjectKey, raw: &[u8]) -> Result<VerifiedRecord, String> {
 async fn blocking<T: Send + 'static>(
     f: impl FnOnce() -> Result<T, SinkError> + Send + 'static,
 ) -> Result<T, CasError> {
-    match tokio::task::spawn_blocking(f).await {
+    match tokio::task::spawn_blocking(crate::activity::on_thread(f)).await {
         Ok(r) => r.map_err(|e| CasError::Subst(Box::new(SubstError::Sink(e)))),
         Err(e) => Err(CasError::Subst(Box::new(SubstError::Sink(Box::new(e))))),
     }

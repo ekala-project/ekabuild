@@ -41,6 +41,7 @@ mod server;
 mod session;
 mod state;
 mod subst;
+mod subst_stores;
 mod trees;
 mod verify;
 

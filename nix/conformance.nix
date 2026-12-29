@@ -121,20 +121,6 @@ let
             --replace-fail 'NIX_REMOTE="" nix store optimise' 'nix store optimise' \
             --replace-fail 'NIX_REMOTE="" nix store optimize' 'nix store optimize'
 
-          # build.sh's "--keep-going and FOD" block passes `-j1` so that only
-          # x1 runs (and fails) first. Under Decision 22 a client's job count
-          # is not a per-request limit, so map it to the admin-set daemon-wide
-          # value, as the harness does for `--max-jobs 2` (max-jobs = 4
-          # below): restart the daemon with max-jobs = 1 around the block.
-          # Harmless for the C++ daemon (its client-side -j1 already applies).
-          substituteInPlace build.sh \
-            --replace-fail '# --keep-going and FOD' \
-              '_ekabuildSavedConfig=''${_EKABUILD_DAEMON_EXTRA_CONFIG-}; _EKABUILD_DAEMON_EXTRA_CONFIG="max-jobs = 1" restartDaemon
-          # --keep-going and FOD' \
-            --replace-fail '# Regression test: cancelled builds should not be reported as failures' \
-              '_EKABUILD_DAEMON_EXTRA_CONFIG=$_ekabuildSavedConfig restartDaemon
-          # Regression test: cancelled builds should not be reported as failures'
-
           # The `ekabuild-remote` suite (see `remoteSuite`).
           cp ${remoteDir}/*.sh .
           substituteInPlace meson.build --replace-fail 'foreach suite : suites' \
@@ -145,6 +131,17 @@ let
             substituteInPlace "$f" --replace-fail 'exec nix-daemon ' \
               'exec "''${NIX_DAEMON_PACKAGE:+$NIX_DAEMON_PACKAGE/bin/}nix-daemon" '
           done
+          # nix-copy-ssh-ng's remote is `nix-daemon --stdio` from `PATH`,
+          # i.e. the pinned C++ client's, not the daemon under test; route
+          # it to the shim's `nix-daemon` as the stdio scripts above
+          # (`remote-program`; unchanged for the control run, where that is
+          # the same C++ daemon). Its `--substitute-on-destination` step
+          # then has ekabuildd substitute from `local` (the test daemon),
+          # where the C++ remote read the C++ local store's `db.sqlite`,
+          # which ekabuild never writes (Decision 12; concern 261).
+          substituteInPlace nix-copy-ssh-common.sh --replace-fail \
+            'remoteStore="''${proto}://localhost?''${storeQueryParam}' \
+            'remoteStore="''${proto}://localhost?''${storeQueryParam}$(if [[ $proto == ssh-ng && -n ''${NIX_DAEMON_PACKAGE-} ]]; then echo "&remote-program=$NIX_DAEMON_PACKAGE/bin/nix-daemon"; fi)'
         '';
 
         # nixpkgs' meson hook passes --timeout-multiplier=0 (no timeouts);
@@ -172,8 +169,12 @@ let
         };
       }
       // lib.optionalAttrs (backend == "ekabuild") {
-        # Daemon-wide limits (Decision 22): tests like fixed-slow-vs-bad pass
-        # `--max-jobs 2`, which only lowers a client's share under ekabuild.
+        # Daemon-wide limits (Decision 22): a trusted client's `-jN` is its
+        # request's share of the daemon's `max-jobs`, never more (Decision
+        # 40 (c)), so tests like fixed-slow-vs-bad (`--max-jobs 2`) need a
+        # daemon-wide value of at least their N, as an admin would set.
+        # build.sh's `-j1` FOD block needs nothing special: the request
+        # runs one build at a time, as with the C++ daemon (concern 86).
         # Under `env`: the test derivation uses structured attrs, which
         # export only `env.*` to the build environment.
         env =

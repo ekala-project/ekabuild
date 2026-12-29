@@ -29,10 +29,11 @@
 //!   takes from the derivation's outputs and from the daemon's settings
 //!   rather than the environment (the derivation type, the fixed output hash,
 //!   `hashed-mirrors`, the *contents* of `netrc-file` and `ssl-cert-file`,
-//!   transfer settings). The executor writes it into the build directory
+//!   transfer settings, and for an `s3://` `url` the daemon's AWS
+//!   credentials). The executor writes it into the build directory
 //!   (upstream writes `netrc` and `ca-certificates.crt` into
 //!   `tmpDirInSandbox` too) and the builtin **deletes it** as soon as it is
-//!   read. Because it holds netrc credentials, the executor must never keep
+//!   read. Because it holds netrc (and AWS) credentials, the executor must never keep
 //!   a builtin's build directory (`keep-failed` does not apply to builtins,
 //!   `unix-derivation-builder.cc:989-991`). Without `--context`, fetchurl
 //!   derives the type from `outputHash`/`__impure`, uses no netrc and the
@@ -54,7 +55,6 @@ pub mod buildenv;
 mod error;
 pub mod fetchurl;
 mod nar;
-mod netrc;
 pub mod tar;
 pub mod unpack_channel;
 
@@ -100,6 +100,26 @@ pub struct Context {
     pub stalled_download_timeout_secs: u64,
     /// `download-attempts`; 0 means the default (5).
     pub download_attempts: u32,
+    /// AWS credentials for an `s3://` `url`, resolved by the daemon
+    /// (upstream's `preResolveAwsCredentials`); `None`: anonymous.
+    pub aws_credentials: Option<AwsCredentials>,
+}
+
+/// AWS credentials in a [`Context`].
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AwsCredentials {
+    pub access_key_id: String,
+    pub secret_access_key: String,
+    pub session_token: Option<String>,
+}
+
+impl std::fmt::Debug for AwsCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AwsCredentials")
+            .field("access_key_id", &self.access_key_id)
+            .finish_non_exhaustive()
+    }
 }
 
 /// A fixed output's hash, as needed for `hashed-mirrors`.

@@ -27,9 +27,38 @@
 //! - **Content-Encoding:** small files (narinfo, `nix-cache-info`) are
 //!   requested with `Accept-Encoding: br, gzip, zstd` and decoded (upstream
 //!   2.32 serves compressed narinfo); NARs are requested as `identity`.
+//! - **netrc** (`netrc-file`, default `$NIX_CONF_DIR/netrc`): as curl's
+//!   `CURLOPT_NETRC_FILE` with `CURL_NETRC_OPTIONAL`, the file is read for
+//!   every request and the matching `machine` (else `default`) entry's
+//!   credentials are sent as basic auth, over HTTP and HTTPS alike, unless
+//!   the URL has its own user; a missing or unreadable file means no
+//!   credentials. A redirect to another host drops them (reqwest strips
+//!   `Authorization` across origins, as curl does without
+//!   `CURLOPT_UNRESTRICTED_AUTH`).
+//! - **TLS roots** (`ssl-cert-file`, [`ssl_cert_file`]): when set, exactly
+//!   the certificates of that file (`CURLOPT_CAINFO`; an unreadable file
+//!   leaves no roots, so HTTPS fails as curl's does); unset, the native
+//!   roots (curl's built-in default).
+//! - **Client certificates**: the `tls-certificate` and `tls-private-key`
+//!   parameters of an HTTP binary cache
+//!   (`nix:src/libstore/include/nix/store/http-binary-cache-store.hh`;
+//!   `CURLOPT_SSLCERT`/`CURLOPT_SSLKEY`, PEM). A certificate file may hold
+//!   the key too, as with curl.
+//! - **S3** (`s3://` caches, [`crate::s3`]): an error response with status
+//!   400, 403, 500 or 503 whose S3 `<Error><Code>` is a throttling or
+//!   transient one (`SlowDown`, `RequestTimeTooSkewed`, …) is retried,
+//!   whatever the status, as upstream (for every URL). Requests of an S3
+//!   cache ([`RetryOverrides::s3`]) are signed with SigV4 when credentials
+//!   resolve (then netrc is not used), else sent anonymously.
+//! - **Proxies** ([`ProxyEnv`]): from the daemon's environment as libcurl
+//!   reads it: `http_proxy` (lower case only) for `http://`, `https_proxy`
+//!   or `HTTPS_PROXY` for `https://`, else `all_proxy`/`ALL_PROXY`, minus
+//!   the hosts in `no_proxy`/`NO_PROXY`.
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -39,7 +68,9 @@ use reqwest::{Client, StatusCode, Url, header};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tracing::warn;
 
+use crate::activity::TransferProgress;
 use crate::compression::{Compression, decompress_bounded};
+use crate::s3::{CredentialProvider, S3Signing, sigv4};
 
 /// File-transfer settings (`FileTransferSettings`), with upstream defaults.
 #[derive(Debug, Clone)]
@@ -63,6 +94,17 @@ pub struct TransferSettings {
     pub http_connections: usize,
     /// `User-Agent` header.
     pub user_agent: String,
+    /// `netrc-file` (upstream default `$NIX_CONF_DIR/netrc`); `None`: no
+    /// netrc.
+    pub netrc_file: Option<PathBuf>,
+    /// `ssl-cert-file`, resolved by [`ssl_cert_file`]; `None`: the native
+    /// roots.
+    pub ca_file: Option<PathBuf>,
+    /// Proxies, as libcurl reads them from the environment.
+    pub proxies: ProxyEnv,
+    /// AWS credentials for `s3://` caches; `None`: the daemon's chain
+    /// ([`CredentialProvider::global`]).
+    pub aws: Option<Arc<CredentialProvider>>,
 }
 
 impl Default for TransferSettings {
@@ -77,19 +119,185 @@ impl Default for TransferSettings {
             retry_jitter: true,
             http_connections: 25,
             user_agent: concat!("ekabuild/", env!("CARGO_PKG_VERSION")).to_owned(),
+            netrc_file: None,
+            ca_file: None,
+            proxies: ProxyEnv::default(),
+            aws: None,
         }
     }
 }
 
-/// Per-substituter overrides of the retry settings (store URL parameters
+/// Per-substituter transfer parameters (store URL parameters
 /// `retry-attempts`, `retry-delay`, `retry-delay-rate-limited`,
-/// `retry-max-delay`; delays in milliseconds).
+/// `retry-max-delay`, delays in milliseconds; and the client certificate).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RetryOverrides {
     pub attempts: Option<u32>,
     pub delay: Option<Duration>,
     pub delay_rate_limited: Option<Duration>,
     pub max_delay: Option<Duration>,
+    /// `tls-certificate`/`tls-private-key`.
+    pub client_cert: ClientCert,
+    /// An `s3://` cache: its objects are signed (SigV4).
+    pub s3: Option<S3Signing>,
+}
+
+/// A TLS client certificate (`tls-certificate`, `tls-private-key`; PEM).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub struct ClientCert {
+    pub cert: Option<PathBuf>,
+    pub key: Option<PathBuf>,
+}
+
+impl ClientCert {
+    fn is_set(&self) -> bool {
+        self.cert.is_some()
+    }
+
+    /// The PEM for [`reqwest::Identity::from_pem`]: the certificate file,
+    /// then the key file if it is another one.
+    fn pem(&self) -> Result<Vec<u8>, String> {
+        let read = |f: &Path| {
+            std::fs::read(f).map_err(|e| {
+                format!(
+                    "Problem with the local SSL certificate (58): '{}': {e}",
+                    f.display()
+                )
+            })
+        };
+        let mut pem = Vec::new();
+        if let Some(c) = &self.cert {
+            pem = read(c)?;
+            pem.push(b'\n');
+        }
+        if let Some(k) = self.key.as_ref().filter(|k| Some(*k) != self.cert.as_ref()) {
+            pem.extend(read(k)?);
+        }
+        Ok(pem)
+    }
+}
+
+/// `ssl-cert-file` as upstream resolves it (`FileTransferSettings`,
+/// `nix:src/libstore/filetransfer.cc`): the setting if it was set (empty:
+/// none), else a non-empty `NIX_SSL_CERT_FILE`, else a non-empty
+/// `SSL_CERT_FILE`, else the first accessible of
+/// `/etc/ssl/certs/ca-certificates.crt` and
+/// `/nix/var/nix/profiles/default/etc/ssl/certs/ca-bundle.crt`
+/// (`getDefaultSSLCertFile`). `CURL_CA_BUNDLE` is not read: libcurl
+/// ignores it (only the `curl` tool reads it).
+pub fn ssl_cert_file(
+    setting: Option<&str>,
+    env: impl Fn(&str) -> Option<String>,
+) -> Option<PathBuf> {
+    if let Some(v) = setting {
+        let v = v.trim();
+        return (!v.is_empty()).then(|| PathBuf::from(v));
+    }
+    ["NIX_SSL_CERT_FILE", "SSL_CERT_FILE"]
+        .into_iter()
+        .find_map(|k| env(k).filter(|v| !v.is_empty()))
+        .map(PathBuf::from)
+        .or_else(|| {
+            [
+                "/etc/ssl/certs/ca-certificates.crt",
+                "/nix/var/nix/profiles/default/etc/ssl/certs/ca-bundle.crt",
+            ]
+            .into_iter()
+            .map(PathBuf::from)
+            .find(|p| std::fs::metadata(p).is_ok())
+        })
+}
+
+/// The proxy variables libcurl reads (`curl_proxy` in curl's
+/// `lib/url.c`: `<scheme>_proxy`, upper case too except for `http`,
+/// lower case first; then `all_proxy`/`ALL_PROXY`; `no_proxy`/`NO_PROXY`).
+/// Empty values count as unset.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProxyEnv {
+    pub http: Option<String>,
+    pub https: Option<String>,
+    pub all: Option<String>,
+    pub no: Option<String>,
+}
+
+impl ProxyEnv {
+    /// From `env` (e.g. `|k| std::env::var(k).ok()`).
+    pub fn from_vars(env: impl Fn(&str) -> Option<String>) -> Self {
+        let first = |names: &[&str]| {
+            names
+                .iter()
+                .find_map(|n| env(n).filter(|v| !v.trim().is_empty()))
+        };
+        Self {
+            http: first(&["http_proxy"]),
+            https: first(&["https_proxy", "HTTPS_PROXY"]),
+            all: first(&["all_proxy", "ALL_PROXY"]),
+            no: first(&["no_proxy", "NO_PROXY"]),
+        }
+    }
+
+    /// From this process's environment.
+    pub fn from_env() -> Self {
+        Self::from_vars(|k| std::env::var(k).ok())
+    }
+
+    /// Configure `b` with exactly these proxies (reqwest's own environment
+    /// lookup, which also reads `HTTP_PROXY`, is turned off).
+    pub fn apply(&self, b: reqwest::ClientBuilder) -> Result<reqwest::ClientBuilder, String> {
+        let mut b = b.no_proxy();
+        let no = self.no.as_deref().and_then(reqwest::NoProxy::from_string);
+        let bad = |v: &str, e: reqwest::Error| format!("invalid proxy '{v}': {e}");
+        if let Some(v) = &self.http {
+            b = b.proxy(
+                reqwest::Proxy::http(v.trim())
+                    .map_err(|e| bad(v, e))?
+                    .no_proxy(no.clone()),
+            );
+        }
+        if let Some(v) = &self.https {
+            b = b.proxy(
+                reqwest::Proxy::https(v.trim())
+                    .map_err(|e| bad(v, e))?
+                    .no_proxy(no.clone()),
+            );
+        }
+        if let Some(v) = &self.all {
+            b = b.proxy(
+                reqwest::Proxy::all(v.trim())
+                    .map_err(|e| bad(v, e))?
+                    .no_proxy(no),
+            );
+        }
+        Ok(b)
+    }
+}
+
+/// Use exactly the certificates in `ca_file` as roots (`CURLOPT_CAINFO`).
+/// An unreadable or empty file leaves no roots, so every HTTPS transfer
+/// fails, as with curl.
+pub fn apply_ca_file(
+    mut b: reqwest::ClientBuilder,
+    ca_file: &Path,
+) -> Result<reqwest::ClientBuilder, String> {
+    b = b.tls_built_in_root_certs(false);
+    match std::fs::read(ca_file) {
+        Ok(pem) => {
+            let certs = reqwest::Certificate::from_pem_bundle(&pem).map_err(|e| {
+                format!(
+                    "cannot load CA certificates from '{}': {e}",
+                    ca_file.display()
+                )
+            })?;
+            for c in certs {
+                b = b.add_root_certificate(c);
+            }
+        }
+        Err(e) => warn!(
+            "cannot read 'ssl-cert-file' '{}': {e}; HTTPS downloads will fail",
+            ca_file.display()
+        ),
+    }
+    Ok(b)
 }
 
 /// Class of a transfer failure (`FileTransfer::Error`).
@@ -155,6 +363,38 @@ pub fn classify_status(status: u16) -> TransferErrorKind {
     }
 }
 
+/// The S3 error codes that are retried whatever the HTTP status
+/// (`classifyError`, `s3RetryableErrors`).
+const S3_RETRYABLE_ERRORS: [&str; 12] = [
+    "IncompleteBody",
+    "InternalError",
+    "InternalFailure",
+    "InternalServerError",
+    "RequestExpired",
+    "RequestTimeout",
+    "RequestTimeTooSkewed",
+    "RequestThrottled",
+    "SlowDown",
+    "ServiceUnavailable",
+    "Throttling",
+    "ThrottledException",
+];
+
+/// How much of an error response is read to find an S3 error code.
+const MAX_ERROR_BODY: usize = 64 << 10;
+
+/// The `<Code>` of an S3 `<Error>` document (`<Error>[^]*<Code>([^<]+)</Code>`).
+fn s3_error_code(body: &str) -> Option<String> {
+    let rest = &body[body.find("<Error>")?..];
+    let start = rest.find("<Code>")? + "<Code>".len();
+    let code = &rest[start..];
+    let end = code.find('<')?;
+    if end == 0 || !code[end..].starts_with("</Code>") {
+        return None;
+    }
+    Some(code[..end].to_owned())
+}
+
 /// `successfulStatuses`.
 fn is_success(status: StatusCode) -> bool {
     matches!(status.as_u16(), 200 | 201 | 204 | 206 | 304)
@@ -195,27 +435,19 @@ impl From<TransferError> for Failure {
 #[derive(Debug)]
 pub struct Transfer {
     client: Client,
+    /// Clients with a client certificate, by certificate.
+    cert_clients: Mutex<HashMap<ClientCert, Client>>,
     settings: TransferSettings,
     slots: Option<Arc<Semaphore>>,
     rng: Mutex<u64>,
+    aws: Arc<CredentialProvider>,
 }
 
 impl Transfer {
     /// A client with `settings`.
     pub fn new(settings: TransferSettings) -> Result<Self, TransferError> {
-        let mut b = Client::builder()
-            .user_agent(settings.user_agent.clone())
-            .tcp_keepalive(Duration::from_secs(60));
-        if !settings.connect_timeout.is_zero() {
-            b = b.connect_timeout(settings.connect_timeout);
-        }
-        let client = b.build().map_err(|e| {
-            TransferError::new(
-                TransferErrorKind::Misc,
-                "",
-                format!("cannot create HTTP client: {}", error_chain(&e)),
-            )
-        })?;
+        let client = Self::client(&settings, None)
+            .map_err(|m| TransferError::new(TransferErrorKind::Misc, "", m))?;
         let seed = {
             use std::hash::{BuildHasher, Hasher};
             let mut h = std::collections::hash_map::RandomState::new().build_hasher();
@@ -224,16 +456,98 @@ impl Transfer {
         };
         Ok(Self {
             client,
+            cert_clients: Mutex::new(HashMap::new()),
             slots: (settings.http_connections > 0)
                 .then(|| Arc::new(Semaphore::new(settings.http_connections))),
+            aws: settings
+                .aws
+                .clone()
+                .unwrap_or_else(CredentialProvider::global),
             settings,
             rng: Mutex::new(seed),
         })
     }
 
+    fn client(settings: &TransferSettings, identity: Option<&[u8]>) -> Result<Client, String> {
+        let mut b = Client::builder()
+            .user_agent(settings.user_agent.clone())
+            .tcp_keepalive(Duration::from_secs(60));
+        if !settings.connect_timeout.is_zero() {
+            b = b.connect_timeout(settings.connect_timeout);
+        }
+        b = settings.proxies.apply(b)?;
+        if let Some(ca) = &settings.ca_file {
+            b = apply_ca_file(b, ca)?;
+        }
+        if let Some(pem) = identity {
+            let id = reqwest::Identity::from_pem(pem)
+                .map_err(|e| format!("Problem with the local SSL certificate (58): {e}"))?;
+            b = b.identity(id);
+        }
+        b.build()
+            .map_err(|e| format!("cannot create HTTP client: {}", error_chain(&e)))
+    }
+
     /// The settings in use.
     pub fn settings(&self) -> &TransferSettings {
         &self.settings
+    }
+
+    /// A GET of `url` with the client for `o`'s certificate, signed for an
+    /// S3 cache with credentials (`setupForS3`), else with the netrc
+    /// credentials for its host.
+    async fn request(
+        &self,
+        url: &Url,
+        o: &RetryOverrides,
+    ) -> Result<reqwest::RequestBuilder, Failure> {
+        let client = if o.client_cert.is_set() {
+            let mut m = self.cert_clients.lock();
+            match m.get(&o.client_cert) {
+                Some(c) => c.clone(),
+                None => {
+                    let c = o
+                        .client_cert
+                        .pem()
+                        .and_then(|pem| Self::client(&self.settings, Some(&pem)))
+                        .map_err(|e| {
+                            TransferError::new(
+                                TransferErrorKind::Misc,
+                                url.as_str(),
+                                format!("unable to download '{url}': {e}"),
+                            )
+                        })?;
+                    m.insert(o.client_cert.clone(), c.clone());
+                    c
+                }
+            }
+        } else {
+            self.client.clone()
+        };
+        let mut req = client.get(url.clone());
+        if let Some(s3) = o.s3.as_ref().filter(|s| s.covers(url))
+            && let Some(creds) = self.aws.get(s3.profile.as_deref(), Some(&s3.region)).await
+        {
+            for (k, v) in
+                sigv4::s3_headers("GET", url, &creds, &s3.region, std::time::SystemTime::now())
+            {
+                req = req.header(k, v);
+            }
+        } else if let Some(c) = self.netrc_credentials(url) {
+            req = req.basic_auth(c.login, Some(c.password));
+        }
+        Ok(req)
+    }
+
+    /// `CURL_NETRC_OPTIONAL`: the netrc entry for `url`'s host, unless the
+    /// URL names a user.
+    fn netrc_credentials(&self, url: &Url) -> Option<crate::netrc::Credentials> {
+        if !url.username().is_empty() {
+            return None;
+        }
+        let host = url.host_str()?;
+        let text = std::fs::read_to_string(self.settings.netrc_file.as_ref()?).ok()?;
+        crate::netrc::lookup(&text, host)
     }
 
     async fn slot(&self) -> Option<OwnedSemaphorePermit> {
@@ -330,9 +644,27 @@ impl Transfer {
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.trim().parse::<u64>().ok())
             .map(Duration::from_secs);
+        let mut kind = classify_status(status.as_u16());
+        if matches!(status.as_u16(), 400 | 403 | 500 | 503) {
+            let mut body = Vec::new();
+            let mut resp = resp;
+            while body.len() < MAX_ERROR_BODY {
+                match tokio::time::timeout(self.settings.stalled_download_timeout, resp.chunk())
+                    .await
+                {
+                    Ok(Ok(Some(c))) => body.extend_from_slice(&c),
+                    _ => break,
+                }
+            }
+            if s3_error_code(&String::from_utf8_lossy(&body))
+                .is_some_and(|c| S3_RETRYABLE_ERRORS.contains(&c.as_str()))
+            {
+                kind = TransferErrorKind::Transient;
+            }
+        }
         Err(Failure {
             err: TransferError {
-                kind: classify_status(status.as_u16()),
+                kind,
                 url: url.to_string(),
                 status: Some(status.as_u16()),
                 message: format!("unable to download '{url}': HTTP error {}", status.as_u16()),
@@ -399,15 +731,20 @@ impl Transfer {
         o: &RetryOverrides,
         max_size: u64,
     ) -> Result<Vec<u8>, TransferError> {
-        self.retrying(o, || true, || self.get_once(url, max_size))
+        self.retrying(o, || true, || self.get_once(url, o, max_size))
             .await
     }
 
-    async fn get_once(&self, url: &Url, max_size: u64) -> Result<Vec<u8>, Failure> {
+    async fn get_once(
+        &self,
+        url: &Url,
+        o: &RetryOverrides,
+        max_size: u64,
+    ) -> Result<Vec<u8>, Failure> {
         let _slot = self.slot().await;
         let req = self
-            .client
-            .get(url.clone())
+            .request(url, o)
+            .await?
             .header(header::ACCEPT_ENCODING, "br, gzip, zstd");
         let mut resp = self.send(url, req).await?;
         let encoding = match resp.headers().get(header::CONTENT_ENCODING) {
@@ -424,9 +761,11 @@ impl Transfer {
                     )
                 })?,
         };
+        let mut act = transfer_activity(url, &resp, 0);
         let mut body = Vec::new();
         while let Some(c) = self.next_chunk(url, &mut resp).await? {
             body.extend_from_slice(&c);
+            act.received(body.len() as u64);
             if body.len() as u64 > max_size {
                 return Err(TransferError::new(
                     TransferErrorKind::Misc,
@@ -436,6 +775,7 @@ impl Transfer {
                 .into());
             }
         }
+        act.complete(body.len() as u64);
         if encoding == Compression::None {
             return Ok(body);
         }
@@ -461,7 +801,7 @@ impl Transfer {
         self.retrying(
             o,
             || !tx.is_closed(),
-            || self.stream_once(url, &written, tx),
+            || self.stream_once(url, o, &written, tx),
         )
         .await?;
         Ok(*written.lock())
@@ -470,14 +810,15 @@ impl Transfer {
     async fn stream_once(
         &self,
         url: &Url,
+        o: &RetryOverrides,
         written: &Mutex<u64>,
         tx: &mpsc::Sender<io::Result<Bytes>>,
     ) -> Result<(), Failure> {
         let _slot = self.slot().await;
         let offset = *written.lock();
         let mut req = self
-            .client
-            .get(url.clone())
+            .request(url, o)
+            .await?
             .header(header::ACCEPT_ENCODING, "identity");
         if offset > 0 {
             req = req.header(header::RANGE, format!("bytes={offset}-"));
@@ -513,7 +854,11 @@ impl Transfer {
             }
             skip = 0;
         }
+        let mut act = transfer_activity(url, &resp, offset - skip);
+        let mut received = offset - skip;
         while let Some(mut c) = self.next_chunk(url, &mut resp).await? {
+            received += c.len() as u64;
+            act.received(received);
             if skip > 0 {
                 let n = (skip as usize).min(c.len());
                 c = c.slice(n..);
@@ -541,8 +886,23 @@ impl Transfer {
             )
             .into());
         }
+        act.complete(received);
         Ok(())
     }
+}
+
+/// The `actFileTransfer` of a transfer whose response arrived
+/// (`nix:src/libstore/filetransfer.cc`: the activity starts lazily with
+/// the transfer, so a request that fails before any data shows none; the
+/// display URI has no credentials). `base`: bytes already counted (a
+/// resumed transfer). Its first result is `0`/`base` of the expected size
+/// (`Content-Length`, plus `base`).
+fn transfer_activity(url: &Url, resp: &reqwest::Response, base: u64) -> TransferProgress {
+    let mut shown = url.clone();
+    let _ = shown.set_username("");
+    let _ = shown.set_password(None);
+    let expected = resp.content_length().map_or(0, |n| n + base);
+    TransferProgress::start(shown.as_str(), base, expected)
 }
 
 /// The answer to [`Transfer::get_range`].
@@ -588,7 +948,7 @@ impl Transfer {
         self.retrying(
             o,
             || true,
-            || self.get_range_once(url, start, len, max_full),
+            || self.get_range_once(url, o, start, len, max_full),
         )
         .await
     }
@@ -596,6 +956,7 @@ impl Transfer {
     async fn get_range_once(
         &self,
         url: &Url,
+        o: &RetryOverrides,
         start: u64,
         len: u64,
         max_full: u64,
@@ -616,8 +977,8 @@ impl Transfer {
             .ok_or_else(|| misc("range overflows"))?;
         let _slot = self.slot().await;
         let req = self
-            .client
-            .get(url.clone())
+            .request(url, o)
+            .await?
             .header(header::ACCEPT_ENCODING, "identity")
             .header(header::RANGE, format!("bytes={start}-{last}"));
         let mut resp = self.send(url, req).await?;
@@ -699,6 +1060,16 @@ mod tests {
         ] {
             assert_eq!(classify_status(s), k, "{s}");
         }
+    }
+
+    #[test]
+    fn s3_errors() {
+        let body =
+            "<?xml version=\"1.0\"?><Error><Code>SlowDown</Code><Message>x</Message></Error>";
+        assert_eq!(s3_error_code(body).as_deref(), Some("SlowDown"));
+        assert_eq!(s3_error_code("<Code>SlowDown</Code>"), None);
+        assert_eq!(s3_error_code("<Error><Code></Code></Error>"), None);
+        assert!(S3_RETRYABLE_ERRORS.contains(&"RequestTimeTooSkewed"));
     }
 
     #[test]

@@ -235,7 +235,7 @@ testers.runNixOSTest {
           # No WAL checkpoint: the import reads db.sqlite with its WAL.
           print("WAL: " + home.succeed("stat -c %s /nix/var/nix/db/db.sqlite-wal 2>/dev/null || echo none"))
           t0 = time.monotonic()
-          home.succeed(rw_store("chown -R ekabuild:ekabuild /nix/store"), "chown -R ekabuild:ekabuild /nix/var/nix")
+          home.succeed(rw_store("chown -R ekabuild:ekabuild /nix/store"), "chown -R --from=root ekabuild:ekabuild /nix/var/nix")
           print(f"chown -R of the store: {time.monotonic() - t0:.1f} s")
           # Every C++-valid path adopted in place, as the daemon user, with
           # the daemon's fence and owner rules (concern 210).
@@ -404,7 +404,7 @@ testers.runNixOSTest {
           assert big_lock_holders() == [], big_lock_holders()
           home.succeed(
               rw_store(f"chown -R root:root /nix/store && chown {store_owner} /nix/store && chmod 1775 /nix/store"),
-              "chown -R root:root /nix/var/nix",
+              "chown -R --from=ekabuild root:root /nix/var/nix",
           )
           home.succeed(f"nix-store --load-db < {export}/validity.dump")
           print(must(f"nix store copy-sigs --all -s file://{export}/cache 2>&1"))

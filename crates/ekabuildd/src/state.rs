@@ -82,6 +82,8 @@ struct PathLocks {
 pub(crate) struct PathGuard {
     locks: Arc<PathLocks>,
     path: StorePath,
+    /// `<store>/<path>.lock`, removed on drop ([`PathGuard::with_lock_file`]).
+    lock_file: Option<PathBuf>,
 }
 
 impl PathGuard {
@@ -89,10 +91,38 @@ impl PathGuard {
     pub(crate) fn with<R>(&self, f: impl FnOnce() -> R) -> R {
         f()
     }
+
+    /// Also creates `<store>/<path>.lock` and removes it on drop, after the
+    /// path is registered, as upstream's `PathLocks` on the path being added
+    /// or substituted does (`LocalStore::addToStore`,
+    /// `PathSubstitutionGoal`, `setDeletion(true)`;
+    /// `nix:src/libstore/unix/pathlocks.cc`). Tools watching the store dir
+    /// take the removal as "this path is now valid": `cachix watch-store`
+    /// and `watch-exec` push exactly the paths whose `.lock` went away
+    /// (roadmap §7 open item 5). Best effort: a store dir the daemon cannot
+    /// write (guest mode) has none.
+    pub(crate) fn with_lock_file(mut self, store_dir_path: &std::path::Path) -> Self {
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = store_dir_path.join(format!("{}.lock", self.path.base_name()));
+        let created = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(&file);
+        if created.is_ok() {
+            self.lock_file = Some(file);
+        }
+        self
+    }
 }
 
 impl Drop for PathGuard {
     fn drop(&mut self) {
+        // Before the in-memory lock goes: the next holder's file is its own.
+        if let Some(f) = self.lock_file.take() {
+            let _ = std::fs::remove_file(f);
+        }
         lock(&self.locks.held).remove(&self.path);
         self.locks.released.notify_all();
     }
@@ -182,6 +212,7 @@ impl Daemon {
         Some(PathGuard {
             locks: Arc::clone(locks),
             path: path.clone(),
+            lock_file: None,
         })
     }
 
@@ -197,6 +228,7 @@ impl Daemon {
         PathGuard {
             locks: Arc::clone(locks),
             path: path.clone(),
+            lock_file: None,
         }
     }
 
@@ -241,5 +273,38 @@ impl Daemon {
     /// The valid subset of `paths`.
     pub(crate) fn valid_subset(&self, paths: &[StorePath]) -> Result<BTreeSet<StorePath>, OpError> {
         self.store.db().query_valid(paths).map_err(op_err)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The `.lock` a watcher such as `cachix watch-store` waits for:
+    /// created with the guard, gone when it drops (after registration).
+    #[test]
+    fn lock_file_lives_as_long_as_the_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = StorePath::from_base_name("7rjj86a15146cq1d9aqcjhb3xfbyy0lc-x").unwrap();
+        let lock_file = dir.path().join(format!("{}.lock", path.base_name()));
+        let locks = Arc::new(PathLocks::default());
+        let guard = PathGuard {
+            locks: Arc::clone(&locks),
+            path: path.clone(),
+            lock_file: None,
+        }
+        .with_lock_file(dir.path());
+        assert!(lock_file.is_file());
+        drop(guard);
+        assert!(!lock_file.exists());
+
+        // Without one (an unwritable store dir), dropping is a no-op.
+        let guard = PathGuard {
+            locks,
+            path,
+            lock_file: None,
+        }
+        .with_lock_file(&dir.path().join("missing"));
+        assert!(guard.lock_file.is_none());
     }
 }

@@ -431,8 +431,10 @@ async fn post_build_hook_runs() {
     std::fs::write(
         &hook,
         format!(
-            "#!{}\necho \"$DRV_PATH $OUT_PATHS\" > {}\necho hook says hi\n",
+            "#!{}\necho \"$DRV_PATH $OUT_PATHS\" > {}\nprintf %s \"$NIX_CONFIG\" > {}.conf\n\
+             echo hook says hi\n",
             sh(),
+            dest.display(),
             dest.display()
         ),
     )
@@ -460,6 +462,45 @@ async fn post_build_hook_runs() {
             d.store_dir.display(&x),
             d.store_dir.display(&drvs.out(&x, "out"))
         )
+    );
+    // Upstream passes every setting (`globalConfig.toKeyValue()`),
+    // including the client's override, and no ekabuild-only setting.
+    let conf = std::fs::read_to_string(d.root().join("hook-out.conf")).unwrap();
+    let lines: Vec<&str> = conf.lines().collect();
+    assert!(
+        lines.contains(&format!("post-build-hook = {}", hook.display()).as_str()),
+        "{conf}"
+    );
+    assert!(lines.contains(&"sandbox = false"), "{conf}");
+    assert!(!conf.contains("cas-"), "{conf}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unreadable_secret_key_file_fails_the_build() {
+    // Upstream reads `secret-key-files` when it signs an output
+    // (`Store::signPathInfo`), so an unreadable key fails the build rather
+    // than leaving the output unsigned (concern 247).
+    let d = Daemon::start(
+        &["--force-trusted"],
+        "sandbox = false\nsecret-key-files = /nonexistent/ekabuild-test-key\n",
+    );
+    let mut c = d.connect().await;
+    let mut drvs = Drvs::new(d.store_dir.clone());
+    let x = drvs.make("x", &["out"], "echo x > $out", &[]);
+    let x = drvs.add(&mut c, x).await;
+    let e = c
+        .call(&Request::BuildPaths(BuildPathsRequest {
+            paths: vec![all(&x)],
+            mode: BuildMode::Normal,
+        }))
+        .await
+        .unwrap_err();
+    assert!(
+        e.msg.contains("opening file")
+            && e.msg.contains("/nonexistent/ekabuild-test-key")
+            && e.msg.contains("No such file or directory"),
+        "{}",
+        e.msg
     );
 }
 
@@ -957,4 +998,136 @@ async fn a_failed_registration_cancels_the_next_build() {
             "{x} was started: {texts:?}"
         );
     }
+}
+
+/// Concern 66: each `actBuild` stops when its build ends (not when the
+/// request does), and `actBuilds` counts it done right then
+/// (`DerivationBuildingGoal::init`), before the dependent build starts; a
+/// failed build counts as failed.
+#[tokio::test(flavor = "multi_thread")]
+async fn build_activities_end_per_build() {
+    use ekabuild_wire::daemon::{ActivityType, Field, ResultType};
+    let d = Daemon::start(&["--force-trusted"], "sandbox = false\nmax-jobs = 1\n");
+    let mut c = d.connect().await;
+    let mut drvs = Drvs::new(d.store_dir.clone());
+    let dep = drvs.make("act-dep", &["out"], "echo dep > $out", &[]);
+    let dep = drvs.add(&mut c, dep).await;
+    let top = drvs.make(
+        "act-top",
+        &["out"],
+        "read x < $dep0; echo $x > $out",
+        &[&dep],
+    );
+    let top = drvs.add(&mut c, top).await;
+    let bad = drvs.make("act-bad", &["out"], "exit 1", &[]);
+    let bad = drvs.add(&mut c, bad).await;
+
+    let run = |paths| {
+        Request::BuildPathsWithResults(BuildPathsRequest {
+            paths,
+            mode: BuildMode::Normal,
+        })
+    };
+    // Positions of the build starts and stops, and the `actBuilds`
+    // progress `[done, expected, running, failed]` by position.
+    let analyse = |msgs: &[StderrMessage]| {
+        let mut builds_act = None;
+        let mut build = BTreeMap::new();
+        let mut events = Vec::new();
+        let mut progress = Vec::new();
+        for (i, m) in msgs.iter().enumerate() {
+            match m {
+                StderrMessage::StartActivity { id, ty, fields, .. } => {
+                    if *ty == ActivityType::BUILDS {
+                        builds_act = Some(*id);
+                    } else if *ty == ActivityType::BUILD {
+                        let Some(Field::String(p)) = fields.first() else {
+                            panic!()
+                        };
+                        build.insert(*id, p.clone());
+                        events.push((i, format!("start {p}")));
+                    }
+                }
+                StderrMessage::StopActivity(id) => {
+                    if let Some(p) = build.get(id) {
+                        events.push((i, format!("stop {p}")));
+                    }
+                }
+                StderrMessage::Result { id, ty, fields }
+                    if Some(*id) == builds_act && *ty == ResultType::PROGRESS =>
+                {
+                    let v: Vec<u64> = fields
+                        .iter()
+                        .map(|f| match f {
+                            Field::Int(n) => *n,
+                            Field::String(_) => panic!(),
+                        })
+                        .collect();
+                    progress.push((i, v));
+                }
+                _ => {}
+            }
+        }
+        (events, progress)
+    };
+
+    let req = run(vec![all(&top)]);
+    c.send(&req).await;
+    let (msgs, err) = c.messages().await;
+    assert!(err.is_none(), "{err:?}");
+    let _ = Response::read(
+        req.op(),
+        &c.ctx,
+        &mut c.r,
+        ekabuild_wire::aio::ReadLimits::default(),
+    )
+    .await
+    .unwrap();
+    let (events, progress) = analyse(&msgs);
+    let (dep_s, top_s) = (d.store_dir.display(&dep), d.store_dir.display(&top));
+    let order: Vec<&str> = events.iter().map(|(_, e)| e.as_str()).collect();
+    assert_eq!(
+        order,
+        [
+            format!("start {dep_s}"),
+            format!("stop {dep_s}"),
+            format!("start {top_s}"),
+            format!("stop {top_s}"),
+        ],
+    );
+    // After `dep`'s stop and before `top`'s start: one build done.
+    let (dep_stop, top_start) = (events[1].0, events[2].0);
+    assert!(
+        progress
+            .iter()
+            .any(|(i, v)| *i > dep_stop && *i < top_start && v[0] == 1 && v[2] == 0),
+        "{progress:?}"
+    );
+    let last = &progress.last().unwrap().1;
+    assert_eq!((last[0], last[2], last[3]), (2, 0, 0), "{progress:?}");
+
+    let req = run(vec![all(&bad)]);
+    c.send(&req).await;
+    let (msgs, err) = c.messages().await;
+    assert!(err.is_none(), "{err:?}");
+    let _ = Response::read(
+        req.op(),
+        &c.ctx,
+        &mut c.r,
+        ekabuild_wire::aio::ReadLimits::default(),
+    )
+    .await
+    .unwrap();
+    let (events, progress) = analyse(&msgs);
+    let stop = events
+        .iter()
+        .find(|(_, e)| e.starts_with("stop"))
+        .unwrap()
+        .0;
+    assert!(
+        progress
+            .iter()
+            .any(|(i, v)| *i > stop && v[3] == 1 && v[2] == 0),
+        "{progress:?}"
+    );
 }

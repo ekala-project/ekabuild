@@ -131,6 +131,15 @@ impl SubstPool {
         }
     }
 
+    /// Substitute from stores too (`ssh-ng://`, `ssh://`, `daemon`,
+    /// `unix://`, local stores at another root; concern 248), through
+    /// `stores`. Before any [`SubstPool::get`].
+    pub(crate) fn set_store_connector(&mut self, stores: Arc<dyn ekabuild_subst::StoreConnector>) {
+        if let Some(shared) = &mut self.shared {
+            shared.set_store_connector(stores);
+        }
+    }
+
     /// Persists HTTP caches' narinfo lookups and `nix-cache-info` in
     /// `path` (concerns 26, 95); a failure only logs a warning.
     pub(crate) fn attach_narinfo_disk_cache(&self, path: &std::path::Path) {
@@ -272,12 +281,16 @@ impl DaemonSink {
 
         let d = Arc::clone(&self.daemon);
         let size = info.info.nar_size;
+        // Its warnings reach the client too (concern 235).
+        let log = Arc::clone(&self.log);
         let ingest = std::thread::Builder::new()
             .name("subst-ingest".into())
             .spawn(move || {
-                d.store
-                    .ingest_nar(ChanReader::new(rx), Some(size))
-                    .map_err(|e| e.to_string())
+                capture(&log, || {
+                    d.store
+                        .ingest_nar(ChanReader::new(rx), Some(size))
+                        .map_err(|e| e.to_string())
+                })
             })?;
         Ok(Some(Box::new(DaemonIngest {
             daemon: Arc::clone(&self.daemon),
@@ -311,8 +324,9 @@ impl NarSink for RepairSink {
         path: &StorePath,
         cache: &str,
         nar_size: u64,
+        file_size: Option<u64>,
     ) -> Option<Arc<dyn ekabuild_subst::CopyProgress>> {
-        self.inner.copy_started(path, cache, nar_size)
+        self.inner.copy_started(path, cache, nar_size, file_size)
     }
 
     fn is_valid(&self, path: &StorePath) -> Result<bool, SinkError> {
@@ -483,10 +497,15 @@ impl NarSink for DaemonSink {
         &self,
         path: &StorePath,
         cache: &str,
-        _nar_size: u64,
+        nar_size: u64,
+        file_size: Option<u64>,
     ) -> Option<Arc<dyn ekabuild_subst::CopyProgress>> {
-        self.log
-            .copy_started(self.daemon.print(path), cache.to_owned())
+        self.log.copy_started(
+            self.daemon.print(path),
+            cache.to_owned(),
+            nar_size,
+            file_size.unwrap_or(0),
+        )
     }
 
     fn begin(&self, info: &ValidPathInfo) -> Result<Option<Box<dyn NarIngest>>, SinkError> {
@@ -888,6 +907,14 @@ fn failure(e: &SubstError) -> (BuildFailureStatus, String) {
 pub(crate) type Realised = Result<BuildSuccessStatus, (BuildFailureStatus, String)>;
 
 impl SubstCx {
+    /// Drives a substituter future on this (blocking) thread, its
+    /// activities going to the session's client (`log`, concern 235).
+    fn block_on<F: std::future::Future>(&self, f: F) -> F::Output {
+        let log: Arc<dyn ekabuild_subst::activity::ActivityLog> =
+            Arc::new(crate::log::ClientLog(Arc::clone(&self.log)));
+        self.rt.block_on(ekabuild_subst::activity::scope(log, f))
+    }
+
     fn sink(&self) -> Arc<dyn NarSink> {
         Arc::new(DaemonSink {
             daemon: Arc::clone(&self.daemon),
@@ -955,7 +982,7 @@ impl SubstCx {
             target: path.clone(),
         });
         match capture(&self.log, || {
-            self.rt.block_on(sub.substitute_ca(path, ca, sink))
+            self.block_on(sub.substitute_ca(path, ca, sink))
         }) {
             Ok(_) => Ok(BuildSuccessStatus::Substituted),
             Err(e) => Err(failure(&e)),
@@ -981,7 +1008,7 @@ impl SubstCx {
             return Err(self.no_substituters(path));
         };
         match capture(&self.log, || {
-            self.rt.block_on(sub.substitute_ca(path, ca, self.sink()))
+            self.block_on(sub.substitute_ca(path, ca, self.sink()))
         }) {
             Ok(SubstituteOutcome::AlreadyValid) => Ok(BuildSuccessStatus::AlreadyValid),
             Ok(SubstituteOutcome::Substituted(_)) => {
@@ -1013,7 +1040,7 @@ impl SubstCx {
         let Some(sub) = &self.sub else {
             return Err((BuildFailureStatus::NoSubstituters, String::new()));
         };
-        let search = capture(&self.log, || self.rt.block_on(sub.query_realisation(id)))
+        let search = capture(&self.log, || self.block_on(sub.query_realisation(id)))
             .map_err(|e| misc(e.inner().to_string()))?;
         let Some(r) = search.found else {
             let status = if search.some_failed {
@@ -1041,7 +1068,7 @@ impl SubstCx {
     /// absent. Blocking.
     fn query_trace_entry(&self, id: &DrvOutput) -> Option<UnkeyedRealisation> {
         let sub = self.sub.as_ref()?;
-        capture(&self.log, || self.rt.block_on(sub.query_realisation(id)))
+        capture(&self.log, || self.block_on(sub.query_realisation(id)))
             .ok()
             .and_then(|s| s.found)
     }
@@ -1114,7 +1141,7 @@ impl SubstCx {
         };
         if !plain.is_empty() {
             let found = capture(&self.log, || {
-                self.rt.block_on(
+                self.block_on(
                     sub.query_path_infos_cas(plain.into_iter().map(|(p, _)| p), self.sink()),
                 )
             })
@@ -1123,7 +1150,7 @@ impl SubstCx {
         }
         if !with_ca.is_empty() {
             let found = capture(&self.log, || {
-                self.rt.block_on(sub.query_path_infos_ca(with_ca))
+                self.block_on(sub.query_path_infos_ca(with_ca))
             })
             .map_err(|e| OpError::new(e.inner().to_string()))?;
             out.extend(found);
@@ -1163,7 +1190,7 @@ impl SubstCx {
         }
         if !rest.is_empty() {
             cold.extend(capture(&self.log, || {
-                self.rt.block_on(sub.query_substitutable_paths(rest))
+                self.block_on(sub.query_substitutable_paths(rest))
             }));
         }
         cold
@@ -1312,8 +1339,7 @@ impl SubstCx {
             return;
         }
         match capture(&self.log, || {
-            self.rt
-                .block_on(sub.query_path_infos_cas(paths, self.sink()))
+            self.block_on(sub.query_path_infos_cas(paths, self.sink()))
         }) {
             Ok(found) => {
                 for (p, i) in found {

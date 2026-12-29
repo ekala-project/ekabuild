@@ -329,6 +329,38 @@ pub static KNOWN_SETTINGS: &[SettingInfo] = &[
     o("roots-daemon-permanent-roots", &[], false),
 ];
 
+/// Whether `name` (canonical) is one of ekabuild's own settings, which
+/// upstream Nix does not know (it would warn "unknown setting"), or a
+/// store-URI parameter (`use-roots-daemon`) rather than a global setting.
+pub fn is_ekabuild_only(name: &str) -> bool {
+    const EXACT: &[&str] = &[
+        "build-cpus",
+        "grpc-listen",
+        "build-memory-max",
+        "fod-network",
+        "pasta-path",
+        "sandbox-landlock-filesystem",
+        "builder-trust",
+        "builder-keys",
+        "placement-estimates",
+        "local-reserved-slots",
+        "build-uid-broker",
+        "use-roots-daemon",
+        "roots-daemon-permanent-roots",
+    ];
+    const PREFIXES: &[&str] = &[
+        "cas-",
+        "keep-intermediates",
+        "remote-",
+        "speculative",
+        "peer-",
+        "build-subuid-",
+        "build-subgid-",
+        "build-userns-",
+    ];
+    EXACT.contains(&name) || PREFIXES.iter().any(|p| name.starts_with(p))
+}
+
 /// Look up a setting by canonical name or alias (exact match, no `extra-`).
 pub fn lookup(name: &str) -> Option<&'static SettingInfo> {
     KNOWN_SETTINGS
@@ -1074,6 +1106,82 @@ impl DaemonSettings {
         }
     }
 
+    /// The settings as upstream's `globalConfig.toKeyValue()`
+    /// (`nix:src/libutil/configuration.cc`), one `name = value` line each,
+    /// sorted by name: the `NIX_CONFIG` a post-build hook gets
+    /// (`nix:src/libstore/build/derivation-building-goal.cc`,
+    /// `runPostBuildHook`). Upstream lists every registered setting; this
+    /// lists the typed upstream settings (defaults included) and every
+    /// other upstream setting that was set. Settings that are ekabuild's
+    /// own ([`is_ekabuild_only`]) are left out, so a C++ `nix` in the hook
+    /// does not warn about unknown settings.
+    pub fn to_key_value(&self) -> String {
+        let mut m: BTreeMap<&str, String> = self
+            .other
+            .iter()
+            .filter(|(k, _)| !is_ekabuild_only(k))
+            .map(|(k, v)| (k.as_str(), v.clone()))
+            .collect();
+        let list = |v: &[String]| v.join(" ");
+        let b = |v: bool| if v { "true" } else { "false" }.to_owned();
+        for (k, v) in [
+            ("trusted-users", list(&self.trusted_users)),
+            ("allowed-users", list(&self.allowed_users)),
+            ("require-sigs", b(self.require_sigs)),
+            ("trusted-public-keys", list(&self.trusted_public_keys)),
+            ("secret-key-files", list(&self.secret_key_files)),
+            ("max-jobs", self.max_jobs.to_string()),
+            ("cores", self.cores.to_string()),
+            (
+                "max-substitution-jobs",
+                self.max_substitution_jobs.to_string(),
+            ),
+            ("sandbox", self.sandbox.as_str().to_owned()),
+            ("build-users-group", self.build_users_group.clone()),
+            ("max-silent-time", self.max_silent_time.to_string()),
+            ("timeout", self.timeout.to_string()),
+            ("build-poll-interval", self.build_poll_interval.to_string()),
+            ("keep-failed", b(self.keep_failed)),
+            ("fsync-store-paths", b(self.fsync_store_paths)),
+            ("sync-before-registering", b(self.sync_before_registering)),
+            ("keep-going", b(self.keep_going)),
+            ("fallback", b(self.fallback)),
+            ("substitute", b(self.substitute)),
+            ("substituters", list(&self.substituters)),
+            ("trusted-substituters", list(&self.trusted_substituters)),
+            ("builders", self.builders.clone()),
+            ("post-build-hook", self.post_build_hook.clone()),
+            ("connect-timeout", self.connect_timeout.to_string()),
+            ("keep-outputs", b(self.keep_outputs)),
+            ("keep-derivations", b(self.keep_derivations)),
+            ("min-free", self.min_free.to_string()),
+            ("max-free", self.max_free.to_string()),
+            (
+                "min-free-check-interval",
+                self.min_free_check_interval.to_string(),
+            ),
+            (
+                "narinfo-cache-negative-ttl",
+                self.narinfo_cache_negative_ttl.to_string(),
+            ),
+            (
+                "narinfo-cache-positive-ttl",
+                self.narinfo_cache_positive_ttl.to_string(),
+            ),
+            (
+                "narinfo-cache-meta-ttl",
+                self.narinfo_cache_meta_ttl.to_string(),
+            ),
+            ("keep-build-log", b(self.keep_build_log)),
+            ("compress-build-log", b(self.compress_build_log)),
+            ("max-build-log-size", self.max_build_log_size.to_string()),
+            ("log-lines", self.log_lines.to_string()),
+        ] {
+            m.insert(k, v);
+        }
+        m.into_iter().map(|(k, v)| format!("{k} = {v}\n")).collect()
+    }
+
     /// The per-machine policy of `builder-trust` and `builder-keys`.
     pub fn builder_policy(&self) -> crate::machines::BuilderPolicy {
         crate::machines::BuilderPolicy {
@@ -1477,6 +1585,34 @@ mod tests {
         let r = DaemonSettings::new(true, std::path::Path::new("/t/etc"));
         assert_eq!(r.build_users_group, "nixbld");
         assert_eq!(r.builders, "@/t/etc/machines");
+    }
+
+    #[test]
+    fn to_key_value_lists_upstream_settings_only() {
+        let mut d = DaemonSettings::default();
+        d.set("netrc-file", "/run/credentials/netrc").unwrap();
+        d.set("fod-network", "host").unwrap();
+        d.set("cas-min-free", "1").unwrap();
+        d.set("secret-key-files", "/a /b").unwrap();
+        d.set("sandbox", "relaxed").unwrap();
+        let kv = d.to_key_value();
+        let lines: Vec<&str> = kv.lines().collect();
+        assert!(
+            lines.contains(&"netrc-file = /run/credentials/netrc"),
+            "{kv}"
+        );
+        assert!(lines.contains(&"secret-key-files = /a /b"), "{kv}");
+        assert!(lines.contains(&"sandbox = relaxed"), "{kv}");
+        assert!(lines.contains(&"require-sigs = true"), "{kv}");
+        assert!(lines.contains(&"max-free = 9223372036854775807"), "{kv}");
+        assert!(!kv.contains("fod-network") && !kv.contains("cas-"), "{kv}");
+        let mut sorted = lines.clone();
+        sorted.sort_unstable();
+        assert_eq!(lines, sorted);
+        for l in &lines {
+            let name = l.split(" = ").next().unwrap();
+            assert!(lookup(name).is_some(), "{name}");
+        }
     }
 
     // Mirrors nix:src/libutil-tests/config.cc setUndefinedSetting,

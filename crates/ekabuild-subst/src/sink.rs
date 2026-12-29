@@ -108,15 +108,18 @@ pub trait NarSink: Send + Sync + 'static {
     /// (`nix:src/libstore/build/store-object-substitution-goal.cc`,
     /// `copyStorePath` in `nix:src/libstore/store-api.cc`). The returned
     /// handle gets the NAR progress and is dropped when the attempt ends.
-    /// Unlike the other methods, called on the async runtime: it must not
-    /// block. The default reports nothing.
+    /// `file_size`: the bytes to download, if known (a narinfo's
+    /// `FileSize`; upstream's `expectedDownloadSize`). Unlike the other
+    /// methods, called on the async runtime: it must not block. The
+    /// default reports nothing.
     fn copy_started(
         &self,
         path: &StorePath,
         cache: &str,
         nar_size: u64,
+        file_size: Option<u64>,
     ) -> Option<Arc<dyn CopyProgress>> {
-        let _ = (path, cache, nar_size);
+        let _ = (path, cache, nar_size, file_size);
         None
     }
 }
@@ -127,6 +130,17 @@ pub trait CopyProgress: Send + Sync {
     /// `done` of `total` NAR bytes received (upstream `act.progress(total,
     /// narSize)`, a `resProgress` result).
     fn progress(&self, done: u64, total: u64);
+
+    /// The id of its `actCopyPath` in [`crate::activity`]'s scope: the
+    /// parent of the downloads (0: none).
+    fn activity(&self) -> u64 {
+        0
+    }
+
+    /// The path was substituted by this attempt (before the handle is
+    /// dropped); an attempt dropped without it failed or found the path
+    /// valid.
+    fn succeeded(&self) {}
 }
 
 /// A [`NarIngest`] that reports the bytes written to a [`CopyProgress`],

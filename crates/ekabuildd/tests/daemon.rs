@@ -296,6 +296,46 @@ async fn trust_from_config_and_downgrade_feature() {
     assert_eq!(c.trusted, Some(TrustedFlag::NotTrusted));
 }
 
+/// Concern 20: user and group names come from NSS (`getent`), so users
+/// and groups that only a directory service knows (LDAP/SSSD, userdb)
+/// match `trusted-users`/`allowed-users`, `@group` members included.
+#[tokio::test(flavor = "multi_thread")]
+async fn names_come_from_nss_getent() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let bin = tempfile::tempdir().unwrap();
+    let uid = std::fs::metadata(bin.path()).unwrap().uid();
+    let gid = std::fs::metadata(bin.path()).unwrap().gid();
+    let getent = bin.path().join("getent");
+    std::fs::write(
+        &getent,
+        format!(
+            "#!/bin/sh\ncase \"$1 $3\" in\n\
+             'passwd {uid}') echo 'nssuser:*:{uid}:{gid}::/:/bin/sh' ;;\n\
+             'group {gid}') echo 'nssprimary:*:{gid}:' ;;\n\
+             'group nssdevs') echo 'nssdevs:*:91234:other,nssuser' ;;\n\
+             *) exit 2 ;;\n\
+             esac\n"
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&getent, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = std::ffi::OsString::from(format!("{}:/usr/bin:/bin", bin.path().display()));
+    let env = [("PATH", path.as_os_str())];
+
+    let d = Daemon::start_env(&[], "trusted-users = @nssdevs\nallowed-users =\n", &env);
+    assert_eq!(d.connect().await.trusted, Some(TrustedFlag::Trusted));
+    let d = Daemon::start_env(&[], "trusted-users = nssuser\nallowed-users =\n", &env);
+    assert_eq!(d.connect().await.trusted, Some(TrustedFlag::Trusted));
+    let d = Daemon::start_env(&[], "trusted-users = @nssprimary\nallowed-users =\n", &env);
+    assert_eq!(d.connect().await.trusted, Some(TrustedFlag::Trusted));
+    let d = Daemon::start_env(
+        &[],
+        "trusted-users = @other\nallowed-users = @nssdevs\n",
+        &env,
+    );
+    assert_eq!(d.connect().await.trusted, Some(TrustedFlag::NotTrusted));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn build_logs_are_bzip2_in_upstream_layout() {
     let d = Daemon::start(&["--force-trusted"], "");

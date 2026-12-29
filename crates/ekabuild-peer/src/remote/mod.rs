@@ -13,6 +13,7 @@
 //! | `cas` | ekabuildd builders (`ekabuild-cas-1`): staging and copy-back by CAS delta, the inventory journal (§2.4) |
 //! | `peer` | ekabuildd peers (`ekabuild-peer-1`, `docs/m6-design.md` §2.3): `PeerHello` per connection, the pushed `InventoryWatch`, `Ping` |
 //! | [`grant`] | grants and countersigned path infos (`docs/m6-design.md` §4.2): the daemon's [`Granter`] |
+//! | [`store`] | remote stores read as substituters (`ssh-ng://`, `ssh://`, `daemon`, local stores; concern 248) |
 //! | `direct` | staging an intermediate directly from the peer holding it (`PeerFetch`, §4.1), with relay fallback |
 //!
 //! Home's store is reached through a [`PathSource`] (the daemon implements
@@ -41,6 +42,7 @@ mod reserve;
 mod serve;
 pub mod ssh;
 mod stage;
+pub mod store;
 mod worker;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -76,6 +78,7 @@ pub use self::stage::StageBytes;
 const BUILDS_KEPT: usize = 256;
 pub use self::serve::{RemoteJobOptions, ServeExecutor};
 pub use self::ssh::{Endpoint, EndpointOptions, Protocol, SshAuthority, SshOptions, Transport};
+pub use self::store::{StoreClient, StoreClientError, StoreClientSettings};
 pub use self::worker::WorkerExecutor;
 pub use ekabuild_sched::executor::ImportSink;
 

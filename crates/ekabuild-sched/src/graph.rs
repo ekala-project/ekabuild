@@ -177,6 +177,9 @@ pub(crate) struct Policy {
     /// Some interested request comes from a running build (recursive
     /// Nix): admit without waiting for a slot.
     pub(crate) nested: bool,
+    /// The local pool shares of the interested requests that allow local
+    /// builds, by request id (Decision 40 (c), [`crate::pool`] docs).
+    pub(crate) shares: Vec<crate::pool::Share>,
 }
 
 /// Most permissive of two limits where 0 is "unlimited".
@@ -185,9 +188,9 @@ fn permissive(a: u64, b: u64) -> u64 {
 }
 
 impl Policy {
-    fn aggregate<'a>(opts: impl Iterator<Item = &'a RequestOptions>) -> Self {
+    fn aggregate<'a>(opts: impl Iterator<Item = (RequestId, &'a RequestOptions)>) -> Self {
         let mut p: Option<Policy> = None;
-        for o in opts {
+        for (id, o) in opts {
             let q = Policy {
                 remotes: RemoteScope::of(&o.remotes),
                 local_builds: o.max_jobs != 0,
@@ -199,6 +202,13 @@ impl Policy {
                 cores: o.cores,
                 context: o.context.clone(),
                 nested: o.nested,
+                shares: (o.max_jobs != 0)
+                    .then_some(crate::pool::Share {
+                        account: id,
+                        jobs: o.max_jobs,
+                    })
+                    .into_iter()
+                    .collect(),
             };
             p = Some(match p {
                 None => q,
@@ -217,6 +227,11 @@ impl Policy {
                     },
                     context: p.context.or(q.context),
                     nested: p.nested || q.nested,
+                    shares: {
+                        let mut v = p.shares;
+                        v.extend(q.shares);
+                        v
+                    },
                 },
             });
         }
@@ -231,6 +246,7 @@ impl Policy {
             cores: 0,
             context: None,
             nested: false,
+            shares: Vec::new(),
         })
     }
 }
@@ -486,7 +502,7 @@ impl GraphState {
             ids.sort_unstable();
             let p = Policy::aggregate(
                 ids.iter()
-                    .filter_map(|r| self.requests.get(r).map(|i| &i.opts)),
+                    .filter_map(|r| self.requests.get(r).map(|i| (*r, &i.opts))),
             );
             tx.send_if_modified(|old| {
                 if *old == p {
@@ -513,6 +529,18 @@ impl GraphState {
     }
 
     fn finish(&mut self, id: NodeId, out: Shared) {
+        // A build node's end reaches the requests before its waiters
+        // proceed (`BuildEvent::Finished`).
+        if self.entries.get(&id).is_some_and(|e| e.drv_path.is_some()) {
+            let status = match out.as_ref() {
+                Ok(r) => match &r.outcome {
+                    ekabuild_core::BuildOutcome::Success(s) => Ok(s.status),
+                    ekabuild_core::BuildOutcome::Failure(f) => Err(f.status),
+                },
+                Err(_) => Err(ekabuild_core::BuildFailureStatus::MiscFailure),
+            };
+            self.emit(id, &BuildEvent::Finished(status));
+        }
         let Some(e) = self.entries.get_mut(&id) else {
             return;
         };

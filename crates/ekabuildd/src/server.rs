@@ -227,7 +227,20 @@ fn open_daemon(
     }
     let tmp = state.join("tmp");
     std::fs::create_dir_all(&tmp).map_err(|e| format!("creating '{}': {e}", tmp.display()))?;
-    let subst = SubstPool::new(&loaded.settings, paths.store_dir.clone());
+    let mut subst = SubstPool::new(&loaded.settings, paths.store_dir.clone());
+    // A daemon serving a relocated store on the default socket is not the
+    // default local store's daemon (`substituters = local`, concern 248).
+    let serves_default_socket = paths.real_store_dir.is_some()
+        && !args.stdio
+        && args
+            .socket_path
+            .as_ref()
+            .is_none_or(|s| *s == paths.daemon_socket);
+    subst.set_store_connector(Arc::new(crate::subst_stores::DaemonStores::new(
+        state,
+        &paths.daemon_socket,
+        !serves_default_socket,
+    )));
     // Upstream keeps this per user in `~/.cache/nix/binary-cache-v*.sqlite`.
     subst.attach_narinfo_disk_cache(&state.join(NARINFO_DISK_CACHE));
     cold_hint(&store, &loaded.settings);
@@ -241,6 +254,8 @@ fn open_daemon(
     let uids = crate::build_ops::uid_broker(&loaded.settings, userns_fd, hold, state)?;
     let daemon = Daemon::new(store, paths, loaded.settings, tmp, subst);
     let _ = daemon.uid_broker.set(uids);
+    // `gc-reserved-space` (concern 202), as upstream's `LocalStore` does.
+    crate::gc::reserve_space(&daemon);
     Ok(daemon)
 }
 
@@ -659,10 +674,12 @@ async fn accept_loop(
     }
 }
 
-/// Decides trust from the peer credentials (`authPeer`).
-fn authorize(daemon: &Daemon, stream: &UnixStream) -> Result<bool, BoxError> {
+/// Decides trust from the peer credentials (`authPeer`). Names come from
+/// NSS (`getent`, [`peer::identity`]), off the async threads.
+async fn authorize(daemon: &Daemon, stream: &UnixStream) -> Result<bool, BoxError> {
     let cred = peer::peer_cred(stream)?;
-    let id = peer::identity(&cred);
+    let groups = peer::listed_groups(&daemon.settings);
+    let id = tokio::task::spawn_blocking(move || peer::identity(&cred, &groups)).await?;
     let user = id.user.clone().unwrap_or_else(|| "<unknown>".into());
     let pid = cred
         .pid
@@ -687,7 +704,7 @@ async fn handle_connection(
 ) -> Result<(), BoxError> {
     let trusted = match force {
         Some(t) => t,
-        None => authorize(&daemon, &stream)?,
+        None => authorize(&daemon, &stream).await?,
     };
     let (r, w) = stream.into_split();
     serve(r, w, daemon, trusted, None).await
@@ -818,7 +835,12 @@ fn parse_stdio_store(uri: &str) -> Result<StdioStore, String> {
         params.insert(percent_decode(k), percent_decode(v));
     }
     let local = |root: Option<PathBuf>, mut params: std::collections::BTreeMap<String, String>| {
-        let root = root.or_else(|| params.remove("root").map(PathBuf::from));
+        // `?root=` wins over the path, and an empty one means no root
+        // (`LocalFSStoreConfig(path, params)`, `nix:src/libstore/local-fs-store.cc`).
+        let root = match params.remove("root") {
+            Some(r) => Some(r).filter(|r| !r.is_empty()).map(PathBuf::from),
+            None => root,
+        };
         Ok(StdioStore::Local { root, params })
     };
     match base {
@@ -1230,6 +1252,12 @@ mod tests {
             parse_stdio_store("local?root=/r&store=/s").unwrap(),
             local(Some("/r"), &[("store", "/s")])
         );
+        // `?root=` wins over the path; an empty one is no root.
+        assert_eq!(
+            parse_stdio_store("/p?root=/r").unwrap(),
+            local(Some("/r"), &[])
+        );
+        assert_eq!(parse_stdio_store("/p?root=").unwrap(), local(None, &[]));
         assert_eq!(
             parse_stdio_store("local:///r").unwrap(),
             local(Some("/r"), &[])

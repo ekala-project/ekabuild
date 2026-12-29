@@ -100,10 +100,14 @@ pub struct InitialOutput {
 }
 
 /// Signs path infos and realisations with the daemon's `secret-key-files`
-/// (upstream `signPathInfo`/`signRealisation`).
+/// (upstream `signPathInfo`/`signRealisation`, `nix:src/libstore/store-api.cc`).
+/// Upstream reads every key file when it signs, so an unreadable or invalid
+/// key fails the registration (a `SysError`/`Error` escaping
+/// `registerOutputs`) instead of leaving the output unsigned; the error is
+/// upstream's message.
 pub trait Signer {
-    fn sign_path(&self, info: &mut ValidPathInfo);
-    fn sign_realisation(&self, r: &mut Realisation);
+    fn sign_path(&self, info: &mut ValidPathInfo) -> Result<(), String>;
+    fn sign_realisation(&self, r: &mut Realisation) -> Result<(), String>;
 }
 
 /// A [`Signer`] without keys.
@@ -111,8 +115,12 @@ pub trait Signer {
 pub struct NoSigner;
 
 impl Signer for NoSigner {
-    fn sign_path(&self, _: &mut ValidPathInfo) {}
-    fn sign_realisation(&self, _: &mut Realisation) {}
+    fn sign_path(&self, _: &mut ValidPathInfo) -> Result<(), String> {
+        Ok(())
+    }
+    fn sign_realisation(&self, _: &mut Realisation) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// Everything [`register_outputs`] needs.
@@ -837,7 +845,9 @@ fn register_inner(ctx: &mut Ctx<'_, '_>) -> Result<Registered, RegisterError> {
                 // Verified: now ultimately trusted.
                 if !old.info.ultimate {
                     old.info.ultimate = true;
-                    req.signer.sign_path(&mut old);
+                    req.signer
+                        .sign_path(&mut old)
+                        .map_err(RegisterError::Other)?;
                     req.store.commit_outputs(
                         req.real_store_dir,
                         vec![OutputCommit {
@@ -870,7 +880,9 @@ fn register_inner(ctx: &mut Ctx<'_, '_>) -> Result<Registered, RegisterError> {
             };
             info.info.deriver = Some(req.drv_path.clone());
             info.info.ultimate = true;
-            req.signer.sign_path(&mut info);
+            req.signer
+                .sign_path(&mut info)
+                .map_err(RegisterError::Other)?;
             if scratch_path != info.path {
                 output_rewrites.insert(
                     scratch_path.hash_part().to_owned(),
@@ -930,7 +942,9 @@ fn register_inner(ctx: &mut Ctx<'_, '_>) -> Result<Registered, RegisterError> {
             value: UnkeyedRealisation::new(info.path.clone()),
         };
         if req.register_realisations {
-            req.signer.sign_realisation(&mut r);
+            req.signer
+                .sign_realisation(&mut r)
+                .map_err(RegisterError::Other)?;
             realisations.push(r.clone());
         }
         built_outputs.insert(name.clone(), r);

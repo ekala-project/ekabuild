@@ -226,7 +226,8 @@ impl Input<'_> {
     fn on_disk(&self, p: &StorePath) -> PathBuf {
         let full = self.store_dir.display(p);
         match self.store_root {
-            Some(root) => root.join(full.trim_start_matches('/')),
+            // `DIR/nix/store`, as `local?root=DIR` (see `push::prepare`).
+            Some(root) => root.join("nix/store").join(p.base_name()),
             None => PathBuf::from(full),
         }
     }
