@@ -1103,6 +1103,13 @@ pub fn run_sample(tools: &Tools, cfg: &SampleConfig, work: &Path) -> Result<Samp
             ))
         })?;
         drop(daemon);
+        // Nothing reads a store again unless kept or checked (`--check`
+        // runs on the C++ store): free its disk before the next backend.
+        if !cfg.keep && !cfg.check_mismatches {
+            let chroot = run.chroot();
+            make_writable(&chroot);
+            let _ = std::fs::remove_dir_all(&chroot);
+        }
         reports.push(r);
     }
     let (Some(ekabuild), Some(cpp)) = (reports.pop(), reports.pop()) else {
