@@ -96,4 +96,6 @@ Larger differential runs (the nixpkgs sample and the stdenv chain) are in
   use its own `CARGO_TARGET_DIR` and delete it afterwards.
 - Don't revert or reformat others' uncommitted changes.
 - New files must be `git add -N`'d before the flake can see them.
-- Commit only when asked. Commit messages end with the co-author line the session specifies.
+- Commit only when asked.
+- **No model attribution** in commit messages or PR descriptions: no `Co-Authored-By:` lines for
+  an AI model and no "Generated with …" footers.
