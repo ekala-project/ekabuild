@@ -2,5 +2,7 @@ target/
 /result*
 .direnv/
 /.claude/scheduled_tasks.lock
+# Outreach drafts: local only, never published (Decision 36)
+/docs/proposals/
 # The dev shell's process-compose dirs (ekapkgs mkDevShell)
 /.dev/
