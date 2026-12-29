@@ -2,3 +2,5 @@ target/
 /result*
 .direnv/
 /.claude/scheduled_tasks.lock
+# The dev shell's process-compose dirs (ekapkgs mkDevShell)
+/.dev/

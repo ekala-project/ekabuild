@@ -30,9 +30,14 @@ but a separate git worktree must use its own `CARGO_TARGET_DIR` and delete it af
 test binaries bake in `CARGO_MANIFEST_DIR`, so sharing `target/` across checkouts leaves
 stale binaries pointing at the other checkout.
 
-`nix develop` on this repo's own `flake.nix` is not usable offline yet: its nixpkgs pin
-isn't substituted locally and would build the toolchain from source. Outside a dev
-shell, use any `/nix/store/*-gcc-wrapper-15*/bin` as the C compiler for `-sys` crates
+The flake is built on `ekapkgs.lib.mkFlake` (packages, `nix develop`, `nix fmt`,
+`nixosModules`); the test outputs (checks, apps, `vmTests`, `lib.conformance`) keep
+using nixpkgs and the pinned upstream Nix through its `extra` outputs. The first
+`nix develop` or `nix build .#ekabuild` needs ekapkgs' binary cache
+(`--option extra-substituters https://ekala-corepkgs.cachix.org --option
+extra-trusted-public-keys ekala-corepkgs.cachix.org-1:DcZV+vegWoEzacbSdXFXU4S7728C0eS9RfGpKeyHd6w=`);
+after that it works offline. Outside a dev shell, use any
+`/nix/store/*-gcc-wrapper-15*/bin` as the C compiler for `-sys` crates
 (`scripts/check.sh` picks one). If `git` is not on `PATH`, use
 `$(ls -d /nix/store/*-git-2*/bin/git | head -1)`.
 

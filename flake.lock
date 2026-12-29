@@ -1,5 +1,79 @@
 {
   "nodes": {
+    "corepkgs": {
+      "inputs": {
+        "nix-lib": "nix-lib",
+        "systems": "systems",
+        "treefmt-nix": "treefmt-nix"
+      },
+      "locked": {
+        "lastModified": 1794694085,
+        "narHash": "sha256-ugT9FvbvzMtC1z6/QFypoKY5kDdnQpx4tlZR36UEL5E=",
+        "owner": "ekala-project",
+        "repo": "corepkgs",
+        "rev": "6240ae187c9df83a429c92604c5df6fb29264cad",
+        "type": "github"
+      },
+      "original": {
+        "owner": "ekala-project",
+        "repo": "corepkgs",
+        "type": "github"
+      }
+    },
+    "cuda": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1785456825,
+        "narHash": "sha256-jlCNiGUGY3ykXkp/IpEz9jHDaQipN8nkBWPf7Rwl2oM=",
+        "owner": "ekala-project",
+        "repo": "cuda-pkgs",
+        "rev": "bbd431732bbd86645f8cb8edf0fe2441ecabd89a",
+        "type": "github"
+      },
+      "original": {
+        "owner": "ekala-project",
+        "repo": "cuda-pkgs",
+        "type": "github"
+      }
+    },
+    "ekapkgs": {
+      "inputs": {
+        "corepkgs": "corepkgs",
+        "cuda": "cuda",
+        "haskell": "haskell",
+        "nix-lib": [
+          "ekapkgs",
+          "corepkgs",
+          "nix-lib"
+        ],
+        "python": "python",
+        "r-pkgs": "r-pkgs",
+        "systems": [
+          "ekapkgs",
+          "corepkgs",
+          "systems"
+        ],
+        "treefmt-nix": [
+          "ekapkgs",
+          "corepkgs",
+          "treefmt-nix"
+        ],
+        "vim-plugins": "vim-plugins"
+      },
+      "locked": {
+        "lastModified": 1794694442,
+        "narHash": "sha256-n30iFRrg9UfZbAEQt4SucaYTzso9m+G4bUCiDAqNAkY=",
+        "owner": "ekala-project",
+        "repo": "ekapkgs",
+        "rev": "f1ae2c57a64359bef197d3073564c5246ecda184",
+        "type": "github"
+      },
+      "original": {
+        "owner": "ekala-project",
+        "repo": "ekapkgs",
+        "type": "github"
+      }
+    },
     "flake-compat": {
       "flake": false,
       "locked": {
@@ -58,6 +132,37 @@
       "original": {
         "owner": "cachix",
         "repo": "git-hooks.nix",
+        "type": "github"
+      }
+    },
+    "haskell": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1792853204,
+        "narHash": "sha256-A6Rl/2E35f7B4wOK+UnuV+27v9oxK4jyL706zrd2E58=",
+        "owner": "ekala-project",
+        "repo": "haskell-pkgs",
+        "rev": "de67dde34480d25fb68a5df4f729a80228ae6150",
+        "type": "github"
+      },
+      "original": {
+        "owner": "ekala-project",
+        "repo": "haskell-pkgs",
+        "type": "github"
+      }
+    },
+    "nix-lib": {
+      "locked": {
+        "lastModified": 1794347280,
+        "narHash": "sha256-T9M5PVzaoMcTLqj/tYsDa/eBZs/0t38M/c8gaWcbYk4=",
+        "owner": "ekala-project",
+        "repo": "nix-lib",
+        "rev": "548c00d7b27d7363b734e1cf9acb06136c1ee4cb",
+        "type": "github"
+      },
+      "original": {
+        "owner": "ekala-project",
+        "repo": "nix-lib",
         "type": "github"
       }
     },
@@ -162,11 +267,109 @@
         "type": "github"
       }
     },
+    "nixpkgs_3": {
+      "locked": {
+        "lastModified": 1770107345,
+        "narHash": "sha256-tbS0Ebx2PiA1FRW8mt8oejR0qMXmziJmPaU1d4kYY9g=",
+        "owner": "nixos",
+        "repo": "nixpkgs",
+        "rev": "4533d9293756b63904b7238acb84ac8fe4c8c2c4",
+        "type": "github"
+      },
+      "original": {
+        "owner": "nixos",
+        "ref": "nixpkgs-unstable",
+        "repo": "nixpkgs",
+        "type": "github"
+      }
+    },
+    "python": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1792922859,
+        "narHash": "sha256-B4tbEsiU9nIqRgNQ/kNps/AwqOJdv3bsW7P8v4IwfCo=",
+        "owner": "ekala-project",
+        "repo": "python-pkgs",
+        "rev": "c391f9bdcc2ae92bd6801e4fa4558c09ff6a0e0f",
+        "type": "github"
+      },
+      "original": {
+        "owner": "ekala-project",
+        "repo": "python-pkgs",
+        "type": "github"
+      }
+    },
+    "r-pkgs": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1787667829,
+        "narHash": "sha256-9BfOSMN4gnDEnSVRvpKNHnNfAbJF+PEH7xGiKz/5rMQ=",
+        "owner": "ekala-project",
+        "repo": "r-pkgs",
+        "rev": "3dce8be145a252f59bdc2bc5d96ad24f51be4870",
+        "type": "github"
+      },
+      "original": {
+        "owner": "ekala-project",
+        "repo": "r-pkgs",
+        "type": "github"
+      }
+    },
     "root": {
       "inputs": {
+        "ekapkgs": "ekapkgs",
         "nix-upstream": "nix-upstream",
         "nixpkgs": "nixpkgs_2",
         "nixpkgs-old-nix": "nixpkgs-old-nix"
+      }
+    },
+    "systems": {
+      "locked": {
+        "lastModified": 1681028828,
+        "narHash": "sha256-Vy1rq5AaRuLzOxct8nz4T6wlgyUR7zLU309k9mBC768=",
+        "owner": "nix-systems",
+        "repo": "default",
+        "rev": "da67096a3b9bf56a91d16901293e51ba5b49a27e",
+        "type": "github"
+      },
+      "original": {
+        "owner": "nix-systems",
+        "repo": "default",
+        "type": "github"
+      }
+    },
+    "treefmt-nix": {
+      "inputs": {
+        "nixpkgs": "nixpkgs_3"
+      },
+      "locked": {
+        "lastModified": 1786901030,
+        "narHash": "sha256-WSFCsDSE5ffgD2MqzkM2CYjeFiKhRF/dJUN8uedb6YE=",
+        "owner": "numtide",
+        "repo": "treefmt-nix",
+        "rev": "27b3b12a8e6375f28ebe122f07d230ca5459bbfa",
+        "type": "github"
+      },
+      "original": {
+        "owner": "numtide",
+        "repo": "treefmt-nix",
+        "type": "github"
+      }
+    },
+    "vim-plugins": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1787405264,
+        "narHash": "sha256-Q+m3ClJgBkezRlL05MPg+KjH0XIB3fASZhyAu9Y/7YM=",
+        "owner": "ekala-project",
+        "repo": "vim-plugins",
+        "rev": "970cbae9e2f8df642a4b7247fe4979f13c38f09d",
+        "type": "github"
+      },
+      "original": {
+        "owner": "ekala-project",
+        "repo": "vim-plugins",
+        "type": "github"
       }
     }
   },

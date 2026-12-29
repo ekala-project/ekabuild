@@ -2,6 +2,12 @@
   description = "ekabuild: a Rust nix-daemon with a block content-addressed store";
 
   inputs = {
+    # The package set of `packages.<system>.ekabuild`, the dev shell and
+    # `nix fmt` (via `ekapkgs.lib.mkFlake`).
+    ekapkgs.url = "github:ekala-project/ekapkgs";
+    # The test infrastructure: the NixOS test framework and modules, the
+    # conformance harness and `packages.<system>.ekabuild-nixpkgs`, the
+    # build every test and app uses.
     nixpkgs.url = "github:nixos/nixpkgs/c8f90650c15282fa8656a041bfbbd2403997a9a7";
     # Upstream Nix, pinned to the release ekabuild conforms to. Supplies the
     # golden protocol vectors and the functional test suite (LGPL-2.1, used
@@ -18,6 +24,7 @@
   outputs =
     {
       self,
+      ekapkgs,
       nixpkgs,
       nix-upstream,
       nixpkgs-old-nix,
@@ -27,10 +34,60 @@
         "x86_64-linux"
         "aarch64-linux"
       ];
+      # The test outputs (apps, checks, vmTests, lib) are nixpkgs-based.
       forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
 
+      # The ekabuild the tests, apps and test tooling use: nix/package.nix
+      # built with nixpkgs, as before the move to ekapkgs, so results stay
+      # comparable (the ekapkgs build, `packages.<system>.ekabuild`, has a
+      # different toolchain and closure).
+      ekabuildFor = system: self.packages.${system}.ekabuild-nixpkgs;
+
+      # `services.ekabuild` for the tests: the package defaults to
+      # `ekabuildFor`.
+      testModule =
+        { lib, pkgs, ... }:
+        {
+          imports = [ ./nix/module.nix ];
+          services.ekabuild.package = lib.mkDefault (ekabuildFor pkgs.stdenv.hostPlatform.system);
+        };
+
+      # nixpkgs-built packages: the tests' ekabuild and the test tooling.
+      testPackagesFor =
+        system:
+        let
+          pkgs = nixpkgs.legacyPackages.${system};
+          ekabuild = pkgs.callPackage ./nix/package.nix { };
+        in
+        {
+          ekabuild-nixpkgs = ekabuild;
+          # A local iroh relay for `vm-peer-relay` (concern 166): ekabuild-bench
+          # with its `test-relay` feature, that binary only. Test tooling.
+          ekabuild-test-relay = ekabuild.overrideAttrs (o: {
+            pname = "ekabuild-test-relay";
+            cargoBuildFlags = [
+              "-p"
+              "ekabuild-bench"
+              "--bin"
+              "ekabuild-test-relay"
+              "--features"
+              "ekabuild-bench/test-relay"
+            ];
+            meta = o.meta // {
+              mainProgram = "ekabuild-test-relay";
+            };
+          });
+          # `ekabuild-difftest` with the pinned C++ daemon, the corpus and
+          # builder tools filled in (see nix/difftest.nix).
+          difftest = (difftestFor pkgs).wrapper;
+          # Rootless mode C: `systemd --user` units (nix/user-unit.nix);
+          # override storeDir, buildUsers, … with `.override`.
+          ekabuild-user-units = pkgs.callPackage ./nix/user-unit.nix { inherit ekabuild; };
+        };
+
       # The static `/bin/sh` of the sandboxes (the pinned Nix's).
-      sandboxShellFor = system: nix-upstream.inputs.nixpkgs.legacyPackages.${system}.busybox-sandbox-shell;
+      sandboxShellFor =
+        system: nix-upstream.inputs.nixpkgs.legacyPackages.${system}.busybox-sandbox-shell;
 
       difftestFor =
         pkgs:
@@ -39,7 +96,7 @@
         in
         pkgs.callPackage ./nix/difftest.nix {
           upstream = nix-upstream.packages.${system};
-          ekabuild = self.packages.${system}.ekabuild;
+          ekabuild = ekabuildFor system;
         };
 
       # The activity-stream comparison (nix/activity.nix, concerns 66, 235).
@@ -47,7 +104,7 @@
         pkgs:
         pkgs.callPackage ./nix/activity.nix {
           upstream = nix-upstream.packages.${pkgs.stdenv.hostPlatform.system};
-          ekabuild = self.packages.${pkgs.stdenv.hostPlatform.system}.ekabuild;
+          ekabuild = ekabuildFor pkgs.stdenv.hostPlatform.system;
         };
 
       vmTestsFor =
@@ -56,7 +113,7 @@
           system = pkgs.stdenv.hostPlatform.system;
           args = {
             inherit (nix-upstream.packages.${system}) nix-cli;
-            module = self.nixosModules.ekabuild;
+            module = testModule;
           };
         in
         {
@@ -72,12 +129,12 @@
               backend = "ekabuild";
             };
             inherit (args) nix-cli;
-            inherit (self.packages.${system}) ekabuild;
+            ekabuild = ekabuildFor system;
           };
           # M7a mode C (concern 194): the rootless `systemd --user` units.
           user-unit = pkgs.callPackage ./nix/tests/user-unit.nix {
             inherit (args) nix-cli;
-            inherit (self.packages.${system}) ekabuild;
+            ekabuild = ekabuildFor system;
           };
           # Needs the network: run its driver outside the build sandbox.
           dogfood = pkgs.callPackage ./nix/tests/dogfood.nix args;
@@ -96,13 +153,11 @@
           # The soak (docs/m7-design.md §3.3): long-running, driven outside
           # the build sandbox (`nix run .#soak`); `soak` shares the host's
           # channel fixture, `soak-smoke` uses only the VM's own closure.
-          soak = pkgs.callPackage ./nix/tests/soak.nix (
-            args // { inherit (self.packages.${system}) ekabuild; }
-          );
+          soak = pkgs.callPackage ./nix/tests/soak.nix (args // { ekabuild = ekabuildFor system; });
           soak-smoke = pkgs.callPackage ./nix/tests/soak.nix (
             args
             // {
-              inherit (self.packages.${system}) ekabuild;
+              ekabuild = ekabuildFor system;
               fixture = false;
               hours = 0.25;
               faultIntervalMin = 4;
@@ -160,7 +215,7 @@
           lease = pkgs.callPackage ./nix/tests/lease.nix {
             inherit (args) module;
             nixPin = nix-upstream.packages.${system}.nix;
-            inherit (self.packages.${system}) ekabuild;
+            ekabuild = ekabuildFor system;
           };
 
           # W5 "bump" (docs/m6-design.md §9.4, E4 with Decision 35): chunk-
@@ -227,7 +282,7 @@
           eval = nixpkgs.lib.nixosSystem {
             inherit system;
             modules = [
-              self.nixosModules.ekabuild
+              testModule
               {
                 services.ekabuild = {
                   enable = true;
@@ -332,7 +387,7 @@
           eval = nixpkgs.lib.nixosSystem {
             inherit system;
             modules = [
-              self.nixosModules.ekabuild
+              testModule
               {
                 services.ekabuild = {
                   enable = true;
@@ -419,7 +474,7 @@
             nixpkgs.lib.nixosSystem {
               inherit system;
               modules = [
-                self.nixosModules.ekabuild
+                testModule
                 {
                   services.ekabuild = {
                     enable = true;
@@ -439,7 +494,8 @@
               ];
             };
           id = nixpkgs.lib.fixedWidthString 64 "a" "";
-          failed = peer: map (a: a.message) (builtins.filter (a: !a.assertion) (evalWith peer).config.assertions);
+          failed =
+            peer: map (a: a.message) (builtins.filter (a: !a.assertion) (evalWith peer).config.assertions);
           good = evalWith {
             listen = [
               "0.0.0.0:7461"
@@ -488,17 +544,44 @@
           grep -q 'install -D -m 0600 -o ekabuild -g ekabuild /run/keys/node.key /ekabuild/nix/var/nix/ekabuild/peer/node.key' $out/ekabuild.service
         '';
     in
-    {
-      devShells = forAllSystems (pkgs: {
-        default = pkgs.mkShell {
-          packages = with pkgs; [
+    ekapkgs.lib.mkFlake {
+      inherit systems;
+
+      overlays.default = import ./nix/overlay.nix;
+
+      # `pkgs` is ekapkgs with the overlay. `ekabuild` (and `default`) is
+      # the ekapkgs build; the rest are nixpkgs-built test tooling
+      # (`testPackagesFor`), as are the apps and checks.
+      packages =
+        pkgs:
+        {
+          default = pkgs.ekabuild;
+          inherit (pkgs) ekabuild;
+        }
+        // testPackagesFor pkgs.stdenv.hostPlatform.system;
+
+      devShells = pkgs: {
+        default = pkgs.mkDevShell {
+          nativeBuildInputs = with pkgs; [
             cargo
-            rustc
             clippy
-            rustfmt
             rust-analyzer
+            rustc
+            rustfmt
             pkg-config
+            gcc
+            passt
           ];
+          buildInputs = with pkgs; [
+            openssl
+            sqlite
+          ];
+          # What the package build bakes in (nix/package.nix): the sandbox's
+          # `/bin/sh` and `pasta`.
+          env = {
+            EKABUILD_SANDBOX_SHELL = "${pkgs.busybox-sandbox-shell}/bin/busybox";
+            EKABUILD_PASTA = "${pkgs.passt}/bin/pasta";
+          };
           # Upstream Nix source used for golden protocol vectors and the
           # functional test suite (LGPL-2.1 data, read at test time only).
           # Defaults to a sibling checkout; override to point elsewhere.
@@ -506,363 +589,12 @@
             export EKABUILD_NIX_SRC="''${EKABUILD_NIX_SRC:-$PWD/../nix}"
           '';
         };
-      });
+      };
 
-      formatter = forAllSystems (pkgs: pkgs.nixfmt-rfc-style);
-
-      packages = forAllSystems (pkgs: rec {
-        ekabuild = pkgs.callPackage ./nix/package.nix { };
-        default = ekabuild;
-        # A local iroh relay for `vm-peer-relay` (concern 166): ekabuild-bench
-        # with its `test-relay` feature, that binary only. Test tooling.
-        ekabuild-test-relay = ekabuild.overrideAttrs (o: {
-          pname = "ekabuild-test-relay";
-          cargoBuildFlags = [
-            "-p"
-            "ekabuild-bench"
-            "--bin"
-            "ekabuild-test-relay"
-            "--features"
-            "ekabuild-bench/test-relay"
-          ];
-          meta = o.meta // {
-            mainProgram = "ekabuild-test-relay";
-          };
-        });
-        # `ekabuild-difftest` with the pinned C++ daemon, the corpus and
-        # builder tools filled in (see nix/difftest.nix).
-        difftest = (difftestFor pkgs).wrapper;
-        # Rootless mode C: `systemd --user` units (nix/user-unit.nix);
-        # override storeDir, buildUsers, … with `.override`.
-        ekabuild-user-units = pkgs.callPackage ./nix/user-unit.nix { inherit ekabuild; };
-      });
-
-      apps = forAllSystems (pkgs: {
-        # nix run .#activity -- [--candidate cpp] [--keep] [--out DIR]
-        # `nix build --log-format internal-json` activity streams of the
-        # same requests, C++ daemon vs ekabuildd (conformance/activity).
-        activity = {
-          type = "app";
-          program = pkgs.lib.getExe (activityFor pkgs).wrapper;
-          meta.description = "Activity streams: the C++ daemon vs ekabuildd";
-        };
-        # nix run .#difftest -- [--candidate cpp] [--probe NAME] …
-        difftest = {
-          type = "app";
-          program = pkgs.lib.getExe self.packages.${pkgs.stdenv.hostPlatform.system}.difftest;
-          meta.description = "Differential builds: the C++ daemon vs ekabuildd";
-        };
-        # nix run .#difftest-nixpkgs -- [--attr NAME]… [--check-mismatches]
-        #   [--cache-hashes] [--keep] [--work DIR] [--json FILE]
-        # The nixpkgs differential sample (M3b exit; needs the network for
-        # cache.nixos.org): conformance/difftest/nixpkgs-sample.nix of this
-        # flake's nixpkgs, built by both daemons on temporary stores.
-        difftest-nixpkgs = {
-          type = "app";
-          program =
-            let
-              system = pkgs.stdenv.hostPlatform.system;
-              ekabuild = self.packages.${system}.ekabuild;
-            in
-            pkgs.lib.getExe (
-              pkgs.writeShellApplication {
-                name = "ekabuild-difftest-nixpkgs";
-                text = ''
-                  exec ${pkgs.lib.getExe' ekabuild "ekabuild-difftest"} \
-                    --nixpkgs-sample ${./conformance/difftest/nixpkgs-sample.nix} \
-                    --nixpkgs ${nixpkgs} \
-                    --sandbox-shell ${sandboxShellFor system}/bin/busybox \
-                    --nix-bin ${nix-upstream.packages.${system}.nix-cli}/bin \
-                    --ekabuildd "''${EKABUILDD:-${pkgs.lib.getExe' ekabuild "ekabuildd"}}" \
-                    "$@"
-                '';
-              }
-            );
-          meta.description = "The nixpkgs differential sample: the C++ daemon vs ekabuildd";
-        };
-        # nix run .#difftest-stdenv -- [--check-mismatches] [--cache-hashes]
-        #   [--max-jobs N] [--cores N] [--keep] [--work DIR] [--json FILE]
-        # The stdenv bootstrap chain (concern 99; network for the fixed
-        # outputs, hours of CPU): conformance/difftest/nixpkgs-stdenv.nix
-        # with --chain, every derivation from the bootstrap tools to
-        # `stdenv` and `hello` built by both daemons in turn (only fixed
-        # outputs substituted). Defaults: max-jobs 2, cores 6.
-        difftest-stdenv = {
-          type = "app";
-          program =
-            let
-              system = pkgs.stdenv.hostPlatform.system;
-              ekabuild = self.packages.${system}.ekabuild;
-            in
-            pkgs.lib.getExe (
-              pkgs.writeShellApplication {
-                name = "ekabuild-difftest-stdenv";
-                text = ''
-                  exec ${pkgs.lib.getExe' ekabuild "ekabuild-difftest"} \
-                    --nixpkgs-sample ${./conformance/difftest/nixpkgs-stdenv.nix} \
-                    --chain \
-                    --max-jobs 2 \
-                    --cores 6 \
-                    --nixpkgs ${nixpkgs} \
-                    --sandbox-shell ${sandboxShellFor system}/bin/busybox \
-                    --nix-bin ${nix-upstream.packages.${system}.nix-cli}/bin \
-                    --ekabuildd "''${EKABUILDD:-${pkgs.lib.getExe' ekabuild "ekabuildd"}}" \
-                    "$@"
-                '';
-              }
-            );
-          meta.description = "The stdenv bootstrap chain, built by the C++ daemon and by ekabuildd";
-        };
-        # nix run .#bench -- [--rounds N] [--work DIR] [--ekabuildd PATH] [--keep]
-        # Local benchmark (no VM, no network): substitution from a file://
-        # cache and small sandboxed builds, C++ daemon vs ekabuildd.
-        bench = {
-          type = "app";
-          program =
-            let
-              system = pkgs.stdenv.hostPlatform.system;
-            in
-            pkgs.lib.getExe (
-              pkgs.writeShellApplication {
-                name = "ekabuild-bench";
-                runtimeInputs = [
-                  pkgs.coreutils
-                  pkgs.gawk
-                  pkgs.gnugrep
-                ];
-                runtimeEnv = {
-                  NIX_BIN = "${nix-upstream.packages.${system}.nix-cli}/bin";
-                  EKABUILDD = pkgs.lib.getExe' self.packages.${system}.ekabuild "ekabuildd";
-                  BUSYBOX = "${pkgs.pkgsStatic.busybox}";
-                  SANDBOX_SHELL = "${sandboxShellFor system}/bin/busybox";
-                  BENCH_NIX = "${./conformance/bench/bench.nix}";
-                };
-                text = ''exec ${pkgs.bash}/bin/bash ${./conformance/bench/bench.sh} "$@"'';
-              }
-            );
-          meta.description = "Local benchmark: substitution and small builds, C++ daemon vs ekabuildd";
-        };
-        # nix run .#bench-uid -- [--rounds N] [--work DIR] [--ekabuildd PATH] [--keep]
-        # M7a (docs/m7-design.md §2.4): the bench workload with 200 tiny
-        # sandboxed builds through ekabuildd, `build-uid-broker = single`
-        # vs `subuid`. Needs this user's /etc/subuid range and newuidmap.
-        bench-uid = {
-          type = "app";
-          program =
-            let
-              system = pkgs.stdenv.hostPlatform.system;
-            in
-            pkgs.lib.getExe (
-              pkgs.writeShellApplication {
-                name = "ekabuild-bench-uid";
-                runtimeInputs = [
-                  pkgs.coreutils
-                  pkgs.gawk
-                  pkgs.gnugrep
-                ];
-                runtimeEnv = {
-                  NIX_BIN = "${nix-upstream.packages.${system}.nix-cli}/bin";
-                  EKABUILDD = pkgs.lib.getExe' self.packages.${system}.ekabuild "ekabuildd";
-                  BUSYBOX = "${pkgs.pkgsStatic.busybox}";
-                  SANDBOX_SHELL = "${sandboxShellFor system}/bin/busybox";
-                  BENCH_NIX = "${./conformance/bench/bench.nix}";
-                };
-                text = ''exec ${pkgs.bash}/bin/bash ${./conformance/bench/uid/bench.sh} "$@"'';
-              }
-            );
-          meta.description = "M7a benchmark: ekabuildd with build-uid-broker = single vs subuid";
-        };
-        # nix run .#bench-update-delta -- [--scenarios daily,daily-b,weekly,e1]
-        #   [--work DIR] [--keep] [--no-rollback] [--json FILE]
-        # The M4a update-delta benchmark (docs/m4-design.md §1, WP7): bytes
-        # an update transfers from a CAS cache vs stock NARs, and rollback
-        # from the cold tier. Needs the network once (cache.nixos.org, the
-        # fixtures go to ~/.cache/ekabuild-bench); not a check.
-        bench-update-delta = {
-          type = "app";
-          program =
-            let
-              system = pkgs.stdenv.hostPlatform.system;
-              ekabuild = self.packages.${system}.ekabuild;
-            in
-            pkgs.lib.getExe (
-              pkgs.writeShellApplication {
-                name = "ekabuild-bench-update-delta";
-                runtimeInputs = [
-                  pkgs.coreutils
-                  pkgs.gawk
-                  pkgs.gnugrep
-                  pkgs.gnused
-                  pkgs.findutils
-                  pkgs.curl
-                  pkgs.jq
-                  pkgs.zstd
-                ];
-                runtimeEnv = {
-                  NIX_BIN = "${nix-upstream.packages.${system}.nix-cli}/bin";
-                  EKABUILDD = pkgs.lib.getExe' ekabuild "ekabuildd";
-                  EKABUILD = pkgs.lib.getExe' ekabuild "ekabuild";
-                  BENCH_SERVE = pkgs.lib.getExe' ekabuild "ekabuild-bench-serve";
-                  BENCH_DATA = "${./research/experiments/results}";
-                  BENCH_SCRIPTS = "${./conformance/bench/update-delta}";
-                };
-                text = ''exec ${pkgs.bash}/bin/bash ${./conformance/bench/update-delta/bench.sh} "$@"'';
-              }
-            );
-          meta.description = "M4a update-delta benchmark: CAS vs NAR transfer for channel bumps, and rollback";
-        };
-        # nix run .#bench-remote -- [OUT_DIR]
-        # The M5 exit benchmark (docs/m5-design.md §8.3) outside the build
-        # sandbox: 3 VMs (needs KVM), 5 alternating rounds, about an hour.
-        # Writes runs.jsonl, report.json, report.md and place.log to OUT_DIR
-        # (default ./bench-remote-results). Offline. In the sandbox:
-        # `nix build .#vmTests.<system>.bench-remote -L`.
-        bench-remote = {
-          type = "app";
-          program = pkgs.lib.getExe (
-            pkgs.writeShellApplication {
-              name = "ekabuild-bench-remote";
-              text = ''
-                out=$(realpath -m "''${1:-bench-remote-results}")
-                mkdir -p "$out"
-                export out
-                exec ${self.vmTests.${pkgs.stdenv.hostPlatform.system}.bench-remote.driver}/bin/nixos-test-driver -o "$out"
-              '';
-            }
-          );
-          meta.description = "M5 benchmark: ekabuildd vs nix build --builders on 3 VMs";
-        };
-        # nix run .#bench-fairshare -- [OUT_DIR] [late]
-        # M7d's fair-share benchmark (docs/m7-design.md §5.2) outside the
-        # build sandbox: two orchestrators sharing one builder (3 VMs), or
-        # two builders with `late` (4 VMs); reservations off vs on. Writes
-        # runs.jsonl, report.json and report.md to OUT_DIR.
-        bench-fairshare = {
-          type = "app";
-          program = pkgs.lib.getExe (
-            pkgs.writeShellApplication {
-              name = "ekabuild-bench-fairshare";
-              text = ''
-                out=$(realpath -m "''${1:-bench-fairshare-results}")
-                mkdir -p "$out"
-                export out
-                case "''${2:-}" in
-                  late) driver=${self.vmTests.${pkgs.stdenv.hostPlatform.system}.bench-fairshare-late.driver} ;;
-                  *) driver=${self.vmTests.${pkgs.stdenv.hostPlatform.system}.bench-fairshare.driver} ;;
-                esac
-                exec "$driver/bin/nixos-test-driver" -o "$out"
-              '';
-            }
-          );
-          meta.description = "M7d benchmark: fair share across two orchestrators, reservations off vs on";
-        };
-        # nix run .#bench-peers -- [OUT_DIR]
-        # W5 (docs/m6-design.md §9.4): 4 VMs, the M4 channel fixture
-        # (`$EKABUILD_BENCH_FIXTURE`, default ~/.cache/ekabuild-bench, from
-        # `bench-update-delta`) shared into the VMs; path- vs chunk-level
-        # placement. Writes w5.json, w5.md and the placement logs.
-        bench-peers = {
-          type = "app";
-          program = pkgs.lib.getExe (
-            pkgs.writeShellApplication {
-              name = "ekabuild-bench-peers";
-              text = ''
-                out=$(realpath -m "''${1:-bench-peers-results}")
-                mkdir -p "$out"
-                export out
-                export EKABUILD_BENCH_FIXTURE="''${EKABUILD_BENCH_FIXTURE:-$HOME/.cache/ekabuild-bench}"
-                test -e "$EKABUILD_BENCH_FIXTURE/channel/nix-cache-info" || {
-                  echo "no channel fixture in $EKABUILD_BENCH_FIXTURE (run bench-update-delta once)" >&2
-                  exit 1
-                }
-                for mode in path sample; do
-                  rm -rf "$out/vm-$mode"; mkdir -p "$out/vm-$mode"
-                  case $mode in
-                    path) driver=${self.vmTests.${pkgs.stdenv.hostPlatform.system}.bench-peers-path.driver} ;;
-                    sample) driver=${self.vmTests.${pkgs.stdenv.hostPlatform.system}.bench-peers-sample.driver} ;;
-                  esac
-                  # The VMs' disk images go to $XDG_RUNTIME_DIR, a small
-                  # tmpfs: keep them on disk instead.
-                  (cd "$out/vm-$mode" && XDG_RUNTIME_DIR="$out/vm-$mode" "$driver/bin/nixos-test-driver" -o "$out")
-                  rm -rf "$out/vm-$mode"
-                done
-                ${pkgs.python3}/bin/python3 ${./conformance/bench/peers/report.py} "$out"
-              '';
-            }
-          );
-          meta.description = "W5: chunk- vs path-level placement over a channel bump on 4 VMs";
-        };
-        # nix run .#soak -- [--hours H] [--out DIR] [--fault-interval MIN]
-        #   [--deep-check-interval MIN] [--seed N] [--smoke]
-        # The M7b soak (docs/m7-design.md §3.3, docs/release-readiness.md):
-        # 2 VMs (needs KVM), cycles of substitution, builds, evaluations,
-        # GC and rollbacks with faults (restart, SIGKILL, power cut) and
-        # invariant checks until the deadline. Writes cycles.jsonl,
-        # metrics.jsonl, summary.json and report.md to OUT_DIR (default
-        # ./soak-results). Offline; the channel fixture comes from
-        # `$EKABUILD_BENCH_FIXTURE` (default ~/.cache/ekabuild-bench, from
-        # `bench-update-delta`) unless --smoke. The 7-day run: --hours 168.
-        soak = {
-          type = "app";
-          program = pkgs.lib.getExe (
-            pkgs.writeShellApplication {
-              name = "ekabuild-soak";
-              text = ''
-                out=soak-results smoke=
-                while [ $# -gt 0 ]; do
-                  case $1 in
-                    --hours) export SOAK_HOURS=$2; shift ;;
-                    --out) out=$2; shift ;;
-                    --fault-interval) export SOAK_FAULT_INTERVAL_MIN=$2; shift ;;
-                    --deep-check-interval) export SOAK_DEEP_CHECK_INTERVAL_MIN=$2; shift ;;
-                    --seed) export SOAK_SEED=$2; shift ;;
-                    --smoke) smoke=1 ;;
-                    *) echo "usage: soak [--hours H] [--out DIR] [--fault-interval MIN] [--deep-check-interval MIN] [--seed N] [--smoke]" >&2; exit 2 ;;
-                  esac
-                  shift
-                done
-                out=$(realpath -m "$out")
-                mkdir -p "$out/vm"
-                export out
-                if [ -z "$smoke" ]; then
-                  export EKABUILD_BENCH_FIXTURE="''${EKABUILD_BENCH_FIXTURE:-$HOME/.cache/ekabuild-bench}"
-                  test -e "$EKABUILD_BENCH_FIXTURE/channel-v2/nix-cache-info" || {
-                    echo "no channel fixture in $EKABUILD_BENCH_FIXTURE/channel-v2 (run bench-update-delta once, or use --smoke)" >&2
-                    exit 1
-                  }
-                  driver=${self.vmTests.${pkgs.stdenv.hostPlatform.system}.soak.driver}
-                else
-                  driver=${self.vmTests.${pkgs.stdenv.hostPlatform.system}.soak-smoke.driver}
-                fi
-                # VM disk images go to $out/vm, not a small tmpfs; removed
-                # at the end (the results stay).
-                trap 'rm -rf "$out/vm"' EXIT
-                cd "$out/vm"
-                XDG_RUNTIME_DIR="$out/vm" TMPDIR="$out/vm" "$driver/bin/nixos-test-driver" -o "$out"
-              '';
-            }
-          );
-          meta.description = "M7b soak: ekabuildd under looping work, faults and invariant checks in VMs";
-        };
-        # nix run .#placesim -- sweep|log …   (ekabuild-placesim, offline)
-        placesim = {
-          type = "app";
-          program = pkgs.lib.getExe' self.packages.${pkgs.stdenv.hostPlatform.system}.ekabuild "ekabuild-placesim";
-          meta.description = "Offline placement simulator: cost-model sweeps and decision-log summaries";
-        };
-        # nix run .#conformance -- [--control] TEST…
-        conformance = {
-          type = "app";
-          program = pkgs.lib.getExe (
-            pkgs.writeShellApplication {
-              name = "ekabuild-conformance-run";
-              runtimeEnv.EKABUILD_FLAKE = "${self}";
-              text = ''exec ${pkgs.bash}/bin/bash ${./conformance/run.sh} "$@"'';
-            }
-          );
-          meta.description = "Run selected upstream functional tests against ekabuildd";
-        };
-      });
+      treefmt = {
+        programs.rustfmt.enable = true;
+        programs.nixfmt.enable = true;
+      };
 
       # `services.ekabuild`, with the package defaulting to this flake's.
       nixosModules = rec {
@@ -875,184 +607,517 @@
         default = ekabuild;
       };
 
-      lib = {
-        # A conformance run, optionally of a subset of tests (used by
-        # conformance/run.sh): `{ system, backend, tests ? [ ] }` ->
-        # `{ testlog, check, shim }`.
-        conformance =
-          {
-            system,
-            backend,
-            tests ? [ ],
-          }:
-          let
-            pkgs = nixpkgs.legacyPackages.${system};
-          in
-          pkgs.callPackage ./nix/conformance.nix {
-            inherit backend tests;
-            upstream = nix-upstream.packages.${system};
-            ekabuild = self.packages.${system}.ekabuild;
-            sandboxShell = sandboxShellFor system;
+      # The nixpkgs-based test outputs, unchanged: `apps`, `lib`
+      # (conformance, upgrade test), `vmTests` and `checks`.
+      extra = {
+        apps = forAllSystems (pkgs: {
+          # nix run .#activity -- [--candidate cpp] [--keep] [--out DIR]
+          # `nix build --log-format internal-json` activity streams of the
+          # same requests, C++ daemon vs ekabuildd (conformance/activity).
+          activity = {
+            type = "app";
+            program = pkgs.lib.getExe (activityFor pkgs).wrapper;
+            meta.description = "Activity streams: the C++ daemon vs ekabuildd";
           };
-
-        # The upgrade test (nix/tests/upgrade.nix): run it with
-        # conformance/upgrade/run.sh, which builds the old releases from
-        # their commits (`--impure`: `builtins.fetchGit` of this
-        # repository). `old`: `[ { name; rev; builds; package; } ]`, oldest
-        # first.
-        upgradeTest =
-          { system, old }:
-          nixpkgs.legacyPackages.${system}.callPackage ./nix/tests/upgrade.nix {
-            module = self.nixosModules.ekabuild;
-            inherit (nix-upstream.packages.${system}) nix-cli;
-            inherit old;
+          # nix run .#difftest -- [--candidate cpp] [--probe NAME] …
+          difftest = {
+            type = "app";
+            program = pkgs.lib.getExe self.packages.${pkgs.stdenv.hostPlatform.system}.difftest;
+            meta.description = "Differential builds: the C++ daemon vs ekabuildd";
           };
-        # An earlier commit's package, from that commit's own
-        # nix/package.nix.
-        oldEkabuild =
-          { system, src }: nixpkgs.legacyPackages.${system}.callPackage "${src}/nix/package.nix" { };
-      };
+          # nix run .#difftest-nixpkgs -- [--attr NAME]… [--check-mismatches]
+          #   [--cache-hashes] [--keep] [--work DIR] [--json FILE]
+          # The nixpkgs differential sample (M3b exit; needs the network for
+          # cache.nixos.org): conformance/difftest/nixpkgs-sample.nix of this
+          # flake's nixpkgs, built by both daemons on temporary stores.
+          difftest-nixpkgs = {
+            type = "app";
+            program =
+              let
+                system = pkgs.stdenv.hostPlatform.system;
+                ekabuild = ekabuildFor system;
+              in
+              pkgs.lib.getExe (
+                pkgs.writeShellApplication {
+                  name = "ekabuild-difftest-nixpkgs";
+                  text = ''
+                    exec ${pkgs.lib.getExe' ekabuild "ekabuild-difftest"} \
+                      --nixpkgs-sample ${./conformance/difftest/nixpkgs-sample.nix} \
+                      --nixpkgs ${nixpkgs} \
+                      --sandbox-shell ${sandboxShellFor system}/bin/busybox \
+                      --nix-bin ${nix-upstream.packages.${system}.nix-cli}/bin \
+                      --ekabuildd "''${EKABUILDD:-${pkgs.lib.getExe' ekabuild "ekabuildd"}}" \
+                      "$@"
+                  '';
+                }
+              );
+            meta.description = "The nixpkgs differential sample: the C++ daemon vs ekabuildd";
+          };
+          # nix run .#difftest-stdenv -- [--check-mismatches] [--cache-hashes]
+          #   [--max-jobs N] [--cores N] [--keep] [--work DIR] [--json FILE]
+          # The stdenv bootstrap chain (concern 99; network for the fixed
+          # outputs, hours of CPU): conformance/difftest/nixpkgs-stdenv.nix
+          # with --chain, every derivation from the bootstrap tools to
+          # `stdenv` and `hello` built by both daemons in turn (only fixed
+          # outputs substituted). Defaults: max-jobs 2, cores 6.
+          difftest-stdenv = {
+            type = "app";
+            program =
+              let
+                system = pkgs.stdenv.hostPlatform.system;
+                ekabuild = ekabuildFor system;
+              in
+              pkgs.lib.getExe (
+                pkgs.writeShellApplication {
+                  name = "ekabuild-difftest-stdenv";
+                  text = ''
+                    exec ${pkgs.lib.getExe' ekabuild "ekabuild-difftest"} \
+                      --nixpkgs-sample ${./conformance/difftest/nixpkgs-stdenv.nix} \
+                      --chain \
+                      --max-jobs 2 \
+                      --cores 6 \
+                      --nixpkgs ${nixpkgs} \
+                      --sandbox-shell ${sandboxShellFor system}/bin/busybox \
+                      --nix-bin ${nix-upstream.packages.${system}.nix-cli}/bin \
+                      --ekabuildd "''${EKABUILDD:-${pkgs.lib.getExe' ekabuild "ekabuildd"}}" \
+                      "$@"
+                  '';
+                }
+              );
+            meta.description = "The stdenv bootstrap chain, built by the C++ daemon and by ekabuildd";
+          };
+          # nix run .#bench -- [--rounds N] [--work DIR] [--ekabuildd PATH] [--keep]
+          # Local benchmark (no VM, no network): substitution from a file://
+          # cache and small sandboxed builds, C++ daemon vs ekabuildd.
+          bench = {
+            type = "app";
+            program =
+              let
+                system = pkgs.stdenv.hostPlatform.system;
+              in
+              pkgs.lib.getExe (
+                pkgs.writeShellApplication {
+                  name = "ekabuild-bench";
+                  runtimeInputs = [
+                    pkgs.coreutils
+                    pkgs.gawk
+                    pkgs.gnugrep
+                  ];
+                  runtimeEnv = {
+                    NIX_BIN = "${nix-upstream.packages.${system}.nix-cli}/bin";
+                    EKABUILDD = pkgs.lib.getExe' (ekabuildFor system) "ekabuildd";
+                    BUSYBOX = "${pkgs.pkgsStatic.busybox}";
+                    SANDBOX_SHELL = "${sandboxShellFor system}/bin/busybox";
+                    BENCH_NIX = "${./conformance/bench/bench.nix}";
+                  };
+                  text = ''exec ${pkgs.bash}/bin/bash ${./conformance/bench/bench.sh} "$@"'';
+                }
+              );
+            meta.description = "Local benchmark: substitution and small builds, C++ daemon vs ekabuildd";
+          };
+          # nix run .#bench-uid -- [--rounds N] [--work DIR] [--ekabuildd PATH] [--keep]
+          # M7a (docs/m7-design.md §2.4): the bench workload with 200 tiny
+          # sandboxed builds through ekabuildd, `build-uid-broker = single`
+          # vs `subuid`. Needs this user's /etc/subuid range and newuidmap.
+          bench-uid = {
+            type = "app";
+            program =
+              let
+                system = pkgs.stdenv.hostPlatform.system;
+              in
+              pkgs.lib.getExe (
+                pkgs.writeShellApplication {
+                  name = "ekabuild-bench-uid";
+                  runtimeInputs = [
+                    pkgs.coreutils
+                    pkgs.gawk
+                    pkgs.gnugrep
+                  ];
+                  runtimeEnv = {
+                    NIX_BIN = "${nix-upstream.packages.${system}.nix-cli}/bin";
+                    EKABUILDD = pkgs.lib.getExe' (ekabuildFor system) "ekabuildd";
+                    BUSYBOX = "${pkgs.pkgsStatic.busybox}";
+                    SANDBOX_SHELL = "${sandboxShellFor system}/bin/busybox";
+                    BENCH_NIX = "${./conformance/bench/bench.nix}";
+                  };
+                  text = ''exec ${pkgs.bash}/bin/bash ${./conformance/bench/uid/bench.sh} "$@"'';
+                }
+              );
+            meta.description = "M7a benchmark: ekabuildd with build-uid-broker = single vs subuid";
+          };
+          # nix run .#bench-update-delta -- [--scenarios daily,daily-b,weekly,e1]
+          #   [--work DIR] [--keep] [--no-rollback] [--json FILE]
+          # The M4a update-delta benchmark (docs/m4-design.md §1, WP7): bytes
+          # an update transfers from a CAS cache vs stock NARs, and rollback
+          # from the cold tier. Needs the network once (cache.nixos.org, the
+          # fixtures go to ~/.cache/ekabuild-bench); not a check.
+          bench-update-delta = {
+            type = "app";
+            program =
+              let
+                system = pkgs.stdenv.hostPlatform.system;
+                ekabuild = ekabuildFor system;
+              in
+              pkgs.lib.getExe (
+                pkgs.writeShellApplication {
+                  name = "ekabuild-bench-update-delta";
+                  runtimeInputs = [
+                    pkgs.coreutils
+                    pkgs.gawk
+                    pkgs.gnugrep
+                    pkgs.gnused
+                    pkgs.findutils
+                    pkgs.curl
+                    pkgs.jq
+                    pkgs.zstd
+                  ];
+                  runtimeEnv = {
+                    NIX_BIN = "${nix-upstream.packages.${system}.nix-cli}/bin";
+                    EKABUILDD = pkgs.lib.getExe' ekabuild "ekabuildd";
+                    EKABUILD = pkgs.lib.getExe' ekabuild "ekabuild";
+                    BENCH_SERVE = pkgs.lib.getExe' ekabuild "ekabuild-bench-serve";
+                    BENCH_DATA = "${./research/experiments/results}";
+                    BENCH_SCRIPTS = "${./conformance/bench/update-delta}";
+                  };
+                  text = ''exec ${pkgs.bash}/bin/bash ${./conformance/bench/update-delta/bench.sh} "$@"'';
+                }
+              );
+            meta.description = "M4a update-delta benchmark: CAS vs NAR transfer for channel bumps, and rollback";
+          };
+          # nix run .#bench-remote -- [OUT_DIR]
+          # The M5 exit benchmark (docs/m5-design.md §8.3) outside the build
+          # sandbox: 3 VMs (needs KVM), 5 alternating rounds, about an hour.
+          # Writes runs.jsonl, report.json, report.md and place.log to OUT_DIR
+          # (default ./bench-remote-results). Offline. In the sandbox:
+          # `nix build .#vmTests.<system>.bench-remote -L`.
+          bench-remote = {
+            type = "app";
+            program = pkgs.lib.getExe (
+              pkgs.writeShellApplication {
+                name = "ekabuild-bench-remote";
+                text = ''
+                  out=$(realpath -m "''${1:-bench-remote-results}")
+                  mkdir -p "$out"
+                  export out
+                  exec ${
+                    self.vmTests.${pkgs.stdenv.hostPlatform.system}.bench-remote.driver
+                  }/bin/nixos-test-driver -o "$out"
+                '';
+              }
+            );
+            meta.description = "M5 benchmark: ekabuildd vs nix build --builders on 3 VMs";
+          };
+          # nix run .#bench-fairshare -- [OUT_DIR] [late]
+          # M7d's fair-share benchmark (docs/m7-design.md §5.2) outside the
+          # build sandbox: two orchestrators sharing one builder (3 VMs), or
+          # two builders with `late` (4 VMs); reservations off vs on. Writes
+          # runs.jsonl, report.json and report.md to OUT_DIR.
+          bench-fairshare = {
+            type = "app";
+            program = pkgs.lib.getExe (
+              pkgs.writeShellApplication {
+                name = "ekabuild-bench-fairshare";
+                text = ''
+                  out=$(realpath -m "''${1:-bench-fairshare-results}")
+                  mkdir -p "$out"
+                  export out
+                  case "''${2:-}" in
+                    late) driver=${self.vmTests.${pkgs.stdenv.hostPlatform.system}.bench-fairshare-late.driver} ;;
+                    *) driver=${self.vmTests.${pkgs.stdenv.hostPlatform.system}.bench-fairshare.driver} ;;
+                  esac
+                  exec "$driver/bin/nixos-test-driver" -o "$out"
+                '';
+              }
+            );
+            meta.description = "M7d benchmark: fair share across two orchestrators, reservations off vs on";
+          };
+          # nix run .#bench-peers -- [OUT_DIR]
+          # W5 (docs/m6-design.md §9.4): 4 VMs, the M4 channel fixture
+          # (`$EKABUILD_BENCH_FIXTURE`, default ~/.cache/ekabuild-bench, from
+          # `bench-update-delta`) shared into the VMs; path- vs chunk-level
+          # placement. Writes w5.json, w5.md and the placement logs.
+          bench-peers = {
+            type = "app";
+            program = pkgs.lib.getExe (
+              pkgs.writeShellApplication {
+                name = "ekabuild-bench-peers";
+                text = ''
+                  out=$(realpath -m "''${1:-bench-peers-results}")
+                  mkdir -p "$out"
+                  export out
+                  export EKABUILD_BENCH_FIXTURE="''${EKABUILD_BENCH_FIXTURE:-$HOME/.cache/ekabuild-bench}"
+                  test -e "$EKABUILD_BENCH_FIXTURE/channel/nix-cache-info" || {
+                    echo "no channel fixture in $EKABUILD_BENCH_FIXTURE (run bench-update-delta once)" >&2
+                    exit 1
+                  }
+                  for mode in path sample; do
+                    rm -rf "$out/vm-$mode"; mkdir -p "$out/vm-$mode"
+                    case $mode in
+                      path) driver=${self.vmTests.${pkgs.stdenv.hostPlatform.system}.bench-peers-path.driver} ;;
+                      sample) driver=${self.vmTests.${pkgs.stdenv.hostPlatform.system}.bench-peers-sample.driver} ;;
+                    esac
+                    # The VMs' disk images go to $XDG_RUNTIME_DIR, a small
+                    # tmpfs: keep them on disk instead.
+                    (cd "$out/vm-$mode" && XDG_RUNTIME_DIR="$out/vm-$mode" "$driver/bin/nixos-test-driver" -o "$out")
+                    rm -rf "$out/vm-$mode"
+                  done
+                  ${pkgs.python3}/bin/python3 ${./conformance/bench/peers/report.py} "$out"
+                '';
+              }
+            );
+            meta.description = "W5: chunk- vs path-level placement over a channel bump on 4 VMs";
+          };
+          # nix run .#soak -- [--hours H] [--out DIR] [--fault-interval MIN]
+          #   [--deep-check-interval MIN] [--seed N] [--smoke]
+          # The M7b soak (docs/m7-design.md §3.3, docs/release-readiness.md):
+          # 2 VMs (needs KVM), cycles of substitution, builds, evaluations,
+          # GC and rollbacks with faults (restart, SIGKILL, power cut) and
+          # invariant checks until the deadline. Writes cycles.jsonl,
+          # metrics.jsonl, summary.json and report.md to OUT_DIR (default
+          # ./soak-results). Offline; the channel fixture comes from
+          # `$EKABUILD_BENCH_FIXTURE` (default ~/.cache/ekabuild-bench, from
+          # `bench-update-delta`) unless --smoke. The 7-day run: --hours 168.
+          soak = {
+            type = "app";
+            program = pkgs.lib.getExe (
+              pkgs.writeShellApplication {
+                name = "ekabuild-soak";
+                text = ''
+                  out=soak-results smoke=
+                  while [ $# -gt 0 ]; do
+                    case $1 in
+                      --hours) export SOAK_HOURS=$2; shift ;;
+                      --out) out=$2; shift ;;
+                      --fault-interval) export SOAK_FAULT_INTERVAL_MIN=$2; shift ;;
+                      --deep-check-interval) export SOAK_DEEP_CHECK_INTERVAL_MIN=$2; shift ;;
+                      --seed) export SOAK_SEED=$2; shift ;;
+                      --smoke) smoke=1 ;;
+                      *) echo "usage: soak [--hours H] [--out DIR] [--fault-interval MIN] [--deep-check-interval MIN] [--seed N] [--smoke]" >&2; exit 2 ;;
+                    esac
+                    shift
+                  done
+                  out=$(realpath -m "$out")
+                  mkdir -p "$out/vm"
+                  export out
+                  if [ -z "$smoke" ]; then
+                    export EKABUILD_BENCH_FIXTURE="''${EKABUILD_BENCH_FIXTURE:-$HOME/.cache/ekabuild-bench}"
+                    test -e "$EKABUILD_BENCH_FIXTURE/channel-v2/nix-cache-info" || {
+                      echo "no channel fixture in $EKABUILD_BENCH_FIXTURE/channel-v2 (run bench-update-delta once, or use --smoke)" >&2
+                      exit 1
+                    }
+                    driver=${self.vmTests.${pkgs.stdenv.hostPlatform.system}.soak.driver}
+                  else
+                    driver=${self.vmTests.${pkgs.stdenv.hostPlatform.system}.soak-smoke.driver}
+                  fi
+                  # VM disk images go to $out/vm, not a small tmpfs; removed
+                  # at the end (the results stay).
+                  trap 'rm -rf "$out/vm"' EXIT
+                  cd "$out/vm"
+                  XDG_RUNTIME_DIR="$out/vm" TMPDIR="$out/vm" "$driver/bin/nixos-test-driver" -o "$out"
+                '';
+              }
+            );
+            meta.description = "M7b soak: ekabuildd under looping work, faults and invariant checks in VMs";
+          };
+          # nix run .#placesim -- sweep|log …   (ekabuild-placesim, offline)
+          placesim = {
+            type = "app";
+            program = pkgs.lib.getExe' (ekabuildFor pkgs.stdenv.hostPlatform.system) "ekabuild-placesim";
+            meta.description = "Offline placement simulator: cost-model sweeps and decision-log summaries";
+          };
+          # nix run .#conformance -- [--control] TEST…
+          conformance = {
+            type = "app";
+            program = pkgs.lib.getExe (
+              pkgs.writeShellApplication {
+                name = "ekabuild-conformance-run";
+                runtimeEnv.EKABUILD_FLAKE = "${self}";
+                text = ''exec ${pkgs.bash}/bin/bash ${./conformance/run.sh} "$@"'';
+              }
+            );
+            meta.description = "Run selected upstream functional tests against ekabuildd";
+          };
+        });
 
-      # NixOS VM tests: `nix build .#vmTests.x86_64-linux.<name> -L`.
-      vmTests = forAllSystems (pkgs: vmTestsFor pkgs);
-
-      checks = forAllSystems (
-        pkgs:
-        let
-          system = pkgs.stdenv.hostPlatform.system;
+        lib = {
+          # A conformance run, optionally of a subset of tests (used by
+          # conformance/run.sh): `{ system, backend, tests ? [ ] }` ->
+          # `{ testlog, check, shim }`.
           conformance =
-            backend:
-            self.lib.conformance {
-              inherit system backend;
+            {
+              system,
+              backend,
+              tests ? [ ],
+            }:
+            let
+              pkgs = nixpkgs.legacyPackages.${system};
+            in
+            pkgs.callPackage ./nix/conformance.nix {
+              inherit backend tests;
+              upstream = nix-upstream.packages.${system};
+              ekabuild = ekabuildFor system;
+              sandboxShell = sandboxShellFor system;
             };
-          vm = vmTestsFor pkgs;
-        in
-        {
-          # Upstream's functional tests against the C++ daemon of the same
-          # pin behind the shim, with overrides.sh applied. Must stay green
-          # (match expectations.toml exactly); it validates the harness.
-          # The raw meson log is `conformance-control.testlog`.
-          conformance-control = (conformance "control").check;
 
-          # The same suite against ekabuildd, gated on expectations.toml.
-          # The raw meson log is `conformance-ekabuild.testlog`.
-          conformance-ekabuild = (conformance "ekabuild").check;
+          # The upgrade test (nix/tests/upgrade.nix): run it with
+          # conformance/upgrade/run.sh, which builds the old releases from
+          # their commits (`--impure`: `builtins.fetchGit` of this
+          # repository). `old`: `[ { name; rev; builds; package; } ]`, oldest
+          # first.
+          upgradeTest =
+            { system, old }:
+            nixpkgs.legacyPackages.${system}.callPackage ./nix/tests/upgrade.nix {
+              module = testModule;
+              inherit (nix-upstream.packages.${system}) nix-cli;
+              inherit old;
+            };
+          # An earlier commit's package, from that commit's own
+          # nix/package.nix.
+          oldEkabuild =
+            { system, src }: nixpkgs.legacyPackages.${system}.callPackage "${src}/nix/package.nix" { };
+        };
 
-          # The difftest harness self-check: the probe corpus through two
-          # C++ daemons must agree and meet the corpus expectations.
-          difftest-control = (difftestFor pkgs).check { };
+        # NixOS VM tests: `nix build .#vmTests.x86_64-linux.<name> -L`.
+        vmTests = forAllSystems (pkgs: vmTestsFor pkgs);
 
-          # Activity streams (progress bar, nix-output-monitor), C++ vs
-          # C++ (harness self-check) and C++ vs ekabuildd (concerns 66, 235).
-          activity-control = (activityFor pkgs).check { };
-          activity-ekabuild = (activityFor pkgs).check { candidate = "ekabuild"; };
+        checks = forAllSystems (
+          pkgs:
+          let
+            system = pkgs.stdenv.hostPlatform.system;
+            conformance =
+              backend:
+              self.lib.conformance {
+                inherit system backend;
+              };
+            vm = vmTestsFor pkgs;
+          in
+          {
+            # Upstream's functional tests against the C++ daemon of the same
+            # pin behind the shim, with overrides.sh applied. Must stay green
+            # (match expectations.toml exactly); it validates the harness.
+            # The raw meson log is `conformance-control.testlog`.
+            conformance-control = (conformance "control").check;
 
-          # The C++ daemon vs ekabuildd, unsandboxed.
-          difftest-ekabuild = (difftestFor pkgs).check { candidate = "ekabuild"; };
+            # The same suite against ekabuildd, gated on expectations.toml.
+            # The raw meson log is `conformance-ekabuild.testlog`.
+            conformance-ekabuild = (conformance "ekabuild").check;
 
-          # The same with `sandbox = true` in both daemons (no fallback) and
-          # the sandbox probes (M3b gate: every probe the same).
-          difftest-control-sandbox = (difftestFor pkgs).check { sandbox = true; };
-          difftest-ekabuild-sandbox = (difftestFor pkgs).check {
-            candidate = "ekabuild";
-            sandbox = true;
-          };
+            # The difftest harness self-check: the probe corpus through two
+            # C++ daemons must agree and meet the corpus expectations.
+            difftest-control = (difftestFor pkgs).check { };
 
-          # Boots services.ekabuild (isolated) and drives it with the C++
-          # client: add, path-info, gc. Needs KVM.
-          vm-module = vm.module;
+            # Activity streams (progress bar, nix-output-monitor), C++ vs
+            # C++ (harness self-check) and C++ vs ekabuildd (concerns 66, 235).
+            activity-control = (activityFor pkgs).check { };
+            activity-ekabuild = (activityFor pkgs).check { candidate = "ekabuild"; };
 
-          # Owner mode next to nix.enable: evaluates the units (nix-daemon
-          # masked, socket taken over, fd store) without booting.
-          module-owner-units = moduleOwnerUnits pkgs;
+            # The C++ daemon vs ekabuildd, unsandboxed.
+            difftest-ekabuild = (difftestFor pkgs).check { candidate = "ekabuild"; };
 
-          # The peer and lease options render and assert (M6 WP9).
-          module-peer-units = modulePeerUnits pkgs;
+            # The same with `sandbox = true` in both daemons (no fallback) and
+            # the sandbox probes (M3b gate: every probe the same).
+            difftest-control-sandbox = (difftestFor pkgs).check { sandbox = true; };
+            difftest-ekabuild-sandbox = (difftestFor pkgs).check {
+              candidate = "ekabuild";
+              sandbox = true;
+            };
 
-          # M7a WP4: the subuid, AppArmor and roots-daemon options render;
-          # the AppArmor profiles parse.
-          module-subuid-units = moduleSubuidUnits pkgs;
+            # Boots services.ekabuild (isolated) and drives it with the C++
+            # client: add, path-info, gc. Needs KVM.
+            vm-module = vm.module;
 
-          # Builds through the socket with the namespace sandbox on (no
-          # fallback): sandboxed, fixed-output and failing derivations, then
-          # `nix-store --verify --check-contents`. Needs KVM.
-          vm-m3-builds = vm.m3-builds;
+            # Owner mode next to nix.enable: evaluates the units (nix-daemon
+            # masked, socket taken over, fd store) without booting.
+            module-owner-units = moduleOwnerUnits pkgs;
 
-          # M7a WP5: `buildUsers = "subuid"` with the sibling unit, AppArmor
-          # and the roots daemon: distinct slot uids, no cross access from a
-          # slot uid on the host, uid-range, keep-failed, fd store restart.
-          # Needs KVM.
-          vm-uid-isolation = vm.uid-isolation;
+            # The peer and lease options render and assert (M6 WP9).
+            module-peer-units = modulePeerUnits pkgs;
 
-          # M7a mode C (concern 194): nix/user-unit.nix's `systemd --user`
-          # units installed by a lingering user; builds in per-build subuids
-          # (newuidmap run by the daemon), fd-store restart, `single`. KVM.
-          vm-user-unit = vm.user-unit;
+            # M7a WP4: the subuid, AppArmor and roots-daemon options render;
+            # the AppArmor profiles parse.
+            module-subuid-units = moduleSubuidUnits pkgs;
 
-          # M7a exit (concern 195): upstream's functional suite in a VM with
-          # `build-uid-broker = single`, then `subuid`; fails if a test
-          # regresses with subuid. KVM, about 30 minutes.
-          vm-conformance-subuid = vm.conformance-subuid;
+            # Builds through the socket with the namespace sandbox on (no
+            # fallback): sandboxed, fixed-output and failing derivations, then
+            # `nix-store --verify --check-contents`. Needs KVM.
+            vm-m3-builds = vm.m3-builds;
 
-          # M7a rootless CI on Ubuntu 24.04 (D3 (b), concern 195): the real
-          # cloud image and kernel under qemu, AppArmor's userns
-          # restriction on; ekabuild's sandbox fails without
-          # nix/apparmor/ekabuildd and works with it (single, subuid). KVM.
-          ubuntu-apparmor = pkgs.callPackage ./nix/tests/ubuntu-apparmor.nix {
-            inherit (self.packages.${system}) ekabuild;
-            inherit (nix-upstream.packages.${system}) nix-cli;
-          };
+            # M7a WP5: `buildUsers = "subuid"` with the sibling unit, AppArmor
+            # and the roots daemon: distinct slot uids, no cross access from a
+            # slot uid on the host, uid-range, keep-failed, fd store restart.
+            # Needs KVM.
+            vm-uid-isolation = vm.uid-isolation;
 
-          # M5 WP9 (docs/m5-design.md §8.1–8.2), ekabuildd as the
-          # orchestrator; all need KVM:
-          # upstream's remote-builds.nix with the client on services.ekabuild
-          # (nix.buildMachines, two stock ssh:// builders, signed imports, an
-          # unsigned machine refused, an unreachable builder skipped);
-          vm-remote-builds = vm.remote-builds;
-          # the same with builder2 an ekabuildd over ssh-ng://;
-          vm-remote-builds-mixed = vm.remote-builds-mixed;
-          # upstream's remote-builds-ssh-ng.nix (setPhase in the log file
-          # only);
-          vm-remote-builds-ssh-ng = vm.remote-builds-ssh-ng;
-          # a builder's session, then the builder itself, lost mid-build;
-          vm-remote-faults = vm.remote-faults;
-          # two ekabuildd builders: CAS staging and deltas, lazy copy-back,
-          # keep-intermediates;
-          vm-remote-ekabuild = vm.remote-ekabuild;
-          # stock clients 2.18, 2.24, 2.34, 2.37 (2.18/2.24 from the
-          # nixpkgs-old-nix input, substituted once).
-          vm-remote-client-matrix = vm.remote-client-matrix;
+            # M7a mode C (concern 194): nix/user-unit.nix's `systemd --user`
+            # units installed by a lingering user; builds in per-build subuids
+            # (newuidmap run by the daemon), fd-store restart, `single`. KVM.
+            vm-user-unit = vm.user-unit;
 
-          # M6 WP9 (docs/m6-design.md §9.3), all need KVM: home + 2 peers
-          # over iroh (E1 counters, a peer delta: E5);
-          vm-peers = vm.peers;
-          # fault injection: a cut peer fetch resumes (E2), builds survive
-          # a lost peer (E3);
-          vm-peer-faults = vm.peer-faults;
-          # peers that reach each other only through a local relay;
-          vm-peer-relay = vm.peer-relay;
-          # leases between VMs and an ekalease1 lender.
-          vm-lease = vm.lease;
+            # M7a exit (concern 195): upstream's functional suite in a VM with
+            # `build-uid-broker = single`, then `subuid`; fails if a test
+            # regresses with subuid. KVM, about 30 minutes.
+            vm-conformance-subuid = vm.conformance-subuid;
 
-          # M7b WP8 (docs/m7-design.md §3.2 item 3, concern 170), needs KVM:
-          # owner mode on the VM's /nix/store; takeover from the C++
-          # daemon, remote builds from the owner, rollback and forward again
-          # (the procedure of docs/release-readiness.md).
-          vm-owner = vm.owner;
-          # common tooling on an owner-mode store: binary caches (harmonia
-          # 3.x fails by design: it reads db.sqlite), `nix copy` over ssh,
-          # optimise, profiles, Hydra-style roots, a reboot into owner mode.
-          vm-owner-tooling = vm.owner-tooling;
+            # M7a rootless CI on Ubuntu 24.04 (D3 (b), concern 195): the real
+            # cloud image and kernel under qemu, AppArmor's userns
+            # restriction on; ekabuild's sandbox fails without
+            # nix/apparmor/ekabuildd and works with it (single, subuid). KVM.
+            ubuntu-apparmor = pkgs.callPackage ./nix/tests/ubuntu-apparmor.nix {
+              ekabuild = ekabuildFor system;
+              inherit (nix-upstream.packages.${system}) nix-cli;
+            };
 
-          # The peer difftest (M6 gate): every probe built on two
-          # ekabuildd peers over iroh vs the C++ daemon locally; outputs,
-          # statuses and logs identical, no intermediate over home's link.
-          difftest-ekabuild-peers = (difftestFor pkgs).check { candidate = "ekabuild-peers"; };
-          difftest-ekabuild-peers-sandbox = (difftestFor pkgs).check {
-            candidate = "ekabuild-peers";
-            sandbox = true;
-          };
-        }
-      );
+            # M5 WP9 (docs/m5-design.md §8.1–8.2), ekabuildd as the
+            # orchestrator; all need KVM:
+            # upstream's remote-builds.nix with the client on services.ekabuild
+            # (nix.buildMachines, two stock ssh:// builders, signed imports, an
+            # unsigned machine refused, an unreachable builder skipped);
+            vm-remote-builds = vm.remote-builds;
+            # the same with builder2 an ekabuildd over ssh-ng://;
+            vm-remote-builds-mixed = vm.remote-builds-mixed;
+            # upstream's remote-builds-ssh-ng.nix (setPhase in the log file
+            # only);
+            vm-remote-builds-ssh-ng = vm.remote-builds-ssh-ng;
+            # a builder's session, then the builder itself, lost mid-build;
+            vm-remote-faults = vm.remote-faults;
+            # two ekabuildd builders: CAS staging and deltas, lazy copy-back,
+            # keep-intermediates;
+            vm-remote-ekabuild = vm.remote-ekabuild;
+            # stock clients 2.18, 2.24, 2.34, 2.37 (2.18/2.24 from the
+            # nixpkgs-old-nix input, substituted once).
+            vm-remote-client-matrix = vm.remote-client-matrix;
+
+            # M6 WP9 (docs/m6-design.md §9.3), all need KVM: home + 2 peers
+            # over iroh (E1 counters, a peer delta: E5);
+            vm-peers = vm.peers;
+            # fault injection: a cut peer fetch resumes (E2), builds survive
+            # a lost peer (E3);
+            vm-peer-faults = vm.peer-faults;
+            # peers that reach each other only through a local relay;
+            vm-peer-relay = vm.peer-relay;
+            # leases between VMs and an ekalease1 lender.
+            vm-lease = vm.lease;
+
+            # M7b WP8 (docs/m7-design.md §3.2 item 3, concern 170), needs KVM:
+            # owner mode on the VM's /nix/store; takeover from the C++
+            # daemon, remote builds from the owner, rollback and forward again
+            # (the procedure of docs/release-readiness.md).
+            vm-owner = vm.owner;
+            # common tooling on an owner-mode store: binary caches (harmonia
+            # 3.x fails by design: it reads db.sqlite), `nix copy` over ssh,
+            # optimise, profiles, Hydra-style roots, a reboot into owner mode.
+            vm-owner-tooling = vm.owner-tooling;
+
+            # The peer difftest (M6 gate): every probe built on two
+            # ekabuildd peers over iroh vs the C++ daemon locally; outputs,
+            # statuses and logs identical, no intermediate over home's link.
+            difftest-ekabuild-peers = (difftestFor pkgs).check { candidate = "ekabuild-peers"; };
+            difftest-ekabuild-peers-sandbox = (difftestFor pkgs).check {
+              candidate = "ekabuild-peers";
+              sandbox = true;
+            };
+          }
+        );
+      };
     };
 }
