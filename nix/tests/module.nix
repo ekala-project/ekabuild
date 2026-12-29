@@ -162,9 +162,13 @@ testers.runNixOSTest {
         machine.wait_until_succeeds("test -s /tmp/cg.json", timeout=60)
         built = json.loads(machine.succeed("cat /tmp/cg.json"))[0]
         print(built)
-        # cpu.stat's user_usec, in seconds as `nix build --json` prints it.
-        assert built["cpuUser"] >= 0.5, built
+        # cpu.stat's user_usec and system_usec, in seconds as `nix build
+        # --json` prints them. The builder busy-loops for 2 s of wall time;
+        # how the guest splits that between user and system varies with host
+        # load (one run under load: 0.21 s user, 1.10 s system), so check the
+        # total.
         assert "cpuSystem" in built, built
+        assert built["cpuUser"] + built["cpuSystem"] >= 0.5, built
         out = built["outputs"]["out"]
         # Signed with the root-only key (LoadCredential=, concern 247).
         sigs = machine.succeed(f"{env} nix path-info --sigs {out}")
