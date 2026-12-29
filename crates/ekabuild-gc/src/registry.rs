@@ -205,7 +205,7 @@ impl TempRootRegistry {
     pub fn begin_gc(self: &Arc<Self>) -> GcEpoch {
         let mut gc = self.gc.lock();
         if gc.running {
-            tracing::info!("waiting for the big garbage collector lock...");
+            crate::print_info!("waiting for the big garbage collector lock...");
         }
         while gc.running {
             self.wakeup.wait(&mut gc);

@@ -216,13 +216,18 @@ fn gc_settings(d: &Daemon, s: &ekabuild_config::DaemonSettings) -> Option<GcSett
     Some(GcSettings {
         keep_derivations: s.keep_derivations,
         keep_outputs: s.keep_outputs,
+        ignore_delete_failure: d.ignore_gc_delete_failure,
         interop,
-        ..GcSettings::default()
     })
 }
 
 fn gc_err(e: GcError) -> OpError {
-    OpError::new(e.to_string())
+    let trace = e.trace();
+    let err = OpError::new(e.to_string());
+    match trace {
+        Some(t) => err.with_trace(t),
+        None => err,
+    }
 }
 
 /// `FindRoots` (op 14): permanent, runtime and temp roots; `censor` hides

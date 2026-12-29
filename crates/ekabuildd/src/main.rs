@@ -40,6 +40,7 @@ mod roots;
 mod server;
 mod session;
 mod state;
+mod store_uri;
 mod subst;
 mod subst_stores;
 mod trees;

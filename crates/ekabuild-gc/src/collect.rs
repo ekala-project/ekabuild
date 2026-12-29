@@ -9,7 +9,7 @@ use std::fs;
 use std::sync::Arc;
 
 use ekabuild_core::{StoreDir, StorePath};
-use tracing::{debug, info, warn};
+use tracing::{debug, warn};
 
 use crate::error::{BoxError, DeleteError, GcError};
 use crate::fsutil::GcLockFile;
@@ -182,8 +182,9 @@ pub struct GcSettings {
     /// `keep-outputs` (default false): whole-store GC keeps outputs of live
     /// derivations.
     pub keep_outputs: bool,
-    /// Continue past deletion failures with a warning (Determinate #83;
-    /// upstream only with `ignore-gc-delete-failure`).
+    /// `ignore-gc-delete-failure` (a local store's setting, default false):
+    /// continue past deletion failures with a warning
+    /// (`nix:src/libstore/local-store.cc`, `deleteStorePath`).
     pub ignore_delete_failure: bool,
     /// C++ interop mechanisms.
     pub interop: CppInterop,
@@ -194,7 +195,7 @@ impl Default for GcSettings {
         Self {
             keep_derivations: true,
             keep_outputs: false,
-            ignore_delete_failure: true,
+            ignore_delete_failure: false,
             interop: CppInterop::default(),
         }
     }
@@ -413,7 +414,7 @@ impl<'a, S: GcStore + ?Sized> GarbageCollector<'a, S> {
 
         // Find the roots. With the GC lock held, permanent roots can't grow.
         self.observer.stage(GcStage::FindGcRoots);
-        info!("finding garbage collector roots...");
+        crate::print_info!("finding garbage collector roots...");
         let mut root_map = Roots::new();
         if !options.ignore_liveness {
             // Upstream always censors inside the GC.
@@ -553,9 +554,11 @@ impl<S: GcStore + ?Sized> Run<'_, '_, S> {
         match &self.options.paths_to_delete {
             GcPaths::SpecificPaths { paths, .. } => {
                 match self.options.action {
-                    GcAction::DeleteDead => info!("deleting garbage within specified paths..."),
-                    GcAction::DeleteSpecific => info!("deleting specified paths..."),
-                    _ => info!("determining live/dead paths..."),
+                    GcAction::DeleteDead => {
+                        crate::print_info!("deleting garbage within specified paths...")
+                    }
+                    GcAction::DeleteSpecific => crate::print_info!("deleting specified paths..."),
+                    _ => crate::print_info!("determining live/dead paths..."),
                 }
                 for p in paths {
                     self.maybe_delete_referrers_closure(p)?;
@@ -567,7 +570,12 @@ impl<S: GcStore + ?Sized> Run<'_, '_, S> {
                                 reason: self.reasons.get(p).cloned(),
                             }));
                         }
-                        debug!("cannot delete '{}' because it's still alive", self.full(p));
+                        crate::client_log!(
+                            DEBUG,
+                            crate::clientlog::LVL_DEBUG,
+                            "cannot delete '{}' because it's still alive",
+                            self.full(p)
+                        );
                     }
                 }
             }
@@ -576,9 +584,9 @@ impl<S: GcStore + ?Sized> Run<'_, '_, S> {
                     return Ok(());
                 }
                 match self.options.action {
-                    GcAction::DeleteDead => info!("deleting garbage..."),
+                    GcAction::DeleteDead => crate::print_info!("deleting garbage..."),
                     GcAction::DeleteSpecific => return Err(GcError::DeleteEntireStore.into()),
-                    _ => info!("determining live/dead paths..."),
+                    _ => crate::print_info!("determining live/dead paths..."),
                 }
                 let names = self.store().list_store_dir().map_err(store_err)?;
                 let store_dir = self.store().store_dir().clone();
@@ -601,7 +609,7 @@ impl<S: GcStore + ?Sized> Run<'_, '_, S> {
 
     fn check_limit(&self) -> Result<(), Stop> {
         if self.results.bytes_freed > self.options.max_freed {
-            info!(
+            crate::print_info!(
                 "deleted more than {} bytes; stopping",
                 self.options.max_freed
             );
@@ -611,30 +619,43 @@ impl<S: GcStore + ?Sized> Run<'_, '_, S> {
     }
 
     fn delete_entry(&mut self, name: &str, full: String) -> Result<(), Stop> {
+        // Upstream prints `deleting` before deleting, after the `tmp-*`
+        // lock check; here the skip is known only afterwards.
         match self.store().delete_entry(name) {
             Ok(None) => return Ok(()),
             Ok(Some(bytes)) => {
-                info!("deleting '{full}'");
+                crate::print_info!("deleting '{full}'");
                 self.results.paths.insert(full);
                 self.results.bytes_freed += bytes;
                 self.deleted += 1;
             }
-            Err(e) => self.delete_failed(&full, e)?,
+            Err(e) => {
+                crate::print_info!("deleting '{full}'");
+                self.delete_failed(&full, e, false)?;
+            }
         }
         self.check_limit()
     }
 
-    fn delete_failed(&self, full: &str, e: DeleteError) -> Result<(), Stop> {
+    /// `LocalStore::deleteStorePath`'s failure: a warning with
+    /// `ignore-gc-delete-failure`, else the error. `known`: a store path
+    /// (else other garbage in the store dir).
+    fn delete_failed(&self, full: &str, e: DeleteError, known: bool) -> Result<(), Stop> {
         let source = match e {
             DeleteError::PathInUse(m) => m.into(),
             DeleteError::Other(e) => e,
         };
         if self.settings().ignore_delete_failure {
-            warn!("could not delete '{full}': {source}");
+            if known {
+                warn!("ignoring failure to remove store path \"{full}\": {source}");
+            } else {
+                warn!("ignoring failure to remove garbage in store directory \"{full}\": {source}");
+            }
             Ok(())
         } else {
             Err(Stop::Err(GcError::Delete {
                 path: full.to_owned(),
+                known,
                 source,
             }))
         }
@@ -831,12 +852,13 @@ impl<S: GcStore + ?Sized> Run<'_, '_, S> {
                 self.keep(&path, AliveReason::TempRoot { root: path.clone() })?;
                 continue;
             }
+            let full = self.full(&path);
+            // `deleteFromStore`: printed before the deletion.
+            crate::print_info!("deleting '{full}'");
             let r = self.store().delete_path(&path);
             epoch.clear_pending();
-            let full = self.full(&path);
             match r {
                 Ok(bytes) => {
-                    info!("deleting '{full}'");
                     self.results.paths.insert(full);
                     self.results.bytes_freed += bytes;
                     self.deleted += 1;
@@ -850,7 +872,7 @@ impl<S: GcStore + ?Sized> Run<'_, '_, S> {
                     self.dead.remove(&path);
                     self.keep(&path, AliveReason::InUse { message })?;
                 }
-                Err(e) => self.delete_failed(&full, e)?,
+                Err(e) => self.delete_failed(&full, e, true)?,
             }
         }
         Ok(())

@@ -54,6 +54,10 @@ pub(crate) struct Session {
     roots: add::Roots,
     /// Daemon settings merged with the client's `SetOptions`.
     settings: Arc<DaemonSettings>,
+    /// What `SetOptions` merges onto: the daemon's settings, or a shared
+    /// `--stdio` server session's own (concern 151,
+    /// [`Session::with_base`]).
+    base: Arc<DaemonSettings>,
     /// The peer this session serves (`docs/m6-design.md` §8.2), if it
     /// came over iroh: never trusted, every operation role-checked
     /// ([`crate::peer_auth`]).
@@ -69,7 +73,8 @@ where
     F: FnOnce(&Daemon) -> OpResult<T> + Send + 'static,
 {
     let d = Arc::clone(daemon);
-    tokio::task::spawn_blocking(move || f(&d))
+    let lines = log::op_lines();
+    tokio::task::spawn_blocking(move || log::lines_into(lines.as_ref(), || f(&d)))
         .await
         .map_err(|e| OpError::new(format!("internal error: {e}")))?
 }
@@ -181,10 +186,22 @@ impl Session {
         Self {
             daemon,
             roots,
+            base: Arc::clone(&settings),
             settings,
             peer: None,
             reserved: None,
         }
+    }
+
+    /// A session whose settings start from `base` instead of the daemon's:
+    /// a `--stdio` session on a relocated store's shared server, with its
+    /// own `--option`s and store URI parameters (concern 151), as each
+    /// upstream `nix-daemon --stdio` process has its own settings.
+    pub(crate) fn with_base(daemon: Arc<Daemon>, base: DaemonSettings) -> Self {
+        let mut s = Self::new(daemon);
+        s.base = Arc::new(base);
+        s.settings = Arc::clone(&s.base);
+        s
     }
 
     /// A session serving `peer` (`docs/m6-design.md` §8.2): its imports
@@ -257,8 +274,8 @@ impl Session {
 
     /// Sends what `cx` captured and did not send live to the client.
     async fn forward_log(cx: &OpContext, s: &SubstCx) {
-        for (level, msg) in log::drain(&s.log) {
-            log::send_message(&cx.logger, level, &msg).await;
+        for line in log::drain(&s.log) {
+            log::send_line(&cx.logger, &line).await;
         }
     }
 
@@ -301,6 +318,126 @@ impl Session {
             .map_err(op_err)
     }
 
+    /// [`OpHandler::add_to_store_nar`] (its client lines aside).
+    async fn add_to_store_nar_inner(
+        &mut self,
+        req: AddToStoreNarRequest,
+        payload: &mut Payload<'_>,
+    ) -> OpResult<()> {
+        let path = req.info.path.clone();
+        if let Some(l) = self.peer.as_ref().and_then(|p| p.lent()) {
+            l.try_charge(req.info.info.nar_size).map_err(OpError::new)?;
+        }
+        if req.repair {
+            self.check_sigs(&req.info, !req.dont_check_sigs)?;
+            let (file, _) = self.spool(payload).await?;
+            let roots = Arc::clone(&self.roots);
+            let opt = crate::optimise::auto_optimise(&self.settings);
+            blocking(&self.daemon, move |d| {
+                add::add_nar_repair(d, &roots, req.info, file, opt)
+            })
+            .await?;
+        } else {
+            self.add_one_nar(req.info, !req.dont_check_sigs, payload)
+                .await?;
+        }
+        self.lease_record(vec![path], false).await;
+        Ok(())
+    }
+
+    /// [`OpHandler::add_multiple_to_store`] (its client lines aside).
+    async fn add_multiple_to_store_inner(
+        &mut self,
+        cx: &OpContext,
+        req: AddMultipleToStoreRequest,
+        payload: &mut Payload<'_>,
+    ) -> OpResult<()> {
+        let limits = ReadLimits {
+            max_string: cx.wire.max_string_len,
+            max_total: 256 << 20,
+        };
+        let mut reader = AddMultipleToStoreReader::new(payload, cx.store_dir().clone(), limits);
+        let opt = crate::optimise::auto_optimise(&self.settings);
+        let mut batch = Some(add::AddBatch::new(opt));
+        let mut failed = None;
+        let mut added = Vec::new();
+        loop {
+            let info = match reader.next().await.map_err(op_err) {
+                Ok(Some(i)) => i,
+                Ok(None) => break,
+                Err(e) => {
+                    failed = Some(e);
+                    break;
+                }
+            };
+            if let Err(e) = self.check_sigs(&info, !req.dont_check_sigs) {
+                failed = Some(e);
+                break;
+            }
+            if let Some(l) = self.peer.as_ref().and_then(|p| p.lent()) {
+                if let Err(e) = l.try_charge(info.info.nar_size) {
+                    failed = Some(OpError::new(e));
+                    break;
+                }
+                added.push(info.path.clone());
+            }
+            if req.repair {
+                // Path by path, as upstream (`Store::addMultipleToStore`
+                // → `addToStore(…, repair, …)`), after the batch so far.
+                let mut b = batch.take().unwrap_or_default();
+                let (b, r) = blocking(&self.daemon, move |d| {
+                    let r = b.commit(d);
+                    Ok((b, r))
+                })
+                .await?;
+                batch = Some(b);
+                let r = match r {
+                    Ok(()) => match self.spool(&mut reader.nar()).await {
+                        Ok((file, _)) => {
+                            let roots = Arc::clone(&self.roots);
+                            blocking(&self.daemon, move |d| {
+                                add::add_nar_repair(d, &roots, info, file, opt)
+                            })
+                            .await
+                        }
+                        Err(e) => Err(e),
+                    },
+                    Err(e) => Err(e),
+                };
+                if let Err(e) = r {
+                    failed = Some(e);
+                    break;
+                }
+                continue;
+            }
+            let d = Arc::clone(&self.daemon);
+            let roots = Arc::clone(&self.roots);
+            let mut b = batch.take().unwrap_or_default();
+            let (b, r) = add::with_stream(&mut reader.nar(), move |r| {
+                let res = b.add(&d, &roots, info, r);
+                Ok((b, res))
+            })
+            .await?;
+            batch = Some(b);
+            if let Err(e) = r {
+                failed = Some(e);
+                break;
+            }
+        }
+        // What was added before a failure stays added, as upstream.
+        let committed = match batch {
+            Some(mut b) => blocking(&self.daemon, move |d| b.commit(d)).await,
+            None => Ok(()),
+        };
+        if committed.is_ok() {
+            self.lease_record(added, false).await;
+        }
+        match failed {
+            Some(e) => Err(e),
+            None => committed,
+        }
+    }
+
     /// `addToStore(info, nar, repair, checkSigs)` for one path, streaming
     /// the NAR from `nar`.
     /// With `check_sigs` and `require-sigs`, `info` needs a signature by
@@ -308,9 +445,13 @@ impl Session {
     /// upstream's parse of it.
     fn check_sigs(&self, info: &ValidPathInfo, check_sigs: bool) -> OpResult<()> {
         self.check_ca_method(info.info.ca.as_ref().map(|ca| ca.method))?;
+        // `checkSignatures` logs a false content-address claim for the
+        // client (`isContentAddressed`).
         if check_sigs
             && self.settings.require_sigs
-            && !keys::path_info_is_trusted(self.daemon.store_dir(), &self.keys(), info)
+            && !log::lines_into(log::op_lines().as_ref(), || {
+                keys::path_info_is_trusted(self.daemon.store_dir(), &self.keys(), info)
+            })
         {
             return Err(OpError::new(format!(
                 "cannot add path '{}' because it lacks a signature by a trusted key",
@@ -669,7 +810,13 @@ impl OpHandler for Session {
     async fn find_roots(&mut self, cx: &OpContext) -> OpResult<Roots> {
         let censor = !cx.trusted;
         let settings = Arc::clone(&self.settings);
-        blocking(&self.daemon, move |d| gc::find_roots(d, &settings, censor)).await
+        // `cannot read potential root …` and the like reach the client, as
+        // upstream's `printInfo` in its worker (concern 76).
+        log::with_lines(
+            &cx.logger,
+            blocking(&self.daemon, move |d| gc::find_roots(d, &settings, censor)),
+        )
+        .await
     }
 
     async fn query_deriver(
@@ -696,7 +843,7 @@ impl OpHandler for Session {
             use_substitutes: s.use_substitutes,
             overrides: s.overrides.into_iter().collect(),
         };
-        let session = apply_client_options(&self.daemon.settings, &opts, cx.trusted);
+        let session = apply_client_options(&self.base, &opts, cx.trusted);
         for i in session.ignored.iter().filter(|i| i.warn_client()) {
             cx.logger.warn(&i.message()).await;
         }
@@ -704,7 +851,7 @@ impl OpHandler for Session {
         Ok(())
     }
 
-    async fn collect_garbage(&mut self, _: &OpContext, opts: GcOptions) -> OpResult<GcResults> {
+    async fn collect_garbage(&mut self, cx: &OpContext, opts: GcOptions) -> OpResult<GcResults> {
         let settings = Arc::clone(&self.settings);
         let daemon = Arc::clone(&self.daemon);
         // Blocking: the whole run happens on one blocking thread. CAS
@@ -712,15 +859,27 @@ impl OpHandler for Session {
         // and runs after the reply, in the background (concern 79); it is
         // reported in the daemon's log and `<state>/cas/last-compaction`,
         // apart from `bytesFreed`.
+        // The GC's lines (`finding garbage collector roots...`, `deleting
+        // '…'`, …) and warnings reach the client as it runs, as upstream's
+        // `printInfo` in the daemon's worker (concern 76).
+        let cap = Captured::default();
+        let live = log::LiveForward::start(&cap, &cx.logger);
+        let cap2 = Arc::clone(&cap);
         let r = blocking(&self.daemon, move |d| {
-            let (r, cas) = gc::collect_garbage(d, &settings, opts)?;
-            if let Some(req) = cas {
-                gc::schedule_compaction(&daemon, req);
-            }
-            Ok(r)
+            log::capture(&cap2, || {
+                let (r, cas) = gc::collect_garbage(d, &settings, opts)?;
+                if let Some(req) = cas {
+                    gc::schedule_compaction(&daemon, req);
+                }
+                Ok(r)
+            })
         })
-        .await?;
-        Ok(r)
+        .await;
+        live.finish().await;
+        for line in log::drain(&cap) {
+            log::send_line(&cx.logger, &line).await;
+        }
+        r
     }
 
     async fn query_substitutable_path_info(
@@ -1001,29 +1160,11 @@ impl OpHandler for Session {
 
     async fn add_to_store_nar(
         &mut self,
-        _: &OpContext,
+        cx: &OpContext,
         req: AddToStoreNarRequest,
         payload: &mut Payload<'_>,
     ) -> OpResult<()> {
-        let path = req.info.path.clone();
-        if let Some(l) = self.peer.as_ref().and_then(|p| p.lent()) {
-            l.try_charge(req.info.info.nar_size).map_err(OpError::new)?;
-        }
-        if req.repair {
-            self.check_sigs(&req.info, !req.dont_check_sigs)?;
-            let (file, _) = self.spool(payload).await?;
-            let roots = Arc::clone(&self.roots);
-            let opt = crate::optimise::auto_optimise(&self.settings);
-            blocking(&self.daemon, move |d| {
-                add::add_nar_repair(d, &roots, req.info, file, opt)
-            })
-            .await?;
-        } else {
-            self.add_one_nar(req.info, !req.dont_check_sigs, payload)
-                .await?;
-        }
-        self.lease_record(vec![path], false).await;
-        Ok(())
+        log::with_lines(&cx.logger, self.add_to_store_nar_inner(req, payload)).await
     }
 
     async fn query_missing(
@@ -1091,90 +1232,11 @@ impl OpHandler for Session {
         req: AddMultipleToStoreRequest,
         payload: &mut Payload<'_>,
     ) -> OpResult<()> {
-        let limits = ReadLimits {
-            max_string: cx.wire.max_string_len,
-            max_total: 256 << 20,
-        };
-        let mut reader = AddMultipleToStoreReader::new(payload, cx.store_dir().clone(), limits);
-        let opt = crate::optimise::auto_optimise(&self.settings);
-        let mut batch = Some(add::AddBatch::new(opt));
-        let mut failed = None;
-        let mut added = Vec::new();
-        loop {
-            let info = match reader.next().await.map_err(op_err) {
-                Ok(Some(i)) => i,
-                Ok(None) => break,
-                Err(e) => {
-                    failed = Some(e);
-                    break;
-                }
-            };
-            if let Err(e) = self.check_sigs(&info, !req.dont_check_sigs) {
-                failed = Some(e);
-                break;
-            }
-            if let Some(l) = self.peer.as_ref().and_then(|p| p.lent()) {
-                if let Err(e) = l.try_charge(info.info.nar_size) {
-                    failed = Some(OpError::new(e));
-                    break;
-                }
-                added.push(info.path.clone());
-            }
-            if req.repair {
-                // Path by path, as upstream (`Store::addMultipleToStore`
-                // → `addToStore(…, repair, …)`), after the batch so far.
-                let mut b = batch.take().unwrap_or_default();
-                let (b, r) = blocking(&self.daemon, move |d| {
-                    let r = b.commit(d);
-                    Ok((b, r))
-                })
-                .await?;
-                batch = Some(b);
-                let r = match r {
-                    Ok(()) => match self.spool(&mut reader.nar()).await {
-                        Ok((file, _)) => {
-                            let roots = Arc::clone(&self.roots);
-                            blocking(&self.daemon, move |d| {
-                                add::add_nar_repair(d, &roots, info, file, opt)
-                            })
-                            .await
-                        }
-                        Err(e) => Err(e),
-                    },
-                    Err(e) => Err(e),
-                };
-                if let Err(e) = r {
-                    failed = Some(e);
-                    break;
-                }
-                continue;
-            }
-            let d = Arc::clone(&self.daemon);
-            let roots = Arc::clone(&self.roots);
-            let mut b = batch.take().unwrap_or_default();
-            let (b, r) = add::with_stream(&mut reader.nar(), move |r| {
-                let res = b.add(&d, &roots, info, r);
-                Ok((b, res))
-            })
-            .await?;
-            batch = Some(b);
-            if let Err(e) = r {
-                failed = Some(e);
-                break;
-            }
-        }
-        // What was added before a failure stays added, as upstream.
-        let committed = match batch {
-            Some(mut b) => blocking(&self.daemon, move |d| b.commit(d)).await,
-            None => Ok(()),
-        };
-        if committed.is_ok() {
-            self.lease_record(added, false).await;
-        }
-        match failed {
-            Some(e) => Err(e),
-            None => committed,
-        }
+        log::with_lines(
+            &cx.logger,
+            self.add_multiple_to_store_inner(cx, req, payload),
+        )
+        .await
     }
 
     async fn add_build_log(

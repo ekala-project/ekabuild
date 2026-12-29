@@ -100,6 +100,7 @@
 //! 12. Continue past undeletable paths (#83), and never ignore directory
 //!     read errors while finding roots (#754).
 
+pub mod clientlog;
 pub mod collect;
 pub mod error;
 pub mod fsutil;

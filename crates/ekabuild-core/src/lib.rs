@@ -39,3 +39,18 @@ pub use path_info::{UnkeyedValidPathInfo, ValidPathInfo};
 pub use realisation::{DrvOutput, Realisation, UnkeyedRealisation};
 pub use signature::Signature;
 pub use store_path::{StoreDir, StorePath};
+
+/// Upstream `renderSize` (`nix:src/libutil/util.cc`): one decimal and a
+/// binary unit, e.g. `0.0 KiB`, `1.5 MiB` (bytes show as KiB).
+pub fn render_size(value: i64) -> String {
+    const UNITS: [char; 9] = [' ', 'K', 'M', 'G', 'T', 'P', 'E', 'Z', 'Y'];
+    let mut unit = 0;
+    let mut abs = value.unsigned_abs();
+    while abs > 1024 && unit < UNITS.len() - 1 {
+        unit += 1;
+        abs /= 1024;
+    }
+    let power = unit.max(1);
+    let v = value as f64 / 1024f64.powi(power as i32);
+    format!("{v:.1} {}iB", UNITS[power])
+}

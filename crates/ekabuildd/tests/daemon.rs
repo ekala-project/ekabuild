@@ -159,8 +159,29 @@ async fn errors_are_framed_like_upstream() {
         method: ContentAddressMethod::Flat,
         hash: Hash::compute(HashAlgo::Sha256, b"x"),
     });
-    let e = c.call_framed(&nar_req(info), &nar).await.unwrap_err();
-    assert!(e.msg.contains("claims to be content-addressed"), "{e:?}");
+    let ca_path = info.path.clone();
+    c.call(&set_options(&[])).await.unwrap();
+    c.send(&nar_req(info)).await;
+    ekabuild_wire::aio::write_framed(&mut c.w, &nar, 4096)
+        .await
+        .unwrap();
+    let (msgs, e) = c.messages().await;
+    // `LocalStore::addValidPath`, after `isContentAddressed`'s `printError`
+    // line (concern 18).
+    let shown = d.store_dir.display(&ca_path);
+    assert_eq!(
+        e.unwrap().msg,
+        format!(
+            "cannot add path '{shown}' to the Nix store because it claims to be content-addressed but isn't"
+        )
+    );
+    assert!(
+        msgs.contains(&ekabuild_wire::daemon::StderrMessage::Next(format!(
+            "warning: path '{shown}' claims to be content-addressed but isn't\n"
+        ))),
+        "{msgs:?}"
+    );
+    assert!(!c.is_valid(&ca_path).await);
 
     // A reference that is not valid.
     let mut info = info_for(input_addressed("dangling"), &nar);
@@ -461,6 +482,86 @@ async fn stdio_serves_a_relocated_store() {
     assert!(remote.join("nix/var/nix/ekabuild/db").is_dir());
     assert!(remote.join("nix/var/log/nix/drvs").is_dir());
     assert!(!base.join("main-ekabuild").exists());
+}
+
+/// Concern 151: two `--stdio` sessions on one relocated store with
+/// different session-scoped settings (here `require-sigs`, as a store URI
+/// parameter) run at the same time, on one shared server, each with its
+/// own settings, as two upstream `nix-daemon --stdio` processes would.
+#[tokio::test(flavor = "multi_thread")]
+async fn stdio_sessions_with_different_options_run_concurrently() {
+    let dir = ekabuild_store::testutil::TestDir::new().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    std::fs::create_dir_all(base.join("etc")).unwrap();
+    let remote = base.join("remote");
+    let spawn = |uri: String| {
+        tokio::process::Command::new(env!("CARGO_BIN_EXE_ekabuildd"))
+            .args(["--coexistence", "isolated", "--stdio", "--store", &uri])
+            .args(["--option", "keep-failed", "true"])
+            .env_clear()
+            .env("NIX_CONF_DIR", base.join("etc"))
+            .env("NIX_STATE_DIR", base.join("main-state"))
+            .env("EKABUILD_STATE_DIR", base.join("main-ekabuild"))
+            .env("NIX_USER_CONF_FILES", "")
+            .env("NIX_DAEMON_SOCKET_PATH", base.join("no-socket"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap()
+    };
+    let store_dir = ekabuild_core::StoreDir::default();
+    let v = WorkerVersion {
+        number: VersionNumber::new(1, 37),
+        features: BTreeSet::new(),
+    };
+    let run = async {
+        let mut a = spawn(format!("{}?require-sigs=false", remote.display()));
+        let (ar, aw) = (a.stdout.take().unwrap(), a.stdin.take().unwrap());
+        let mut ca = Client::handshake_over(ar, aw, &v, store_dir.clone()).await;
+        // While A is connected, B (other settings) is served too: before,
+        // it waited for A's server to exit (up to 300 s).
+        let mut b = spawn(remote.display().to_string());
+        let (br, bw) = (b.stdout.take().unwrap(), b.stdin.take().unwrap());
+        let mut cb = Client::handshake_over(br, bw, &v, store_dir.clone()).await;
+        let add = |name: &str| {
+            let nar = file_nar(name.as_bytes(), false);
+            let req = Request::AddToStoreNar(AddToStoreNarRequest {
+                info: info_for(input_addressed(name), &nar),
+                repair: false,
+                dont_check_sigs: false,
+            });
+            (req, nar)
+        };
+        let (req, nar) = add("unsigned-b");
+        let e = cb.call_framed(&req, &nar).await.unwrap_err();
+        assert!(
+            e.msg.contains("lacks a signature by a trusted key"),
+            "{e:?}"
+        );
+        let (req, nar) = add("unsigned-a");
+        ca.call_framed(&req, &nar).await.unwrap();
+        assert!(ca.is_valid(&input_addressed("unsigned-a")).await);
+        assert!(cb.is_valid(&input_addressed("unsigned-a")).await);
+        assert!(!cb.is_valid(&input_addressed("unsigned-b")).await);
+        drop(ca);
+        drop(cb);
+        assert!(a.wait().await.unwrap().success());
+        assert!(b.wait().await.unwrap().success());
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(120), run)
+        .await
+        .expect("sessions with different options were serialised");
+    // One shared server for both.
+    let socks: Vec<_> = std::fs::read_dir(remote.join("nix/var/nix/ekabuild"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            let n = e.file_name().to_string_lossy().into_owned();
+            n.starts_with("stdio-") && n.ends_with(".lock")
+        })
+        .collect();
+    assert_eq!(socks.len(), 1, "{socks:?}");
 }
 
 /// `repair` on `AddToStore`, `AddToStoreNar` and `AddMultipleToStore`

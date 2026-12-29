@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use ekabuild_core::{StoreDir, StorePath};
 use rustix::fs::{FlockOperation, flock};
-use tracing::{debug, info};
+use tracing::debug;
 
 use crate::error::{Errno, GcError, errno_is};
 use crate::paths::parse_store_path;
@@ -87,7 +87,10 @@ pub fn find_temp_roots(
         match flock(&file, FlockOperation::NonBlockingLockExclusive) {
             Ok(()) => {
                 if stale == StaleTempRoots::Remove && same_inode(&file, &path)? {
-                    info!("removing stale temporary roots file '{}'", path.display());
+                    crate::print_info!(
+                        "removing stale temporary roots file \"{}\"",
+                        path.display()
+                    );
                     let _ = fs::remove_file(&path);
                     file.write_all(b"d")
                         .map_err(|e| GcError::io_path("writing", &path, e))?;

@@ -690,3 +690,79 @@ async fn repair_reregisters_a_substitute_with_other_contents() {
         .await;
     assert!(matches!(r.unwrap(), Response::Bool(false)), "{log}");
 }
+
+/// More substitutions in one request than tokio's blocking pool has
+/// threads (512): each substitution runs on a blocking thread and needs
+/// further blocking work (the narinfo cache, the cache's file reads, the
+/// sink), so when every blocking thread held a waiting substitution, the
+/// daemon hung forever with no download in flight (concern 263: the
+/// nixpkgs difftest's 532 input derivations). The scheduler now bounds
+/// concurrent substitutions by `max-substitution-jobs`.
+/// `QueryValidPaths(substitute)` had the same pattern (one blocking task
+/// per path) and now substitutes `max-substitution-jobs` at a time; with
+/// this fast `file://` cache it did not hang unbounded, so its part
+/// checks only that the bounded version substitutes everything.
+#[tokio::test(flavor = "multi_thread")]
+async fn more_substitutions_than_blocking_threads() {
+    const N: usize = 600;
+    let cache = Cache::new();
+    let d = Daemon::start(&["--force-trusted"], "");
+    let sd = d.store_dir.clone();
+    cache.init(&sd);
+    let paths: Vec<StorePath> = (0..N)
+        .map(|i| {
+            let h = sha256(format!("many-{i}").as_bytes());
+            let base = format!("{}-many-{i}", nix32::encode(&h.digest()[..20]));
+            let p = StorePath::from_base_name(&base).unwrap();
+            let nar = file_nar(format!("contents {i}").as_bytes(), false);
+            cache.publish(&sd, info(&p, &nar, &[]), &nar, true, Compression::None);
+            p
+        })
+        .collect();
+    let mut c = d.connect().await;
+    c.call(&use_cache(&cache, &[])).await.unwrap();
+    let req = Request::BuildPathsWithResults(BuildPathsRequest {
+        paths: paths.iter().cloned().map(DerivedPath::Opaque).collect(),
+        mode: BuildMode::Normal,
+    });
+    let resp = tokio::time::timeout(std::time::Duration::from_secs(120), c.call(&req))
+        .await
+        .expect("substitution of 600 paths hung")
+        .unwrap();
+    let Response::KeyedBuildResults(rs) = resp else {
+        panic!()
+    };
+    assert_eq!(rs.len(), N);
+    for r in &rs {
+        match &r.result.outcome {
+            BuildOutcome::Success(s) => assert_eq!(s.status, BuildSuccessStatus::Substituted),
+            f => panic!("{f:?}"),
+        }
+    }
+
+    // `QueryValidPaths` with `substitute`, the same number of paths.
+    let more: Vec<StorePath> = (0..N)
+        .map(|i| {
+            let h = sha256(format!("more-{i}").as_bytes());
+            let base = format!("{}-more-{i}", nix32::encode(&h.digest()[..20]));
+            let p = StorePath::from_base_name(&base).unwrap();
+            let nar = file_nar(format!("more {i}").as_bytes(), false);
+            cache.publish(&sd, info(&p, &nar, &[]), &nar, true, Compression::None);
+            p
+        })
+        .collect();
+    let resp = tokio::time::timeout(
+        std::time::Duration::from_secs(120),
+        c.call(&Request::QueryValidPaths(QueryValidPathsRequest {
+            paths: more.iter().cloned().collect(),
+            substitute: true,
+        })),
+    )
+    .await
+    .expect("QueryValidPaths(substitute) of 600 paths hung")
+    .unwrap();
+    let Response::PathSet(valid) = resp else {
+        panic!()
+    };
+    assert_eq!(valid.len(), N);
+}

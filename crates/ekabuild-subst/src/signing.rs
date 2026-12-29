@@ -155,7 +155,10 @@ pub fn is_content_addressed(store_dir: &StoreDir, info: &ValidPathInfo) -> bool 
             .is_ok_and(|p| p == info.path)
     };
     if !res {
+        // `printError`: a plain line at `lvlError` for the client being
+        // served (`nix_verbosity`, see `ekabuild_gc::clientlog`).
         error!(
+            nix_verbosity = 0u64,
             "warning: path '{}' claims to be content-addressed but isn't",
             store_dir.display(&info.path)
         );

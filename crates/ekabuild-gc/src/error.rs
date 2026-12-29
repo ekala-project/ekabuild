@@ -47,10 +47,14 @@ pub enum GcError {
     /// runs as root and only logs `cannot read potential root`.
     #[error("{}", unreadable_message(.0))]
     UnreadableRoots(Vec<crate::roots::UnreadableRoot>),
-    /// Deleting a path failed (and `ignore_delete_failure` is off).
-    #[error("deleting '{path}': {source}")]
+    /// Deleting a path failed (and `ignore_delete_failure` is off). The
+    /// message is the failure's; upstream adds the trace
+    /// [`GcError::trace`] (`While deleting store path "…"`).
+    #[error("{source}")]
     Delete {
         path: String,
+        /// A store path (else other garbage in the store dir).
+        known: bool,
         #[source]
         source: BoxError,
     },
@@ -73,6 +77,18 @@ fn unreadable_message(v: &[crate::roots::UnreadableRoot]) -> String {
 }
 
 impl GcError {
+    /// Upstream's trace on the error, if any (`deleteStorePath`).
+    pub fn trace(&self) -> Option<String> {
+        match self {
+            Self::Delete { path, known, .. } => Some(if *known {
+                format!("While deleting store path \"{path}\"")
+            } else {
+                format!("While deleting garbage in store directory \"{path}\"")
+            }),
+            _ => None,
+        }
+    }
+
     pub(crate) fn io(context: impl Into<String>, source: io::Error) -> Self {
         Self::Io {
             context: context.into(),

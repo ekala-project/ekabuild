@@ -152,21 +152,10 @@ fn open_daemon(
             Err(e) => return Err(format!("setting '{k}': {e}").into()),
         }
     }
-    // Store URI parameters (`--stdio --store URI?k=v`) override nix.conf.
-    let mut read_only = false;
-    for (k, v) in store_settings {
-        // `LocalStoreConfig::readOnly` (`nix:src/libstore/include/nix/store/local-store.hh`).
-        if k == "read-only" {
-            read_only = ekabuild_config::settings::parse_bool(k, v)
-                .map_err(|e| format!("store setting '{k}': {e}"))?;
-            continue;
-        }
-        match loaded.settings.set(k, v) {
-            Ok(Some(_)) => {}
-            Ok(None) => eprintln!("warning: unknown store setting '{k}'"),
-            Err(e) => return Err(format!("store setting '{k}': {e}").into()),
-        }
-    }
+    // Store URI parameters (`--store URI?k=v`) override nix.conf.
+    let store_params = crate::store_uri::apply_store_params(&mut loaded.settings, store_settings)?;
+    let read_only = store_params.read_only;
+    crate::store_uri::check_symlinked_store(&loaded.settings, &paths)?;
     // A relocated ("chroot") store served with `--stdio --store /root`,
     // typically a remote builder's: `auto` means `isolated`. Nothing else
     // owns that root, and the auto policy, which looks for a C++ daemon to
@@ -279,7 +268,8 @@ fn open_daemon(
     // per-build cgroups' `subtree_control` (concern 200).
     let hold = args.stdio || args.stdio_server;
     let uids = crate::build_ops::uid_broker(&loaded.settings, userns_fd, hold, state)?;
-    let daemon = Daemon::new(store, paths, loaded.settings, tmp, subst);
+    let mut daemon = Daemon::new(store, paths, loaded.settings, tmp, subst);
+    daemon.ignore_gc_delete_failure = store_params.ignore_gc_delete_failure;
     let _ = daemon.uid_broker.set(uids);
     // `gc-reserved-space` (concern 202), as upstream's `LocalStore` does.
     crate::gc::reserve_space(&daemon);
@@ -463,7 +453,7 @@ async fn run_socket(
     // as upstream's `nix-daemon --store` does (the socket stays the
     // daemon's: `NIX_DAEMON_SOCKET_PATH` or the global state dir's).
     let mut store_settings = Vec::new();
-    if let Some(uri) = &args.store
+    if let Some(uri) = &crate::store_uri::served_store(args, &paths)?
         && uri.split('?').next() != Some("auto")
     {
         match parse_stdio_store(uri)? {
@@ -528,6 +518,7 @@ async fn run_socket(
             daemon,
             force,
             Arc::clone(&activity),
+            args.stdio_server,
         )));
     }
     eprintln!(
@@ -596,7 +587,7 @@ async fn run_socket(
 /// relocates them), for `--peer-id` and `--rotate-peer-key`.
 pub(crate) fn daemon_paths(args: &Args) -> Result<NixPaths, BoxError> {
     let mut paths = NixPaths::from_env()?;
-    if let Some(uri) = &args.store
+    if let Some(uri) = &crate::store_uri::served_store(args, &paths)?
         && uri.split('?').next() != Some("auto")
         && let StdioStore::Local { root, params } = parse_stdio_store(uri)?
     {
@@ -675,6 +666,7 @@ async fn accept_loop(
     daemon: Arc<Daemon>,
     force: Option<bool>,
     activity: Arc<Activity>,
+    stdio_server: bool,
 ) {
     loop {
         let stream = match listener.accept().await {
@@ -694,7 +686,7 @@ async fn accept_loop(
         let daemon = Arc::clone(&daemon);
         tokio::spawn(async move {
             let _counted = counted;
-            if let Err(e) = handle_connection(stream, daemon, force).await {
+            if let Err(e) = handle_connection(stream, daemon, force, stdio_server).await {
                 eprintln!("error processing connection: {e}");
             }
         });
@@ -725,20 +717,31 @@ async fn authorize(daemon: &Daemon, stream: &UnixStream) -> Result<bool, BoxErro
 }
 
 async fn handle_connection(
-    stream: UnixStream,
+    mut stream: UnixStream,
     daemon: Arc<Daemon>,
     force: Option<bool>,
+    stdio_server: bool,
 ) -> Result<(), BoxError> {
     let trusted = match force {
         Some(t) => t,
         None => authorize(&daemon, &stream).await?,
+    };
+    // A shared `--stdio` server's session first says which settings it
+    // has of its own (concern 151).
+    let base = if stdio_server {
+        let opts = tokio::time::timeout(Duration::from_secs(30), read_session_options(&mut stream))
+            .await
+            .map_err(|_| "timed out reading the session's options")??;
+        Some(session_base(&daemon.settings, &opts))
+    } else {
+        None
     };
     let hangup = {
         use std::os::fd::AsFd as _;
         ekabuild_wire::daemon::HangupWatch::new(stream.as_fd())
     };
     let (r, w) = stream.into_split();
-    serve_watched(r, w, daemon, trusted, None, hangup).await
+    serve_session(r, w, daemon, trusted, None, hangup, base).await
 }
 
 /// One session (`processConnection`); also each peer stream
@@ -768,6 +771,24 @@ pub(crate) async fn serve_watched<R, W>(
     trusted: bool,
     peer: Option<Arc<PeerSession>>,
     hangup: Option<ekabuild_wire::daemon::HangupWatch>,
+) -> Result<(), BoxError>
+where
+    R: AsyncRead + Send + Unpin + 'static,
+    W: AsyncWrite + Send + Unpin + 'static,
+{
+    serve_session(r, w, daemon, trusted, peer, hangup, None).await
+}
+
+/// [`serve_watched`], the session's settings starting from `base` when
+/// given ([`Session::with_base`]).
+async fn serve_session<R, W>(
+    r: R,
+    w: W,
+    daemon: Arc<Daemon>,
+    trusted: bool,
+    peer: Option<Arc<PeerSession>>,
+    hangup: Option<ekabuild_wire::daemon::HangupWatch>,
+    base: Option<ekabuild_config::DaemonSettings>,
 ) -> Result<(), BoxError>
 where
     R: AsyncRead + Send + Unpin + 'static,
@@ -815,7 +836,10 @@ where
         .has_feature(crate::cas_ops::FEATURE_EKABUILD_CAS);
     let mut session = match peer {
         Some(p) => Session::for_peer(Arc::clone(&daemon), p),
-        None => Session::new(Arc::clone(&daemon)),
+        None => match base {
+            Some(b) => Session::with_base(Arc::clone(&daemon), b),
+            None => Session::new(Arc::clone(&daemon)),
+        },
     };
     let res = serve_connection(conn, &mut session).await;
     if cas_peer {
@@ -911,16 +935,13 @@ fn parse_stdio_store(uri: &str) -> Result<StdioStore, String> {
 }
 
 /// The store a `--stdio` session serves, as given.
-fn stdio_uri(args: &Args, paths: &NixPaths) -> String {
-    args.store
-        .clone()
-        .or_else(|| paths.nix_remote.clone().filter(|s| !s.is_empty()))
-        .unwrap_or_else(|| "auto".to_owned())
+fn stdio_uri(args: &Args, paths: &NixPaths) -> Result<String, BoxError> {
+    Ok(crate::store_uri::served_store(args, paths)?.unwrap_or_else(|| "auto".to_owned()))
 }
 
 /// What the `--stdio` session should serve.
 async fn stdio_target(args: &Args, paths: &NixPaths) -> Result<StdioStore, BoxError> {
-    let uri = stdio_uri(args, paths);
+    let uri = stdio_uri(args, paths)?;
     if uri.split('?').next() == Some("auto") {
         let s = &paths.daemon_socket;
         return Ok(if UnixStream::connect(s).await.is_ok() {
@@ -977,18 +998,24 @@ async fn run_stdio(args: &Args, mut paths: NixPaths) -> Result<(), BoxError> {
                 .map_err(|e| format!("cannot connect to daemon at '{}': {e}", socket.display()))?;
             return forward_stdio(sock, untrusted).await;
         }
-        StdioStore::Local { root, params } => {
-            let relocated = root.is_some();
-            let store_settings = relocate_local(&mut paths, root, params)?;
-            if relocated {
-                // Concurrent sessions on one relocated store share one
-                // daemon (concern 87), as upstream's processes share the
-                // SQLite store.
-                let sock = shared_server(args, &paths).await?;
-                return forward_stdio(sock, untrusted).await;
-            }
-            store_settings
+        StdioStore::Local {
+            root: Some(root),
+            params,
+        } => {
+            // Concurrent sessions on one relocated store share one
+            // daemon (concern 87), as upstream's processes share the
+            // SQLite store; each session brings its own session-scoped
+            // settings (concern 151).
+            let root = std::path::absolute(&root)?;
+            let split = split_stdio_options(&args.options, &params)?;
+            relocate_local(&mut paths, Some(root.clone()), params)?;
+            let server_uri = local_store_uri(&root, &split.server_params);
+            let mut sock = shared_server(args, &paths, &server_uri, &split.server_options).await?;
+            sock.write_all(&encode_session_options(&split.session))
+                .await?;
+            return forward_stdio(sock, untrusted).await;
         }
+        StdioStore::Local { root: None, params } => relocate_local(&mut paths, None, params)?,
     };
     let daemon = open_daemon_async_with(args, paths, None, None, store_settings).await?;
     // Nobody to authenticate on a pipe: trusted unless forced
@@ -1048,14 +1075,32 @@ fn put_string(out: &mut Vec<u8>, s: &[u8]) {
 /// at a time, so the first session spawns `ekabuildd --stdio-server` on a
 /// private socket in the store's ekabuild state dir and every session
 /// forwards to it, as `--stdio` does to a daemon socket. The server
-/// exits when it has had no session for a few seconds. One server serves
-/// each distinct store URI and option set (its settings are the store's).
-async fn shared_server(args: &Args, paths: &NixPaths) -> Result<UnixStream, BoxError> {
-    let uri = stdio_uri(args, paths);
+/// exits when it has had no session for a few seconds.
+///
+/// One server serves each root, `--coexistence`, `--config-profile` and
+/// set of *daemon-wide* settings (`uri` and `options`, see
+/// [`split_stdio_options`]); sessions that differ only in session-scoped
+/// settings share it and run concurrently, each with its own settings
+/// (concern 151).
+async fn shared_server(
+    args: &Args,
+    paths: &NixPaths,
+    uri: &str,
+    options: &[(String, String)],
+) -> Result<UnixStream, BoxError> {
+    let uri = uri.to_owned();
     let key = {
         let mut h = blake3::Hasher::new();
+        // `v2`: sessions send their options first (concern 151).
+        h.update(b"v2\0");
         h.update(uri.as_bytes());
-        h.update(format!("\0{:?}\0{:?}", args.coexistence, args.options).as_bytes());
+        h.update(
+            format!(
+                "\0{:?}\0{:?}\0{:?}",
+                args.coexistence, args.config_profile, options
+            )
+            .as_bytes(),
+        );
         h.finalize().to_hex()[..16].to_owned()
     };
     let dir = paths.ekabuild_state_dir.clone();
@@ -1108,7 +1153,7 @@ async fn shared_server(args: &Args, paths: &NixPaths) -> Result<UnixStream, BoxE
             ekabuild_config::LoadProfile::Upstream => "upstream",
             ekabuild_config::LoadProfile::System => "system",
         });
-    for (k, v) in &args.options {
+    for (k, v) in options {
         cmd.args(["--option", k, v]);
     }
     // Detached from the session: its own process group, no stdio of
@@ -1154,6 +1199,169 @@ async fn shared_server(args: &Args, paths: &NixPaths) -> Result<UnixStream, BoxE
         tokio::time::sleep(step).await;
         step = (step * 2).min(Duration::from_millis(20));
     }
+}
+
+/// Settings a `--stdio` session on a shared relocated-store server may
+/// have of its own (concern 151): those ekabuildd reads per session or per
+/// build request (`Session::settings`, `build_ops::job_settings`), as a
+/// trusted client's `SetOptions` overrides would set them. Every other
+/// setting is daemon-wide (read when the server starts: `system-features`,
+/// `max-jobs`, `cores`, `system`, `extra-platforms`, cgroups, the
+/// substituter pool's transfer settings, `experimental-features`, …), so
+/// sessions that differ in one still get separate servers, which take
+/// turns on the store (Decision 22: one scheduler and pool per store).
+const SESSION_SCOPED_SETTINGS: &[&str] = &[
+    "allow-new-privileges",
+    "allowed-impure-host-deps",
+    "build-dir",
+    "builders",
+    "diff-hook",
+    "fallback",
+    "filter-syscalls",
+    "hashed-mirrors",
+    "impure-env",
+    "keep-derivations",
+    "keep-failed",
+    "keep-going",
+    "keep-outputs",
+    "max-silent-time",
+    "post-build-hook",
+    "pre-build-hook",
+    "require-sigs",
+    "run-diff-hook",
+    "sandbox",
+    "sandbox-build-dir",
+    "sandbox-dev-shm-size",
+    "sandbox-fallback",
+    "sandbox-paths",
+    "secret-key-files",
+    "substitute",
+    "substituters",
+    "timeout",
+    "trusted-public-keys",
+    "trusted-substituters",
+];
+
+/// Whether `name` (any alias, `extra-` form) is in
+/// [`SESSION_SCOPED_SETTINGS`].
+fn session_scoped(name: &str) -> bool {
+    ekabuild_config::settings::resolve(name)
+        .is_some_and(|(info, _)| SESSION_SCOPED_SETTINGS.contains(&info.name))
+}
+
+/// A relocated `--stdio` session's settings, split.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct StdioOptions {
+    /// Daemon-wide `--option`s: the server's command line.
+    server_options: Vec<(String, String)>,
+    /// Daemon-wide store URI parameters: the server's `--store`.
+    server_params: std::collections::BTreeMap<String, String>,
+    /// The session's own settings, `--option`s then URI parameters (the
+    /// precedence of [`open_daemon`]).
+    session: Vec<(String, String)>,
+}
+
+/// Splits `--option`s and store URI parameters into daemon-wide and
+/// session-scoped ones; a session-scoped value that does not parse fails
+/// here, as it fails `nix-daemon --stdio` at startup.
+fn split_stdio_options(
+    options: &[(String, String)],
+    params: &std::collections::BTreeMap<String, String>,
+) -> Result<StdioOptions, BoxError> {
+    let mut out = StdioOptions::default();
+    let mut check = ekabuild_config::DaemonSettings::default();
+    for (k, v) in options {
+        if session_scoped(k) {
+            check.set(k, v).map_err(|e| format!("setting '{k}': {e}"))?;
+            out.session.push((k.clone(), v.clone()));
+        } else {
+            out.server_options.push((k.clone(), v.clone()));
+        }
+    }
+    for (k, v) in params {
+        if session_scoped(k) {
+            check
+                .set(k, v)
+                .map_err(|e| format!("store setting '{k}': {e}"))?;
+            out.session.push((k.clone(), v.clone()));
+        } else {
+            out.server_params.insert(k.clone(), v.clone());
+        }
+    }
+    Ok(out)
+}
+
+/// `root?k=v&…`, percent-encoded as [`parse_stdio_store`] decodes it.
+fn local_store_uri(root: &Path, params: &std::collections::BTreeMap<String, String>) -> String {
+    fn enc(s: &str) -> String {
+        let mut o = String::new();
+        for b in s.bytes() {
+            if b.is_ascii_alphanumeric() || b"-_.~/".contains(&b) {
+                o.push(char::from(b));
+            } else {
+                o.push_str(&format!("%{b:02X}"));
+            }
+        }
+        o
+    }
+    let mut uri = root.to_string_lossy().into_owned();
+    for (i, (k, v)) in params.iter().enumerate() {
+        uri.push(if i == 0 { '?' } else { '&' });
+        uri.push_str(&enc(k));
+        uri.push('=');
+        uri.push_str(&enc(v));
+    }
+    uri
+}
+
+/// Starts every connection to a shared `--stdio` server (before the worker
+/// protocol): `"ekstdio1"`, then the session's settings as a count and
+/// name/value strings (worker-protocol framing).
+const SESSION_OPTIONS_MAGIC: u64 = u64::from_le_bytes(*b"ekstdio1");
+
+fn encode_session_options(opts: &[(String, String)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&SESSION_OPTIONS_MAGIC.to_le_bytes());
+    out.extend_from_slice(&(opts.len() as u64).to_le_bytes());
+    for (k, v) in opts {
+        put_string(&mut out, k.as_bytes());
+        put_string(&mut out, v.as_bytes());
+    }
+    out
+}
+
+async fn read_session_options(
+    r: &mut (impl AsyncRead + Unpin),
+) -> Result<Vec<(String, String)>, BoxError> {
+    if read_u64(r).await? != SESSION_OPTIONS_MAGIC {
+        return Err("not a --stdio session (no options preamble)".into());
+    }
+    let n = read_u64(r).await?;
+    if n > 4096 {
+        return Err("too many session options".into());
+    }
+    let mut out = Vec::new();
+    for _ in 0..n {
+        let k = String::from_utf8(read_string(r).await?)?;
+        let v = String::from_utf8(read_string(r).await?)?;
+        out.push((k, v));
+    }
+    Ok(out)
+}
+
+/// The server's settings with a session's own applied over them.
+fn session_base(
+    daemon: &ekabuild_config::DaemonSettings,
+    opts: &[(String, String)],
+) -> ekabuild_config::DaemonSettings {
+    let mut s = daemon.clone();
+    for (k, v) in opts {
+        // Checked by the session before it connected.
+        if let Err(e) = s.set(k, v) {
+            eprintln!("warning: session setting '{k}': {e}");
+        }
+    }
+    s
 }
 
 /// `forwardStdioConnection`: ferries bytes between stdio and the daemon
@@ -1332,6 +1540,59 @@ mod tests {
 
     /// A stored fence fd (or any other non-socket fd) among the inherited
     /// ones no longer stops the daemon (concern 56).
+    #[test]
+    fn stdio_options_split_by_scope() {
+        let opts = vec![
+            ("max-jobs".to_owned(), "4".to_owned()),
+            ("extra-substituters".to_owned(), "http://x".to_owned()),
+            ("build-timeout".to_owned(), "7".to_owned()),
+        ];
+        let params: std::collections::BTreeMap<String, String> = [
+            ("system-features", "kvm big"),
+            ("require-sigs", "false"),
+            ("read-only", "true"),
+        ]
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+        .collect();
+        let s = split_stdio_options(&opts, &params).unwrap();
+        assert_eq!(s.server_options, vec![("max-jobs".into(), "4".into())]);
+        assert_eq!(
+            s.session,
+            vec![
+                ("extra-substituters".into(), "http://x".into()),
+                ("build-timeout".into(), "7".into()),
+                ("require-sigs".into(), "false".into()),
+            ]
+        );
+        let uri = local_store_uri(Path::new("/r oot"), &s.server_params);
+        assert_eq!(uri, "/r oot?read-only=true&system-features=kvm%20big");
+        let StdioStore::Local { root, params } = parse_stdio_store(&uri).unwrap() else {
+            panic!()
+        };
+        assert_eq!(root.as_deref(), Some(Path::new("/r oot")));
+        assert_eq!(params, s.server_params);
+        // A bad session-scoped value fails the session, as upstream's
+        // process fails to start.
+        assert!(
+            split_stdio_options(
+                &[("require-sigs".into(), "maybe".into())],
+                &Default::default()
+            )
+            .is_err()
+        );
+        // The preamble round-trips.
+        let enc = encode_session_options(&s.session);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let got = rt.block_on(read_session_options(&mut &enc[..])).unwrap();
+        assert_eq!(got, s.session);
+        let base = session_base(&ekabuild_config::DaemonSettings::default(), &got);
+        assert!(!base.require_sigs);
+        assert_eq!(base.timeout, 7);
+    }
+
     #[test]
     fn activated_socket_inodes_match_proc_net_unix() {
         let dir = tempfile::tempdir().unwrap();

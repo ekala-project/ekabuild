@@ -971,8 +971,9 @@ async fn waiting_events_and_lock_sharing_across_modes() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn failures_are_not_retried_within_a_request() {
-    // f is wanted twice in one request (via a and b): one attempt.
+async fn failed_goals_are_shared_while_running_and_retried_after() {
+    // f is wanted twice in one request (via a and b) while it runs: one
+    // attempt.
     let w = World::new(1);
     let f = w.store.drv("f", &[], &[]);
     let a = w.store.drv("a", &[&f], &[]);
@@ -998,6 +999,29 @@ async fn failures_are_not_retried_within_a_request() {
         .finish()
         .await
         .unwrap();
+    assert_eq!(w.stats().started.lock().len(), 2);
+
+    // Within one request, b asks for f only after f failed for a (b's
+    // output check is slow): a fresh goal, so f is built again, as
+    // upstream's `Worker::removeGoal` drops a finished goal (concern 55).
+    let w = World::new(1);
+    let f = w.store.drv("f", &[], &[]);
+    let a = w.store.drv("a", &[&f], &[]);
+    let b = w.store.drv("b", &[&f], &[]);
+    w.exec.set("f", Behaviour::Fail(S, vec![]));
+    w.store.slow_once(&out_path("b", "out"), 0, 5 * S);
+    let res = w
+        .sched
+        .submit(request(vec![built(&a), built(&b)], keep_going()))
+        .finish()
+        .await
+        .unwrap();
+    for r in &res {
+        assert_eq!(
+            status(r.as_ref().unwrap()),
+            failed(BuildFailureStatus::DependencyFailed)
+        );
+    }
     assert_eq!(w.stats().started.lock().len(), 2);
 }
 

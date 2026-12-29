@@ -95,6 +95,7 @@ impl SubstConfig {
             proxies: ProxyEnv::from_env(),
             user_agent: user_agent(&d.user_agent, s),
             download_speed: parse_other(s, "download-speed").unwrap_or(0),
+            http2: parse_other(s, "http2").unwrap_or(d.http2),
             ..d
         };
         Self {
@@ -171,6 +172,32 @@ mod tests {
             "{}",
             c.transfer.user_agent
         );
+    }
+
+    /// Concern 252: a session's transfer overrides get their own client
+    /// (`SubstShared::transfer_for`); the daemon's own settings share one.
+    #[test]
+    fn session_transfer_overrides() {
+        let s = DaemonSettings::default();
+        let c = SubstConfig::from_settings(&s, StoreDir::default());
+        assert!(c.transfer.http2);
+        let shared = crate::SubstShared::new(&c).unwrap();
+        let same = shared.transfer_for(&c.transfer);
+        assert!(std::sync::Arc::ptr_eq(
+            &same,
+            &shared.transfer_for(&c.transfer)
+        ));
+
+        let mut client = s.clone();
+        client.connect_timeout = 3;
+        client.other.insert("http2".into(), "false".into());
+        let c2 = SubstConfig::from_settings(&client, StoreDir::default());
+        assert!(!c2.transfer.http2);
+        assert_ne!(c.transfer.fingerprint(), c2.transfer.fingerprint());
+        let own = shared.transfer_for(&c2.transfer);
+        assert!(!std::sync::Arc::ptr_eq(&same, &own));
+        assert_eq!(own.settings().connect_timeout, Duration::from_secs(3));
+        assert!(!own.settings().http2);
     }
 
     #[test]

@@ -8,7 +8,6 @@
 use std::collections::BTreeMap;
 
 use ed25519_dalek::{Signature as EdSignature, Verifier, VerifyingKey};
-use ekabuild_core::content_address::ContentAddressMethod;
 use ekabuild_core::signature::base64_decode_lenient;
 use ekabuild_core::{
     DrvOutput, HashFormat, Signature, StoreDir, UnkeyedRealisation, ValidPathInfo,
@@ -124,18 +123,12 @@ pub(crate) fn fingerprint(store_dir: &StoreDir, info: &ValidPathInfo) -> String 
 }
 
 /// `ValidPathInfo::isContentAddressed`: the path is what its content
-/// address (with its references) says.
+/// address (with its references) says. A claimed content address that
+/// does not give the path logs upstream's `warning: path '…' claims to be
+/// content-addressed but isn't` (`printError`, `nix:src/libstore/path-info.cc`)
+/// for the client being served.
 pub(crate) fn is_content_addressed(store_dir: &StoreDir, info: &ValidPathInfo) -> bool {
-    let Some(ca) = &info.info.ca else {
-        return false;
-    };
-    let self_ref =
-        ca.method != ContentAddressMethod::Text && info.info.references.contains(&info.path);
-    let mut others = info.info.references.clone();
-    others.remove(&info.path);
-    store_dir
-        .make_fixed_output_path(info.path.name(), ca.method, &ca.hash, &others, self_ref)
-        .is_ok_and(|p| p == info.path)
+    ekabuild_subst::signing::is_content_addressed(store_dir, info)
 }
 
 /// `checkSignatures(...) >= 1`, as `pathInfoIsUntrusted` uses it: a

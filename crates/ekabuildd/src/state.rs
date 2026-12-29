@@ -53,6 +53,8 @@ pub(crate) struct Daemon {
     /// Slot reservations from orchestrators (`peer-reservations`, M7d
     /// WP13): set on first use, `None` when off.
     pub(crate) reservations: std::sync::OnceLock<Option<Arc<crate::reserve::Reservations>>>,
+    /// `ignore-gc-delete-failure` of the served store's URI (concern 253).
+    pub(crate) ignore_gc_delete_failure: bool,
     path_locks: Arc<PathLocks>,
     spool_seq: AtomicU64,
 }
@@ -172,6 +174,7 @@ impl Daemon {
             delta_cache: crate::peer_delta::DeltaCache::default(),
             uid_broker: std::sync::OnceLock::new(),
             reservations: std::sync::OnceLock::new(),
+            ignore_gc_delete_failure: false,
             path_locks: Arc::default(),
             spool_seq: AtomicU64::new(0),
         }

@@ -12,10 +12,12 @@
 //! `keep-going`, stops only the work nobody else needs.
 //!
 //! **Finished nodes** are kept for the requests that were interested when
-//! they finished (`seen`), until those requests end. A later lookup reuses
-//! a finished node only if every request it would serve has seen it, so a
-//! failure is not retried within a request (upstream keeps goals for the
-//! lifetime of its per-client `Worker`), but is retried for a newer one.
+//! they finished (`seen`), until those requests end, for their results
+//! and failure reports ([`GraphState::failed_roots`]); a later lookup
+//! never reuses one. Upstream removes a goal from its `Worker`'s goal maps
+//! when it finishes (`Worker::removeGoal`), so a goal asked for again,
+//! within the same client request or not, is a new one: a failed build is
+//! tried again, a finished one finds its outputs valid (concern 55).
 //!
 //! **Slot holds** (concern 245, Decision 38). A failed build keeps its
 //! build slot ([`crate::SlotLatch`]) until the failure has reached the
@@ -490,16 +492,16 @@ impl GraphState {
         }
     }
 
-    /// A node that can serve `parent`: unfinished, or finished and seen by
-    /// every request `parent` serves.
-    fn lookup(&self, key: &NodeKey, parent: Parent) -> Option<NodeId> {
+    /// A node that can serve `parent`: an unfinished one. A finished node
+    /// is never reused, as upstream's `Goal::finish` removes the goal from
+    /// the worker's goal maps (`Worker::removeGoal`,
+    /// `nix:src/libstore/build/goal.cc`), so the next `make*Goal` for the
+    /// same key, in the same request or another, starts afresh (concern
+    /// 55): a failure is tried again, a success finds its outputs valid.
+    fn lookup(&self, key: &NodeKey, _parent: Parent) -> Option<NodeId> {
         let id = *self.by_key.get(key)?;
         let e = self.entries.get(&id)?;
-        if !e.finished {
-            return Some(id);
-        }
-        let reqs = self.reqs_of(parent);
-        (!reqs.is_empty() && reqs.iter().all(|r| e.seen.contains(r))).then_some(id)
+        (!e.finished).then_some(id)
     }
 
     /// Recompute the policies of build nodes whose interest changed.

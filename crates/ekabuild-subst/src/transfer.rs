@@ -109,6 +109,35 @@ pub struct TransferSettings {
     /// AWS credentials for `s3://` caches; `None`: the daemon's chain
     /// ([`CredentialProvider::global`]).
     pub aws: Option<Arc<CredentialProvider>>,
+    /// `http2` (default true): `false` restricts transfers to HTTP/1.1,
+    /// as upstream sets `CURLOPT_HTTP_VERSION` to `CURL_HTTP_VERSION_1_1`
+    /// (`nix:src/libstore/filetransfer.cc`).
+    pub http2: bool,
+}
+
+impl TransferSettings {
+    /// What distinguishes the HTTP client and the transfer behaviour of
+    /// these settings from another's (everything but the proxies and
+    /// credentials, which come from the daemon's environment): sessions
+    /// whose overrides differ get their own [`Transfer`].
+    pub fn fingerprint(&self) -> String {
+        format!(
+            "{:?}|{:?}|{}|{:?}|{:?}|{:?}|{}|{}|{:?}|{}|{:?}|{:?}|{}",
+            self.connect_timeout,
+            self.stalled_download_timeout,
+            self.attempts,
+            self.retry_delay,
+            self.retry_delay_rate_limited,
+            self.retry_max_delay,
+            self.retry_jitter,
+            self.http_connections,
+            self.user_agent,
+            self.download_speed,
+            self.netrc_file,
+            self.ca_file,
+            self.http2,
+        )
+    }
 }
 
 impl Default for TransferSettings {
@@ -128,6 +157,7 @@ impl Default for TransferSettings {
             ca_file: None,
             proxies: ProxyEnv::default(),
             aws: None,
+            http2: true,
         }
     }
 }
@@ -479,6 +509,9 @@ impl Transfer {
             .tcp_keepalive(Duration::from_secs(60));
         if !settings.connect_timeout.is_zero() {
             b = b.connect_timeout(settings.connect_timeout);
+        }
+        if !settings.http2 {
+            b = b.http1_only();
         }
         b = settings.proxies.apply(b)?;
         if let Some(ca) = &settings.ca_file {

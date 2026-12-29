@@ -29,19 +29,29 @@ pub(crate) type Captured = Arc<Capture>;
 /// See [`Captured`].
 #[derive(Debug, Default)]
 pub(crate) struct Capture {
-    buf: Mutex<Vec<(Level, String)>>,
+    buf: Mutex<Vec<Line>>,
     live: Mutex<Option<mpsc::UnboundedSender<ClientEvent>>>,
     /// The last activity id handed out (ids are this capture's own; the
     /// forwarder maps them to the logger's).
     next_act: AtomicU64,
 }
 
+/// A captured message for the client.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Line {
+    /// A warning or error (`warn()`, `logError()`).
+    Message(Level, String),
+    /// A plain line at an upstream verbosity (`printMsg(lvl, …)`), from
+    /// an event with the field [`ekabuild_gc::clientlog::FIELD`].
+    Log(u64, String),
+}
+
 /// What reaches the client while an operation runs. Activity ids are the
 /// capture's own (see [`Forwarder`]).
 #[derive(Debug)]
 pub(crate) enum ClientEvent {
-    /// A warning or error.
-    Message(Level, String),
+    /// A warning, error or plain line.
+    Line(Line),
     /// An activity starts (`parent` 0: none).
     Start {
         id: u64,
@@ -103,11 +113,9 @@ impl Capture {
             .is_some_and(|tx| tx.send(ev).is_ok())
     }
 
-    fn push(&self, level: Level, msg: String) {
-        if let Err(ClientEvent::Message(level, msg)) =
-            self.try_live(ClientEvent::Message(level, msg))
-        {
-            lock(&self.buf).push((level, msg));
+    fn push(&self, line: Line) {
+        if let Err(ClientEvent::Line(line)) = self.try_live(ClientEvent::Line(line)) {
+            lock(&self.buf).push(line);
         }
     }
 
@@ -281,7 +289,7 @@ impl Forwarder {
     /// Sends one event; returns what a build request counts.
     pub(crate) async fn handle(&mut self, ev: ClientEvent) -> Option<CopyNote> {
         match ev {
-            ClientEvent::Message(level, msg) => send_message(&self.logger, level, &msg).await,
+            ClientEvent::Line(line) => send_line(&self.logger, &line).await,
             ClientEvent::Start {
                 id,
                 level,
@@ -429,18 +437,71 @@ impl LiveForward {
     }
 }
 
-/// A captured message as upstream logs it: `logError` for errors, else
-/// `warn()`.
-pub(crate) async fn send_message(logger: &Logger, level: Level, msg: &str) {
-    if level == Level::ERROR {
-        logger.log_error_info(Verbosity::Error, msg).await;
-    } else {
-        logger.warn(msg).await;
+/// A captured message as upstream logs it: `logError` for errors,
+/// `warn()` for warnings, `log(lvl, …)` for plain lines.
+pub(crate) async fn send_line(logger: &Logger, line: &Line) {
+    match line {
+        Line::Message(level, msg) if *level == Level::ERROR => {
+            logger.log_error_info(Verbosity::Error, msg).await;
+        }
+        Line::Message(_, msg) => logger.warn(msg).await,
+        Line::Log(lvl, msg) => {
+            logger
+                .log(
+                    Verbosity::from_u64_clamped(*lvl),
+                    msg.trim_end_matches('\n'),
+                )
+                .await;
+        }
     }
 }
 
 thread_local! {
     static CAPTURE: RefCell<Option<Captured>> = const { RefCell::new(None) };
+    /// Where this thread's client lines go when there is no [`CAPTURE`]
+    /// (warnings and errors are not captured there).
+    static LINES: RefCell<Option<Captured>> = const { RefCell::new(None) };
+}
+
+tokio::task_local! {
+    /// The client lines of the operation being served ([`with_lines`]).
+    static OP_LINES: Captured;
+}
+
+/// Runs an operation's future so that the client lines
+/// ([`ekabuild_gc::clientlog`]) its blocking work logs ([`op_lines`],
+/// [`lines_into`]) reach the client once it ends, before its result or
+/// error, as upstream's `printError`/`printInfo` lines precede them.
+pub(crate) async fn with_lines<F: std::future::Future>(logger: &Logger, f: F) -> F::Output {
+    let cap = Captured::default();
+    let r = OP_LINES.scope(Arc::clone(&cap), f).await;
+    for line in drain(&cap) {
+        send_line(logger, &line).await;
+    }
+    r
+}
+
+/// The current operation's line capture, if it runs in [`with_lines`].
+/// Call in the async context, before moving to a blocking thread.
+pub(crate) fn op_lines() -> Option<Captured> {
+    OP_LINES.try_with(Arc::clone).ok()
+}
+
+/// Runs `f` with this thread's client lines going to `into`.
+pub(crate) fn lines_into<T>(into: Option<&Captured>, f: impl FnOnce() -> T) -> T {
+    let Some(into) = into else {
+        return f();
+    };
+    let prev = LINES.with(|c| c.replace(Some(Arc::clone(into))));
+    struct Restore(Option<Captured>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let prev = self.0.take();
+            LINES.with(|c| *c.borrow_mut() = prev);
+        }
+    }
+    let _restore = Restore(prev);
+    f()
 }
 
 /// Runs `f` with this thread's warnings and errors going (also) to `into`.
@@ -470,11 +531,13 @@ impl Drop for CaptureGuard {
 }
 
 /// Takes the captured messages that were not sent live.
-pub(crate) fn drain(c: &Captured) -> Vec<(Level, String)> {
+pub(crate) fn drain(c: &Captured) -> Vec<Line> {
     std::mem::take(&mut *lock(&c.buf))
 }
 
-struct Message<'a>(&'a mut String);
+/// An event's message, and its upstream verbosity if it is a client line
+/// ([`ekabuild_gc::clientlog`]).
+struct Message<'a>(&'a mut String, Option<u64>);
 
 impl Visit for Message<'_> {
     fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
@@ -488,6 +551,18 @@ impl Visit for Message<'_> {
             self.0.push_str(value);
         }
     }
+
+    fn record_u64(&mut self, field: &Field, value: u64) {
+        if field.name() == ekabuild_gc::clientlog::FIELD {
+            self.1 = Some(value);
+        }
+    }
+
+    fn record_i64(&mut self, field: &Field, value: i64) {
+        if field.name() == ekabuild_gc::clientlog::FIELD {
+            self.1 = u64::try_from(value).ok();
+        }
+    }
 }
 
 struct ClientLayer;
@@ -495,17 +570,33 @@ struct ClientLayer;
 impl<S: Subscriber> Layer<S> for ClientLayer {
     fn on_event(&self, event: &Event<'_>, _: Context<'_, S>) {
         let level = *event.metadata().level();
-        // `Level` orders by verbosity: WARN and ERROR only.
-        if level > Level::WARN {
+        let line = event
+            .metadata()
+            .fields()
+            .field(ekabuild_gc::clientlog::FIELD)
+            .is_some();
+        // `Level` orders by verbosity: WARN and ERROR only, and client
+        // lines at any level.
+        if level > Level::WARN && !line {
             return;
         }
-        CAPTURE.with(|c| {
-            if let Some(into) = &*c.borrow() {
-                let mut msg = String::new();
-                event.record(&mut Message(&mut msg));
-                into.push(level, msg);
+        let into = CAPTURE.with(|c| c.borrow().clone()).or_else(|| {
+            if line {
+                LINES.with(|c| c.borrow().clone())
+            } else {
+                None
             }
         });
+        if let Some(into) = into {
+            let mut msg = String::new();
+            let mut m = Message(&mut msg, None);
+            event.record(&mut m);
+            let lvl = m.1;
+            into.push(match lvl {
+                Some(lvl) => Line::Log(lvl, msg),
+                None => Line::Message(level, msg),
+            });
+        }
     }
 }
 

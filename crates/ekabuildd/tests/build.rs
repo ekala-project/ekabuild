@@ -686,6 +686,72 @@ async fn sandboxed_builds() {
     assert_eq!(f["dep"], "dep-content", "{out}");
     assert_eq!(f["depwrite"], "no", "{out}");
     assert_eq!(f["passwd"], "yes", "{out}");
+    // At the default verbosity no setup line reaches the client.
+    assert!(
+        !texts.iter().any(|t| t.contains("executing builder")),
+        "{texts:?}"
+    );
+    // Concern 196: the setup lines upstream logs at `-vv` (chatty) and
+    // `-vvv`/`-vvvv` (debug, vomit), at those levels.
+    let set_verbosity = |v| {
+        Request::SetOptions(ekabuild_wire::daemon::ClientSettings {
+            max_build_jobs: 1,
+            verbosity: v,
+            ..ekabuild_wire::daemon::ClientSettings::default()
+        })
+    };
+    c.call(&set_verbosity(ekabuild_wire::daemon::Verbosity::Chatty))
+        .await
+        .unwrap();
+    let chatty = drvs.make("chatty", &["out"], "echo > $out", &[&dep]);
+    let chatty = drvs.add(&mut c, chatty).await;
+    let (_, _, texts) = build(&mut c, vec![all(&chatty)], BuildMode::Normal).await;
+    let has = |texts: &[String], s: &str| texts.iter().any(|t| t.contains(s));
+    assert!(
+        has(&texts, "setting up chroot environment in \""),
+        "{texts:?}"
+    );
+    assert!(has(&texts, "executing builder '"), "{texts:?}");
+    assert!(has(&texts, "using builder args '-c "), "{texts:?}");
+    assert!(!has(&texts, "sandbox setup: "), "{texts:?}");
+    assert!(!has(&texts, "setting builder env variable"), "{texts:?}");
+    c.call(&set_verbosity(ekabuild_wire::daemon::Verbosity::Vomit))
+        .await
+        .unwrap();
+    let vomit = drvs.make("vomit", &["out"], "echo > $out", &[&dep]);
+    let vomit = drvs.add(&mut c, vomit).await;
+    let (_, _, texts) = build(&mut c, vec![all(&vomit)], BuildMode::Normal).await;
+    let dep_out = d.store_dir.display(&drvs.out(&dep, "out"));
+    assert!(
+        has(
+            &texts,
+            &format!("sandbox setup: bind mounting \"{dep_out}\" to \"")
+        ),
+        "{texts:?}"
+    );
+    assert!(
+        has(&texts, "sandbox setup: applied landlock sandboxing")
+            || has(&texts, "sandbox setup: landlock"),
+        "{texts:?}"
+    );
+    assert!(
+        has(&texts, "setting builder env variable 'out'='"),
+        "{texts:?}"
+    );
+    assert!(
+        has(
+            &texts,
+            &format!(
+                "builder process for '{}' finished",
+                d.store_dir.display(&vomit)
+            )
+        ),
+        "{texts:?}"
+    );
+    c.call(&set_verbosity(ekabuild_wire::daemon::Verbosity::Info))
+        .await
+        .unwrap();
+
     // The chroot is gone.
     let leftovers: Vec<_> = std::fs::read_dir(PathBuf::from(d.store_dir.as_str()))
         .unwrap()
@@ -1130,4 +1196,36 @@ async fn build_activities_end_per_build() {
             .any(|(i, v)| *i > stop && v[3] == 1 && v[2] == 0),
         "{progress:?}"
     );
+}
+
+/// Decision 40 (c), concern 65: an explicit client `cores` is the builder's
+/// `NIX_BUILD_CORES` (upstream `build-cores.sh`) only within the build's
+/// grant of `build-cpus` tokens, so it never oversubscribes them.
+#[tokio::test(flavor = "multi_thread")]
+async fn explicit_cores_stay_within_build_cpus() {
+    let d = Daemon::start(&["--force-trusted"], "sandbox = false\nbuild-cpus = 2\n");
+    let mut c = d.connect().await;
+    let mut drvs = Drvs::new(d.store_dir.clone());
+    for (name, cores, want) in [("one", 1, "1"), ("eight", 8, "2"), ("all", 0, "2")] {
+        c.call(&Request::SetOptions(
+            ekabuild_wire::daemon::ClientSettings {
+                build_cores: cores,
+                use_substitutes: true,
+                max_build_jobs: 1,
+                verbosity: ekabuild_wire::daemon::Verbosity::Info,
+                ..ekabuild_wire::daemon::ClientSettings::default()
+            },
+        ))
+        .await
+        .unwrap();
+        let x = drvs.make(name, &["out"], "echo $NIX_BUILD_CORES > $out", &[]);
+        let x = drvs.add(&mut c, x).await;
+        let (r, _, _) = build(&mut c, vec![all(&x)], BuildMode::Normal).await;
+        assert!(
+            matches!(r[0].result.outcome, BuildOutcome::Success(_)),
+            "{:?}",
+            r[0].result
+        );
+        assert_eq!(read_file(&d, &drvs.out(&x, "out")).trim(), want, "{name}");
+    }
 }

@@ -703,3 +703,64 @@ async fn roots_taken_during_a_gc_last_until_its_end() {
         assert!(deleted.contains(p.base_name()), "{p} survived: {deleted:?}");
     }
 }
+
+/// Concern 76: the GC's progress lines reach the client as upstream's
+/// `printInfo` in the daemon's worker (`nix:src/libstore/gc.cc`), filtered
+/// by the client's verbosity.
+#[tokio::test(flavor = "multi_thread")]
+async fn gc_progress_lines_reach_the_client() {
+    let d = Daemon::start(&["--force-trusted"], "");
+    let dead = {
+        // Another connection, whose temp root ends with it.
+        let mut adder = d.connect().await;
+        add_text(&mut adder, "dead", "dead", &[]).await
+    };
+    let mut c = d.connect().await;
+    c.call(&set_options(&[])).await.unwrap();
+    until_unrooted(&mut c, &dead).await;
+    let (log, r) = c
+        .call_logged(&gc(GcAction::DeleteDead, None, u64::MAX))
+        .await;
+    let Response::Gc(r) = r.unwrap() else {
+        panic!()
+    };
+    let full = d.store_dir.display(&dead);
+    assert!(r.paths.contains(&full), "{r:?}");
+    let lines: Vec<&str> = log.lines().collect();
+    let pos = |l: &str| {
+        lines
+            .iter()
+            .position(|x| *x == l)
+            .unwrap_or_else(|| panic!("no {l:?} in {lines:?}"))
+    };
+    let order = [
+        pos("finding garbage collector roots..."),
+        pos("deleting garbage..."),
+        pos(&format!("deleting '{full}'")),
+        pos("deleting unused links..."),
+    ];
+    assert!(order.windows(2).all(|w| w[0] < w[1]), "{lines:?}");
+    assert!(
+        lines.last().is_some_and(
+            |l| l.starts_with("note: hard linking is currently saving ") && l.ends_with("iB")
+        ),
+        "{lines:?}"
+    );
+    // `ReturnDead` at `lvlInfo`: the walk's line, nothing deleted.
+    let (log, _) = c
+        .call_logged(&gc(GcAction::ReturnDead, None, u64::MAX))
+        .await;
+    assert!(log.contains("determining live/dead paths...\n"), "{log}");
+    assert!(!log.contains("deleting"), "{log}");
+    // A quieter client (`lvlError`) gets none of them.
+    let mut quiet = d.connect().await;
+    let Request::SetOptions(mut s) = set_options(&[]) else {
+        panic!()
+    };
+    s.verbosity = ekabuild_wire::daemon::Verbosity::Error;
+    quiet.call(&Request::SetOptions(s)).await.unwrap();
+    let (log, _) = quiet
+        .call_logged(&gc(GcAction::DeleteDead, None, u64::MAX))
+        .await;
+    assert_eq!(log, "");
+}

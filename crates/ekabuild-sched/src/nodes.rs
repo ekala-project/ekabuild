@@ -1370,6 +1370,17 @@ async fn output_node(
     }
 
     let basic: BasicDerivation = (*drv).clone().map_inputs(|_| srcs);
+    // The resolved `.drv` stays rooted while this goal lives (concern 67):
+    // upstream's `writeDerivation` takes a temp root (`addTempRoot` in
+    // `LocalStore::addToStoreFromDump`) that lasts for the worker.
+    let _resolved_root = if store_drv {
+        match unresolve(&basic).store_path(sd) {
+            Ok(p) => Some(inner.root(&p).await),
+            Err(e) => return Err(e.to_string()),
+        }
+    } else {
+        None
+    };
     if store_drv {
         // The resolved `.drv` references its inputs, which must then be
         // valid at home: copy remote-only ones back first (home demand;

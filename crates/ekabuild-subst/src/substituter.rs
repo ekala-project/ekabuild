@@ -63,7 +63,7 @@ use crate::pipeline::{self, ChannelReader, Expected};
 use crate::signing::{PublicKeys, TrustPolicy, is_content_addressed};
 use crate::sink::{CasSink, LOCAL_SOURCE, NarIngest, NarSink, VerifiedNar};
 use crate::store_source::StoreConnector;
-use crate::transfer::Transfer;
+use crate::transfer::{Transfer, TransferSettings};
 
 /// Paths whose narinfos are looked up at once by the batch queries.
 const QUERY_CONCURRENCY: usize = 256;
@@ -151,6 +151,29 @@ impl SubstShared {
             cas: Arc::new(CasState::new(cas)),
             stores: None,
         })
+    }
+
+    /// The transfer client for `settings`: the shared one when they are
+    /// the daemon's, else a new one (a session's overrides). A client that
+    /// cannot be built falls back to the shared one, with a warning.
+    pub fn transfer_for(&self, settings: &TransferSettings) -> Arc<Transfer> {
+        if settings.fingerprint() == self.transfer.settings().fingerprint() {
+            return self.transfer.clone();
+        }
+        match Transfer::new(TransferSettings {
+            proxies: self.transfer.settings().proxies.clone(),
+            aws: settings
+                .aws
+                .clone()
+                .or_else(|| self.transfer.settings().aws.clone()),
+            ..settings.clone()
+        }) {
+            Ok(t) => Arc::new(t),
+            Err(e) => {
+                warn!("{e}");
+                self.transfer.clone()
+            }
+        }
     }
 
     /// Substitute from stores too (`ssh-ng://`, `ssh://`, `daemon`,
@@ -243,6 +266,10 @@ impl Substituter {
     /// client settings of one daemon share them (Decision 22:
     /// `max-substitution-jobs` is daemon-wide).
     pub fn new_shared(config: &SubstConfig, shared: &SubstShared) -> Self {
+        // The session's transfer settings (a client's `connect-timeout`,
+        // `stalled-download-timeout`, `http2`, … overrides): upstream's
+        // worker applies them to its own `FileTransfer`.
+        let transfer = shared.transfer_for(&config.transfer);
         // Like `getDefaultSubstituters`: an unusable URI is warned about
         // and skipped.
         let caches = config
@@ -251,7 +278,7 @@ impl Substituter {
             .filter_map(|u| {
                 match BinaryCache::parse_with(
                     u,
-                    shared.transfer.clone(),
+                    transfer.clone(),
                     config.disable_after_error,
                     shared.stores.as_ref(),
                 ) {

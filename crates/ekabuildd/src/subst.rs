@@ -63,11 +63,20 @@ struct Key {
     cas: bool,
     /// `cas-cold-tier` of the session.
     cold: bool,
+    /// The session's transfer settings
+    /// ([`ekabuild_subst::transfer::TransferSettings::fingerprint`]): a
+    /// client's `connect-timeout`, `stalled-download-timeout`, `http2`, …
+    /// reach its substitutions (concern 252).
+    transfer: String,
 }
 
 impl Key {
     fn of(settings: &DaemonSettings) -> Self {
+        let transfer = SubstConfig::from_settings(settings, StoreDir::default())
+            .transfer
+            .fingerprint();
         Self {
+            transfer,
             substituters: settings.substituters.clone(),
             trusted_public_keys: settings.trusted_public_keys.clone(),
             secret_key_files: settings.secret_key_files.clone(),
@@ -1084,27 +1093,33 @@ impl SubstCx {
             .and_then(|s| s.found)
     }
 
-    /// Substitutes every path in `paths` concurrently. Blocking.
+    /// Substitutes every path in `paths`, `max-substitution-jobs` at a
+    /// time. Each substitution holds a blocking thread and needs more
+    /// blocking work to finish, so spawning them all at once deadlocked
+    /// once they outnumbered tokio's blocking pool (concern 263).
+    /// Blocking.
     pub(crate) fn substitute_all(&self, paths: &[StorePath]) -> Vec<Realised> {
-        let tasks: Vec<_> = paths
-            .iter()
-            .map(|p| {
-                let cx = self.clone();
-                let p = p.clone();
-                self.rt.spawn_blocking(move || cx.substitute(&p))
-            })
-            .collect();
-        tasks
-            .into_iter()
-            .map(|t| {
+        let width = (self.settings.max_substitution_jobs.max(1) as usize).min(64);
+        let mut out = Vec::with_capacity(paths.len());
+        for chunk in paths.chunks(width) {
+            let tasks: Vec<_> = chunk
+                .iter()
+                .map(|p| {
+                    let cx = self.clone();
+                    let p = p.clone();
+                    self.rt.spawn_blocking(move || cx.substitute(&p))
+                })
+                .collect();
+            out.extend(tasks.into_iter().map(|t| {
                 self.rt.block_on(t).unwrap_or_else(|e| {
                     Err((
                         BuildFailureStatus::MiscFailure,
                         format!("internal error: {e}"),
                     ))
                 })
-            })
-            .collect()
+            }));
+        }
+        out
     }
 
     /// `querySubstitutablePathInfos`: what the substituters know about

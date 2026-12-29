@@ -635,6 +635,12 @@ pub(crate) fn init(daemon: &Arc<Daemon>) -> Builds {
     sc.xp = xp;
     sc.always_allow_substitutes = other_bool(s, "always-allow-substitutes", false);
     sc.nix_command = xp_names.contains("nix-command");
+    // Each substitution holds a blocking thread (`DaemonSubst`) and needs
+    // more blocking work to finish (narinfo cache, sink); unbounded, more
+    // substitutions than tokio's blocking pool has threads deadlocked
+    // (concern 263). Upstream runs at most `max-substitution-jobs`
+    // substitution goals at once too (`nix:src/libstore/build/worker.cc`).
+    sc.max_substitution_jobs = Some(s.max_substitution_jobs.max(1) as usize);
     let view = Arc::new(View {
         daemon: Arc::clone(daemon),
     });
@@ -1950,8 +1956,8 @@ pub(crate) async fn run(
 }
 
 async fn forward_captured(op: &OpContext, c: &Captured) {
-    for (level, msg) in log::drain(c) {
-        log::send_message(&op.logger, level, &msg).await;
+    for line in log::drain(c) {
+        log::send_line(&op.logger, &line).await;
     }
 }
 

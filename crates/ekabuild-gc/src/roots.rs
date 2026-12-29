@@ -12,7 +12,7 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 
 use ekabuild_core::{Hash, HashAlgo, HashFormat, StoreDir, StorePath};
-use tracing::{debug, info, warn};
+use tracing::{debug, warn};
 
 use crate::error::{BoxError, Errno, GcError, errno_is};
 use crate::paths::{
@@ -388,7 +388,7 @@ impl Walker<'_> {
     /// Records an unreadable potential root and logs it as upstream does.
     /// A privileged reader only logs it: upstream (root) ignores it too.
     fn unreadable(&self, path: &Path, link: &Path, error: io::Error) {
-        info!("cannot read potential root '{}'", path.display());
+        crate::print_info!("cannot read potential root \"{}\"", path.display());
         let list = if self.skip_unreadable {
             &self.skipped
         } else {
@@ -412,8 +412,8 @@ impl Walker<'_> {
                 .or_default()
                 .insert(link.to_string_lossy().into_owned());
         } else {
-            info!(
-                "skipping invalid root from '{}' to '{}'",
+            crate::print_info!(
+                "skipping invalid root from \"{}\" to \"{}\"",
                 link.display(),
                 target
             );
@@ -436,7 +436,7 @@ impl Walker<'_> {
                 Ok(())
             }
             Err(WalkError::Io(e)) if errno_is(&e, &PERMANENT) => {
-                info!("cannot read potential root '{}'", path.display());
+                crate::print_info!("cannot read potential root \"{}\"", path.display());
                 Ok(())
             }
             Err(WalkError::Io(e)) => Err(GcError::io_path("finding GC roots in", path, e)),
@@ -480,8 +480,8 @@ impl Walker<'_> {
                 match fs::symlink_metadata(&target) {
                     Err(e) if errno_is(&e, &[Errno::NOENT, Errno::NOTDIR]) => {
                         if self.remove_stale && is_in_dir(path, &self.auto_dir) {
-                            info!(
-                                "removing stale link from '{}' to '{}'",
+                            crate::print_info!(
+                                "removing stale link from \"{}\" to \"{}\"",
                                 path.display(),
                                 target.display()
                             );

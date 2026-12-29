@@ -120,6 +120,9 @@ pub const LVL_ERROR: u64 = 0;
 pub const LVL_WARN: u64 = 1;
 pub const LVL_INFO: u64 = 3;
 pub const LVL_TALKATIVE: u64 = 4;
+pub const LVL_CHATTY: u64 = 5;
+pub const LVL_DEBUG: u64 = 6;
+pub const LVL_VOMIT: u64 = 7;
 /// `actPostBuildHook`, `resPostBuildLogLine`.
 pub const ACT_POST_BUILD_HOOK: u64 = 110;
 pub const RES_POST_BUILD_LOG_LINE: u64 = 107;
@@ -192,9 +195,10 @@ pub type CpuFn = Arc<dyn Fn(u64) + Send + Sync>;
 /// [`ekabuild_sched::RequestOptions::context`] as an `Arc<JobSettings>`.
 #[derive(Clone, Default)]
 pub struct JobSettings {
-    /// The client's effective `cores` (0 = unset). An explicit value is the
-    /// builder's `NIX_BUILD_CORES`, as upstream; otherwise the share the
-    /// pool granted (Decision 27, D4 (b)).
+    /// The client's effective `cores` (0 = unset). An explicit value caps
+    /// the builder's `NIX_BUILD_CORES`, as upstream, within the CPU tokens
+    /// the pool granted (Decision 27, D4 (b), Decision 40 (c)); otherwise
+    /// it is the grant.
     pub cores: u32,
     pub keep_failed: bool,
     /// `build-dir`; default `<state-dir>/builds`.
@@ -678,6 +682,11 @@ struct Prepared {
     output_locations: BTreeMap<String, PathBuf>,
     /// The helper's control channel (namespace sandbox only).
     control: Option<Arc<HelperControl>>,
+    /// `executing builder …` and the like: level and text, for the client.
+    builder_msgs: Vec<(u64, String)>,
+    /// What upstream's child logs during setup, without the
+    /// `sandbox setup: ` prefix.
+    child_setup: Vec<String>,
 }
 
 /// `pasta` for a fixed-output or impure build in the namespace sandbox,
@@ -1009,8 +1018,13 @@ fn prepare(
         store_dir: sd,
         layout: &layout,
         drv_type,
+        // The pool's grant: an explicit client `cores` (already at most
+        // the daemon's) is its `want`, so it is at most the build's share
+        // of free CPU tokens and never oversubscribes `build-cpus`
+        // (Decision 40 (c)); a lone build gets the client's value, as
+        // upstream's `NIX_BUILD_CORES` (`build-cores.sh`).
         build_cores: u64::from(if settings.cores != 0 {
-            settings.cores
+            settings.cores.min(cores).max(1)
         } else {
             cores.max(1)
         }),
@@ -1142,6 +1156,9 @@ fn prepare(
     }
     let system = bytes_to_string(&drv.platform);
 
+    // Lines upstream's child writes before `"\2"` with `-vvv` (the parent
+    // logs them as `sandbox setup: …` at debug level).
+    let mut child_setup: Vec<String> = Vec::new();
     // The chroot (`ChrootDerivationBuilder::prepareSandbox`).
     let mut chroot = None;
     let mut chroot_root = None;
@@ -1161,6 +1178,15 @@ fn prepare(
         {
             tracing::warn!("removing the old chroot {}: {e}", parent.display());
         }
+        // `setupChroot` (`nix:src/libstore/unix/build/chroot.cc:24`).
+        send_msg(
+            events,
+            LVL_CHATTY,
+            &format!(
+                "setting up chroot environment in {}",
+                path_fmt(parent.display())
+            ),
+        );
         let root =
             ekabuild_sandbox::chroot::prepare_chroot(&ekabuild_sandbox::chroot::ChrootParams {
                 chroot_parent: &parent,
@@ -1188,6 +1214,12 @@ fn prepare(
         let hook_paths = if settings.pre_build_hook.is_empty() {
             PathsInChroot::new()
         } else {
+            // `getPathsInSandbox` (`unix-derivation-builder.cc:440`).
+            send_msg(
+                events,
+                LVL_CHATTY,
+                &format!("executing pre-build hook '{}'", settings.pre_build_hook),
+            );
             run_pre_build_hook(&settings.pre_build_hook, &pdrv, &root).map_err(misc)?
         };
         let closure_of = |p: &StorePath| {
@@ -1228,6 +1260,21 @@ fn prepare(
         for (name, p) in &scratch.scratch {
             let shown = sd.display(p);
             output_locations.insert(name.clone(), root.join(shown.trim_start_matches('/')));
+        }
+        // What upstream's child logs while it bind-mounts (`doBind`,
+        // `nix:src/libstore/linux/build/linux-derivation-builder.cc:295`,
+        // every entry but `/proc`), seen by the parent as setup lines.
+        for (target, cp) in &paths {
+            if cp.source != Path::new("/proc") {
+                child_setup.push(format!(
+                    "bind mounting {} to {}",
+                    path_fmt(cp.source.display()),
+                    path_fmt(
+                        root.join(target.strip_prefix("/").unwrap_or(target))
+                            .display()
+                    )
+                ));
+            }
         }
         let mut ns = ekabuild_sandbox::NamespaceSpec::new(
             root,
@@ -1298,6 +1345,44 @@ fn prepare(
         _ => (false, None),
     };
 
+    // `setupLandlock` (`linux-derivation-builder.cc:230-271`), in every
+    // mode, as the helper applies the scope.
+    child_setup.push(match landlock_abi() {
+        None => "landlock is not available".to_owned(),
+        Some(v) if v < 6 => {
+            format!("landlock version {v} does not support LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET")
+        }
+        Some(_) => "applied landlock sandboxing".to_owned(),
+    });
+    // `startBuilder` (`nix:src/libstore/unix/build/unix-derivation-builder.cc:356-359`).
+    let mut builder_msgs = vec![
+        (
+            LVL_CHATTY,
+            format!("executing builder '{}'", bytes_to_string(&drv.builder)),
+        ),
+        (
+            LVL_CHATTY,
+            format!(
+                "using builder args '{}'",
+                drv.args
+                    .iter()
+                    .map(|a| bytes_to_string(a))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            ),
+        ),
+    ];
+    for (k, v) in &drv.env {
+        builder_msgs.push((
+            LVL_VOMIT,
+            format!(
+                "setting builder env variable '{}'='{}'",
+                bytes_to_string(k),
+                bytes_to_string(v)
+            ),
+        ));
+    }
+
     let spec = SandboxSpec {
         version: SPEC_VERSION,
         builder,
@@ -1350,7 +1435,15 @@ fn prepare(
         chroot,
         output_locations,
         control,
+        builder_msgs,
+        child_setup,
     })
+}
+
+/// [`ekabuild_sys::sandbox::landlock_abi`], once per process.
+fn landlock_abi() -> Option<u32> {
+    static ABI: OnceLock<Option<u32>> = OnceLock::new();
+    *ABI.get_or_init(ekabuild_sys::sandbox::landlock_abi)
 }
 
 /// [`LocalConfig::builtins_host_paths`], or computed from the binary.
@@ -1449,6 +1542,8 @@ enum Chunk {
     Data(Vec<u8>),
     /// `"\1"` + message: setup failed.
     SetupError(String),
+    /// Another line before `"\2"` (`processSandboxSetupMessages`).
+    Setup(String),
 }
 
 /// Reads the helper's stderr (the PTY master): the setup protocol, then
@@ -1481,6 +1576,7 @@ fn read_log(mut master: std::fs::File, mut log: LogFile, tx: mpsc::UnboundedSend
                     let _ = tx.send(Chunk::SetupError(bytes_to_string(&line[1..])));
                 } else {
                     tracing::debug!("sandbox setup: {}", bytes_to_string(line));
+                    let _ = tx.send(Chunk::Setup(bytes_to_string(line)));
                 }
             }
             if !started {
@@ -1662,6 +1758,8 @@ async fn run(inner: Arc<Inner>, job: BuildJob, grant: Grant, events: EventSink) 
         chroot,
         output_locations,
         control,
+        builder_msgs,
+        child_setup,
     } = prep;
     if let Some(a) = inner.active.lock().get_mut(&active_id) {
         a.sandbox = Some(sandbox_status);
@@ -1718,6 +1816,20 @@ async fn run(inner: Arc<Inner>, job: BuildJob, grant: Grant, events: EventSink) 
             }
         },
     };
+    if let Some(cg) = &cgroup {
+        // `nix:src/libstore/linux/build/linux-derivation-builder.cc:534`.
+        send_msg(
+            &events,
+            LVL_DEBUG,
+            &format!("using cgroup {}", path_fmt(cg.dir().display())),
+        );
+    }
+    for (level, m) in &builder_msgs {
+        send_msg(&events, *level, m);
+    }
+    for m in &child_setup {
+        send_msg(&events, LVL_DEBUG, &format!("sandbox setup: {m}"));
+    }
     let mut cmd = tokio::process::Command::new(&inner.config.helper);
     // M7a: the anchor namespace goes with the spec over a socket
     // (`SCM_RIGHTS`) rather than as an inherited fd, whose `pre_exec` hook
@@ -1904,6 +2016,7 @@ async fn run(inner: Arc<Inner>, job: BuildJob, grant: Grant, events: EventSink) 
                 }),
                 Chunk::Data(d) => events.log(d),
                 Chunk::SetupError(m) => setup_error = Some(m),
+                Chunk::Setup(m) => send_msg(&events, LVL_DEBUG, &format!("sandbox setup: {m}")),
             }
         }
     };
@@ -1914,6 +2027,15 @@ async fn run(inner: Arc<Inner>, job: BuildJob, grant: Grant, events: EventSink) 
     };
     running.child = None;
     running.close_lifeline();
+    // `unprepareBuild` (`unix-derivation-builder.cc:141`).
+    send_msg(
+        &events,
+        LVL_DEBUG,
+        &format!(
+            "builder process for '{}' finished",
+            inner.config.store_dir.display(&job.drv_path)
+        ),
+    );
     // Kill whatever the helper left in the cgroup and take its CPU times.
     let cg_stats = match running.cgroup.take() {
         None => None,

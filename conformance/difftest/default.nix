@@ -140,6 +140,10 @@ let
     };
 
     # `/proc`: PID 1, capabilities, no-new-privs, seccomp, what else runs.
+    # The PID count is globbed by the builder (PID 1) itself, before any
+    # child exists: `$(ls -d /proc/[0-9]* | wc -l)` counted its own
+    # pipeline, whose `wc` is forked after `ls` globs or not (3 or 4 on
+    # either daemon, ~1 run in 40), so the probe compared a race.
     sandbox-proc = probe {
       drv = mk {
         name = "difftest-sandbox-proc";
@@ -148,7 +152,8 @@ let
             while IFS= read -r l; do
               case $l in Cap*|NoNewPrivs*|Seccomp*) echo "$l" ;; esac
             done < /proc/self/status
-            echo "processes: $(ls -d /proc/[0-9]* | wc -l)"
+            pids=(/proc/[0-9]*)
+            echo "processes: ''${#pids[@]}"
             read -r -d "" pid1 < /proc/1/cmdline || true
             echo "pid 1: $pid1"
             echo "core limit: $(ulimit -c)"

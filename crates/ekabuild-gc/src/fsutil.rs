@@ -8,7 +8,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use rustix::fs::{FlockOperation, flock};
-use tracing::{debug, info};
+use tracing::debug;
 
 use crate::error::{Errno, GcError};
 use crate::temproots::open_lock_file;
@@ -29,7 +29,7 @@ impl GcLockFile {
         match flock(&file, FlockOperation::NonBlockingLockExclusive) {
             Ok(()) => {}
             Err(Errno::WOULDBLOCK) => {
-                info!("waiting for the big garbage collector lock...");
+                crate::print_info!("waiting for the big garbage collector lock...");
                 flock(&file, FlockOperation::LockExclusive)
                     .map_err(|e| GcError::io_path("locking", path, e.into()))?;
             }
@@ -136,7 +136,7 @@ pub fn clean_links_dir(links_dir: &Path) -> io::Result<LinksStats> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(LinksStats::default()),
         Err(e) => return Err(e),
     };
-    info!("deleting unused links...");
+    crate::print_info!("deleting unused links...");
     let (mut actual, mut unshared, mut removed) = (0i64, 0i64, 0u64);
     for entry in entries {
         let path: PathBuf = entry?.path();
@@ -146,13 +146,21 @@ pub fn clean_links_dir(links_dir: &Path) -> io::Result<LinksStats> {
             unshared += (st.nlink() as i64 - 1) * st.size() as i64;
             continue;
         }
-        debug!("deleting unused link '{}'", path.display());
+        crate::client_log!(
+            DEBUG,
+            crate::clientlog::LVL_TALKATIVE,
+            "deleting unused link \"{}\"",
+            path.display()
+        );
         fs::remove_file(&path)?;
         removed += 1;
     }
     let overhead = fs::metadata(links_dir)?.blocks() as i64 * 512;
     let saving = unshared - actual - overhead;
-    info!("note: hard linking is currently saving {saving} bytes");
+    crate::print_info!(
+        "note: hard linking is currently saving {}",
+        ekabuild_core::render_size(saving)
+    );
     Ok(LinksStats { removed, saving })
 }
 

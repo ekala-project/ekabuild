@@ -367,7 +367,10 @@ where
     F: FnOnce(ChanReader) -> OpResult<T> + Send + 'static,
 {
     let (tx, rx) = mpsc::channel::<io::Result<Vec<u8>>>(8);
-    let task = tokio::task::spawn_blocking(move || f(ChanReader::new(rx)));
+    let lines = crate::log::op_lines();
+    let task = tokio::task::spawn_blocking(move || {
+        crate::log::lines_into(lines.as_ref(), || f(ChanReader::new(rx)))
+    });
     let pump = async move {
         use tokio::io::AsyncReadExt as _;
         let mut buf = vec![0u8; 256 * 1024];
@@ -533,11 +536,12 @@ pub(crate) fn check_ca_of(
             actual.to_string_as(HashFormat::Nix32, true)
         )));
     }
-    // Stricter than upstream, which only warns from checkSignatures:
-    // the path must be the one its content address names.
+    // `LocalStore::addValidPath` (`nix:src/libstore/local-store.cc`): the
+    // path must be the one its content address names; the check logs
+    // `warning: path '…' claims to be content-addressed but isn't` first.
     if !crate::keys::is_content_addressed(daemon.store_dir(), info) {
         return Err(OpError::new(format!(
-            "path '{p}' claims to be content-addressed but isn't"
+            "cannot add path '{p}' to the Nix store because it claims to be content-addressed but isn't"
         )));
     }
     Ok(())
