@@ -152,7 +152,7 @@ judged). Results: `~/soak-wp8/fixture1/` and `~/soak-wp8/smoke3/`
 After the blocker fixes (2026-12-27), `--smoke --hours 0.25` passed again:
 0.28 h, 62 cycles, 20 rollbacks, powercut, powercut-build and restart
 faults, 5 deep checks, 22 auto-GC runs, zero violations, failures or daemon
-error lines (`/tmp/soak-smoke-blockers`). The same day `conformance-ekabuild`
+error lines (a local run directory, not kept). The same day `conformance-ekabuild`
 gave 222 pass, 26 skip, 5 expected failures, matching
 `conformance/upstream/expectations.toml`, and `vm-owner`, `vm-module` and
 `vm-uid-isolation` passed.
@@ -168,7 +168,7 @@ Approved by the user (Decision 37 (c)); it runs while the remaining M7 work
 continues, on a frozen snapshot so edits in the tree do not affect it.
 
 - **Current run:** started 2026-12-27T19:24:24-08:00 on commit `dba2294`
-  (`/tmp/ekabuild-soak-20261227b`, run directory
+  (a frozen local worktree; run directory
   `~/.cache/ekabuild-soak/2026-12-27b/`); deadline 168 h later
   (2027-01-03 ~19:30 -08:00). The user chose to restart it (2026-12-27) so
   the soak covers the concern 240 durability fix and the new defaults
@@ -211,7 +211,7 @@ continues, on a frozen snapshot so edits in the tree do not affect it.
   the uncommitted working tree, including Decision 37 (a) (`ekabuild-roots`
   on by default; the soak's `home` runs it) and (b) (`ekabuild rollback
   --to-nix`), and the other agents' M7d/M7e work in progress then. Frozen
-  as git commit `78f746b` in `/tmp/ekabuild-soak-20261227` and as
+  as git commit `78f746b` in a local worktree and as
   `snapshot.bundle` in the run directory (`git clone snapshot.bundle`).
   Validated first from the same snapshot: `vm-owner`, `vm-module`,
   `module-owner-units`, `module-subuid-units` and `nix run .#soak --

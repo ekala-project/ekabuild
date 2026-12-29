@@ -3,7 +3,7 @@
 Research date: 2026-12-21. This document implements README Decision 12: treat `db.sqlite` as read-only, detect running Nix, respect the gcroots conventions, and adopt Determinate's GC improvements. Decisions 2 (separate DB) and 14 (CA/dynamic derivations) also apply.
 
 **Sources and notation**
-- `U:` is upstream Nix 2.37.0 at `/home/jon/projects/nix`.
+- `U:` is upstream Nix 2.37.0 at `../nix`.
 - `D:` is Determinate Nix (`nix-src`, 2.36.1-based) at `/tmp/ekabuild-src/nix-src`. Its diff base is `/tmp/ekabuild-src/det-diff/nix-2.36.1`.
 - Paths are relative to `src/` unless they start with `misc/` or `research/`.
 - **[V]** means verified in code or on this machine (read-only inspection). **[INF]** means inferred. **[DOC]** means taken from SQLite, kernel or systemd documentation, not from a local checkout.

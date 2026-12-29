@@ -3,7 +3,7 @@
 Status: research, 2026-12-21. Implements Decision 13 in [README.md](README.md#further-decisions-2026-12-21): build an equivalent of upstream's functional tests, plus protocol record/replay and golden vectors.
 
 Sources:
-- upstream Nix 2.37.0 at `/home/jon/projects/nix` (cited as `nix:path:line`);
+- upstream Nix 2.37.0 at `../nix` (cited as `nix:path:line`);
 - harmonia and snix under `/tmp/ekabuild-src/prior-art/`;
 - numtide `nix-wire`, shallow-cloned at `f4834d1` (2026-11-20) into `/tmp/ekabuild-src/prior-art/nw/nix-wire`.
 

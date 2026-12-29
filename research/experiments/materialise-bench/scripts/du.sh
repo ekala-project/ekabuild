@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Disk usage of each representation for gens (and g32/new33 object dirs).
 set -euo pipefail
-W=/tmp/ekabuild-mat; B=$W/target/release/materialise-bench; R=/home/jon/projects/ekabuild/research/experiments/results
+W=/tmp/ekabuild-mat; B=$W/target/release/materialise-bench
+R=$(cd "$(dirname "$0")/../../results" && pwd)
 cd $W
 clean_out() { [ -d out ] && { chmod -R u+w out; rm -rf out; }; true; }
 sz() { printf '%-55s apparent %8.0f MiB   allocated %8.0f MiB   inodes %s\n' "$1" \

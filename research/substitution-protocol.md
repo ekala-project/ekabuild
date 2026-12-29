@@ -1,6 +1,6 @@
 # Chunk-aware substitution for ekabuild
 
-*Design written 2026-12-21. Nothing is implemented. Inputs: [README Decisions](README.md#decisions-2026-12-21), [cas/design-space.md](cas/design-space.md), [experiments/dedup-results.md](experiments/dedup-results.md), [cas/ekapkgs-cli.md](cas/ekapkgs-cli.md), [cas/casita.md](cas/casita.md), [prior-art.md](prior-art.md), [upstream/nixos-nix-store-daemon.md](upstream/nixos-nix-store-daemon.md), [orchestrator.md](orchestrator.md) §4.2, the NixOS/nix checkout (`/home/jon/projects/nix`), ekapkgs-cli at `c87de4a` (includes the PR #64 fix, commit `f07bd89`), and snix in `/tmp/ekabuild-src/prior-art/snix`.*
+*Design written 2026-12-21. Nothing is implemented. Inputs: [README Decisions](README.md#decisions-2026-12-21), [cas/design-space.md](cas/design-space.md), [experiments/dedup-results.md](experiments/dedup-results.md), [cas/ekapkgs-cli.md](cas/ekapkgs-cli.md), [cas/casita.md](cas/casita.md), [prior-art.md](prior-art.md), [upstream/nixos-nix-store-daemon.md](upstream/nixos-nix-store-daemon.md), [orchestrator.md](orchestrator.md) §4.2, the NixOS/nix checkout (`../nix`), ekapkgs-cli at `c87de4a` (includes the PR #64 fix, commit `f07bd89`), and snix in `/tmp/ekabuild-src/prior-art/snix`.*
 
 **Legend.**
 - **[F]** fact from code or docs at the cited place.

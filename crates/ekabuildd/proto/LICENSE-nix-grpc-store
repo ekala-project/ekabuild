@@ -1,9 +1,4 @@
-nix_remote.proto is from https://github.com/Mic92/nix-grpc-store (rev
-b67b3697e4928835eaf845a454a6a3daee3b28aa), which is published under the MIT
-licence. The upstream LICENSE file was not available offline when this was
-vendored; the notice below is the standard MIT licence text with the
-copyright line the proto itself carries. Check it against upstream's LICENSE
-before redistributing.
+nix_remote.proto is from https://github.com/Mic92/nix-grpc-store (rev b67b3697e4928835eaf845a454a6a3daee3b28aa); below is that repository's LICENSE at that rev, verbatim.
 
 MIT License
 

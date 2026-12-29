@@ -55,6 +55,7 @@ let
 
   # TEST-ONLY snakeoil binary cache key (`nix key generate-secret
   # --key-name cache-1`). Never use it anywhere else.
+  # Throwaway TEST-ONLY key, used only inside NixOS VM tests; not a secret.
   cacheSec = "cache-1:5T9j/mVKvwwUSIYmI8HlYp40SnaWMFORrF1FRi4eKnBF7VozPRZbKDjo9oHNtvtRKSW9hs1o4PGYTu/EgdOhpA==";
   cachePub = "cache-1:Re1aMz0WWyg46PaBzbb7USklvYbNaODxmE7vxIHToaQ=";
 

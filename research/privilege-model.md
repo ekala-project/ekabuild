@@ -3,7 +3,7 @@
 *Compiled 2026-12-21 for Decision 15 in [README](README.md#further-decisions-2026-12-21). Research only.*
 
 **Citation conventions.**
-- `path:line` refers to upstream NixOS/nix 2.37.0 at `/home/jon/projects/nix` unless prefixed `det:` (Determinate nix-src at `/tmp/ekabuild-src/nix-src`).
+- `path:line` refers to upstream NixOS/nix 2.37.0 at `../nix` unless prefixed `det:` (Determinate nix-src at `/tmp/ekabuild-src/nix-src`).
 - Facts about kernels, distros, systemd and container runtimes come from general knowledge, not from local sources. They are marked **[ext]** and should be re-checked before they drive a design decision.
 - **[I]** marks inference.
 - Lix sources were not available locally (`/tmp/ekabuild-src/prior-art/` holds only snix, attic and harmonia). Lix statements come from [prior-art.md](prior-art.md) §2.

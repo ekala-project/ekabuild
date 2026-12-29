@@ -1,4 +1,8 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: LGPL-2.1-or-later
+# Derived from upstream Nix's tests/functional/build-remote.sh (NixOS/nix
+# 2.37.0, 2984107c). See LICENSES/LGPL-2.1-or-later.txt.
+# Copyright the Nix contributors; modifications for ekabuild.
 
 # Decision 33's strict default, with the daemon as the orchestrator: an
 # input-addressed output built remotely is imported only with a signature

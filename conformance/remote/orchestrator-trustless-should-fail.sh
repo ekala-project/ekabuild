@@ -1,4 +1,10 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: LGPL-2.1-or-later
+# Derived from upstream Nix's
+# tests/functional/build-remote-trustless-should-fail-0.sh,
+# tests/functional/build-remote-trustless.sh (NixOS/nix 2.37.0, 2984107c). See
+# LICENSES/LGPL-2.1-or-later.txt.
+# Copyright the Nix contributors; modifications for ekabuild.
 
 # Port of build-remote-trustless-should-fail-0.sh with the daemon as the
 # orchestrator: input2 is built at home (unsigned: no keys anywhere); the

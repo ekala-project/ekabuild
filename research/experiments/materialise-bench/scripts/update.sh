@@ -3,7 +3,8 @@
 # its object dir exists. Materialise the 96 new paths of system-33 and count what had to be
 # decompressed.
 set -euo pipefail
-W=/tmp/ekabuild-mat; B=$W/target/release/materialise-bench; R=/home/jon/projects/ekabuild/research/experiments/results
+W=/tmp/ekabuild-mat; B=$W/target/release/materialise-bench
+R=$(cd "$(dirname "$0")/../../results" && pwd)
 cd $W
 clean_out() { [ -d out ] && { chmod -R u+w out; rm -rf out; }; true; }
 for t in 1 24; do for fs in none syncfs file; do

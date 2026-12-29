@@ -2,7 +2,7 @@
 # Benchmark driver for materialise-bench. All scratch under /tmp/ekabuild-mat.
 set -euo pipefail
 W=/tmp/ekabuild-mat; B=$W/target/release/materialise-bench
-R=/home/jon/projects/ekabuild/research/experiments/results
+R=$(cd "$(dirname "$0")/../../results" && pwd)
 cd $W
 log() { echo "### $*"; }
 clean_out() { [ -d $W/out ] && { chmod -R u+w $W/out 2>/dev/null || true; rm -rf $W/out; }; true; }

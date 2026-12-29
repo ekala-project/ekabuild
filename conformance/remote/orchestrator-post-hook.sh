@@ -1,4 +1,8 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: LGPL-2.1-or-later
+# Derived from upstream Nix's tests/functional/build-remote-input-addressed.sh
+# (NixOS/nix 2.37.0, 2984107c). See LICENSES/LGPL-2.1-or-later.txt.
+# Copyright the Nix contributors; modifications for ekabuild.
 
 # The post-build-hook half of build-remote-input-addressed.sh, with the
 # daemon as the orchestrator: the hook runs on the builder and on the host

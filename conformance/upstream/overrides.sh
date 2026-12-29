@@ -1,4 +1,8 @@
 # shellcheck shell=bash
+# SPDX-License-Identifier: LGPL-2.1-or-later
+# Derived from upstream Nix's tests/functional/common/functions.sh (NixOS/nix
+# 2.37.0, 2984107c). See LICENSES/LGPL-2.1-or-later.txt.
+# Copyright the Nix contributors; modifications for ekabuild.
 #
 # ekabuild overrides for upstream Nix's functional test harness.
 #

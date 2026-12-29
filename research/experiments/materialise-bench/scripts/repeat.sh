@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # 3 repetitions of the headline rollback cases (gens, cold, durable via syncfs).
 set -euo pipefail
-W=/tmp/ekabuild-mat; B=$W/target/release/materialise-bench; R=/home/jon/projects/ekabuild/research/experiments/results
+W=/tmp/ekabuild-mat; B=$W/target/release/materialise-bench
+R=$(cd "$(dirname "$0")/../../results" && pwd)
 cd $W; L=$R/gens.txt; C=cas-gens
 clean_out() { [ -d out ] && { chmod -R u+w out; rm -rf out; }; true; }
 m() { clean_out; sync -f $W; $B evict $C ${O:-$C} >/dev/null; echo "### $*"; $B materialise --cas $C --out out --list $L "$@" | grep wall; }

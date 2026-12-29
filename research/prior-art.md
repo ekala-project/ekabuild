@@ -557,7 +557,7 @@ The requirements are near-native read and exec performance for builds and runtim
 - nix-serve-ng: https://github.com/aristanetworks/nix-serve-ng
 - RFC 0133: https://github.com/NixOS/rfcs/pull/133. IPFS × Nix guide: https://github.com/obsidiansystems/ipfs-nix-guide
 - Cachix crates: https://github.com/cachix/nix-archive, https://crates.io/crates/nix-narinfo, https://crates.io/crates/nix-derivation
-- Upstream Nix (local checkout `/home/jon/projects/nix`): `src/libstore/optimise-store.cc`, `src/libstore/build/derivation-builder-impl.cc`, `src/libutil/unix/file-descriptor.cc`, `src/libutil/experimental-features.cc`. Issues: https://github.com/NixOS/nix/issues/5513, /9450, /16458
+- Upstream Nix (local checkout `../nix`): `src/libstore/optimise-store.cc`, `src/libstore/build/derivation-builder-impl.cc`, `src/libutil/unix/file-descriptor.cc`, `src/libutil/experimental-features.cc`. Issues: https://github.com/NixOS/nix/issues/5513, /9450, /16458
 
 **Linux mechanisms**
 - composefs: https://github.com/composefs/composefs. composefs-rs: https://github.com/composefs/composefs-rs

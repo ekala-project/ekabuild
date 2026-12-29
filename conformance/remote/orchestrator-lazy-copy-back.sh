@@ -1,4 +1,8 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: LGPL-2.1-or-later
+# Derived from upstream Nix's tests/functional/build-remote.sh (NixOS/nix
+# 2.37.0, 2984107c). See LICENSES/LGPL-2.1-or-later.txt.
+# Copyright the Nix contributors; modifications for ekabuild.
 
 # Lazy copy-back (Decision 8, docs/m5-design.md §4.2), with the daemon as
 # the orchestrator: after a `--max-jobs 0` build of build-hook.nix, only

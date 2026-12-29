@@ -1,0 +1,44 @@
+ekabuild
+Copyright (c) 2026 The ekabuild contributors.
+Licensed under MIT OR Apache-2.0 (LICENSE-MIT, LICENSE-APACHE), except as
+listed below.
+
+This file lists third-party material in this repository and where it comes
+from.
+
+1. Nix (https://github.com/NixOS/nix), LGPL-2.1-or-later
+   Copyright the Nix contributors.
+
+   These test scripts are derived from Nix's functional tests (at 2.37.0,
+   2984107c) and stay under LGPL-2.1-or-later
+   (LICENSES/LGPL-2.1-or-later.txt). Each one has an SPDX header naming its
+   upstream source:
+
+   - conformance/remote/*.sh (from tests/functional/build-remote*.sh)
+   - conformance/upstream/overrides.sh (from tests/functional/common/functions.sh)
+
+   They are used only by the test harness and are not part of the ekabuild
+   binaries. Nix's golden test data is read from a Nix source checkout at
+   test time ($EKABUILD_NIX_SRC) and is not included in this repository.
+
+2. nix-grpc-store (https://github.com/Mic92/nix-grpc-store), MIT
+   Copyright (c) 2026 Jörg Thalheim.
+
+   crates/ekabuildd/proto/nix_remote.proto is vendored from rev
+   b67b3697e4928835eaf845a454a6a3daee3b28aa. Its license is in
+   crates/ekabuildd/proto/LICENSE-nix-grpc-store.
+
+3. casita (https://github.com/cachix/casita), Apache-2.0
+
+   ekacas's directory format (directory.v1) is byte-identical to casita's
+   casita.directory.v1, and the encoded byte vectors in
+   crates/ekacas/tests/golden.rs are casita's
+   (crates/casita/tests/generic_encodings.rs), rebuilt from the same
+   inputs. casita ships no NOTICE file.
+
+4. ekapkgs-cli (https://github.com/ekala-project/ekapkgs-cli),
+   MIT OR Apache-2.0
+
+   Parts of ekacas were absorbed from ekapkgs-cli's CAS code. ekapkgs-cli
+   was relicensed to MIT OR Apache-2.0 for this (ekapkgs-cli PR #65;
+   research/README.md, Decision 21).

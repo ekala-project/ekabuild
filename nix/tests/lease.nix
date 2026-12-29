@@ -41,6 +41,7 @@ let
 
   # The borrower signs its staged inputs; the lender trusts this key.
   # TEST-ONLY snakeoil (`nix key generate-secret --key-name borrower-1`).
+  # Throwaway TEST-ONLY key, used only inside NixOS VM tests; not a secret.
   borrowerSec = "borrower-1:T64WVYCpCcJ3prJnCGNHaMmAe/I/DCycx4SfdsO60n3J+8lswgDFTgMRW8b4xXyHm9k72Ol7Qu1DXT8By/Os/Q==";
   borrowerPub = "borrower-1:yfvJbMIAxU4DEVvG+MV8h5vZO9jpe0LtQ10/AcvzrP0=";
 

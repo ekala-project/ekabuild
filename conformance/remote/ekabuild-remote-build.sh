@@ -1,4 +1,8 @@
 # shellcheck shell=bash
+# SPDX-License-Identifier: LGPL-2.1-or-later
+# Derived from upstream Nix's tests/functional/build-remote.sh (NixOS/nix
+# 2.37.0, 2984107c). See LICENSES/LGPL-2.1-or-later.txt.
+# Copyright the Nix contributors; modifications for ekabuild.
 #
 # Port of upstream's tests/functional/build-remote.sh with the daemon as
 # the orchestrator (see ekabuild-remote-common.sh). Callers set `file` and,

@@ -26,6 +26,7 @@ rec {
   inherit rl;
 
   # `ekabuildd --peer-id` of each key.
+  # Throwaway TEST-ONLY keys, used only inside NixOS VM tests; not secrets.
   nodeKeys = {
     home = "8e48ce3cda78e79cdd3f5e6c7b5315badca00d8867106062ff7e1519ab6bc11b";
     a = "f08c66266a4e5613ee4807002396a3c32c98583bcb5e0a30b1f9ab98cff1a4ed";
@@ -39,6 +40,7 @@ rec {
     c = "da42dbe825d2b4c2f3cdb32c57c5051c200a7e0a0548c287e780b0eab238d6a0";
   };
   # Home's upload key (`remote-upload-secret-key-file`).
+  # Throwaway TEST-ONLY key, used only inside NixOS VM tests; not a secret.
   uploadSec = "home-upload-1:Hl1uVGYltHrBwSWzJ4L1tQ/hocraNmpyFd4ykGiac69W3fM7d4bUs11plrX1oIVLo+jF97l6WgagWKI5c1hKWg==";
   uploadPub = "home-upload-1:Vt3zO3eG1LNdaZa19aCFS6Poxfe5eloGoFiiOXNYSlo=";
 

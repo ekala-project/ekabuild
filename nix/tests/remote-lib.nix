@@ -22,6 +22,7 @@
 
 rec {
   keys = {
+    # Throwaway TEST-ONLY key, used only inside NixOS VM tests; not a secret.
     clientSsh = ''
       -----BEGIN OPENSSH PRIVATE KEY-----
       b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW
@@ -32,6 +33,7 @@ rec {
       -----END OPENSSH PRIVATE KEY-----
     '';
     clientSshPub = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJCxJmYSBQTmrdSeO6W70rvrxQLHfnXbUA4ZK+xtqydo ekabuild-test-client";
+    # Throwaway TEST-ONLY key, used only inside NixOS VM tests; not a secret.
     hostSsh = ''
       -----BEGIN OPENSSH PRIVATE KEY-----
       b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW
@@ -43,9 +45,11 @@ rec {
     '';
     hostSshPub = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHBDYSS3wLlQYvJxQAfAz2NtZ250SVbQUb7TOnTd7oNe ekabuild-test-host";
     # `nix key generate-secret --key-name builder-1`.
+    # Throwaway TEST-ONLY key, used only inside NixOS VM tests; not a secret.
     builderSec = "builder-1:J0xTOxiaWqCNRg9cjaEjFxH1PiJ6Esb0eOcNmtfvZPoV5H5gdAR6hKvkijmt/EnPTllInqbx5ibxzN/LGZHahg==";
     builderPub = "builder-1:FeR+YHQEeoSr5Io5rfxJz05ZSJ6m8eYm8czfyxmR2oY=";
     # A key nobody trusts.
+    # Throwaway TEST-ONLY key, used only inside NixOS VM tests; not a secret.
     rogueSec = "rogue-1:8o29DLqEuiqVqLgZtxbpRvwNoCtcQipcQSeMB1ULTybGMQxplu6lIQKMzOuM2MmNCKAhzmmGFdTprPVNLt/y0w==";
     roguePub = "rogue-1:xjEMaZbupSECjMzrjNjJjQigIc5phhXU6az1TS7f8tM=";
   };

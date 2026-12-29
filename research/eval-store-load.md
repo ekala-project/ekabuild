@@ -1,6 +1,6 @@
 # Evaluator load on the daemon
 
-*Compiled 2026-12-21. This is research only. Code was read in upstream Nix 2.37.0 (`/home/jon/projects/nix`, `2984107c`), Determinate nix-src (`/tmp/ekabuild-src/nix-src`, `1064a644`) and numtide iets (fetched read-only via `gh api`, `main` @ 2026-12-20).*
+*Compiled 2026-12-21. This is research only. Code was read in upstream Nix 2.37.0 (`../nix`, `2984107c`), Determinate nix-src (`/tmp/ekabuild-src/nix-src`, `1064a644`) and numtide iets (fetched read-only via `gh api`, `main` @ 2026-12-20).*
 
 **Conventions.** In citations, `src/…` paths are upstream and `det:src/…` paths are Determinate. **[M]** marks a local measurement on this machine. **[I]** marks an inference. Everything else is from code or a cited source.
 

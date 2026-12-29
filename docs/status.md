@@ -104,7 +104,7 @@ Details: roadmap §5 M7 table.
 The soak restarted 2026-12-27 at 19:24 -08:00 on commit `dba2294`, at the
 user's request, to cover the concern 240 durability fix and the new defaults.
 It runs for 168 h, until ~2027-01-03 19:30 -08:00, then writes `report.md`. It
-runs on a frozen snapshot (`/tmp/ekabuild-soak-20261227b`), so edits to this
+runs on a frozen snapshot (a local worktree of `dba2294`), so edits to this
 tree do not affect it. The first run (on `78f746b`, 1,291 cycles, 7 faults, no
 failures) was stopped; its logs are in `2026-12-27-aborted-78f746b/`. To check:
 
@@ -194,18 +194,16 @@ and 192.
    is empty). The user creates one and pushes. Everything below that touches
    ekapkgs-cli depends on it.
 2. **The ekapkgs-cli PR** (M4 WP8, Decisions 30, 32). It is branch
-   `ekacas-backend` in the worktree `/tmp/ekapkgs-wp8` (3 commits: an ekacas
+   `ekacas-backend` in a local ekapkgs-cli worktree (3 commits: an ekacas
    backend for ekapkgs-serve serving `cas/v1`, integration tests, docs), and it
    is unpushed. It depends on `ekacas` through an absolute path (`TODO(ekacas-dep)`),
    so it needs the hosted rev first (concern 115). The ekapkgs-serve zstd
    empty-body fix is uncommitted in that worktree (concern 126). Push endpoints
    are not implemented (concern 114).
-3. **The proto LICENSE file.** `crates/ekabuildd/proto/LICENSE-nix-grpc-store`
-   is the standard MIT text with the copyright line from the proto, because the
-   upstream LICENSE was not available offline. It needs replacing with
-   Mic92/nix-grpc-store's actual LICENSE (needs network) before anything is
-   redistributed (concern 214 (f)). A related item: `nix/package.nix` vendors
-   the gRPC crates from crates.io (concern 215).
+3. **The proto LICENSE file:** done 2026-12-29.
+   `crates/ekabuildd/proto/LICENSE-nix-grpc-store` is now Mic92/nix-grpc-store's
+   own LICENSE at the vendored rev (concern 214 (f) closed). A related item:
+   `nix/package.nix` vendors the gRPC crates from crates.io (concern 215).
 4. **Outreach** (Decision 36, D5). `AddTrees`/`DirRef` and `NixRemote` numbers
    for numtide (iets) and Mic92 (nix-grpc-store) are ready
    ([m7f-eval-results](m7f-eval-results.md)). Draft texts are in `docs/proposals/`

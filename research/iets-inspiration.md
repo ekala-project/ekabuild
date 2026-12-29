@@ -3,7 +3,7 @@
 *Compiled 2026-12-21. This is research only. The source is numtide/iets `main` @ `7a2de43a07df79a7b7763826710e6c68b23dbb24` (2026-12-15, VERSION 0.4.1). It was read from a shallow clone in `/tmp/ekabuild-src/iets/`; nothing was built or run. The earlier extracts in `/tmp/ekb-iets-src/` match this commit. This report builds on [eval-store-load.md](eval-store-load.md) (§4–§6 there) and does not repeat it.*
 
 **Conventions.**
-- `iets:path:line` cites the clone. `nix:` cites upstream 2.37 (`/home/jon/projects/nix`).
+- `iets:path:line` cites the clone. `nix:` cites upstream 2.37 (`../nix`).
 - **[I]** marks an inference; **[M-iets]** marks a number iets publishes but that was not re-measured here.
 - **U** = helps unmodified CppNix clients, **D** = DetNix, **C** = needs a cooperating client (iets or a patched evaluator).
 

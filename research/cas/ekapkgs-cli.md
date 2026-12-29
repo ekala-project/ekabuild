@@ -1,7 +1,7 @@
 # ekapkgs-cli: content-addressed store and Nix integration
 
 - **Subject:** github.com/ekala-project/ekapkgs-cli
-- **Commit analysed:** `532cc424ba396a8499f15f1d5896e3aa266444cf` ("Log to stderr and honor -v/-q", 2026-12-15), from the local checkout `/home/jon/projects/ekapkgs-cli`. All files were read from git objects (`git show 532cc424:<path>`), because the checkout's working tree changed HEAD while I was reading it.
+- **Commit analysed:** `532cc424ba396a8499f15f1d5896e3aa266444cf` ("Log to stderr and honor -v/-q", 2026-12-15), from the local checkout `../ekapkgs-cli`. All files were read from git objects (`git show 532cc424:<path>`), because the checkout's working tree changed HEAD while I was reading it.
 - **Also read:** a shallow clone at `e16b198dd5bb…` (its parent). The only difference is a logging/CLI change in 10 files. I compared tree hashes: `crates/ekapkgs-serve/src/{storage,api}`, `crates/ekapkgs-nix`, `crates/ekapkgs-protocol`, `proto/`, `spec/`, `docs/`, and the client CAS files are identical. Line numbers cited below are valid for both commits, except `CHANGELOG.md`, which is cited at 532cc424.
 - **Method:** I only read the source (with `git show`, `grep`, and `git log` on the local history, 270 commits). I did not build, run, or test anything, and made no network calls.
 - **Legend:** **[F]** = fact taken from code or docs at the cited line. **[I]** = my own inference or estimate.

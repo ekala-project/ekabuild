@@ -13,8 +13,8 @@ gate='cargo fmt --all --check &&
 
 export EKABUILD_NIX_SRC="${EKABUILD_NIX_SRC:-$PWD/../nix}"
 
-if nix develop /home/jon/projects/ekapkgs-cli --offline --builders '' -c true 2>/dev/null; then
-  exec nix develop /home/jon/projects/ekapkgs-cli --offline --builders '' -c bash -c "$gate"
+if nix develop "${EKAPKGS_CLI:-$PWD/../ekapkgs-cli}" --offline --builders '' -c true 2>/dev/null; then
+  exec nix develop "${EKAPKGS_CLI:-$PWD/../ekapkgs-cli}" --offline --builders '' -c bash -c "$gate"
 fi
 
 pick() { ls -d $1 2>/dev/null | head -1; }

@@ -1,4 +1,9 @@
 # shellcheck shell=bash
+# SPDX-License-Identifier: LGPL-2.1-or-later
+# Derived from upstream Nix's tests/functional/build-remote.sh,
+# tests/functional/build-remote-trustless.sh (NixOS/nix 2.37.0, 2984107c). See
+# LICENSES/LGPL-2.1-or-later.txt.
+# Copyright the Nix contributors; modifications for ekabuild.
 #
 # Orchestrator-side ports of upstream's remote-build tests
 # (docs/m5-design.md §1.4 gate 2, WP8). Sourced by conformance/remote/*.sh,
