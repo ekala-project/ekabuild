@@ -1,5 +1,7 @@
 # ekabuild
 
+High-level orientation for any coding agent: `AGENTS.md`.
+
 A Rust (MIT OR Apache-2.0), Linux-first replacement for `nix-daemon`, with a block
 content-addressed store. Design and decisions live in `research/`; start with
 `research/architecture-roadmap.md` and the Decisions in `research/README.md`.
@@ -94,7 +96,8 @@ nix run .#difftest -- --ekabuildd $PWD/target/debug/ekabuildd --probe trivial --
 nix build .#checks.x86_64-linux.difftest-control --builders '' -L   # in the sandbox
 ```
 
-Real nixpkgs (network; both daemons in turn on fresh relocated stores with logical
+The full nixpkgs, FOD and stdenv runs, and how to read them, are in `docs/difftest-runbook.md`
+(run on a large machine). Real nixpkgs (network; both daemons in turn on fresh relocated stores with logical
 `/nix/store`, `sandbox = true` without fallback): `nix run .#difftest-nixpkgs`
 (`conformance/difftest/nixpkgs-sample.nix`: inputs substituted, the sample built) and
 `nix run .#difftest-stdenv` (`nixpkgs-stdenv.nix` with `--chain`: the whole closure of
