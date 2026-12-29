@@ -1193,6 +1193,14 @@ in
                 # user change daemon policy (docs/concerns.md #2).
                 "--config-profile"
                 "system"
+                # The daemon serves the local store. Owner mode sets
+                # `store = daemon` in nix.conf for clients (so root never
+                # opens the local store behind the fence); the daemon reads
+                # that file too and, since concern 253, honours `store`, so
+                # pin what it serves. Upstream's nix-daemon cannot serve
+                # `store = daemon` either; NixOS never sets it for it.
+                "--store"
+                "local"
               ]
               ++ cfg.extraArgs
             );
