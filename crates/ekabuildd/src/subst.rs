@@ -1004,6 +1004,17 @@ impl SubstCx {
             Ok(false) => {}
             Err(e) => return Err((BuildFailureStatus::MiscFailure, e.msg)),
         }
+        // `PathSubstitutionGoal::init`
+        // (`nix:src/libstore/build/store-object-substitution-goal.cc:60`).
+        if self.daemon.store.is_read_only() {
+            return Err((
+                BuildFailureStatus::MiscFailure,
+                format!(
+                    "cannot substitute path '{}' - no write access to the Nix store",
+                    self.daemon.print(path)
+                ),
+            ));
+        }
         let Some(sub) = &self.sub else {
             return Err(self.no_substituters(path));
         };

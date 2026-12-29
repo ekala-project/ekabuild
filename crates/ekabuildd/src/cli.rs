@@ -19,6 +19,11 @@ Usage: ekabuildd [OPTIONS]
                           with --stdio also daemon, unix://PATH)
   --coexistence MODE      auto, guest, owner or isolated (default: auto)
   --option NAME VALUE     set a configuration setting (overrides nix.conf)
+  --NAME VALUE, --extra-NAME VALUE, --[no-]BOOL
+                          the same, as nix-daemon's setting flags
+  -j, --max-jobs N, --cores N, --timeout N, --max-silent-time N, -K, -k,
+  --fallback, --readonly-mode
+                          nix-daemon's common flags
   --config-profile P      upstream (default: nix.conf, the user's nix.conf
                           files, NIX_CONFIG, as nix-daemon) or system
                           (nix.conf and NIX_CONFIG only)
@@ -61,6 +66,9 @@ pub(crate) struct Args {
     pub(crate) coexistence: CoexistenceArg,
     /// `--option NAME VALUE`, in order (applied over `nix.conf`).
     pub(crate) options: Vec<(String, String)>,
+    /// `--readonly-mode` (`settings.readOnlyMode`): serve the store
+    /// read-only.
+    pub(crate) readonly_mode: bool,
     /// `--config-profile` (ekabuild; docs/concerns.md #2).
     pub(crate) config_profile: ekabuild_config::LoadProfile,
     /// Internal: the shared server of `--stdio` sessions on a relocated
@@ -124,7 +132,30 @@ impl Args {
                 }
                 "-v" | "--verbose" | "--quiet" | "--debug" | "--print-build-logs" | "-L" => {}
                 s if s.starts_with("-v") && s[1..].chars().all(|c| c == 'v') => {}
-                other => return Err(format!("unrecognised flag '{other}'")),
+                // `LegacyArgs` (`nix:src/libmain/shared.cc`), which
+                // `nix-daemon` parses its command line with.
+                "-Q" | "--no-build-output" | "--no-gc-warning" => {}
+                "-K" => a.options.push(("keep-failed".into(), "true".into())),
+                "-k" => a.options.push(("keep-going".into(), "true".into())),
+                "-j" => a.options.push(("max-jobs".into(), value("-j")?)),
+                "--readonly-mode" => a.readonly_mode = true,
+                "--cores" | "--max-silent-time" | "--timeout" => {
+                    let v = value(&arg)?;
+                    let n = ekabuild_config::settings::parse_int_with_unit_prefix(&v)?;
+                    a.options.push((arg[2..].to_owned(), n.to_string()));
+                }
+                // `MixCommonArgs`: every setting as a flag
+                // (`Config::convertToArgs`).
+                other => match ekabuild_config::settings::setting_flag(other) {
+                    Some(ekabuild_config::settings::SettingFlag::Set { name, value }) => {
+                        a.options.push((name, value.to_owned()));
+                    }
+                    Some(ekabuild_config::settings::SettingFlag::WithValue { name }) => {
+                        let v = value(other)?;
+                        a.options.push((name, v));
+                    }
+                    None => return Err(format!("unrecognised flag '{other}'")),
+                },
             }
         }
         if a.stdio && a.socket_path.is_some() {
@@ -184,6 +215,46 @@ mod tests {
             ]
         );
         assert!(parse(&["--option", "builders"]).is_err());
+        // `nix-daemon`'s common and legacy flags (concern 253).
+        let a = parse(&[
+            "-j",
+            "4",
+            "--cores",
+            "2K",
+            "-K",
+            "--no-substitute",
+            "--extra-substituters",
+            "https://x",
+            "--relaxed-sandbox",
+            "--timeout",
+            "60",
+            "--build-hook",
+            "",
+            "-Q",
+            "--readonly-mode",
+        ])
+        .unwrap();
+        let o: Vec<(&str, &str)> = a
+            .options
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        assert_eq!(
+            o,
+            [
+                ("max-jobs", "4"),
+                ("cores", "2048"),
+                ("keep-failed", "true"),
+                ("substitute", "false"),
+                ("extra-substituters", "https://x"),
+                ("sandbox", "relaxed"),
+                ("timeout", "60"),
+                ("build-hook", ""),
+            ]
+        );
+        assert!(a.readonly_mode);
+        assert!(parse(&["-j"]).is_err());
+        assert!(parse(&["--cores", "x"]).is_err());
         assert_eq!(
             parse(&["--stdio", "--store", "daemon"])
                 .unwrap()

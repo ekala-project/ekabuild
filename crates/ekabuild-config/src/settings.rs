@@ -361,6 +361,130 @@ pub fn is_ekabuild_only(name: &str) -> bool {
     EXACT.contains(&name) || PREFIXES.iter().any(|p| name.starts_with(p))
 }
 
+/// Upstream's global `Setting<bool>`s (canonical names): as command-line
+/// flags they take no value, `--<name>` sets and `--no-<name>` clears them
+/// (`BaseSetting<bool>::convertToArg`, `nix:src/libutil/configuration.cc`).
+const BOOL_SETTINGS: &[&str] = &[
+    "abort-on-warn",
+    "accept-flake-config",
+    "allow-dirty",
+    "allow-dirty-locks",
+    "allow-import-from-derivation",
+    "allow-new-privileges",
+    "allow-symlinked-store",
+    "allow-unsafe-native-code-during-evaluation",
+    "always-allow-substitutes",
+    "auto-allocate-uids",
+    "auto-optimise-store",
+    "builders-use-substitutes",
+    "compress-build-log",
+    "darwin-log-sandbox-violations",
+    "debugger-on-trace",
+    "debugger-on-warn",
+    "eval-cache",
+    "fallback",
+    "filetransfer-retry-jitter",
+    "filter-syscalls",
+    "fsync-metadata",
+    "fsync-store-paths",
+    "http2",
+    "http3",
+    "ignore-try",
+    "keep-build-log",
+    "keep-derivations",
+    "keep-env-derivations",
+    "keep-failed",
+    "keep-going",
+    "keep-outputs",
+    "nix-shell-always-looks-for-shell-nix",
+    "nix-shell-shebang-arguments-relative-to-script",
+    "preallocate-contents",
+    "print-missing",
+    "pure-eval",
+    "require-drop-supplementary-groups",
+    "require-sigs",
+    "restrict-eval",
+    "run-diff-hook",
+    "sandbox-fallback",
+    "show-trace",
+    "substitute",
+    "sync-before-registering",
+    "trace-function-calls",
+    "trace-import-from-derivation",
+    "trace-verbose",
+    "trust-tarballs-from-git-forges",
+    "use-cgroups",
+    "use-registries",
+    "use-sqlite-wal",
+    "use-xdg-base-directories",
+    "warn-dirty",
+];
+
+/// A setting as a command-line flag (`Config::convertToArgs`), as
+/// `nix-daemon` accepts them (`MixCommonArgs`, `nix:src/libmain/common-args.cc`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SettingFlag {
+    /// A flag without a value: `--<bool>`, `--no-<bool>`, and for
+    /// `sandbox` also `--relaxed-sandbox`. Sets `name` to `value`.
+    Set { name: String, value: &'static str },
+    /// `--<name> VALUE` or `--extra-<name> VALUE` (`name` as to pass to
+    /// [`DaemonSettings::set`]).
+    WithValue { name: String },
+}
+
+/// The setting flag `flag` (with its leading `--`), if it is one.
+pub fn setting_flag(flag: &str) -> Option<SettingFlag> {
+    let rest = flag.strip_prefix("--")?;
+    let flagless = |i: &SettingInfo| i.name == "sandbox" || BOOL_SETTINGS.contains(&i.name);
+    let set = |i: &SettingInfo, value| {
+        Some(SettingFlag::Set {
+            name: i.name.to_owned(),
+            value,
+        })
+    };
+    if rest == "relaxed-sandbox" {
+        return set(lookup("sandbox")?, "relaxed");
+    }
+    if let Some((i, append)) = resolve(rest) {
+        return if append {
+            Some(SettingFlag::WithValue {
+                name: format!("extra-{}", i.name),
+            })
+        } else if flagless(i) {
+            set(i, "true")
+        } else {
+            Some(SettingFlag::WithValue {
+                name: i.name.to_owned(),
+            })
+        };
+    }
+    let i = lookup(rest.strip_prefix("no-")?).filter(|i| flagless(i))?;
+    set(i, "false")
+}
+
+/// `string2IntWithUnitPrefix` (`nix:src/libutil/include/nix/util/util.hh`):
+/// an integer with an optional `K`, `M`, `G` or `T` suffix (powers of 1024).
+pub fn parse_int_with_unit_prefix(s: &str) -> Result<u64, String> {
+    let (digits, mult) = match s.chars().last() {
+        Some(c) if c.is_ascii_alphabetic() => {
+            let m: u64 = match c.to_ascii_uppercase() {
+                'K' => 1 << 10,
+                'M' => 1 << 20,
+                'G' => 1 << 30,
+                'T' => 1 << 40,
+                u => return Err(format!("invalid unit specifier '{u}'")),
+            };
+            (&s[..s.len() - 1], m)
+        }
+        _ => (s, 1),
+    };
+    digits
+        .parse::<u64>()
+        .ok()
+        .and_then(|n| n.checked_mul(mult))
+        .ok_or_else(|| format!("'{digits}' is not an integer"))
+}
+
 /// Look up a setting by canonical name or alias (exact match, no `extra-`).
 pub fn lookup(name: &str) -> Option<&'static SettingInfo> {
     KNOWN_SETTINGS
@@ -1472,6 +1596,15 @@ impl DaemonSettings {
             "build-userns-hold" => self.build_uids.userns_hold = Some(parse_int(n, value)?),
             _ => {
                 let joined = tokens(value).collect::<Vec<_>>().join(" ");
+                // `extra-system-features`/`extra-extra-platforms` append to
+                // the host default, as upstream's (unset) default value.
+                if append
+                    && !self.other.contains_key(n)
+                    && let Some(d) = crate::host::default_list(n)
+                {
+                    self.other
+                        .insert(n.to_owned(), d.into_iter().collect::<Vec<_>>().join(" "));
+                }
                 let entry = self.other.entry(n.to_owned()).or_default();
                 if append && !entry.is_empty() {
                     if !joined.is_empty() {
@@ -1650,10 +1783,54 @@ mod tests {
         assert_eq!(d.trusted_substituters, ["a", "b", "c"]);
         // Not appendable: unknown.
         assert!(d.set("extra-max-jobs", "3").unwrap().is_none());
+        // `extra-system-features` appends to the host default.
+        d.set("extra-system-features", "gpu").unwrap();
+        let f = &d.other["system-features"];
+        assert!(f.contains("big-parallel") && f.ends_with(" gpu"), "{f}");
         // `extra-platforms` is itself a setting; `extra-extra-platforms` appends.
         d.set("extra-platforms", "i686-linux").unwrap();
         d.set("extra-extra-platforms", "armv7l-linux").unwrap();
         assert_eq!(d.other["extra-platforms"], "i686-linux armv7l-linux");
+    }
+
+    #[test]
+    fn setting_flags() {
+        let set = |name: &str, value| {
+            Some(SettingFlag::Set {
+                name: name.to_owned(),
+                value,
+            })
+        };
+        let with = |name: &str| {
+            Some(SettingFlag::WithValue {
+                name: name.to_owned(),
+            })
+        };
+        assert_eq!(setting_flag("--keep-going"), set("keep-going", "true"));
+        assert_eq!(setting_flag("--no-substitute"), set("substitute", "false"));
+        assert_eq!(setting_flag("--sandbox"), set("sandbox", "true"));
+        assert_eq!(setting_flag("--no-sandbox"), set("sandbox", "false"));
+        assert_eq!(setting_flag("--relaxed-sandbox"), set("sandbox", "relaxed"));
+        assert_eq!(setting_flag("--max-jobs"), with("max-jobs"));
+        assert_eq!(setting_flag("--build-max-jobs"), with("max-jobs"));
+        assert_eq!(
+            setting_flag("--extra-substituters"),
+            with("extra-substituters")
+        );
+        assert_eq!(setting_flag("--extra-platforms"), with("extra-platforms"));
+        assert_eq!(
+            setting_flag("--extra-extra-platforms"),
+            with("extra-extra-platforms")
+        );
+        assert_eq!(setting_flag("--no-max-jobs"), None);
+        assert_eq!(setting_flag("--extra-max-jobs"), None);
+        assert_eq!(setting_flag("--frobnicate"), None);
+        assert_eq!(setting_flag("keep-going"), None);
+        assert_eq!(parse_int_with_unit_prefix("12"), Ok(12));
+        assert_eq!(parse_int_with_unit_prefix("2k"), Ok(2048));
+        assert_eq!(parse_int_with_unit_prefix("1G"), Ok(1 << 30));
+        assert!(parse_int_with_unit_prefix("1x").is_err());
+        assert!(parse_int_with_unit_prefix("a").is_err());
     }
 
     #[test]

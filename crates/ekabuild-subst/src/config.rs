@@ -93,6 +93,8 @@ impl SubstConfig {
                 std::env::var(k).ok()
             }),
             proxies: ProxyEnv::from_env(),
+            user_agent: user_agent(&d.user_agent, s),
+            download_speed: parse_other(s, "download-speed").unwrap_or(0),
             ..d
         };
         Self {
@@ -109,6 +111,15 @@ impl SubstConfig {
             transfer,
             ..Self::default()
         }
+    }
+}
+
+/// `base` with `user-agent-suffix` appended after a space, if set
+/// (`nix:src/libstore/filetransfer.cc` `CURLOPT_USERAGENT`).
+pub fn user_agent(base: &str, s: &DaemonSettings) -> String {
+    match s.other.get("user-agent-suffix").map(|v| v.trim()) {
+        Some(v) if !v.is_empty() => format!("{base} {v}"),
+        _ => base.to_owned(),
     }
 }
 
@@ -148,6 +159,18 @@ mod tests {
         assert_eq!(c.transfer.attempts, 2);
         assert_eq!(c.transfer.connect_timeout, Duration::from_secs(15));
         assert_eq!(c.substituters, vec!["https://cache.nixos.org/".to_owned()]);
+        assert_eq!(c.transfer.download_speed, 0);
+        assert!(!c.transfer.user_agent.contains(' '));
+
+        s.other.insert("download-speed".into(), "64".into());
+        s.other.insert("user-agent-suffix".into(), "corp/1".into());
+        let c = SubstConfig::from_settings(&s, StoreDir::default());
+        assert_eq!(c.transfer.download_speed, 64);
+        assert!(
+            c.transfer.user_agent.ends_with(" corp/1"),
+            "{}",
+            c.transfer.user_agent
+        );
     }
 
     #[test]

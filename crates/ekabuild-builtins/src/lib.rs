@@ -98,8 +98,12 @@ pub struct Context {
     pub connect_timeout_secs: u64,
     /// `stalled-download-timeout` in seconds; 0 means the default (300 s).
     pub stalled_download_timeout_secs: u64,
-    /// `download-attempts`; 0 means the default (5).
+    /// `filetransfer-retry-attempts` (alias `download-attempts`, default 5):
+    /// the attempts in all; 0 and 1 both mean a single attempt, as upstream
+    /// (`nix:src/libstore/filetransfer.cc` `maybeRetry`: `attempt >= tries`).
     pub download_attempts: u32,
+    /// `download-speed` in KiB/s; 0 means unlimited.
+    pub download_speed: u64,
     /// AWS credentials for an `s3://` `url`, resolved by the daemon
     /// (upstream's `preResolveAwsCredentials`); `None`: anonymous.
     pub aws_credentials: Option<AwsCredentials>,
@@ -154,6 +158,7 @@ impl Context {
     pub fn new() -> Self {
         Self {
             version: CONTEXT_VERSION,
+            download_attempts: 5,
             ..Self::default()
         }
     }

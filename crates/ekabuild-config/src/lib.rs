@@ -18,6 +18,7 @@
 
 pub mod auth;
 pub mod client;
+pub mod host;
 pub mod load;
 pub mod machines;
 pub mod parse;
@@ -29,8 +30,8 @@ pub use client::{
     ClientOptions, IgnoreReason, IgnoredOverride, SessionSettings, apply_client_options,
 };
 pub use load::{
-    ConfigError, ConfigLoader, ConfigWarning, LoadOptions, LoadProfile, LoadedConfig,
-    load_daemon_config,
+    ConfigError, ConfigLoader, ConfigWarning, EXPERIMENTAL_FEATURES, LoadOptions, LoadProfile,
+    LoadedConfig, experimental_feature_warnings, load_daemon_config,
 };
 pub use machines::{
     BuilderPolicy, LoadedMachines, Machine, MachineKind, MachineTrust, MachinesCache,

@@ -104,6 +104,13 @@ pub enum StoreError {
         /// The Store's mode.
         mode: crate::coexist::StoreMode,
     },
+    /// A write into the store dir of a store served read-only
+    /// ([`crate::Store::set_read_only`]).
+    #[error("cannot write to '{}': the store is read-only", path.display())]
+    ReadOnlyStore {
+        /// The target.
+        path: PathBuf,
+    },
     /// Anything else (configuration, inconsistent state).
     #[error("{0}")]
     Other(String),

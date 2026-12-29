@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use ekabuild_config::{ClientOptions, DaemonSettings, apply_client_options};
 use ekabuild_core::content_address::ContentAddressMethod;
+use ekabuild_core::derivation::ExperimentalFeature;
 use ekabuild_core::{
     BuildFailureStatus, BuildResult, ContentAddress, DerivedPath, DrvOutput, KeyedBuildResult,
     Realisation, StorePath, UnkeyedRealisation, UnkeyedValidPathInfo, ValidPathInfo,
@@ -131,7 +132,20 @@ pub(crate) fn register_realisation_checked(
     d.store
         .db()
         .register_realisation(r, BTreeSet::new(), Durability::Relaxed)
-        .map_err(op_err)
+        .map_err(|e| match e {
+            // `registerDrvOutputUnchecked` (`nix:src/libstore/local-store.cc:698`).
+            ekabuild_db::DbError::RealisationConflict { id, local, new } => {
+                let print = |p: String| {
+                    StorePath::from_base_name(&p).map_or(p, |sp| d.print(&sp))
+                };
+                OpError::new(format!(
+                    "Trying to register a realisation of '{id}', but we already have another one locally.\nLocal:  {}\nRemote: {}",
+                    print(local),
+                    print(new)
+                ))
+            }
+            e => op_err(e),
+        })
 }
 
 /// A `Write` that sends chunks to an async receiver (for `NarFromPath`).
@@ -290,8 +304,10 @@ impl Session {
     /// `addToStore(info, nar, repair, checkSigs)` for one path, streaming
     /// the NAR from `nar`.
     /// With `check_sigs` and `require-sigs`, `info` needs a signature by
-    /// a trusted key.
+    /// a trusted key. A `git:` content address needs `git-hashing`, as
+    /// upstream's parse of it.
     fn check_sigs(&self, info: &ValidPathInfo, check_sigs: bool) -> OpResult<()> {
+        self.check_ca_method(info.info.ca.as_ref().map(|ca| ca.method))?;
         if check_sigs
             && self.settings.require_sigs
             && !keys::path_info_is_trusted(self.daemon.store_dir(), &self.keys(), info)
@@ -300,6 +316,22 @@ impl Session {
                 "cannot add path '{}' because it lacks a signature by a trusted key",
                 self.daemon.print(&info.path)
             )));
+        }
+        Ok(())
+    }
+
+    /// `experimentalFeatureSettings.require` for this session.
+    fn require_xp(&self, f: ExperimentalFeature) -> OpResult<()> {
+        build_ops::xp_of(&self.settings)
+            .require(f, None)
+            .map_err(|e| OpError::new(e.to_string()))
+    }
+
+    /// A `git:` content address method needs `git-hashing`
+    /// (`ContentAddressMethod::parsePrefix`, `nix:src/libstore/content-address.cc`).
+    fn check_ca_method(&self, method: Option<ContentAddressMethod>) -> OpResult<()> {
+        if method == Some(ContentAddressMethod::Git) {
+            self.require_xp(ExperimentalFeature::GitHashing)?;
         }
         Ok(())
     }
@@ -354,6 +386,24 @@ impl OpHandler for Session {
     /// A peer's operations: the per-minute quota, then its roles
     /// (`crate::peer_auth`). Other sessions follow the usual rules.
     fn authorize(&mut self, cx: &OpContext) -> Option<Result<(), OpError>> {
+        // A store served read-only (`local?read-only=true`): operations
+        // that only write metadata are refused up front; adds, builds and
+        // substitutions fail when they would write (`Daemon::check_writable`).
+        use ekabuild_wire::worker::Op;
+        if self.daemon.store.is_read_only()
+            && matches!(
+                cx.op,
+                Op::AddSignatures
+                    | Op::RegisterDrvOutput
+                    | Op::AddBuildLog
+                    | Op::AddPermRoot
+                    | Op::AddIndirectRoot
+                    | Op::OptimiseStore
+            )
+            && let Err(e) = self.daemon.check_writable()
+        {
+            return Some(Err(e));
+        }
         let p = self.peer.as_ref()?;
         let r = p
             .count_op()
@@ -438,13 +488,26 @@ impl OpHandler for Session {
             hash_algo,
             references,
             dump,
-            ..
+            repair,
         } = req;
+        self.check_ca_method(Some(method))?;
         let flat = matches!(
             method,
             ContentAddressMethod::Flat | ContentAddressMethod::Text
         );
         let r = match (dump == DumpFormat::Nar, flat) {
+            // `repair` (trusted clients only, checked by the server) is sent
+            // from 1.25 on, where the dump format is explicit.
+            (nar, _) if repair && nar != flat => {
+                let (file, size) = self.spool(payload).await?;
+                let dump = if nar { Dump::Nar } else { Dump::Flat(size) };
+                blocking(&self.daemon, move |d| {
+                    add::add_dump_repair(
+                        d, &roots, file, dump, method, hash_algo, &name, references, opt,
+                    )
+                })
+                .await
+            }
             (true, false) => {
                 add::with_stream(payload, move |r| {
                     add::add_dump(
@@ -746,6 +809,10 @@ impl OpHandler for Session {
         _: &OpContext,
         hash_part: String,
     ) -> OpResult<Option<StorePath>> {
+        // `LocalStore::queryPathFromHashPart` (`nix:src/libstore/local-store.cc:962`).
+        if hash_part.len() != ekabuild_core::store_path::HASH_LEN {
+            return Err(OpError::new("invalid hash part"));
+        }
         blocking(&self.daemon, move |d| {
             let p = d
                 .store
@@ -942,8 +1009,19 @@ impl OpHandler for Session {
         if let Some(l) = self.peer.as_ref().and_then(|p| p.lent()) {
             l.try_charge(req.info.info.nar_size).map_err(OpError::new)?;
         }
-        self.add_one_nar(req.info, !req.dont_check_sigs, payload)
+        if req.repair {
+            self.check_sigs(&req.info, !req.dont_check_sigs)?;
+            let (file, _) = self.spool(payload).await?;
+            let roots = Arc::clone(&self.roots);
+            let opt = crate::optimise::auto_optimise(&self.settings);
+            blocking(&self.daemon, move |d| {
+                add::add_nar_repair(d, &roots, req.info, file, opt)
+            })
             .await?;
+        } else {
+            self.add_one_nar(req.info, !req.dont_check_sigs, payload)
+                .await?;
+        }
         self.lease_record(vec![path], false).await;
         Ok(())
     }
@@ -982,6 +1060,8 @@ impl OpHandler for Session {
     }
 
     async fn register_drv_output(&mut self, _: &OpContext, r: Realisation) -> OpResult<()> {
+        // `LocalStore::registerDrvOutput` (`nix:src/libstore/local-store.cc:675`).
+        self.require_xp(ExperimentalFeature::CaDerivations)?;
         // Always checked, trusted or not (`daemon.cc:1040-1046`).
         let settings = Arc::clone(&self.settings);
         blocking(&self.daemon, move |d| {
@@ -1039,6 +1119,35 @@ impl OpHandler for Session {
                     break;
                 }
                 added.push(info.path.clone());
+            }
+            if req.repair {
+                // Path by path, as upstream (`Store::addMultipleToStore`
+                // → `addToStore(…, repair, …)`), after the batch so far.
+                let mut b = batch.take().unwrap_or_default();
+                let (b, r) = blocking(&self.daemon, move |d| {
+                    let r = b.commit(d);
+                    Ok((b, r))
+                })
+                .await?;
+                batch = Some(b);
+                let r = match r {
+                    Ok(()) => match self.spool(&mut reader.nar()).await {
+                        Ok((file, _)) => {
+                            let roots = Arc::clone(&self.roots);
+                            blocking(&self.daemon, move |d| {
+                                add::add_nar_repair(d, &roots, info, file, opt)
+                            })
+                            .await
+                        }
+                        Err(e) => Err(e),
+                    },
+                    Err(e) => Err(e),
+                };
+                if let Err(e) = r {
+                    failed = Some(e);
+                    break;
+                }
+                continue;
             }
             let d = Arc::clone(&self.daemon);
             let roots = Arc::clone(&self.roots);

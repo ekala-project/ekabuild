@@ -189,6 +189,8 @@ struct Downloader {
     connect_timeout: Duration,
     stalled_timeout: Duration,
     attempts: u32,
+    /// `download-speed` in bytes/s (0: unlimited).
+    speed: u64,
 }
 
 impl Downloader {
@@ -219,10 +221,8 @@ impl Downloader {
             user_agent,
             connect_timeout: secs(ctx.map_or(0, |c| c.connect_timeout_secs)),
             stalled_timeout: secs(ctx.map_or(0, |c| c.stalled_download_timeout_secs)),
-            attempts: match ctx.map_or(0, |c| c.download_attempts) {
-                0 => DEFAULT_ATTEMPTS,
-                n => n,
-            },
+            attempts: ctx.map_or(DEFAULT_ATTEMPTS, |c| c.download_attempts.max(1)),
+            speed: ctx.map_or(0, |c| c.download_speed.saturating_mul(1024)),
         })
     }
 
@@ -310,6 +310,7 @@ impl Downloader {
             s3,
             stalled: self.stalled_timeout,
             attempts: self.attempts,
+            speed: self.speed,
         };
         std::thread::Builder::new()
             .name("fetchurl".into())
@@ -379,6 +380,8 @@ struct Job {
     s3: Option<(ekabuild_subst::s3::Credentials, String)>,
     stalled: Duration,
     attempts: u32,
+    /// `download-speed` in bytes/s (0: unlimited).
+    speed: u64,
 }
 
 /// One failed attempt: the message and whether it is worth retrying.
@@ -477,6 +480,7 @@ impl Job {
         if tx.send(Msg::Start(enc)).is_err() {
             return;
         }
+        let mut throttle = ekabuild_subst::transfer::Throttle::new(self.speed);
         loop {
             match tokio::time::timeout(self.stalled, resp.chunk()).await {
                 Err(_) => {
@@ -492,6 +496,7 @@ impl Job {
                 }
                 Ok(Ok(None)) => return,
                 Ok(Ok(Some(c))) => {
+                    throttle.received(c.len() as u64).await;
                     if tx.send(Msg::Data(c)).is_err() {
                         return;
                     }

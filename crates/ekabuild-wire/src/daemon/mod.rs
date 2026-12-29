@@ -24,7 +24,7 @@ mod ops;
 mod payload;
 mod serve;
 
-pub use conn::{Limits, Recursion, ServeError, ServerConfig, ServerConnection};
+pub use conn::{HangupWatch, Limits, Recursion, ServeError, ServerConfig, ServerConnection};
 pub use handler::{OpContext, OpHandler, OpResult};
 pub use logger::{
     ANSI_GREEN, ANSI_NORMAL, ANSI_RED, ANSI_WARNING, ActivityId, ActivityType, ConnReader,

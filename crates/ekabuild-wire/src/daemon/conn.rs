@@ -200,6 +200,86 @@ pub struct ServerConnection {
     pub(crate) version: WorkerVersion,
     pub(crate) client_version: VersionNumber,
     pub(crate) client_features: BTreeSet<String>,
+    /// Watches the transport for a hang-up ([`ServerConnection::with_hangup`]).
+    pub(crate) hangup: Option<HangupWatch>,
+}
+
+/// Upstream's `MonitorFdHup` (`nix:src/libutil/unix/include/nix/util/monitor-fd.hh`,
+/// started for the whole connection in `processConnection`,
+/// `nix:src/libstore/daemon.cc:1148`): a thread polls the client's fd with
+/// no events and interrupts the daemon on `POLLHUP`, which a socket reports
+/// only once the client has closed it (or shut down both directions), not
+/// when it only shuts down its write side (`shutdown(SHUT_WR)`); a pipe,
+/// once its writer is gone.
+///
+/// Here a duplicate of the client's fd is registered with the runtime's
+/// epoll: for a socket, `EPOLLHUP` (or `EPOLLERR`) is tokio's "write
+/// closed" readiness, while a half-close (`EPOLLRDHUP`) is only "read
+/// closed" and is ignored; for a pipe, `EPOLLHUP` is "read closed".
+#[derive(Clone)]
+pub struct HangupWatch(std::sync::Arc<HangupFd>);
+
+enum HangupFd {
+    Socket(tokio::net::UnixStream),
+    Pipe(tokio::net::unix::pipe::Receiver),
+}
+
+impl std::fmt::Debug for HangupWatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("HangupWatch").finish_non_exhaustive()
+    }
+}
+
+impl HangupWatch {
+    /// Watches `fd`, the client's non-blocking Unix socket (as tokio's)
+    /// or the read end of a pipe (a duplicate is taken; it is never read).
+    /// `None` for anything else, or outside a runtime.
+    pub fn new(fd: std::os::fd::BorrowedFd<'_>) -> Option<Self> {
+        use std::os::unix::fs::FileTypeExt as _;
+        let fd = fd.try_clone_to_owned().ok()?;
+        let file = std::fs::File::from(fd);
+        let kind = file.metadata().ok()?.file_type();
+        let fd = std::os::fd::OwnedFd::from(file);
+        // tokio refuses a blocking socket (e.g. a socketpair as standard
+        // input): end of file stays the signal then.
+        let nonblocking =
+            rustix::fs::fcntl_getfl(&fd).is_ok_and(|f| f.contains(rustix::fs::OFlags::NONBLOCK));
+        let watched = if kind.is_socket() && nonblocking {
+            HangupFd::Socket(
+                tokio::net::UnixStream::from_std(std::os::unix::net::UnixStream::from(fd)).ok()?,
+            )
+        } else if kind.is_fifo() {
+            // Unchecked: leaves the shared file status flags (blocking)
+            // as they are, for the reader of the original fd.
+            HangupFd::Pipe(tokio::net::unix::pipe::Receiver::from_owned_fd_unchecked(fd).ok()?)
+        } else {
+            return None;
+        };
+        Some(Self(std::sync::Arc::new(watched)))
+    }
+
+    /// Resolves once the client has hung up (also if watching fails).
+    pub async fn hung_up(&self) {
+        use tokio::io::Interest;
+        let would_block = || Err::<(), _>(std::io::Error::from(std::io::ErrorKind::WouldBlock));
+        loop {
+            match &*self.0 {
+                HangupFd::Socket(s) => match s.ready(Interest::WRITABLE).await {
+                    Ok(r) if !r.is_write_closed() => {
+                        // Clears the readiness until the next edge.
+                        let _ = s.try_io(Interest::WRITABLE, would_block);
+                    }
+                    _ => return,
+                },
+                HangupFd::Pipe(p) => match p.ready(Interest::READABLE).await {
+                    Ok(r) if !r.is_read_closed() => {
+                        let _ = p.try_io(would_block);
+                    }
+                    _ => return,
+                },
+            }
+        }
+    }
 }
 
 impl std::fmt::Debug for ServerConnection {
@@ -297,7 +377,16 @@ impl ServerConnection {
             version,
             client_version,
             client_features,
+            hangup: None,
         })
+    }
+
+    /// Cancels the operation in progress, and ends the session, when
+    /// `watch` sees the client hang up (upstream's `MonitorFdHup`). Without
+    /// one, only the build operations are cancelled, on end of file.
+    pub fn with_hangup(mut self, watch: Option<HangupWatch>) -> Self {
+        self.hangup = watch;
+        self
     }
 
     /// The negotiated version and features.

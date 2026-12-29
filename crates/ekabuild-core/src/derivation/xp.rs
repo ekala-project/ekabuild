@@ -1,8 +1,8 @@
 //! The experimental features the derivation model consults.
 //!
 //! Upstream threads `ExperimentalFeatureSettings` through parsing
-//! (`nix:src/libutil/experimental-features.cc`); only these three change
-//! what a derivation may contain.
+//! (`nix:src/libutil/experimental-features.cc`); only these change what a
+//! derivation (or a content address, `git-hashing`) may contain.
 
 use super::DerivationError;
 
@@ -12,6 +12,8 @@ pub enum ExperimentalFeature {
     CaDerivations,
     DynamicDerivations,
     ImpureDerivations,
+    /// `git:` content addresses (`nix:src/libstore/content-address.cc`).
+    GitHashing,
 }
 
 impl ExperimentalFeature {
@@ -21,6 +23,7 @@ impl ExperimentalFeature {
             Self::CaDerivations => "ca-derivations",
             Self::DynamicDerivations => "dynamic-derivations",
             Self::ImpureDerivations => "impure-derivations",
+            Self::GitHashing => "git-hashing",
         }
     }
 }
@@ -32,6 +35,7 @@ pub struct ExperimentalFeatures {
     pub ca_derivations: bool,
     pub dynamic_derivations: bool,
     pub impure_derivations: bool,
+    pub git_hashing: bool,
 }
 
 impl ExperimentalFeatures {
@@ -40,6 +44,7 @@ impl ExperimentalFeatures {
         ca_derivations: true,
         dynamic_derivations: true,
         impure_derivations: true,
+        git_hashing: true,
     };
 
     pub fn is_enabled(self, feature: ExperimentalFeature) -> bool {
@@ -47,6 +52,7 @@ impl ExperimentalFeatures {
             ExperimentalFeature::CaDerivations => self.ca_derivations,
             ExperimentalFeature::DynamicDerivations => self.dynamic_derivations,
             ExperimentalFeature::ImpureDerivations => self.impure_derivations,
+            ExperimentalFeature::GitHashing => self.git_hashing,
         }
     }
 
@@ -74,6 +80,7 @@ impl ExperimentalFeatures {
                 "ca-derivations" => xp.ca_derivations = true,
                 "dynamic-derivations" => xp.dynamic_derivations = true,
                 "impure-derivations" => xp.impure_derivations = true,
+                "git-hashing" => xp.git_hashing = true,
                 _ => {}
             }
         }

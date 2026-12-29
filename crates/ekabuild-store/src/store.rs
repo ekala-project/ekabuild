@@ -169,6 +169,9 @@ pub struct Store {
     root_hashes: crate::manifest::RootHashCache,
     recovery: RecoveryReport,
     coexist: CoexistState,
+    /// Served read-only (`local?read-only=true`): every write into a store
+    /// dir is refused ([`Store::set_read_only`]).
+    read_only: std::sync::atomic::AtomicBool,
     _lock: OwnedFd,
 }
 
@@ -253,6 +256,7 @@ impl Store {
             root_hashes: crate::manifest::RootHashCache::default(),
             recovery,
             coexist,
+            read_only: std::sync::atomic::AtomicBool::new(false),
             _lock: lock,
         };
         store.write_behind_recovery = store.recover_write_behind()?;
@@ -323,6 +327,11 @@ impl Store {
     /// the shared store dir, and for an isolated Store `/nix/store`, are
     /// never written.
     pub fn check_writable_store_dir(&self, store_dir: &Path) -> Result<(), StoreError> {
+        if self.is_read_only() {
+            return Err(StoreError::ReadOnlyStore {
+                path: store_dir.to_path_buf(),
+            });
+        }
         if let Some(p) = &self.coexist.protected_store_dir
             && crate::coexist::is_within(store_dir, p)
         {
@@ -332,6 +341,20 @@ impl Store {
             });
         }
         Ok(())
+    }
+
+    /// Refuses (or again allows) every write into a store dir from now on
+    /// ([`StoreError::ReadOnlyStore`]): the daemon serving
+    /// `local?read-only=true`. Set after opening, so that recovery on open
+    /// still runs.
+    pub fn set_read_only(&self, on: bool) {
+        self.read_only
+            .store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Whether [`Store::set_read_only`] is on.
+    pub fn is_read_only(&self) -> bool {
+        self.read_only.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub(crate) fn objects_arc(&self) -> &Arc<ObjectStore> {

@@ -393,6 +393,16 @@ fn http_transient_errors_are_retried() {
     assert_eq!(r.code, Some(1));
     assert!(r.plain_stderr().contains("HTTP error 500"), "{}", r.stderr);
     assert_eq!(srv.paths().len(), 2);
+
+    // 0 is a single attempt, as upstream (`attempt >= tries`), not the default.
+    let srv = Server::start(vec![("/down", vec![status(500)])]);
+    let ctx = Context {
+        download_attempts: 0,
+        ..fixed_ctx(false)
+    };
+    let r = fx.fetch(&[("url", &srv.url("/down")), FOD], Some(&ctx));
+    assert_eq!(r.code, Some(1));
+    assert_eq!(srv.paths().len(), 1);
 }
 
 #[test]

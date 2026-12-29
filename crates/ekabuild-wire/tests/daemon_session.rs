@@ -16,10 +16,10 @@ use ekabuild_wire::aio::{self, ReadLimits, shapes};
 use ekabuild_wire::daemon::{
     ActivityType, AddBuildLogRequest, AddMultipleToStoreReader, AddMultipleToStoreRequest,
     AddPermRootRequest, AddToStoreNarRequest, AddToStoreRequest, BuildPathsRequest, ClientSettings,
-    DumpFormat, Field, GcOptions, GcPaths, GcResults, NarSink, OpContext, OpError, OpHandler,
-    OpResult, Payload, Recursion, Request, Response, ResultType, ServeError, ServerConfig,
-    ServerConnection, StderrMessage, SubmitOutputRequest, Verbosity, VerifyStoreRequest,
-    serve_connection,
+    DumpFormat, Field, GcOptions, GcPaths, GcResults, HangupWatch, NarSink, OpContext, OpError,
+    OpHandler, OpResult, Payload, Recursion, Request, Response, ResultType, ServeError,
+    ServerConfig, ServerConnection, StderrMessage, SubmitOutputRequest, Verbosity,
+    VerifyStoreRequest, serve_connection,
 };
 use ekabuild_wire::primitives::{write_bytes, write_u64};
 use ekabuild_wire::version::{FEATURE_QUERY_PATH_INFOS, FEATURE_REALISATION_WITH_PATH};
@@ -27,7 +27,7 @@ use ekabuild_wire::worker::{
     BuildMode, ClientHandshakeInfo, GcAction, Op, TrustedFlag, WORKER_MAGIC_1, WORKER_MAGIC_2,
 };
 use ekabuild_wire::{VersionNumber, WireContext, WireDecode, WorkerVersion};
-use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader, DuplexStream, ReadHalf, WriteHalf, split};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, split};
 use tokio::task::JoinHandle;
 
 const STORE: &str = "g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q";
@@ -275,8 +275,8 @@ fn sample_nar() -> Vec<u8> {
 // ---------------------------------------------------------------------------
 
 struct Client {
-    r: BufReader<ReadHalf<DuplexStream>>,
-    w: WriteHalf<DuplexStream>,
+    r: BufReader<Box<dyn AsyncRead + Unpin + Send>>,
+    w: Box<dyn AsyncWrite + Unpin + Send>,
     version: WorkerVersion,
     ctx: WireContext,
     info: ClientHandshakeInfo,
@@ -290,9 +290,13 @@ struct Outcome {
 }
 
 impl Client {
-    async fn handshake(stream: DuplexStream, local: &WorkerVersion) -> Self {
-        let (r, mut w) = split(stream);
-        let mut r = BufReader::new(r);
+    async fn handshake<S>(stream: S, local: &WorkerVersion) -> Self
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let (r, w) = split(stream);
+        let mut w: Box<dyn AsyncWrite + Unpin + Send> = Box::new(w);
+        let mut r = BufReader::new(Box::new(r) as Box<dyn AsyncRead + Unpin + Send>);
         let mut out = Vec::new();
         write_u64(&mut out, WORKER_MAGIC_1).unwrap();
         write_u64(&mut out, local.number.to_wire()).unwrap();
@@ -1105,6 +1109,69 @@ async fn hangup_during_a_build_cancels_it() {
         calls.iter().any(|c| c == "build_paths dropped"),
         "{calls:?}"
     );
+}
+
+/// With a [`HangupWatch`] (a Unix socket, as ekabuildd's), only a real
+/// hang-up cancels the build, as upstream's `POLLHUP`: a client that shuts
+/// down its write side while it waits keeps its build (concern 238).
+#[tokio::test]
+async fn half_close_keeps_the_build_hangup_cancels_it() {
+    use std::os::fd::AsFd as _;
+    let (cs, ss) = tokio::net::UnixStream::pair().unwrap();
+    let mock = Mock::default();
+    let mut handler = mock.clone();
+    let watch = HangupWatch::new(ss.as_fd());
+    assert!(watch.is_some());
+    let server: Server = tokio::spawn(async move {
+        let (sr, sw) = split(ss);
+        let conn = ServerConnection::handshake(sr, sw, ServerConfig::new(true))
+            .await?
+            .with_hangup(watch);
+        serve_connection(conn, &mut handler).await
+    });
+    let mut c = Client::handshake(cs, &latest()).await;
+    c.send(&Request::BuildPaths(BuildPathsRequest {
+        paths: vec![ekabuild_core::DerivedPath::Opaque(sp("hang"))],
+        mode: BuildMode::Normal,
+    }))
+    .await;
+    let calls = |m: &Mock| m.seen.lock().unwrap().calls.clone();
+    for _ in 0..200 {
+        if calls(&mock).iter().any(|c| c == "build_paths") {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    c.w.shutdown().await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(!server.is_finished(), "a half-close cancelled the build");
+    assert!(!calls(&mock).iter().any(|c| c == "build_paths dropped"));
+    drop(c);
+    let r = tokio::time::timeout(std::time::Duration::from_secs(10), server)
+        .await
+        .expect("the server did not notice the hangup")
+        .unwrap();
+    assert!(r.is_err(), "{r:?}");
+    assert!(calls(&mock).iter().any(|c| c == "build_paths dropped"));
+}
+
+/// On a pipe (`--stdio`), the hang-up is its writer going away; data does
+/// not count.
+#[tokio::test]
+async fn hangup_watch_on_a_pipe() {
+    use std::os::fd::AsFd as _;
+    let (mut tx, rx) = tokio::net::unix::pipe::pipe().unwrap();
+    let watch = HangupWatch::new(rx.as_fd()).unwrap();
+    tx.write_all(b"more requests").await.unwrap();
+    let w = watch.clone();
+    let waiting = tokio::spawn(async move { w.hung_up().await });
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(!waiting.is_finished());
+    drop(tx);
+    tokio::time::timeout(std::time::Duration::from_secs(10), waiting)
+        .await
+        .expect("no hang-up seen")
+        .unwrap();
 }
 
 /// `builder-rpc-v0` sockets: the fixed version, `SubmitOutput` (with a

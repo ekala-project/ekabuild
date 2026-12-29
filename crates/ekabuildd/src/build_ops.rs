@@ -113,29 +113,16 @@ fn other_list(s: &DaemonSettings, name: &str) -> Option<BTreeSet<String>> {
 
 /// `nix-system` of this build of ekabuild (`SYSTEM`).
 pub(crate) fn native_system() -> String {
-    let arch = match std::env::consts::ARCH {
-        "x86" => "i686",
-        a => a,
-    };
-    format!("{arch}-{}", std::env::consts::OS)
+    ekabuild_config::host::native_system()
 }
 
-/// `Settings::getDefaultSystemFeatures` (Linux): without `uid-range`
-/// (unavailable to an unprivileged daemon, `docs/m3-design.md` §4.5).
-fn default_system_features() -> BTreeSet<String> {
-    let mut f: BTreeSet<String> = ["nixos-test", "benchmark", "big-parallel"]
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
-    if rustix::fs::access(
-        "/dev/kvm",
-        rustix::fs::Access::READ_OK | rustix::fs::Access::WRITE_OK,
-    )
-    .is_ok()
-    {
-        f.insert("kvm".to_owned());
-    }
-    f
+/// `filetransfer-retry-attempts` for builtins, stored under its canonical
+/// name (`download-attempts` is its alias; default 5,
+/// `nix:src/libstore/include/nix/store/filetransfer.hh` `tries`).
+fn download_attempts(s: &DaemonSettings) -> u32 {
+    other(s, "filetransfer-retry-attempts")
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .unwrap_or(5)
 }
 
 /// A helper binary: `$<env>`, else next to this executable, else `PATH`.
@@ -509,7 +496,7 @@ pub(crate) fn uid_broker(
                 b.slots
             };
             cfg.uid_range = other_list(s, "system-features")
-                .unwrap_or_else(default_system_features)
+                .unwrap_or_else(ekabuild_config::host::default_system_features)
                 .contains("uid-range");
             cfg.socket = (!b.userns_socket.is_empty()).then(|| PathBuf::from(&b.userns_socket));
             cfg.spawn = b.userns_spawn;
@@ -555,7 +542,8 @@ pub(crate) fn init(daemon: &Arc<Daemon>) -> Builds {
     let xp = xp_of(s);
     let explicit_features = other_list(s, "system-features");
     let defaulted = explicit_features.is_none();
-    let mut system_features = explicit_features.unwrap_or_else(default_system_features);
+    let mut system_features =
+        explicit_features.unwrap_or_else(ekabuild_config::host::default_system_features);
     if s.build_uids.broker == ekabuild_config::UidBrokerKind::Subuid {
         // M7a: a build slot's uid is not the daemon's and cannot have the
         // `kvm` group, so `/dev/kvm` must be usable by any uid.
@@ -575,7 +563,7 @@ pub(crate) fn init(daemon: &Arc<Daemon>) -> Builds {
                 }
             );
         }
-    } else if system_features.contains("uid-range") {
+    } else if !defaulted && system_features.contains("uid-range") {
         eprintln!(
             "warning: system-features lists 'uid-range', but {}",
             ekabuild_build::uids::UID_RANGE_NEEDS_SUBUID
@@ -596,13 +584,8 @@ pub(crate) fn init(daemon: &Arc<Daemon>) -> Builds {
         .map(|v| v.trim().to_owned())
         .filter(|v| !v.is_empty())
         .unwrap_or_else(native_system);
-    let extra_platforms = other_list(s, "extra-platforms").unwrap_or_else(|| {
-        if native_system() == "x86_64-linux" {
-            BTreeSet::from(["i686-linux".to_owned()])
-        } else {
-            BTreeSet::new()
-        }
-    });
+    let extra_platforms = other_list(s, "extra-platforms")
+        .unwrap_or_else(ekabuild_config::host::default_extra_platforms);
     let helper = helper_binary("EKABUILD_SANDBOX_HELPER", "ekabuild-sandbox");
     let (sandbox_support, cgroup_probe) = probe_sandbox(&helper, s);
     let pasta = probe_pasta(s, sandbox_support.available);
@@ -1125,6 +1108,9 @@ pub(crate) struct RequestCx<'a> {
 /// machines.
 fn request_remotes(cx: &RequestCx<'_>) -> (Remotes, Vec<String>) {
     let s = cx.settings.as_ref();
+    if build_hook_disabled(s) {
+        return (crate::remote::scope(Some(BTreeSet::new())), Vec::new());
+    }
     let builds = cx.daemon.builds();
     if s.builders == cx.daemon.settings.builders {
         let loaded = builds.daemon_machines(cx.daemon);
@@ -1146,6 +1132,14 @@ fn request_remotes(cx: &RequestCx<'_>) -> (Remotes, Vec<String>) {
             vec![format!("ignoring the invalid 'builders' setting: {e}")],
         ),
     }
+}
+
+/// An empty `build-hook` turns off offloading: upstream never starts the
+/// hook then (`nix:src/libstore/build/derivation-building-goal.cc`
+/// `tryBuildHook`). Its default (`nix __build-remote`) is the only hook
+/// ekabuildd implements, so any other value still offloads.
+fn build_hook_disabled(s: &DaemonSettings) -> bool {
+    other(s, "build-hook").is_some_and(|v| v.split_whitespace().next().is_none())
 }
 
 fn job_settings(cx: &RequestCx<'_>) -> JobSettings {
@@ -1221,9 +1215,8 @@ fn job_settings(cx: &RequestCx<'_>) -> JobSettings {
             user_agent_suffix: other(s, "user-agent-suffix").unwrap_or("").to_owned(),
             connect_timeout_secs: s.connect_timeout,
             stalled_download_timeout_secs: num("stalled-download-timeout").unwrap_or(0),
-            download_attempts: num("download-attempts")
-                .and_then(|n| u32::try_from(n).ok())
-                .unwrap_or(0),
+            download_attempts: download_attempts(s),
+            download_speed: num("download-speed").unwrap_or(0),
             aws_credentials: Some(ekabuild_build::local::AwsResolver(Arc::new(
                 s3_fetchurl_credentials,
             ))),
@@ -2078,4 +2071,29 @@ fn s3_fetchurl_credentials(url: &str) -> Option<ekabuild_build::local::AwsCreden
     let c = ekabuild_subst::s3::CredentialProvider::global()
         .get_blocking(u.profile.as_deref(), u.region.as_deref())?;
     Some((c.access_key_id, c.secret_access_key, c.session_token))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_build_hook_disables_offloading() {
+        let mut s = DaemonSettings::default();
+        assert!(!build_hook_disabled(&s));
+        s.set("build-hook", "/bin/hook").unwrap();
+        assert!(!build_hook_disabled(&s));
+        s.set("build-hook", "").unwrap();
+        assert!(build_hook_disabled(&s));
+    }
+
+    #[test]
+    fn download_attempts_reads_the_canonical_name_and_its_alias() {
+        let mut s = DaemonSettings::default();
+        assert_eq!(download_attempts(&s), 5);
+        s.set("download-attempts", "2").unwrap();
+        assert_eq!(download_attempts(&s), 2);
+        s.set("filetransfer-retry-attempts", "0").unwrap();
+        assert_eq!(download_attempts(&s), 0);
+    }
 }

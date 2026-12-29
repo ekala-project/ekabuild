@@ -34,6 +34,55 @@ pub enum ConfigWarning {
     /// The [`LoadProfile::System`] profile skipped a user configuration
     /// file that exists (ekabuild; docs/concerns.md #2).
     IgnoredUserFile(PathBuf),
+    /// A name in `experimental-features` that is not a feature
+    /// (`BaseSetting<std::set<ExperimentalFeature>>::parse`,
+    /// `nix:src/libutil/configuration.cc`).
+    UnknownExperimentalFeature(String),
+    /// `no-url-literals` in `experimental-features` (same place).
+    StabilisedExperimentalFeature(String),
+}
+
+/// Upstream's experimental features
+/// (`nix:src/libutil/experimental-features.cc` `xpFeatureDetails`), and
+/// ekabuild's own.
+pub const EXPERIMENTAL_FEATURES: &[&str] = &[
+    "ca-derivations",
+    "impure-derivations",
+    "flakes",
+    "fetch-tree",
+    "nix-command",
+    "git-hashing",
+    "recursive-nix",
+    "fetch-closure",
+    "auto-allocate-uids",
+    "cgroups",
+    "dynamic-derivations",
+    "read-only-local-store",
+    "local-overlay-store",
+    "configurable-impure-env",
+    "mounted-ssh-store",
+    "verified-fetches",
+    "pipe-operators",
+    "external-builders",
+    "blake3-hashes",
+    // ekabuild (`ekabuildd/src/trees.rs`).
+    "ekabuild-trees",
+];
+
+/// The warnings upstream prints while it parses an `experimental-features`
+/// value.
+pub fn experimental_feature_warnings(value: &str) -> Vec<ConfigWarning> {
+    value
+        .split_whitespace()
+        .filter(|n| !EXPERIMENTAL_FEATURES.contains(n))
+        .map(|n| {
+            if n == "no-url-literals" {
+                ConfigWarning::StabilisedExperimentalFeature(n.to_owned())
+            } else {
+                ConfigWarning::UnknownExperimentalFeature(n.to_owned())
+            }
+        })
+        .collect()
 }
 
 impl std::fmt::Display for ConfigWarning {
@@ -44,6 +93,11 @@ impl std::fmt::Display for ConfigWarning {
                 f,
                 "ignoring user configuration file '{}' (configuration profile 'system')",
                 p.display()
+            ),
+            Self::UnknownExperimentalFeature(n) => write!(f, "unknown experimental feature '{n}'"),
+            Self::StabilisedExperimentalFeature(n) => write!(
+                f,
+                "experimental feature '{n}' has been stabilized and renamed; use 'lint-url-literals = fatal' setting instead"
             ),
         }
     }
@@ -136,6 +190,8 @@ pub struct ConfigLoader {
     /// Upstream `unknownSettings` is a `std::map`: one entry per name,
     /// last value wins, reported sorted.
     unknown: BTreeMap<String, String>,
+    /// Warned while parsing, in order (before the unknown settings).
+    parsed: Vec<ConfigWarning>,
 }
 
 impl ConfigLoader {
@@ -144,6 +200,7 @@ impl ConfigLoader {
         Self {
             settings: defaults,
             unknown: BTreeMap::new(),
+            parsed: Vec::new(),
         }
     }
 
@@ -156,6 +213,9 @@ impl ConfigLoader {
         let is_xp = |n: &str| n == "experimental-features" || n == "extra-experimental-features";
         let (xp, rest): (Vec<_>, Vec<_>) = entries.into_iter().partition(|e| is_xp(&e.name));
         for e in xp.into_iter().chain(rest) {
+            if is_xp(&e.name) {
+                self.parsed.extend(experimental_feature_warnings(&e.value));
+            }
             match self.settings.set(&e.name, &e.value) {
                 Ok(Some(_)) => {}
                 Ok(None) => {
@@ -183,13 +243,15 @@ impl ConfigLoader {
 
     /// Finish, producing the settings and warnings.
     pub fn finish(self) -> LoadedConfig {
+        let mut warnings = self.parsed;
+        warnings.extend(
+            self.unknown
+                .into_iter()
+                .map(|(name, value)| ConfigWarning::UnknownSetting { name, value }),
+        );
         LoadedConfig {
             settings: self.settings,
-            warnings: self
-                .unknown
-                .into_iter()
-                .map(|(name, value)| ConfigWarning::UnknownSetting { name, value })
-                .collect(),
+            warnings,
         }
     }
 }
@@ -235,6 +297,30 @@ mod tests {
             .map(|(k, v)| ((*k).to_owned(), (*v).into()))
             .collect();
         NixPaths::from_vars(|k| m.get(k).cloned()).unwrap()
+    }
+
+    #[test]
+    fn unknown_experimental_features_warn() {
+        let mut l = ConfigLoader::new(DaemonSettings::default());
+        l.apply(
+            "frobnicate = 1\nexperimental-features = nix-command frob\nextra-experimental-features = git-hashing no-url-literals\n",
+            Path::new("x"),
+        )
+        .unwrap();
+        let w: Vec<String> = l
+            .finish()
+            .warnings
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(
+            w,
+            [
+                "unknown experimental feature 'frob'",
+                "experimental feature 'no-url-literals' has been stabilized and renamed; use 'lint-url-literals = fatal' setting instead",
+                "unknown setting 'frobnicate'",
+            ]
+        );
     }
 
     #[test]

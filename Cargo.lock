@@ -1065,6 +1065,7 @@ name = "ekabuild-config"
 version = "0.0.0"
 dependencies = [
  "ekabuild-core",
+ "rustix",
  "tempfile",
  "thiserror 2.0.21",
 ]
@@ -1268,6 +1269,7 @@ dependencies = [
  "ekabuild-core",
  "ekacas",
  "proptest",
+ "rustix",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",

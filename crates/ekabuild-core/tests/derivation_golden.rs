@@ -56,16 +56,19 @@ const NO_XP: ExperimentalFeatures = ExperimentalFeatures {
     ca_derivations: false,
     dynamic_derivations: false,
     impure_derivations: false,
+    git_hashing: false,
 };
 const CA: ExperimentalFeatures = ExperimentalFeatures {
     ca_derivations: true,
     dynamic_derivations: false,
     impure_derivations: false,
+    git_hashing: false,
 };
 const DYN: ExperimentalFeatures = ExperimentalFeatures {
     ca_derivations: false,
     dynamic_derivations: true,
     impure_derivations: false,
+    git_hashing: false,
 };
 
 /// ATerm → value → ATerm is byte-identical; value → JSON is the golden

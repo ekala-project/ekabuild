@@ -73,6 +73,7 @@ pub async fn serve_connection<H: OpHandler>(
         logger,
         config,
         version,
+        hangup,
         ..
     } = conn;
     let mut wire = WireContext::worker(version.clone()).with_store_dir(config.store_dir.clone());
@@ -123,7 +124,7 @@ pub async fn serve_connection<H: OpHandler>(
             op,
         };
         let started = std::time::Instant::now();
-        let next = perform_op(&cx, &config, &mut reader, handler).await?;
+        let next = perform_op(&cx, &config, &mut reader, handler, hangup.as_ref()).await?;
         // Per-operation timings for profiling (`EKABUILD_LOG=debug`).
         tracing::debug!(
             "op {op:?} took {:.1} ms",
@@ -172,6 +173,7 @@ async fn perform_op<H: OpHandler>(
     config: &super::ServerConfig,
     reader: &mut ConnReader,
     handler: &mut H,
+    hangup: Option<&super::HangupWatch>,
 ) -> Result<Next, ServeError> {
     let logger = &cx.logger;
     let op = cx.op;
@@ -330,13 +332,16 @@ async fn perform_op<H: OpHandler>(
         },
     };
 
-    // Builds read no payload: while one runs, the connection is watched
-    // for the client hanging up, which cancels it ([`hung_up`]).
+    // With a [`HangupWatch`](super::HangupWatch) (sockets, `--stdio`), any
+    // operation is cancelled when the client hangs up, as upstream's
+    // `MonitorFdHup` interrupts it. Without one (other transports), the
+    // builds, which read no payload, are watched for end of file instead
+    // ([`hung_up`]).
     let builds = matches!(
         req,
         Request::BuildPaths(_) | Request::BuildPathsWithResults(_) | Request::BuildDerivation(_)
     );
-    let (mut payload, watch) = if builds {
+    let (mut payload, watch) = if builds && hangup.is_none() {
         (Payload::empty(), Some(reader))
     } else {
         (
@@ -372,7 +377,16 @@ async fn perform_op<H: OpHandler>(
                 return Ok(Next::Close(ServeError::Wire(WireError::Truncated)));
             }
         },
-        (None, None) => dispatch(handler, cx, req, &mut payload).await,
+        (None, None) => match hangup {
+            Some(h) => tokio::select! {
+                o = dispatch(handler, cx, req, &mut payload) => o,
+                () = h.hung_up() => {
+                    tracing::debug!("the client hung up during {op:?}: cancelled");
+                    return Ok(Next::Close(ServeError::Wire(WireError::Truncated)));
+                }
+            },
+            None => dispatch(handler, cx, req, &mut payload).await,
+        },
     };
 
     // Skip what the handler didn't read (`~FramedSource`, `EnsureRead`).
@@ -446,14 +460,12 @@ fn open_payload<'a>(
 
 /// Resolves when the client has hung up: end of file or an error on the
 /// connection while an operation that reads nothing more from it runs.
-/// Upstream's daemon watches the connection for `POLLHUP` and interrupts
-/// the operation, cancelling its builds (`MonitorFdHup` in
-/// `nix:src/libstore/daemon.cc`,
-/// `nix:src/libutil/unix/include/nix/util/monitor-fd.hh`); end of file is
-/// the transport-independent equivalent here (sockets, `--stdio`, iroh
-/// streams), so a client that only shuts down its write side counts as
-/// gone too. Bytes the client sends meanwhile are left for the next
-/// operation.
+/// The fallback for transports without a [`HangupWatch`](super::HangupWatch)
+/// (iroh streams, in-process connections), where end of file is the
+/// nearest thing to upstream's `POLLHUP` (`MonitorFdHup` in
+/// `nix:src/libstore/daemon.cc`), so a client that only shuts down its
+/// write side counts as gone too. Bytes the client sends meanwhile are
+/// left for the next operation.
 async fn hung_up(r: &mut ConnReader) {
     use tokio::io::AsyncBufReadExt;
     match r.fill_buf().await {

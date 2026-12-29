@@ -147,6 +147,8 @@ pub struct BuiltinSettings {
     pub connect_timeout_secs: u64,
     pub stalled_download_timeout_secs: u64,
     pub download_attempts: u32,
+    /// `download-speed` (KiB/s, 0: unlimited).
+    pub download_speed: u64,
     /// Resolves the daemon's AWS credentials for an `s3://` `url`, which
     /// the builtin cannot do in the sandbox (upstream's
     /// `preResolveAwsCredentials`, `nix:src/libstore/unix/build/unix-derivation-builder.cc`).
@@ -1433,6 +1435,7 @@ fn builtin_context(drv: &BasicDerivation, s: &BuiltinSettings) -> Result<String,
         "connect_timeout_secs": s.connect_timeout_secs,
         "stalled_download_timeout_secs": s.stalled_download_timeout_secs,
         "download_attempts": s.download_attempts,
+        "download_speed": s.download_speed,
         "aws_credentials": aws,
     })
     .to_string())

@@ -194,6 +194,14 @@ impl Daemon {
     }
 
     /// The full path of `p`.
+    /// Fails if the store is served read-only (`local?read-only=true`):
+    /// checked before a write starts, so nothing is ingested for it.
+    pub(crate) fn check_writable(&self) -> Result<(), OpError> {
+        self.store
+            .check_writable_store_dir(&self.store_dir_path)
+            .map_err(|e| OpError::new(e.to_string()))
+    }
+
     pub(crate) fn print(&self, p: &StorePath) -> String {
         self.store_dir().display(p)
     }

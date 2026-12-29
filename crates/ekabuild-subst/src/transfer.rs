@@ -92,8 +92,12 @@ pub struct TransferSettings {
     pub retry_jitter: bool,
     /// `http-connections` (default 25); 0 means no limit.
     pub http_connections: usize,
-    /// `User-Agent` header.
+    /// `User-Agent` header, with `user-agent-suffix` appended after a
+    /// space (`nix:src/libstore/filetransfer.cc`).
     pub user_agent: String,
+    /// `download-speed` in KiB/s (default 0: unlimited), per transfer as
+    /// curl's `CURLOPT_MAX_RECV_SPEED_LARGE` (`nix:src/libstore/filetransfer.cc`).
+    pub download_speed: u64,
     /// `netrc-file` (upstream default `$NIX_CONF_DIR/netrc`); `None`: no
     /// netrc.
     pub netrc_file: Option<PathBuf>,
@@ -119,6 +123,7 @@ impl Default for TransferSettings {
             retry_jitter: true,
             http_connections: 25,
             user_agent: concat!("ekabuild/", env!("CARGO_PKG_VERSION")).to_owned(),
+            download_speed: 0,
             netrc_file: None,
             ca_file: None,
             proxies: ProxyEnv::default(),
@@ -677,12 +682,23 @@ impl Transfer {
         &self,
         url: &Url,
         resp: &mut reqwest::Response,
+        throttle: &mut Throttle,
     ) -> Result<Option<Bytes>, TransferError> {
-        match tokio::time::timeout(self.settings.stalled_download_timeout, resp.chunk()).await {
-            Err(_) => Err(self.stalled(url)),
-            Ok(Err(e)) => Err(self.classify(url, &e)),
-            Ok(Ok(c)) => Ok(c),
+        let c = match tokio::time::timeout(self.settings.stalled_download_timeout, resp.chunk())
+            .await
+        {
+            Err(_) => return Err(self.stalled(url)),
+            Ok(Err(e)) => return Err(self.classify(url, &e)),
+            Ok(Ok(c)) => c,
+        };
+        if let Some(c) = &c {
+            throttle.received(c.len() as u64).await;
         }
+        Ok(c)
+    }
+
+    fn throttle(&self) -> Throttle {
+        Throttle::new(self.settings.download_speed.saturating_mul(1024))
     }
 
     /// Run `once` until it succeeds, fails non-transiently, runs out of
@@ -763,7 +779,8 @@ impl Transfer {
         };
         let mut act = transfer_activity(url, &resp, 0);
         let mut body = Vec::new();
-        while let Some(c) = self.next_chunk(url, &mut resp).await? {
+        let mut throttle = self.throttle();
+        while let Some(c) = self.next_chunk(url, &mut resp, &mut throttle).await? {
             body.extend_from_slice(&c);
             act.received(body.len() as u64);
             if body.len() as u64 > max_size {
@@ -856,7 +873,8 @@ impl Transfer {
         }
         let mut act = transfer_activity(url, &resp, offset - skip);
         let mut received = offset - skip;
-        while let Some(mut c) = self.next_chunk(url, &mut resp).await? {
+        let mut throttle = self.throttle();
+        while let Some(mut c) = self.next_chunk(url, &mut resp, &mut throttle).await? {
             received += c.len() as u64;
             act.received(received);
             if skip > 0 {
@@ -897,6 +915,44 @@ impl Transfer {
 /// display URI has no credentials). `base`: bytes already counted (a
 /// resumed transfer). Its first result is `0`/`base` of the expected size
 /// (`Content-Length`, plus `base`).
+/// `download-speed` for one transfer: after each chunk, wait until the
+/// average rate since the transfer started is at most `limit` bytes/s.
+#[derive(Debug)]
+pub struct Throttle {
+    limit: u64,
+    start: tokio::time::Instant,
+    bytes: u64,
+}
+
+impl Throttle {
+    /// `limit` in bytes/s; 0 means unlimited.
+    pub fn new(limit: u64) -> Self {
+        Self {
+            limit,
+            start: tokio::time::Instant::now(),
+            bytes: 0,
+        }
+    }
+
+    /// How long to wait after `n` more bytes arrived `elapsed` after the start.
+    fn delay(&mut self, n: u64, elapsed: Duration) -> Duration {
+        self.bytes = self.bytes.saturating_add(n);
+        if self.limit == 0 {
+            return Duration::ZERO;
+        }
+        let due = Duration::from_secs_f64(self.bytes as f64 / self.limit as f64);
+        due.saturating_sub(elapsed)
+    }
+
+    /// Wait as needed after `n` more bytes arrived.
+    pub async fn received(&mut self, n: u64) {
+        let d = self.delay(n, self.start.elapsed());
+        if !d.is_zero() {
+            tokio::time::sleep(d).await;
+        }
+    }
+}
+
 fn transfer_activity(url: &Url, resp: &reqwest::Response, base: u64) -> TransferProgress {
     let mut shown = url.clone();
     let _ = shown.set_username("");
@@ -1009,7 +1065,8 @@ impl Transfer {
             s => return Err(misc(&format!("unexpected HTTP status {}", s.as_u16()))),
         };
         let mut body = Vec::new();
-        while let Some(c) = self.next_chunk(url, &mut resp).await? {
+        let mut throttle = self.throttle();
+        while let Some(c) = self.next_chunk(url, &mut resp, &mut throttle).await? {
             if (body.len() + c.len()) as u64 > cap {
                 if partial {
                     return Err(misc("range response is longer than requested"));
@@ -1085,6 +1142,20 @@ mod tests {
         ] {
             assert_eq!(parse_content_range(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn throttle() {
+        let mut t = Throttle::new(0);
+        assert_eq!(t.delay(1 << 30, Duration::ZERO), Duration::ZERO);
+        // 10 KiB/s: 20 KiB after 1 s must wait another second.
+        let mut t = Throttle::new(10 * 1024);
+        assert_eq!(t.delay(10 * 1024, Duration::ZERO), Duration::from_secs(1));
+        assert_eq!(
+            t.delay(10 * 1024, Duration::from_secs(1)),
+            Duration::from_secs(1)
+        );
+        assert_eq!(t.delay(0, Duration::from_secs(5)), Duration::ZERO);
     }
 
     #[test]

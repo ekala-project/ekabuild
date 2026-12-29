@@ -139,6 +139,13 @@ fn open_daemon(
     // `--option NAME VALUE` overrides nix.conf (as upstream's
     // `nix-daemon --option`); store URI parameters are more specific.
     for (k, v) in &args.options {
+        if ekabuild_config::settings::resolve(k)
+            .is_some_and(|(i, _)| i.name == "experimental-features")
+        {
+            for w in ekabuild_config::experimental_feature_warnings(v) {
+                eprintln!("warning: {w}");
+            }
+        }
         match loaded.settings.set(k, v) {
             Ok(Some(_)) => {}
             Ok(None) => eprintln!("warning: unknown setting '{k}'"),
@@ -146,7 +153,14 @@ fn open_daemon(
         }
     }
     // Store URI parameters (`--stdio --store URI?k=v`) override nix.conf.
+    let mut read_only = false;
     for (k, v) in store_settings {
+        // `LocalStoreConfig::readOnly` (`nix:src/libstore/include/nix/store/local-store.hh`).
+        if k == "read-only" {
+            read_only = ekabuild_config::settings::parse_bool(k, v)
+                .map_err(|e| format!("store setting '{k}': {e}"))?;
+            continue;
+        }
         match loaded.settings.set(k, v) {
             Ok(Some(_)) => {}
             Ok(None) => eprintln!("warning: unknown store setting '{k}'"),
@@ -191,6 +205,15 @@ fn open_daemon(
             Coexistence::Nix(c)
         }
     };
+    // `LocalStore::LocalStore` (`nix:src/libstore/local-store.cc:144`).
+    if read_only && !crate::build_ops::xp_names(&loaded.settings).contains("read-only-local-store")
+    {
+        return Err(
+            "experimental Nix feature 'read-only-local-store' is disabled; \
+             add '--extra-experimental-features read-only-local-store' to enable it"
+                .into(),
+        );
+    }
     let state = &paths.ekabuild_state_dir;
     let config = StoreConfig::default().with_coexist(coexist);
     // A `--stdio` session (or the shared server of a relocated store's
@@ -214,6 +237,10 @@ fn open_daemon(
         eprintln!("warning: {w:?}");
     }
     keep_fence(&store, adopted);
+    // Every write into the store dir is refused from here on (adds,
+    // substitutions, build outputs, repairs, GC deletions).
+    // `--readonly-mode` (`settings.readOnlyMode`) needs no feature.
+    store.set_read_only(read_only || args.readonly_mode);
     // Upstream's `LocalStore` creates `<store>/.links` on open; not in a
     // guest's (C++-owned) store dir.
     if store.mode() != ekabuild_store::StoreMode::Guest {
@@ -706,8 +733,12 @@ async fn handle_connection(
         Some(t) => t,
         None => authorize(&daemon, &stream).await?,
     };
+    let hangup = {
+        use std::os::fd::AsFd as _;
+        ekabuild_wire::daemon::HangupWatch::new(stream.as_fd())
+    };
     let (r, w) = stream.into_split();
-    serve(r, w, daemon, trusted, None).await
+    serve_watched(r, w, daemon, trusted, None, hangup).await
 }
 
 /// One session (`processConnection`); also each peer stream
@@ -719,6 +750,24 @@ pub(crate) async fn serve<R, W>(
     daemon: Arc<Daemon>,
     trusted: bool,
     peer: Option<Arc<PeerSession>>,
+) -> Result<(), BoxError>
+where
+    R: AsyncRead + Send + Unpin + 'static,
+    W: AsyncWrite + Send + Unpin + 'static,
+{
+    serve_watched(r, w, daemon, trusted, peer, None).await
+}
+
+/// [`serve`], cancelling an operation (and ending the session) when
+/// `hangup` sees the client hang up (upstream's `MonitorFdHup`); without
+/// one, only builds are cancelled, on end of file (concern 238).
+pub(crate) async fn serve_watched<R, W>(
+    r: R,
+    w: W,
+    daemon: Arc<Daemon>,
+    trusted: bool,
+    peer: Option<Arc<PeerSession>>,
+    hangup: Option<ekabuild_wire::daemon::HangupWatch>,
 ) -> Result<(), BoxError>
 where
     R: AsyncRead + Send + Unpin + 'static,
@@ -756,7 +805,7 @@ where
             .with_features([ekabuild_wire::version::FEATURE_EKABUILD_TREES]);
     }
     let conn = match ServerConnection::handshake(r, w, config).await {
-        Ok(c) => c,
+        Ok(c) => c.with_hangup(hangup),
         // A client that connects and goes away (e.g. a socket probe).
         Err(ServeError::Wire(_)) => return Ok(()),
         Err(e) => return Err(e.into()),
@@ -945,12 +994,19 @@ async fn run_stdio(args: &Args, mut paths: NixPaths) -> Result<(), BoxError> {
     // Nobody to authenticate on a pipe: trusted unless forced
     // (`processStdioConnection(store, forceTrustClientOpt.value_or(Trusted))`).
     let trusted = args.force_trust.unwrap_or(true);
-    let res = serve(
+    // Upstream's `MonitorFdHup` watches standard input: a pipe hangs up
+    // once its writer is gone.
+    let hangup = {
+        use std::os::fd::AsFd as _;
+        ekabuild_wire::daemon::HangupWatch::new(std::io::stdin().as_fd())
+    };
+    let res = serve_watched(
         tokio::io::stdin(),
         tokio::io::stdout(),
         Arc::clone(&daemon),
         trusted,
         None,
+        hangup,
     )
     .await;
     // The session's reply is out; finish the compaction it asked for.

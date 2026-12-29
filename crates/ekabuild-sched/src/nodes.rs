@@ -12,7 +12,8 @@ use ekabuild_core::derivation::{
 };
 use ekabuild_core::{
     BuildFailure, BuildFailureStatus, BuildOutcome, BuildResult, BuildSuccess, BuildSuccessStatus,
-    ContentAddress, DrvOutput, OutputsSpec, SingleDerivedPath, StorePath, UnkeyedRealisation,
+    ContentAddress, ContentAddressMethod, DrvOutput, OutputsSpec, SingleDerivedPath, StorePath,
+    UnkeyedRealisation,
 };
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
@@ -1152,6 +1153,26 @@ async fn output_node(
     let drv_type = drv.drv_type().map_err(|e| e.to_string())?;
     if !drv_type.has_known_output_paths() {
         xp.require(ExperimentalFeature::CaDerivations, None)
+            .map_err(|e| e.to_string())?;
+    }
+    // Upstream refuses a `git:` output when it parses the derivation
+    // (`ContentAddressMethod::parsePrefix`, `nix:src/libstore/content-address.cc`).
+    if drv.outputs.values().any(|o| {
+        matches!(
+            o,
+            DerivationOutput::CaFixed { ca } if ca.method == ContentAddressMethod::Git
+        ) || matches!(
+            o,
+            DerivationOutput::CaFloating {
+                method: ContentAddressMethod::Git,
+                ..
+            } | DerivationOutput::Impure {
+                method: ContentAddressMethod::Git,
+                ..
+            }
+        )
+    }) {
+        xp.require(ExperimentalFeature::GitHashing, None)
             .map_err(|e| e.to_string())?;
     }
     let _roots: Vec<RootGuard> = known_outputs(&inner, &drv)

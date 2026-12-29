@@ -582,6 +582,7 @@ pub(crate) fn prepare_add_unchecked(
     if daemon.is_valid(&info.path)? {
         return Ok(Prepared::Valid);
     }
+    daemon.check_writable()?;
     // `LocalStore::addToStore`: `autoGC()` before the path is written.
     crate::autogc::auto_gc_sync(daemon);
     Ok(Prepared::Go(guard))
@@ -634,6 +635,96 @@ pub(crate) fn add_nar_with_info(
     check_ingested(daemon, &ing, &info)?;
     finish_add(daemon, &info, ing, optimise)?;
     drop(guard);
+    Ok(())
+}
+
+/// [`add_nar_with_info`] with `repair` (`LocalStore::addToStore(info, nar,
+/// Repair, …)`, `nix:src/libstore/local-store.cc`): a valid path is not
+/// skipped but written again from the NAR, which must match `info`, and
+/// re-registered with `info`'s narHash, narSize, signatures and content
+/// address ([`repair_valid`]). An invalid path is added as usual. The NAR
+/// is spooled, to be read twice. Blocking.
+pub(crate) fn add_nar_repair(
+    daemon: &Daemon,
+    roots: &TempRootSession,
+    info: ValidPathInfo,
+    mut spooled: Spooled,
+    optimise: bool,
+) -> Result<(), OpError> {
+    roots.add(&info.path);
+    {
+        let _guard = daemon
+            .path_lock(&info.path)
+            .with_lock_file(&daemon.store_dir_path);
+        if daemon.is_valid(&info.path)? {
+            daemon.check_writable()?;
+            crate::autogc::auto_gc_sync(daemon);
+            let ing = daemon
+                .store
+                .ingest_nar(
+                    BufReader::with_capacity(256 * 1024, &mut spooled),
+                    Some(info.info.nar_size),
+                )
+                .map_err(|e| store_err(daemon, &info.path, e))?;
+            check_ingested(daemon, &ing, &info)?;
+            spooled.seek(SeekFrom::Start(0)).map_err(op_err)?;
+            return repair_valid(daemon, &info, ing, spooled, optimise);
+        }
+    }
+    add_nar_with_info(daemon, roots, info, spooled, optimise)
+}
+
+/// Replaces the tree of the valid path `info.path`, whose new content
+/// `ing` was checked against `info`, with the NAR `nar` (the same bytes):
+/// restored into a temporary directory in the store dir, made canonical,
+/// and exchanged with the old tree atomically, then the path is
+/// re-registered with `info`'s narHash, narSize, `ultimate`, signatures and
+/// content address, keeping its references and deriver (upstream deletes
+/// the old tree and moves the new one in, then `registerValidPath` →
+/// `updatePathInfo`). The caller holds the path lock. Blocking.
+pub(crate) fn repair_valid(
+    daemon: &Daemon,
+    info: &ValidPathInfo,
+    ing: IngestedNar,
+    nar: impl Read,
+    optimise: bool,
+) -> Result<(), OpError> {
+    let shown = daemon.print(&info.path);
+    check_references(daemon, info)?;
+    let tmp = ekabuild_store::tmpdir::StoreTmpDir::new(&daemon.store_dir_path)
+        .map_err(|e| OpError::new(format!("creating a temporary directory: {e}")))?;
+    ekabuild_build::register::restore_nar(
+        BufReader::with_capacity(256 * 1024, nar),
+        tmp.fd(),
+        b"x",
+    )
+    .map_err(|e| OpError::new(format!("repairing '{shown}': {e}")))?;
+    let x = tmp.path().join("x");
+    let opts = ekabuild_build::register::CanonOptions {
+        uid_range: None,
+        ignored_acls: ekabuild_build::register::default_ignored_acls(),
+    };
+    ekabuild_build::register::canonicalise_path_meta_data(
+        &x,
+        &opts,
+        &mut ekabuild_build::register::InodesSeen::new(),
+    )
+    .map_err(|e| OpError::new(format!("repairing '{shown}': {e}")))?;
+    daemon
+        .store
+        .replace_valid_content(&daemon.store_dir_path, &info.path, ing, &info.info, || {
+            ekabuild_store::swap::swap_path_into_place(
+                &daemon.store_dir_path,
+                &x,
+                info.path.base_name(),
+            )
+            .map(drop)
+            .map_err(|e| StoreError::Other(format!("replacing '{shown}': {e}")))
+        })
+        .map_err(|e| OpError::new(format!("repairing '{shown}': {e}")))?;
+    tmp.remove()
+        .map_err(|e| OpError::new(format!("removing a temporary directory: {e}")))?;
+    crate::optimise::auto_optimise_path(daemon, optimise, &info.path);
     Ok(())
 }
 
@@ -708,6 +799,7 @@ impl AddBatch {
         if daemon.is_valid(&info.path)? {
             return Ok(());
         }
+        daemon.check_writable()?;
         crate::autogc::auto_gc_sync(daemon);
         for r in &info.info.references {
             if *r != info.path && !self.names.contains(r) && !daemon.is_valid(r)? {
@@ -867,6 +959,74 @@ pub(crate) fn add_dump(
     references: BTreeSet<StorePath>,
     optimise: bool,
 ) -> Result<ValidPathInfo, OpError> {
+    let (info, ing, drv_text) = ingest_dump(daemon, reader, dump, method, algo, name, references)?;
+    roots.add(&info.path);
+    let _guard = daemon
+        .path_lock(&info.path)
+        .with_lock_file(&daemon.store_dir_path);
+    if daemon.is_valid(&info.path)?
+        && let Some(rec) = daemon.valid_record(&info.path)?
+    {
+        return Ok(rec.info);
+    }
+    register_dump(daemon, info, ing, optimise, drv_text)
+}
+
+/// [`add_dump`] with `repair` (`addToStoreFromDump(…, Repair)`,
+/// `nix:src/libstore/local-store.cc`): a valid path is written again from
+/// the dump and re-registered ([`repair_valid`]). The dump is spooled, so
+/// it can be read a second time to restore it.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn add_dump_repair(
+    daemon: &Daemon,
+    roots: &TempRootSession,
+    mut spooled: Spooled,
+    dump: Dump,
+    method: ContentAddressMethod,
+    algo: HashAlgo,
+    name: &str,
+    references: BTreeSet<StorePath>,
+    optimise: bool,
+) -> Result<ValidPathInfo, OpError> {
+    let flat_size = match dump {
+        Dump::Flat(size) => Some(size),
+        Dump::Nar => None,
+    };
+    let (mut info, ing, drv_text) =
+        ingest_dump(daemon, &mut spooled, dump, method, algo, name, references)?;
+    roots.add(&info.path);
+    let _guard = daemon
+        .path_lock(&info.path)
+        .with_lock_file(&daemon.store_dir_path);
+    if !daemon.is_valid(&info.path)? {
+        return register_dump(daemon, info, ing, optimise, drv_text);
+    }
+    daemon.check_writable()?;
+    crate::autogc::auto_gc_sync(daemon);
+    info.info.nar_hash = ing.nar().hash.clone();
+    info.info.nar_size = ing.nar().size;
+    spooled.seek(SeekFrom::Start(0)).map_err(op_err)?;
+    match flat_size {
+        Some(size) => repair_valid(daemon, &info, ing, flat_nar(spooled, size), optimise)?,
+        None => repair_valid(daemon, &info, ing, spooled, optimise)?,
+    }
+    match daemon.valid_record(&info.path)? {
+        Some(rec) => Ok(rec.info),
+        None => Err(daemon.invalid_path(&info.path)),
+    }
+}
+
+/// The ingest of [`add_dump`]: the dump's content in the CAS, the info of
+/// the path it makes (narHash not yet set), and a small `.drv`'s text.
+fn ingest_dump(
+    daemon: &Daemon,
+    reader: impl Read,
+    dump: Dump,
+    method: ContentAddressMethod,
+    algo: HashAlgo,
+    name: &str,
+    references: BTreeSet<StorePath>,
+) -> Result<(ValidPathInfo, IngestedNar, Option<Vec<u8>>), OpError> {
     let mut reader = BufReader::with_capacity(256 * 1024, reader);
     let mut drv_text = None;
     let (ing, streamed) = match (dump, method) {
@@ -905,16 +1065,19 @@ pub(crate) fn add_dump(
             name,
         )?,
     };
-    let mut info = ca_info(daemon, name, method, hash, references)?;
-    roots.add(&info.path);
-    let _guard = daemon
-        .path_lock(&info.path)
-        .with_lock_file(&daemon.store_dir_path);
-    if daemon.is_valid(&info.path)?
-        && let Some(rec) = daemon.valid_record(&info.path)?
-    {
-        return Ok(rec.info);
-    }
+    let info = ca_info(daemon, name, method, hash, references)?;
+    Ok((info, ing, drv_text))
+}
+
+/// The registration of [`add_dump`], with the path locked and not valid.
+fn register_dump(
+    daemon: &Daemon,
+    mut info: ValidPathInfo,
+    ing: IngestedNar,
+    optimise: bool,
+    drv_text: Option<Vec<u8>>,
+) -> Result<ValidPathInfo, OpError> {
+    daemon.check_writable()?;
     // `addToStoreFromDump`: `autoGC()` before the path is written.
     crate::autogc::auto_gc_sync(daemon);
     check_references(daemon, &info)?;

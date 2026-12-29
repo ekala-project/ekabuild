@@ -27,7 +27,9 @@ Classes:
 - **X (stale):** already fixed or obsolete. The row can be closed.
 
 Counts: **B 7 existing rows + 4 new = 11 rows** (13 B items, since 25 splits
-into three), **N 18 + 5 new**, **D 84**, **X 7**. Found after the triage
+into three), **N 18 + 5 new**, **D 84**, **X 7**. Fixed since and moved out of
+the N list (2026-12-28): 238, 250, 251 and 254; 252 and 253 are partly
+fixed (what remains is in their rows). Found after the triage
 (owner-mode tooling, `vm-owner-tooling`): 256 (B, fixed 2026-12-28) and
 255 (N, decided 2026-12-28).
 
@@ -115,14 +117,10 @@ blocks.
 | 165 | Two lock tables: a client add or remote import of a floating-CA path can race a local registration of the same path (`ca-derivations` only, an experimental feature). |
 | 193 | `uid-range` builds: the builder holds no capabilities over the build's own mount and net namespaces, and there is no `/sys` or cgroup-fs delegation. |
 | 196 | Sandbox setup lines are not logged. The daemon's own FODs reach the LAN, as upstream's do. The loopback part was B (249), fixed for proxies (Decision 40 (a)); other host loopback services (a localhost mirror) stay unreachable under `pasta`. |
-| 238 | A client hang-up cancels only build operations (upstream's `MonitorFdHup` covers the whole connection). A client that half-closes cancels its build. |
-| 250 (new) | The `repair` flag of `AddToStore`/`AddToStoreNar`/`AddMultipleToStore` from trusted clients is accepted but dropped, so `nix copy --repair --to daemon` does nothing to valid paths. |
-| 251 (new) | Missing experimental-feature gates: `git:` CAs (`git-hashing`) and `RegisterDrvOutput` (`ca-derivations`) are not gated. Error texts differ: a realisation conflict, and `QueryPathFromHashPart` with a bad length returns "not found" where upstream says "invalid hash part". |
-| 252 (new) | Settings parsed but ignored or different: `download-speed`, `user-agent-suffix`, `http2`/`http3`, `build-hook` (empty does not disable offloading), `build-poll-interval`, `auto-allocate-uids`/`start-id`/`id-count` (replaced by `build-uid-broker`), `allow-symlinked-store`, `warn-large-path-threshold`, `plugin-files`. In builtins, `download-attempts` is read under its alias, not its canonical key, so it is always 5. Client `connect-timeout` and other transfer overrides do not reach substitution. `builders-use-substitutes` is daemon-wide. |
-| 253 (new) | `ekabuildd` CLI: upstream's LegacyArgs flags (`-j`, `--cores`, `--timeout`, `-K`, `--<setting>`, `--extra-<setting>`, …) are rejected. `--store` takes only local or daemon stores, and the nix.conf `store` setting is not read. The store-URI parameter `read-only` (and `trusted`, `priority`, `path-info-cache-size`, …) is warned about and ignored, so `--store 'local?read-only=true'` serves read-write. |
+| 252 (new) | Partly fixed 2026-12-28 (`download-attempts` bug, `download-speed`, `user-agent-suffix`, empty `build-hook`). Still parsed but not acted on: `http2`/`http3`, `build-poll-interval`, `auto-allocate-uids`/`start-id`/`id-count` (replaced by `build-uid-broker`), `allow-symlinked-store`, `warn-large-path-threshold`, `plugin-files`, `download-buffer-size`, `nar-buffer-size`, a `build-hook` other than empty or the default (offloading is built in). Client `connect-timeout` and other transfer overrides do not reach substitution. `builders-use-substitutes` is daemon-wide. `builtin:fetchurl` retries with fixed delays (100 ms doubling to 60 s, no jitter), not `filetransfer-retry-delay*`. |
+| 253 (new) | Partly fixed 2026-12-28 (`nix-daemon`'s `LegacyArgs` and setting flags; `local?read-only=true` and `--readonly-mode` serve read-only). The nix.conf `store` setting is not read, and `--store` takes only local or daemon stores. The store-URI parameters `trusted`, `priority`, `path-info-cache-size`, `ignore-gc-delete-failure` are warned about and ignored. A read-only store's refusals of writes have ekabuild's text ("the store is read-only"), where upstream's come from SQLite or the file system; only a substitution's is upstream's. |
 | 25 (c) | `s3://`: SSO profiles and role assumption from a profile (`role_arn` with `source_profile` or `credential_source`) are not implemented (a warning, then the next provider; upstream's aws-c-auth supports both). Static credentials are re-read per request (upstream: once per process). A narinfo `URL` with a query keeps the cache's S3 parameters (upstream then drops them and falls back to `us-east-1` on AWS). |
 | 255 | harmonia ≥ 3 (`services.harmonia` in current nixpkgs) cannot serve an owner-mode store: it reads C++ Nix's `db.sqlite` itself, which ekabuild never writes (Decision 12), so ekabuild-era paths are missing and collected paths keep stale narinfos. Workaround: nix-serve (`services.nix-serve`) or harmonia 1.x, which ask the daemon (both tested in `vm-owner-tooling`). Decided as a known difference (user, 2026-12-28). |
-| 254 (new) | Default `extra-platforms` lacks upstream's `x86_64-v{1..4}-linux` levels. Default `system-features` lacks `uid-range` (accepted only with `subuid`). |
 
 ## 4. D: deferred until after the beta
 

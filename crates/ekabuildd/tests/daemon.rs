@@ -462,3 +462,282 @@ async fn stdio_serves_a_relocated_store() {
     assert!(remote.join("nix/var/log/nix/drvs").is_dir());
     assert!(!base.join("main-ekabuild").exists());
 }
+
+/// `repair` on `AddToStore`, `AddToStoreNar` and `AddMultipleToStore`
+/// (trusted clients): a valid path is written again from what the client
+/// sends and re-registered (`LocalStore::addToStore` / `addToStoreFromDump`
+/// with `Repair`, `nix:src/libstore/local-store.cc`); without it, a valid
+/// path is left alone (concern 250).
+#[tokio::test(flavor = "multi_thread")]
+async fn repair_on_adds_rewrites_valid_paths() {
+    use ekabuild_wire::daemon::AddMultipleToStoreRequest;
+    let d = Daemon::start(&["--force-trusted"], "");
+    let mut c = d.connect().await;
+    let store = d.root().join("store");
+
+    // AddToStoreNar.
+    let nar = dir_nar();
+    let p = input_addressed("tree");
+    let info = info_for(p.clone(), &nar);
+    c.call_framed(&nar_req(info.clone()), &nar).await.unwrap();
+    corrupt_file(&d, &p, "bin/hello", b"evil!");
+    c.call_framed(&nar_req(info.clone()), &nar).await.unwrap();
+    assert_eq!(
+        std::fs::read(store.join(p.base_name()).join("bin/hello")).unwrap(),
+        b"evil!"
+    );
+    let mut signed = info.clone();
+    signed.info.sigs = ["k:c2ln".parse().unwrap()].into();
+    let repair = Request::AddToStoreNar(AddToStoreNarRequest {
+        info: signed,
+        repair: true,
+        dont_check_sigs: true,
+    });
+    c.call_framed(&repair, &nar).await.unwrap();
+    assert_eq!(
+        std::fs::read(store.join(p.base_name()).join("bin/hello")).unwrap(),
+        b"#!sh\n"
+    );
+    assert_eq!(c.nar_from_path(&p).await, nar);
+    let Response::PathInfo(Some(got)) = c.call(&Request::QueryPathInfo(p.clone())).await.unwrap()
+    else {
+        panic!()
+    };
+    // `updatePathInfo` takes the new signatures.
+    assert_eq!(got.sigs.len(), 1);
+    // A NAR that does not match the info repairs nothing.
+    corrupt_file(&d, &p, "bin/hello", b"evil!");
+    let other = file_nar(b"x", false);
+    let bad = Request::AddToStoreNar(AddToStoreNarRequest {
+        info: info.clone(),
+        repair: true,
+        dont_check_sigs: true,
+    });
+    let e = c.call_framed(&bad, &other).await.unwrap_err();
+    assert!(e.msg.contains("mismatch importing path"), "{e:?}");
+    assert_eq!(
+        std::fs::read(store.join(p.base_name()).join("bin/hello")).unwrap(),
+        b"evil!"
+    );
+
+    // AddMultipleToStore: a missing tree comes back.
+    std::fs::set_permissions(
+        store.join(p.base_name()),
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        store.join(p.base_name()).join("bin"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
+    std::fs::remove_dir_all(store.join(p.base_name())).unwrap();
+    let ctx =
+        ekabuild_wire::WireContext::worker(c.version.clone()).with_store_dir(d.store_dir.clone());
+    let mut payload = Vec::new();
+    write_u64(&mut payload, 1).unwrap();
+    ekabuild_wire::WireEncode::encode(&info, &ctx, &mut payload).unwrap();
+    payload.extend_from_slice(&nar);
+    let multi = |repair| {
+        Request::AddMultipleToStore(AddMultipleToStoreRequest {
+            repair,
+            dont_check_sigs: true,
+        })
+    };
+    c.call_framed(&multi(false), &payload).await.unwrap();
+    assert!(!store.join(p.base_name()).exists());
+    c.call_framed(&multi(true), &payload).await.unwrap();
+    assert_eq!(c.nar_from_path(&p).await, nar);
+    assert_eq!(
+        std::fs::read_link(store.join(p.base_name()).join("link")).unwrap(),
+        Path::new("bin/hello")
+    );
+
+    // AddToStore, flat and NAR dumps.
+    for (method, dump, data) in [
+        (
+            ContentAddressMethod::Flat,
+            DumpFormat::Flat,
+            b"hello world".to_vec(),
+        ),
+        (ContentAddressMethod::NixArchive, DumpFormat::Nar, dir_nar()),
+    ] {
+        let req = |repair| {
+            Request::AddToStore(AddToStoreRequest {
+                name: "src".into(),
+                method,
+                hash_algo: HashAlgo::Sha256,
+                references: BTreeSet::new(),
+                repair,
+                dump,
+            })
+        };
+        let Response::ValidPathInfo(added) = c.call_framed(&req(false), &data).await.unwrap()
+        else {
+            panic!()
+        };
+        let rel = if dump == DumpFormat::Nar {
+            "bin/hello"
+        } else {
+            ""
+        };
+        corrupt_file(&d, &added.path, rel, b"evil!");
+        c.call_framed(&req(false), &data).await.unwrap();
+        let f = if rel.is_empty() {
+            store.join(added.path.base_name())
+        } else {
+            store.join(added.path.base_name()).join(rel)
+        };
+        assert_eq!(std::fs::read(&f).unwrap(), b"evil!");
+        let Response::ValidPathInfo(repaired) = c.call_framed(&req(true), &data).await.unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(repaired.path, added.path);
+        assert_eq!(repaired.info.nar_hash, added.info.nar_hash);
+        assert_ne!(std::fs::read(&f).unwrap(), b"evil!");
+        let want = if dump == DumpFormat::Nar {
+            dir_nar()
+        } else {
+            file_nar(&data, false)
+        };
+        assert_eq!(c.nar_from_path(&added.path).await, want);
+    }
+}
+
+/// Experimental-feature gates and error texts as upstream (concern 251).
+#[tokio::test(flavor = "multi_thread")]
+async fn experimental_feature_gates_and_error_texts() {
+    use ekabuild_core::{DrvOutput, Realisation, UnkeyedRealisation};
+    let realisation = |out: &str| {
+        Request::RegisterDrvOutput(Realisation {
+            id: DrvOutput {
+                drv_path: input_addressed("x.drv"),
+                output_name: "out".into(),
+            },
+            value: UnkeyedRealisation::new(input_addressed(out)),
+        })
+    };
+    let git = Request::AddToStore(AddToStoreRequest {
+        name: "g".into(),
+        method: ContentAddressMethod::Git,
+        hash_algo: HashAlgo::Sha1,
+        references: BTreeSet::new(),
+        repair: false,
+        dump: DumpFormat::Nar,
+    });
+
+    let d = Daemon::start(&["--force-trusted"], "require-sigs = false\n");
+    let mut c = d.connect().await;
+    let e = c
+        .call_framed(&git, &file_nar(b"x", false))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        e.msg,
+        "experimental Nix feature 'git-hashing' is disabled; add '--extra-experimental-features git-hashing' to enable it"
+    );
+    // A `git:` CA in a path info too.
+    let nar = file_nar(b"x", false);
+    let mut info = info_for(input_addressed("gitca"), &nar);
+    info.info.ca = Some(ekabuild_core::ContentAddress {
+        method: ContentAddressMethod::Git,
+        hash: Hash::compute(HashAlgo::Sha1, b"x"),
+    });
+    let e = c.call_framed(&nar_req(info), &nar).await.unwrap_err();
+    assert!(e.msg.contains("'git-hashing' is disabled"), "{e:?}");
+    let e = c.call(&realisation("a")).await.unwrap_err();
+    assert!(e.msg.contains("'ca-derivations' is disabled"), "{e:?}");
+    let e = c
+        .call(&Request::QueryPathFromHashPart("abc".into()))
+        .await
+        .unwrap_err();
+    assert_eq!(e.msg, "invalid hash part");
+    // Still serving.
+    assert!(!c.is_valid(&input_addressed("a")).await);
+
+    let d = Daemon::start(
+        &["--force-trusted"],
+        "require-sigs = false\nexperimental-features = ca-derivations git-hashing\n",
+    );
+    let mut c = d.connect().await;
+    let Response::ValidPathInfo(_) = c.call_framed(&git, &file_nar(b"x", false)).await.unwrap()
+    else {
+        panic!()
+    };
+    c.call(&realisation("a")).await.unwrap();
+    let e = c.call(&realisation("b")).await.unwrap_err();
+    let sd = d.store_dir.clone();
+    assert_eq!(
+        e.msg,
+        format!(
+            "Trying to register a realisation of '{}^out', but we already have another one locally.\nLocal:  {}\nRemote: {}",
+            input_addressed("x.drv"),
+            sd.display(&input_addressed("a")),
+            sd.display(&input_addressed("b")),
+        )
+    );
+}
+
+/// `--store 'local?read-only=true'` (needs `read-only-local-store`, as
+/// upstream's `LocalStore`) and `--readonly-mode` serve the store without
+/// writing it (concern 253).
+#[tokio::test(flavor = "multi_thread")]
+async fn read_only_store_refuses_writes() {
+    let started =
+        std::panic::catch_unwind(|| Daemon::start(&["--store", "local?read-only=true"], ""));
+    assert!(started.is_err(), "read-only needs the experimental feature");
+
+    for (flags, conf) in [
+        (
+            &["--force-trusted", "--store", "local?read-only=true"][..],
+            "experimental-features = read-only-local-store\n",
+        ),
+        (&["--force-trusted", "--readonly-mode"][..], ""),
+    ] {
+        let d = Daemon::start(flags, conf);
+        let mut c = d.connect().await;
+        let req = Request::AddToStore(AddToStoreRequest {
+            name: "hello.txt".into(),
+            method: ContentAddressMethod::Flat,
+            hash_algo: HashAlgo::Sha256,
+            references: BTreeSet::new(),
+            repair: false,
+            dump: DumpFormat::Flat,
+        });
+        let e = c.call_framed(&req, b"hello world").await.unwrap_err();
+        assert!(e.msg.contains("the store is read-only"), "{e:?}");
+        let nar = dir_nar();
+        let p = input_addressed("tree");
+        let e = c
+            .call_framed(&nar_req(info_for(p.clone(), &nar)), &nar)
+            .await
+            .unwrap_err();
+        assert!(e.msg.contains("the store is read-only"), "{e:?}");
+        assert!(!c.is_valid(&p).await);
+        let e = c.call(&Request::EnsurePath(p.clone())).await.unwrap_err();
+        assert_eq!(
+            e.msg,
+            format!(
+                "cannot substitute path '{}' - no write access to the Nix store",
+                d.store_dir.display(&p)
+            )
+        );
+        let e = c
+            .call(&Request::AddSignatures(
+                ekabuild_wire::daemon::AddSignaturesRequest {
+                    path: p.clone(),
+                    sigs: BTreeSet::new(),
+                },
+            ))
+            .await
+            .unwrap_err();
+        assert!(e.msg.contains("the store is read-only"), "{e:?}");
+        // Reads and temp roots work.
+        c.call(&Request::AddTempRoot(p.clone())).await.unwrap();
+        let Response::PathSet(all) = c.call(&Request::QueryAllValidPaths).await.unwrap() else {
+            panic!()
+        };
+        assert!(all.is_empty());
+    }
+}
