@@ -936,7 +936,7 @@ async fn path_node(
     subst: Option<SubstRef>,
     ca: Option<ContentAddress>,
 ) -> Outcome {
-    let _root = inner.root(&path);
+    let _root = inner.root(&path).await;
     if !repair && available(&inner, &path).await? {
         return Ok(success(BuildSuccessStatus::AlreadyValid, BTreeMap::new()));
     }
@@ -1021,7 +1021,7 @@ async fn goal_node(
             }
         }
     };
-    let _root = inner.root(&drv_path);
+    let _root = inner.root(&drv_path).await;
     let parsed = inner.store.read_derivation(&drv_path).await?;
     fan_out(
         &inner,
@@ -1175,10 +1175,9 @@ async fn output_node(
         xp.require(ExperimentalFeature::GitHashing, None)
             .map_err(|e| e.to_string())?;
     }
-    let _roots: Vec<RootGuard> = known_outputs(&inner, &drv)
-        .iter()
-        .map(|p| inner.root(p))
-        .collect();
+    let _roots: Vec<RootGuard> = inner
+        .root_all(known_outputs(&inner, &drv).into_iter().collect())
+        .await;
 
     // `checkPathValidity`: with `ca-derivations`, a valid output gets its
     // build-trace entry recorded (a static output built or substituted
@@ -1335,7 +1334,7 @@ async fn output_node(
         }
     }
     let known = known_outputs(&inner, &drv);
-    let _input_roots: Vec<RootGuard> = srcs.iter().map(|p| inner.root(p)).collect();
+    let _input_roots: Vec<RootGuard> = inner.root_all(srcs.iter().cloned().collect()).await;
 
     // Obtain the inputs that came from derivation outputs.
     let input_profile = if repair {
@@ -1696,7 +1695,7 @@ async fn trace_entry_node(
     };
     Ok(match s.0.substitute_trace_entry(&id).await {
         Ok(r) => {
-            let _root = inner.root(&r.out_path);
+            let _root = inner.root(&r.out_path).await;
             success(BuildSuccessStatus::Substituted, one(r))
         }
         Err(f) => match f.status {
@@ -1725,7 +1724,7 @@ async fn trace_node(
     let xp = inner.config.xp;
     let me = Parent::Node(cx.id);
     let no_entry = |msg: String| Ok(failure(BuildFailureStatus::NoSubstituters, msg));
-    let _root = inner.root(&drv_path);
+    let _root = inner.root(&drv_path).await;
     let mut key = drv_path.clone();
     if inner.store.is_valid(&drv_path).await? {
         let drv = inner.store.read_derivation(&drv_path).await?;
@@ -1817,10 +1816,14 @@ async fn build_node(
         return Err("internal error: a build node without a policy".to_owned());
     };
     let drv_type = drv.drv_type().map_err(|e| e.to_string())?;
-    let _roots: Vec<RootGuard> = std::iter::once(&drv_path)
-        .chain(drv.inputs.iter())
-        .map(|p| inner.root(p))
-        .collect();
+    let _roots: Vec<RootGuard> = inner
+        .root_all(
+            std::iter::once(&drv_path)
+                .chain(drv.inputs.iter())
+                .cloned()
+                .collect(),
+        )
+        .await;
 
     let mut outputs: BTreeMap<String, Option<StorePath>> = BTreeMap::new();
     for name in drv.outputs.keys() {

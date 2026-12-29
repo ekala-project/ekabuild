@@ -58,7 +58,8 @@ ROOTS = "/var/lib/soak/roots"
 VMTOOL = "python3 /etc/soak/vmtool.py"
 CYCLES = open(f"{OUT}/cycles.jsonl", "a")
 METRICS = open(f"{OUT}/metrics.jsonl", "a")
-metrics_offset = 0
+# The newest sample pulled (its `t`): samples are pulled once, in order.
+metrics_last_t = 0.0
 FAULTS = ["restart", "sigkill", "sigkill-substitute", "sigkill-build",
           "powercut", "powercut-substitute", "powercut-build"]
 
@@ -111,18 +112,27 @@ def timed(rec, name, fn):
 
 
 def pull_metrics():
-    global metrics_offset
-    rc, out = home.execute("cat /var/lib/soak/metrics.jsonl 2>/dev/null")
-    lines = out.splitlines()
-    if len(lines) < metrics_offset:
-        # A power cut lost the file's unsynced tail (or the sampler
-        # restarted on a fresh file): start over at its new end.
-        metrics_offset = 0
-    for line in lines[metrics_offset:]:
-        if line.startswith("{"):
+    """Appends the sampler's new lines (by their `t`, which only grows).
+
+    Only the file's tail is read: the 7-day run (2026-12-27b) read the
+    whole file every cycle, and the test driver's console garbled outputs
+    of a megabyte (spliced lines, chunks missing), which made a line count
+    shrink and the whole file be appended again, 62 times (concern 262).
+    A sample every minute; cycles (with a deep check or a power cut) take
+    minutes, so 600 lines are hours of slack. Lines that are not valid
+    samples are dropped."""
+    global metrics_last_t
+    rc, out = home.execute("tail -n 600 /var/lib/soak/metrics.jsonl 2>/dev/null")
+    for line in out.splitlines():
+        try:
+            m = json.loads(line)
+            t = float(m["t"])
+        except (ValueError, KeyError, TypeError):
+            continue
+        if t > metrics_last_t:
             METRICS.write(line + "\n")
+            metrics_last_t = t
     METRICS.flush()
-    metrics_offset = len(lines)
 
 
 def daemon_errors(since):
@@ -207,9 +217,14 @@ def find_in_closure(path, marker):
 
 
 def realise_gen(gen, rec, name="substitute"):
+    """Realises a generation and roots it (`gen-new*`, which the cycle's GC
+    step replaces by `gen`). Unrooted, it is garbage as soon as `nix-store
+    -r` exits: the 7-day run (2026-12-27b) lost r2d's gcc-wrapper to an
+    auto-GC between this and `nix-store -qR` (concern 262)."""
     roots = " ".join(gen["roots"])
     def go():
-        must(eka(f"nix-store -r {subst_opts()} {roots} > /dev/null"), timeout=7200)
+        must(eka(f"nix-store -r {subst_opts()} --add-root {ROOTS}/gen-new {roots} > /dev/null"),
+             timeout=7200)
     timed(rec, name, go)
 
 
@@ -329,8 +344,23 @@ def kill9():
 
 
 def background(cmd):
+    """Starts `cmd` as the transient unit soak-bg; its output and exit
+    status go to /var/log/soak-bg.log. The unit gets the test shell's PATH:
+    systemd's default has no `nix-store`, so in the 7-day run (2026-12-27b)
+    every mid-operation fault interrupted a command that had already
+    failed with 127 (concern 262)."""
     home.succeed("systemctl reset-failed soak-bg.service 2>/dev/null || true")
-    home.succeed(f"systemd-run --unit soak-bg --collect --property=Type=exec sh -c {shlex.quote(cmd + ' > /var/log/soak-bg.log 2>&1')}")
+    script = f"{{ {cmd} ; }} > /var/log/soak-bg.log 2>&1; echo \"soak-bg exit $?\" >> /var/log/soak-bg.log"
+    home.succeed(f"systemd-run --unit soak-bg --collect --property=Type=exec --setenv=PATH=\"$PATH\" "
+                 f"sh -c {shlex.quote(script)}")
+
+
+def bg_started_or_fail():
+    """The background operation must have started (not `command not found`
+    or another immediate failure of the harness)."""
+    out = home.execute("cat /var/log/soak-bg.log 2>/dev/null")[1]
+    if "soak-bg exit 127" in out or "soak-bg exit 126" in out:
+        raise RuntimeError(f"harness: the background operation did not start:\n{out[-2000:]}")
 
 
 def inject(kind, cycle, gens, gi, rec):
@@ -347,7 +377,11 @@ def inject(kind, cycle, gens, gi, rec):
                        " -A big -A files -A chain"))
         rerun = lambda: build_workload(cycle, gens[gi], rec, salt="f")
     if rerun:
-        time.sleep(rng.uniform(1, 8))
+        # Short: the workload's builds and a generation's substitution
+        # take seconds; a later fault mostly hits a finished operation
+        # (`fault_at_bg_state` says whether it was still active).
+        time.sleep(rng.uniform(0.3, 2.5))
+        bg_started_or_fail()
     rec["fault_at_bg_state"] = home.execute("systemctl is-active soak-bg.service")[1].strip() if rerun else None
     if kind.startswith("powercut"):
         power_cut()

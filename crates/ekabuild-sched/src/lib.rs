@@ -94,7 +94,7 @@ pub use locks::{PathLockGuard, PathLocks};
 pub use place::{ExecutorSet, MachineSpec, PlaceConfig, Remotes, StagingPlan};
 pub use pool::{Grant, Priority, Share, SlotLatch, Ticket, TokenPool};
 pub use store::{
-    Clock, StoreResult, StoreView, SubstFailure, SubstOutcome, Substitute, SystemClock,
+    Clock, RootHold, StoreResult, StoreView, SubstFailure, SubstOutcome, Substitute, SystemClock,
 };
 
 use graph::{Graph, Parent, Profile, ReqInfo, RequestId};
@@ -281,10 +281,20 @@ impl std::fmt::Debug for Inner {
 }
 
 /// A temp root held by the scheduler, released on drop.
-#[derive(Debug)]
 pub(crate) struct RootGuard {
     inner: Arc<Inner>,
     path: StorePath,
+    /// The store's hold ([`StoreView::hold_root`]): what a running GC
+    /// sees. The map in [`Inner::roots`] only labels roots for `FindRoots`.
+    _held: Option<store::RootHold>,
+}
+
+impl std::fmt::Debug for RootGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RootGuard")
+            .field("path", &self.path)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Drop for RootGuard {
@@ -300,12 +310,29 @@ impl Drop for RootGuard {
 }
 
 impl Inner {
-    pub(crate) fn root(self: &Arc<Self>, path: &StorePath) -> RootGuard {
+    /// Temp-root `path` while the guard lives (upstream goals'
+    /// `addTempRoot`). Visible to a GC already running (concern 262): the
+    /// store's hold resolves only once the GC will not delete the path.
+    pub(crate) async fn root(self: &Arc<Self>, path: &StorePath) -> RootGuard {
         *self.roots.lock().entry(path.clone()).or_insert(0) += 1;
-        RootGuard {
+        // Counted first, so the guard (and its release) exists even if the
+        // hold's future is dropped.
+        let mut guard = RootGuard {
             inner: Arc::clone(self),
             path: path.clone(),
+            _held: None,
+        };
+        guard._held = self.store.hold_root(path).await;
+        guard
+    }
+
+    /// [`Self::root`] for several paths.
+    pub(crate) async fn root_all(self: &Arc<Self>, paths: Vec<StorePath>) -> Vec<RootGuard> {
+        let mut out = Vec::with_capacity(paths.len());
+        for p in &paths {
+            out.push(self.root(p).await);
         }
+        out
     }
 
     pub(crate) fn store_dir(&self) -> &StoreDir {

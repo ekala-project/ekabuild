@@ -583,3 +583,123 @@ async fn gc_frees_the_reserved_space_first() {
     assert_eq!(after.len(), 64 << 10);
     assert!(after.iter().all(|b| *b != b'Y'));
 }
+
+/// A fake roots daemon (`use-roots-daemon`): once armed, its next
+/// connection (the GC's) is handed to the test, which holds the GC in
+/// "finding roots" (its epoch begun) until it drops the stream. Other
+/// connections (`FindRoots`) get an empty answer.
+type Stalled = (
+    Arc<AtomicBool>,
+    std::sync::mpsc::Receiver<std::os::unix::net::UnixStream>,
+);
+
+fn stalling_roots_daemon(d: &Daemon) -> Stalled {
+    let socket = d.root().join("var/nix/gc-roots-socket/socket");
+    std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let armed = Arc::new(AtomicBool::new(false));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let a = Arc::clone(&armed);
+    std::thread::spawn(move || {
+        for s in listener.incoming() {
+            let Ok(s) = s else { continue };
+            if a.swap(false, Ordering::SeqCst) {
+                let _ = tx.send(s);
+            }
+        }
+    });
+    (armed, rx)
+}
+
+/// Polls `FindRoots` until `p` is no longer a root: the daemon noticed the
+/// closed connection and ended its session.
+async fn until_unrooted(c: &mut Client, p: &StorePath) {
+    let t0 = Instant::now();
+    loop {
+        let Response::Roots(roots) = c.call(&Request::FindRoots).await.unwrap() else {
+            panic!()
+        };
+        if !roots.contains_key(p) {
+            return;
+        }
+        assert!(t0.elapsed() < Duration::from_secs(10), "{p} stays rooted");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Concern 262 (the 7-day soak's cycle 4694): a temp root registered
+/// while a GC runs is kept until that run ends, as upstream's `gc-socket`
+/// handler keeps it, even if the client disconnects before the GC reaches
+/// the path. The soak's `nix-store -r P` (P valid, unrooted) ran while an
+/// auto-GC was finding roots; the scheduler's root for P was not visible
+/// to the running GC, nor kept, and `nix-store -qR P` right after found P
+/// deleted. Here the GC is held in "finding roots" deterministically.
+#[tokio::test(flavor = "multi_thread")]
+async fn roots_taken_during_a_gc_last_until_its_end() {
+    use ekabuild_core::DerivedPath;
+    use ekabuild_wire::daemon::BuildPathsRequest;
+    use ekabuild_wire::worker::BuildMode;
+
+    let d = Arc::new(Daemon::start(
+        &["--force-trusted"],
+        "use-roots-daemon = true\n",
+    ));
+    let (armed, stalled) = stalling_roots_daemon(&d);
+    let mut c = d.connect().await;
+    // Unrooted garbage: a path with a reference (realised below) and one
+    // a client temp-roots (op 11).
+    let dep = add_text(&mut c, "dep", "dep", &[]).await;
+    let top = add_text(&mut c, "top", "top", &[&dep]).await;
+    let held = add_text(&mut c, "held", "held", &[]).await;
+    drop(c);
+    let mut q = d.connect().await;
+    until_unrooted(&mut q, &top).await;
+
+    // A deleting GC, held while it finds roots.
+    armed.store(true, Ordering::SeqCst);
+    let collector = {
+        let d = Arc::clone(&d);
+        tokio::spawn(async move {
+            let mut g = d.connect().await;
+            collect(&mut g, &gc(GcAction::DeleteDead, None, u64::MAX)).await
+        })
+    };
+    let gc_conn =
+        tokio::task::spawn_blocking(move || stalled.recv_timeout(Duration::from_secs(30)).unwrap())
+            .await
+            .unwrap();
+
+    // Meanwhile: `nix-store -r top` (already valid), and `AddTempRoot`;
+    // both clients are gone before the GC goes on.
+    let mut r = d.connect().await;
+    r.call(&Request::BuildPaths(BuildPathsRequest {
+        paths: vec![DerivedPath::Opaque(top.clone())],
+        mode: BuildMode::Normal,
+    }))
+    .await
+    .unwrap();
+    drop(r);
+    let mut t = d.connect().await;
+    t.call(&Request::AddTempRoot(held.clone())).await.unwrap();
+    drop(t);
+    until_unrooted(&mut q, &top).await;
+    until_unrooted(&mut q, &held).await;
+
+    drop(gc_conn);
+    let res = collector.await.unwrap();
+    let deleted = names(&d, &res);
+    for p in [&top, &dep, &held] {
+        assert!(
+            !deleted.contains(p.base_name()),
+            "the running GC deleted {p}: {deleted:?}"
+        );
+        assert!(q.is_valid(p).await, "{p} is not valid");
+    }
+
+    // The next run finds them dead.
+    let res = collect(&mut q, &gc(GcAction::DeleteDead, None, u64::MAX)).await;
+    let deleted = names(&d, &res);
+    for p in [&top, &dep, &held] {
+        assert!(deleted.contains(p.base_name()), "{p} survived: {deleted:?}");
+    }
+}

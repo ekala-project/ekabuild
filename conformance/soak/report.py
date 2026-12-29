@@ -40,6 +40,27 @@ def load_jsonl(path):
     return out
 
 
+def num(v):
+    """`v` if it is a number (not a bool), else None: a sample line torn or
+    spliced in transit can carry a string where a number belongs (the
+    2026-12-27b run's `wal_bytes`, concern 262)."""
+    return v if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+
+
+def samples(metrics):
+    """Valid samples, each once, in time order (a driver before concern 262
+    appended the whole file again after some pulls)."""
+    seen, out = set(), []
+    for m in metrics:
+        t = num(m.get("t"))
+        if t is None or (t, m.get("pid")) in seen:
+            continue
+        seen.add((t, m.get("pid")))
+        out.append(m)
+    out.sort(key=lambda m: m["t"])
+    return out
+
+
 def slope(xs, ys):
     n = len(xs)
     if n < 3:
@@ -52,7 +73,7 @@ def slope(xs, ys):
 
 
 def pct(xs, q):
-    xs = sorted(x for x in xs if x is not None)
+    xs = sorted(x for x in xs if num(x) is not None)
     if not xs:
         return None
     return xs[min(len(xs) - 1, int(q * len(xs)))]
@@ -61,7 +82,7 @@ def pct(xs, q):
 def main():
     out = sys.argv[1]
     cycles = load_jsonl(f"{out}/cycles.jsonl")
-    metrics = load_jsonl(f"{out}/metrics.jsonl")
+    metrics = samples(load_jsonl(f"{out}/metrics.jsonl"))
     try:
         with open(f"{out}/meta.json") as f:
             meta = json.load(f)
@@ -87,10 +108,11 @@ def main():
     for key, kind in [("rss_kib", "rel"), ("wal_bytes", "rel"), ("fds", "abs"), ("threads", "abs"),
                       ("db_bytes", "rel"), ("packs", "abs")]:
         if key == "rss_kib":
-            pts = [(m["daemon_uptime_s"], m[key]) for m in steady
-                   if m.get(key) and (m.get("daemon_uptime_s") or 0) >= 600]
+            pts = [(num(m.get("daemon_uptime_s")), num(m.get(key))) for m in steady]
+            pts = [(x, y) for x, y in pts if y and x is not None and x >= 600]
         else:
-            pts = [(m["t"] - t0, m[key]) for m in steady if m.get(key) is not None]
+            pts = [(m["t"] - t0, num(m.get(key))) for m in steady]
+            pts = [(x, y) for x, y in pts if y is not None]
         # Fewer than 30 samples (half an hour after the warm-up) say
         # nothing about a trend.
         if len(pts) < 30:
@@ -115,13 +137,14 @@ def main():
             lat.setdefault(op, {"p50": [], "p99": [], "errors": 0})
             lat[op]["p50"].append(v.get("p50_ms"))
             lat[op]["p99"].append(v.get("p99_ms"))
-            lat[op]["errors"] += v.get("errors", 0)
+            lat[op]["errors"] += num(v.get("errors")) or 0
     latency = {op: {"p50_ms_median": pct(v["p50"], 0.5), "p99_ms_median": pct(v["p99"], 0.5),
                     "p99_ms_worst": pct(v["p99"], 1.0), "errors": v["errors"]} for op, v in lat.items()}
     ops = {}
     for c in numbered:
         for op, s in c.get("ops", {}).items():
-            ops.setdefault(op, []).append(s)
+            if num(s) is not None:
+                ops.setdefault(op, []).append(s)
     op_times = {op: {"n": len(v), "median_s": round(statistics.median(v), 1), "max_s": round(max(v), 1)}
                 for op, v in ops.items()}
     err_lines = sum((c.get("daemon") or {}).get("error_lines", 0) for c in numbered)
@@ -173,4 +196,17 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception:
+        # A report is always written, if only to say that it failed.
+        import traceback
+        err = traceback.format_exc()
+        out = sys.argv[1]
+        with open(f"{out}/summary.json", "w") as f:
+            json.dump({"pass": False, "report_error": err}, f, indent=1)
+        with open(f"{out}/report.md", "w") as f:
+            f.write(f"# Soak report ({os.path.basename(os.path.abspath(out))})\n\n"
+                    f"The report failed; verdict: **FAIL**.\n\n```\n{err}```\n")
+        print(err, file=sys.stderr)
+        sys.exit(1)

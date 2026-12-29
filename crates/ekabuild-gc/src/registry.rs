@@ -109,6 +109,46 @@ impl TempRootRegistry {
         }
     }
 
+    /// Upstream's rule for a temp root registered while a GC runs: the
+    /// running GC keeps it until the run ends (`nix:src/libstore/gc.cc`,
+    /// the `gc-socket` handler inserts into `shared.tempRoots`, which only
+    /// grows), even if its holder lets go first, as a client that adds a
+    /// root and disconnects before the GC reaches the path (concern 287).
+    /// Called after the holder's own `incr`; takes an extra hold, which the
+    /// run's end releases.
+    fn pin_for_running_gc(&self, hash: &str) {
+        // The extra hold first, then (under the GC lock) hand it to the
+        // running epoch, or take it back: pushing first would let an epoch
+        // ending in between release a hold not taken yet.
+        self.incr(hash);
+        let handed = {
+            let mut gc = self.gc.lock();
+            if gc.running {
+                gc.gc_scoped.push(hash.into());
+            }
+            gc.running
+        };
+        if !handed {
+            self.decr(hash);
+        }
+    }
+
+    /// Temp-root `path` while the returned guard lives, without a session
+    /// (the build scheduler's roots: a goal's derivation, inputs and known
+    /// outputs). Like [`TempRootSession::add`], but the caller waits:
+    /// before relying on the path, call [`TempRootHold::wait`] when
+    /// [`TempRootHold::deleting`] (blocking), since the running GC may have
+    /// claimed it just before. A GC running now keeps it until its end.
+    pub fn hold(self: &Arc<Self>, path: &StorePath) -> TempRootHold {
+        let hash: HashPart = path.hash_part().into();
+        self.incr(&hash);
+        self.pin_for_running_gc(&hash);
+        TempRootHold {
+            registry: self.clone(),
+            hash,
+        }
+    }
+
     /// Whether `hash` is currently temp-rooted by anyone.
     pub fn is_temp_root(&self, path: &StorePath) -> bool {
         self.shard(path.hash_part())
@@ -230,6 +270,7 @@ impl TempRootSession {
         }
         let hash = path.hash_part();
         self.registry.incr(hash);
+        self.registry.pin_for_running_gc(hash);
         self.registry.wait_not_pending(hash);
     }
 
@@ -252,6 +293,42 @@ impl Drop for TempRootSession {
         for p in self.paths.lock().iter() {
             self.registry.decr(p.hash_part());
         }
+    }
+}
+
+/// A temp root without a session ([`TempRootRegistry::hold`]), released
+/// on drop.
+pub struct TempRootHold {
+    registry: Arc<TempRootRegistry>,
+    hash: HashPart,
+}
+
+impl fmt::Debug for TempRootHold {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TempRootHold")
+            .field("hash", &self.hash)
+            .finish()
+    }
+}
+
+impl TempRootHold {
+    /// Whether the running GC is deleting the path right now (it claimed
+    /// it before this hold was visible): [`Self::wait`] before relying on
+    /// it.
+    pub fn deleting(&self) -> bool {
+        self.registry.gc.lock().pending.as_deref() == Some(&*self.hash)
+    }
+
+    /// Block while the running GC deletes the path; afterwards it is
+    /// either valid and kept, or gone and may be re-created.
+    pub fn wait(&self) {
+        self.registry.wait_not_pending(&self.hash);
+    }
+}
+
+impl Drop for TempRootHold {
+    fn drop(&mut self) {
+        self.registry.decr(&self.hash);
     }
 }
 
@@ -364,6 +441,33 @@ mod tests {
         assert_eq!(roots[&a].iter().collect::<Vec<_>>(), vec!["{temp:2}"]);
         drop(s2);
         assert!(!r.is_temp_root(&a));
+    }
+
+    /// Concern 262: a root registered while a GC runs (a session's or a
+    /// hold's) lasts until that run ends, as upstream's `gc-socket`
+    /// roots; one registered before or after a run does not outlive its
+    /// holder.
+    #[test]
+    fn roots_taken_during_a_run_last_until_its_end() {
+        let r = TempRootRegistry::new();
+        let (a, b, c) = (sp("a"), sp("b"), sp("c"));
+        let gc = r.begin_gc();
+        let s = r.session("x");
+        s.add(&a);
+        let h = r.hold(&b);
+        assert!(!h.deleting());
+        drop(s);
+        drop(h);
+        assert!(gc.check_temp_root_or_pend(&a));
+        assert!(gc.check_temp_root_or_pend(&b));
+        drop(gc);
+        assert!(!r.is_temp_root(&a));
+        assert!(!r.is_temp_root(&b));
+        // Outside a run: released with the holder.
+        let h = r.hold(&c);
+        assert!(r.is_temp_root(&c));
+        drop(h);
+        assert!(!r.is_temp_root(&c));
     }
 
     #[test]

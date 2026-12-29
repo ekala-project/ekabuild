@@ -22,6 +22,9 @@ pub type ToRepair = Vec<(StorePath, Option<StorePath>)>;
 /// Sampled chunks of paths ([`StoreView::path_samples`]).
 pub type PathSamples = Vec<(StorePath, Arc<[crate::place::ChunkSample]>)>;
 
+/// What [`StoreView::hold_root`] returns: a temp root, released on drop.
+pub type RootHold = Box<dyn std::any::Any + Send + Sync>;
+
 /// The store as the scheduler sees it. Methods return `'static` futures so
 /// that implementations can move blocking work to a blocking thread.
 pub trait StoreView: Send + Sync + 'static {
@@ -47,6 +50,17 @@ pub trait StoreView: Send + Sync + 'static {
     ) -> BoxFuture<'static, StoreResult<ToRepair>> {
         let _ = (drv_path, path, exclude);
         Box::pin(futures::future::ready(Ok(Vec::new())))
+    }
+
+    /// `addTempRoot(path)` for a goal (the GC's view of the scheduler's
+    /// roots: a goal's path, derivation, inputs and known outputs), held
+    /// while the returned value lives. Once the future resolves, a running
+    /// GC does not delete `path`; if it was deleting it, the future waits
+    /// for that, so the caller's validity check that follows is current.
+    /// The default holds nothing (a store without a GC).
+    fn hold_root(&self, path: &StorePath) -> BoxFuture<'static, Option<RootHold>> {
+        let _ = path;
+        Box::pin(futures::future::ready(None))
     }
 
     /// `readDerivation` of a valid `.drv`.

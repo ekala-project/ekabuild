@@ -720,6 +720,25 @@ pub(crate) fn read_drv(d: &Daemon, drv_path: &StorePath) -> Result<Derivation, S
 }
 
 impl StoreView for View {
+    fn hold_root(&self, path: &StorePath) -> BoxFuture<'static, Option<ekabuild_sched::RootHold>> {
+        // The daemon's registry, so a GC already running sees it (concern
+        // 262; before, only a snapshot taken at the GC's start did).
+        let hold = self.daemon.temp_roots.hold(path);
+        Box::pin(async move {
+            let hold = if hold.deleting() {
+                tokio::task::spawn_blocking(move || {
+                    hold.wait();
+                    hold
+                })
+                .await
+                .ok()?
+            } else {
+                hold
+            };
+            Some(Box::new(hold) as ekabuild_sched::RootHold)
+        })
+    }
+
     fn is_valid(&self, path: &StorePath) -> BoxFuture<'static, StoreResult<bool>> {
         let p = path.clone();
         blocking(&self.daemon, move |d| d.is_valid(&p).map_err(|e| e.msg))
@@ -1846,6 +1865,21 @@ pub(crate) async fn run(
     mode: BuildMode,
 ) -> Result<Vec<Option<BuildResult>>, OpError> {
     let builds = cx.daemon.builds();
+    // `PathSubstitutionGoal::init`'s `addTempRoot` (upstream's worker keeps
+    // it for the connection): an opaque target stays alive for this client
+    // even when it was already valid and nothing else roots it (concern
+    // 262: `nix-store -r P` then `nix-store -qR P` raced an auto-GC).
+    let opaque: Vec<StorePath> = targets
+        .iter()
+        .filter_map(|t| match t {
+            Target::Path(DerivedPath::Opaque(p)) => Some(p.clone()),
+            _ => None,
+        })
+        .collect();
+    if !opaque.is_empty() {
+        let roots = Arc::clone(cx.roots);
+        let _ = tokio::task::spawn_blocking(move || roots.add_all(&opaque)).await;
+    }
     let (req, warnings) = request(cx, targets, mode);
     for w in warnings {
         op.logger.warn(&w).await;

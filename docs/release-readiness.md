@@ -174,6 +174,35 @@ continues, on a frozen snapshot so edits in the tree do not affect it.
   the soak covers the concern 240 durability fix and the new defaults
   (`buildUsers = "subuid"`, Landlock filesystem rules opt-in). Paths below
   that name `2026-12-27/` apply to `2026-12-27b/` for this run.
+- **Result: FAILED at cycle 4694 after 21.6 h (2026-12-28 17:02 local),
+  not restarted** (the lead decides with the user). 4,694 cycles, 1,173
+  rollbacks, 20 faults, 16 deep checks, 1,362 auto-GC runs; zero invariant
+  violations and zero daemon error lines; RSS, WAL, fds and threads within
+  their trend limits (RSS median 1.4 GB, closest to its limit: projected
+  growth 319 MB against 352 MB). The one failed operation: right after a
+  power cut, `nix-store -qR` of generation r2d's gcc-wrapper found it
+  invalid; an auto-GC running concurrently had deleted it. Root cause and
+  fix: concern 262. Product: a temp root taken while a GC ran (the
+  scheduler's, or a session's that ended before the GC reached the path)
+  did not protect the path for that run, unlike upstream; fixed, with a
+  deterministic test. Harness: generations were not rooted between their
+  substitution and use (a race even against upstream); every
+  mid-operation fault (`*-substitute`, `*-build`, 9 of the 20) interrupted
+  a background command that had already failed with 127 (no `nix-store`
+  on the transient unit's `PATH`), so those faults were only idle faults;
+  `metrics.jsonl` holds each sample up to ~40 times (re-read through a
+  console that garbles megabyte outputs) and one spliced line crashed
+  `report.py`, so no final report was written. All fixed; `report.py`
+  now writes a report from this run's directory (verdict FAIL, the one
+  failure). Validated with `nix run .#soak -- --smoke --hours 0.25
+  --fault-interval 2` from the fixed tree (2026-12-28): PASS, 0.29 h, 63
+  cycles, 20 rollbacks, 6 deep checks, 17 auto-GC runs, faults powercut,
+  powercut-build ×2, restart, sigkill-substitute (the background commands
+  now run), 20 metrics samples each once, zero violations, failures or
+  daemon error lines. In it every background operation had finished before
+  its fault (`fault_at_bg_state` inactive), so the delay before a
+  mid-operation fault is now 0.3–2.5 s (was 1–8 s). A new 7-day run needs
+  a new snapshot.
 - **First run (stopped):** 2026-12-27T11:46–19:20 on `78f746b`, 1,291
   cycles, 7 faults (2 powercut, 2 powercut-build, restart, sigkill,
   sigkill-substitute), no failures; logs kept in

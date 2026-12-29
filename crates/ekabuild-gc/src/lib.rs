@@ -114,7 +114,7 @@ pub use collect::{
     GcPaths, GcProgress, GcResults, GcSettings, GcStage, GcStore, NoObserver,
 };
 pub use error::{BoxError, DeleteError, GcError};
-pub use registry::{GcEpoch, TempRootRegistry, TempRootSession};
+pub use registry::{GcEpoch, TempRootHold, TempRootRegistry, TempRootSession};
 pub use roots::{CENSORED, GcLayout, PathValidity, Roots, RuntimeRoots};
 pub use socket::GcSocketServer;
 pub use temproots::{StaleTempRoots, TempRootsClient, find_temp_roots};
