@@ -24,6 +24,7 @@ let
     config = { };
     overlays = [ ];
   };
+  inherit (pkgs) lib;
 
   packages = {
     inherit (pkgs)
@@ -110,7 +111,153 @@ let
       mbuffer
       pngcrush
       jshon
+      # The 2026-12-28 extension (concern 99, toward the ~200 of the
+      # design). C, autotools and plain make:
+      a2ps
+      aspell
+      bsdgames
+      cabextract
+      dateutils
+      diffstat
+      discount
+      dmidecode
+      ethtool
+      fio
+      global
+      gnugo
+      html-tidy
+      ioping
+      ipcalc
+      jpegoptim
+      libev
+      libsodium
+      lowdown
+      lynx
+      mawk
+      mtr
+      nethack
+      netcat-openbsd
+      optipng
+      p7zip
+      par2cmdline
+      patchutils
+      quilt
+      rcs
+      sassc
+      sharutils
+      sysstat
+      tcpdump
+      tcsh
+      universal-ctags
+      vnstat
+      w3m
+      whois
+      yash
+      zsh
+      # Sandbox-sensitive test suites (ptrace, LD_PRELOAD, namespaces,
+      # loopback sockets, signals as pid 1) and container tools.
+      strace
+      ltrace
+      fakeroot
+      fakechroot
+      libfaketime
+      proot
+      socat
+      bubblewrap
+      crun
+      conmon
+      slirp4netns
+      fuse-overlayfs
+      xdg-dbus-proxy
+      daemontools
+      runit
+      tini
+      dumb-init
+      catatonit
+      # CMake
+      catch2
+      cglm
+      cmark
+      cmocka
+      glog
+      libzip
+      nlohmann_json
+      pugixml
+      spdlog
+      taglib
+      yaml-cpp
+      # Meson
+      dav1d
+      fribidi
+      graphene
+      json-glib
+      libepoxy
+      libsigcxx
+      libvarlink
+      # Rust (vendored crates are fixed outputs, substituted)
+      bottom
+      dust
+      eza
+      fd
+      fish
+      hexyl
+      hyperfine
+      just
+      ripgrep
+      sd
+      tokei
+      zoxide
+      # Go (vendored modules: fixed outputs)
+      age
+      direnv
+      fzf
+      lazygit
+      miller
+      shfmt
+      # Zig
+      ncdu
+      # Perl scripts
+      ack
+      exiftool
+      parallel
+      rename
+      stow
+      # Node (npm dependencies: fixed outputs)
+      markdownlint-cli
+      prettier
+      uglify-js
       ;
+  }
+  // lib.mapAttrs' (n: lib.nameValuePair "py-${n}") {
+    inherit (pkgs.python3Packages)
+      docopt
+      humanize
+      isort
+      mccabe
+      pycodestyle
+      pyfiglet
+      pyflakes
+      sh
+      sqlparse
+      tabulate
+      termcolor
+      toolz
+      ;
+  }
+  // lib.mapAttrs' (n: lib.nameValuePair "perl-${n}") {
+    inherit (pkgs.perlPackages)
+      JSON
+      Moo
+      PathTiny
+      TextCSV
+      TextTable
+      TryTiny
+      YAML
+      ;
+  }
+  // lib.mapAttrs' (n: lib.nameValuePair "hs-${n}") {
+    # Haskell, light: GHC itself is substituted.
+    inherit (pkgs.haskellPackages) hscolour safe split;
   };
 in
 {
