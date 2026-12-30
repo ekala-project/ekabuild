@@ -625,6 +625,26 @@
             program = pkgs.lib.getExe self.packages.${pkgs.stdenv.hostPlatform.system}.difftest;
             meta.description = "Differential builds: the C++ daemon vs ekabuildd";
           };
+          # nix run .#difftest-ops -- [--cases N] [--seed S] [--candidate cpp]
+          #   [--replay FILE] [--exact-errors] [--json FILE]
+          # Random worker-operation sequences (adds, queries, roots, GC,
+          # optimise, verify, signatures, small builds) on both daemons,
+          # shrunk to a minimal sequence on divergence
+          # (research/conformance-testing.md §2.4 item 5(b)).
+          difftest-ops = {
+            type = "app";
+            program = pkgs.lib.getExe (
+              pkgs.writeShellApplication {
+                name = "ekabuild-difftest-ops";
+                text = ''
+                  exec ${
+                    pkgs.lib.getExe self.packages.${pkgs.stdenv.hostPlatform.system}.difftest
+                  } ops "$@"
+                '';
+              }
+            );
+            meta.description = "Random operation sequences: the C++ daemon vs ekabuildd";
+          };
           # nix run .#difftest-nixpkgs -- [--attr NAME]… [--check-mismatches]
           #   [--cache-hashes] [--keep] [--work DIR] [--json FILE]
           # The nixpkgs differential sample (M3b exit; needs the network for

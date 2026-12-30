@@ -15,6 +15,12 @@
 //!                   [--phase-timeout HOURS] [--reuse]
 //!                   [--nix-bin DIR] [--ekabuildd PATH] [--work DIR] [--keep]
 //!                   [--json FILE]
+//!
+//! ekabuild-difftest ops [--cases N] [--seed S] [--max-ops N]
+//!                   [--max-shrink-iters N] [--max-divergences N]
+//!                   [--exact-errors] [--no-builds] [--replay FILE]
+//!                   [--reference B] [--candidate B] [--nix-bin DIR]
+//!                   [--ekabuildd PATH] [--shell PATH] [--work DIR] [--json FILE]
 //! ```
 //!
 //! Exit status: 0 when every probe is the same (or unsupported, unless
@@ -81,6 +87,26 @@ logical store dir /nix/store; inputs are substituted, the sample is built):
   --reuse               with --chain and --work: keep the stores of an earlier
                         --keep run there and count their valid outputs as built
                         (resumes an interrupted run)
+
+Random operation sequences (`ops`, anywhere among the arguments): proptest
+generates sequences of worker operations (adds, queries, roots, garbage
+collection, optimise, verify, signatures, small fixed-output builds), runs
+each on both daemons on fresh stores and compares the outcomes step by
+step; a divergence is shrunk to a minimal sequence, printed as JSON for
+--replay. --reference, --candidate, --nix-bin, --ekabuildd, --shell (the
+builders' bash), --work, --json apply; --corpus, --coreutils and
+--util-linux are ignored.
+
+  --cases N             cases to generate (default 64)
+  --seed S              proptest seed (default 0)
+  --max-ops N           longest sequence (default 24)
+  --max-shrink-iters N  shrinking steps per divergence (default 200)
+  --max-divergences N   stop after N distinct divergences (default 6)
+  --exact-errors        compare error messages too (default: only whether an
+                        operation failed, and whether it closed the connection)
+  --no-builds           no derivation builds
+  --replay FILE         run the sequence in FILE (a JSON array printed by an
+                        earlier run) once and print each step's outcomes
 ";
 
 const CACHE_NIXOS_ORG_KEY: &str = "cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=";
@@ -116,6 +142,20 @@ struct Args {
     chain: bool,
     reuse: bool,
     phase_timeout: Option<u64>,
+    ops: bool,
+    cases: Option<u32>,
+    seed: Option<u64>,
+    max_ops: Option<usize>,
+    max_shrink_iters: Option<u32>,
+    max_divergences: Option<usize>,
+    exact_errors: bool,
+    no_builds: bool,
+    replay: Option<PathBuf>,
+}
+
+fn number<T: std::str::FromStr>(v: String, flag: &str) -> Result<T, Error> {
+    v.parse()
+        .map_err(|_| Error::new(format!("'{flag}' needs a number")))
 }
 
 fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, Error> {
@@ -179,6 +219,15 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, Error> {
                 }
                 a.ekabuild_options.push(v);
             }
+            "ops" => a.ops = true,
+            "--cases" => a.cases = Some(number(value(&arg)?, &arg)?),
+            "--seed" => a.seed = Some(number(value(&arg)?, &arg)?),
+            "--max-ops" => a.max_ops = Some(number(value(&arg)?, &arg)?),
+            "--max-shrink-iters" => a.max_shrink_iters = Some(number(value(&arg)?, &arg)?),
+            "--max-divergences" => a.max_divergences = Some(number(value(&arg)?, &arg)?),
+            "--exact-errors" => a.exact_errors = true,
+            "--no-builds" => a.no_builds = true,
+            "--replay" => a.replay = Some(value(&arg)?.into()),
             "-h" | "--help" => a.help = true,
             other => return Err(Error::new(format!("unrecognised argument '{other}'"))),
         }
@@ -284,7 +333,95 @@ fn run_sample(args: Args) -> Result<ExitCode, Error> {
     })
 }
 
+/// `ops`: random operation sequences ([`ekabuild_difftest::ops`]).
+fn run_ops(args: Args) -> Result<ExitCode, Error> {
+    use ekabuild_difftest::ops;
+    let reference = Backend::parse(args.reference.as_deref().unwrap_or("cpp"))?;
+    let candidate = Backend::parse(args.candidate.as_deref().unwrap_or("ekabuild"))?;
+    if reference == Backend::EkabuildPeers || candidate == Backend::EkabuildPeers {
+        return Err(Error::new("'ops' compares cpp and ekabuild only"));
+    }
+    let tools = Tools {
+        nix_bin: match args.nix_bin {
+            Some(d) => absolute(d)?,
+            None => parent(&which("nix-daemon")?, 1)?,
+        },
+        ekabuildd: match args.ekabuildd {
+            Some(p) => absolute(p)?,
+            None if reference.is_ekabuild() || candidate.is_ekabuild() => which("ekabuildd")?,
+            None => PathBuf::new(),
+        },
+    };
+    let shell = if args.no_builds {
+        None
+    } else {
+        Some(match args.shell {
+            Some(p) => absolute(p)?,
+            None => which("bash")?,
+        })
+    };
+    let cfg = ops::OpsConfig {
+        reference,
+        candidate,
+        shell,
+        cases: args.cases.unwrap_or(64),
+        seed: args.seed.unwrap_or(0),
+        max_ops: args.max_ops.unwrap_or(24),
+        max_shrink_iters: args.max_shrink_iters.unwrap_or(200),
+        exact_errors: args.exact_errors,
+        max_divergences: args.max_divergences.unwrap_or(6).max(1),
+    };
+    // A short path: the daemon socket lives under it (108-byte limit).
+    let temporary = args.work.is_none();
+    let work = match args.work {
+        Some(w) => {
+            std::fs::create_dir_all(&w).map_err(|e| Error::new(format!("{}: {e}", w.display())))?;
+            absolute(w)?
+        }
+        None => tempfile::Builder::new()
+            .prefix("ekb-ops-")
+            .tempdir()
+            .map_err(|e| Error::new(format!("temporary directory: {e}")))?
+            .keep(),
+    };
+    let res = match &args.replay {
+        Some(f) => {
+            let text = std::fs::read_to_string(f)
+                .map_err(|e| Error::new(format!("{}: {e}", f.display())))?;
+            let seq: Vec<ops::Op> = serde_json::from_str(&text)
+                .map_err(|e| Error::new(format!("{}: {e}", f.display())))?;
+            ops::replay(&cfg, &tools, &work, &seq).map(|same| {
+                if same {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::FAILURE
+                }
+            })
+        }
+        None => ops::search(&cfg, &tools, &work).and_then(|report| {
+            print!("{}", report.render());
+            if let Some(j) = &args.json {
+                let text = serde_json::to_string_pretty(&report)
+                    .map_err(|e| Error::new(format!("JSON: {e}")))?;
+                std::fs::write(j, text).map_err(|e| Error::new(format!("{}: {e}", j.display())))?;
+            }
+            Ok(if report.divergences.is_empty() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            })
+        }),
+    };
+    if temporary {
+        let _ = std::fs::remove_dir(&work);
+    }
+    res
+}
+
 fn run(args: Args) -> Result<ExitCode, Error> {
+    if args.ops {
+        return run_ops(args);
+    }
     if args.nixpkgs_sample.is_some() {
         return run_sample(args);
     }

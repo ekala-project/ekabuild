@@ -278,7 +278,7 @@ snix uses proptest for its `nix-compat` wire types (`snix/nix-compat/Cargo.toml:
    Anything not listed fails.
 5. **Scripts.**
    - (a) Port the daemon-relevant upstream functional tests into scripts that need no assertions: the diff *is* the assertion. This doubles their value, because it also catches behaviour upstream never asserted on.
-   - (b) Generated scripts: a **stateful random op-sequence generator** (proptest state machine) over a model of the store. It produces `AddToStore`, `QueryPathInfo`, `BuildPaths` on a small derivation universe, `CollectGarbage`, `AddTempRoot` and `AddSignatures` with random trust and versions. It runs against both daemons, then shrinks on divergence.
+   - (b) Generated scripts: a **stateful random op-sequence generator** (proptest state machine) over a model of the store. It produces `AddToStore`, `QueryPathInfo`, `BuildPaths` on a small derivation universe, `CollectGarbage`, `AddTempRoot` and `AddSignatures` with random trust and versions. It runs against both daemons, then shrinks on divergence. **Implemented (2026-12-30):** `ekabuild-difftest ops` (`crates/ekabuild-difftest/src/ops.rs`, flake app `difftest-ops`), on fresh isolated stores, no client-version or untrusted variants yet; first findings are concerns 272–275.
    - (c) Replayed nix-wire corpora (§2.3).
 6. **Running.** Each PR runs a fast tier (about 200 scripts, unprivileged) and nightly runs the random generator for N hours.
 
