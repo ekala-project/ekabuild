@@ -9,7 +9,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use ekabuild_config::{DaemonSettings, NixPaths};
 use ekabuild_core::{StoreDir, StorePath, ValidPathInfo};
 use ekabuild_db::{PathRecord, PathState};
-use ekabuild_gc::{CppInterop, GcLayout, TempRootRegistry};
+use ekabuild_gc::{CppInterop, CppTempRoots, GcLayout, TempRootRegistry};
 use ekabuild_store::{Store, StoreMode};
 use ekabuild_wire::daemon::OpError;
 
@@ -130,6 +130,22 @@ impl Drop for PathGuard {
     }
 }
 
+/// Coexistence `guest`: the C++ daemon owns the store and runs the GC, so
+/// sessions' temp roots go to its `temproots/` too (concern 38;
+/// `research/coexistence.md` §3.3). A test client checks now that the
+/// directory is writable, so a misconfiguration shows at startup rather
+/// than on the first `AddTempRoot`.
+fn publish_temp_roots_to_cpp(registry: &TempRootRegistry, layout: &GcLayout) {
+    let cpp = CppTempRoots::of(layout);
+    if let Err(e) = cpp.client() {
+        eprintln!(
+            "warning: cannot publish temp roots to the Nix garbage collector \
+             ({e}); a Nix GC may delete paths clients are reading"
+        );
+    }
+    registry.publish_to_cpp(cpp);
+}
+
 impl Daemon {
     pub(crate) fn new(
         store: Store,
@@ -156,13 +172,17 @@ impl Daemon {
             };
         }
         let mesh = crate::mesh::Mesh::new(&paths, &settings.peer);
+        let temp_roots = TempRootRegistry::new();
+        if store.mode() == StoreMode::Guest {
+            publish_temp_roots_to_cpp(&temp_roots, &gc_layout);
+        }
         Self {
             store,
             paths,
             settings,
             store_dir_path,
             tmp_dir,
-            temp_roots: TempRootRegistry::new(),
+            temp_roots,
             gc_layout,
             subst,
             masked_cache: ekabuild_core::derivation::MaskedHashCache::default(),

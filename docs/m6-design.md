@@ -97,6 +97,7 @@ No mDNS and no automatic trust (OR §4.3). Three sources:
 | `peer-allow` | empty | inbound roles per node id |
 | `peer-connect` | empty | node ids to dial and keep connected (NAT'd builders) |
 | `peer-pending-quota`, `peer-max-streams`, `peer-bandwidth` | 8 GiB, 64, unlimited | per-peer limits (§8.3) |
+| `peer-handshake-rate`, `peer-handshake-burst` | 60/min, 30 | inbound handshakes per source IP (IPv6 /64; relayed: node id), §8.3, concern 270 |
 
 The daemon contacts no third party unless relays are configured. `ekabuild lease grant` defaults to n0's relays as ekapkgs does, because a lease crosses NATs; the ticket carries the relay URL.
 

@@ -16,7 +16,8 @@
 //! - [`find_temp_roots`] / [`TempRootsClient`]: both sides of the
 //!   `temproots/*` file protocol.
 //! - [`TempRootRegistry`]: in-memory temp roots of daemon sessions and the
-//!   GC epoch (below).
+//!   GC epoch (below); in coexistence `guest` also published to the C++
+//!   GC through a [`TempRootsClient`] per session ([`CppTempRoots`]).
 //! - [`GcSocketServer`]: `<state>/gc-socket/socket` for C++ store users.
 //! - [`GarbageCollector`]: `FindRoots` and `CollectGarbage` over any store
 //!   implementing [`GcStore`].
@@ -115,7 +116,7 @@ pub use collect::{
     GcPaths, GcProgress, GcResults, GcSettings, GcStage, GcStore, NoObserver,
 };
 pub use error::{BoxError, DeleteError, GcError};
-pub use registry::{GcEpoch, TempRootHold, TempRootRegistry, TempRootSession};
+pub use registry::{CppTempRoots, GcEpoch, TempRootHold, TempRootRegistry, TempRootSession};
 pub use roots::{CENSORED, GcLayout, PathValidity, Roots, RuntimeRoots};
 pub use socket::GcSocketServer;
 pub use temproots::{StaleTempRoots, TempRootsClient, find_temp_roots};

@@ -301,6 +301,8 @@ pub static KNOWN_SETTINGS: &[SettingInfo] = &[
     o("peer-max-streams", &[], false),
     o("peer-pending-quota", &[], false),
     o("peer-max-ops", &[], false),
+    o("peer-handshake-rate", &[], false),
+    o("peer-handshake-burst", &[], false),
     // ekabuild's own: slot reservations and fair share across orchestrators
     // (docs/m7-design.md §5.2, M7d WP13). Daemon-wide.
     o("peer-reservations", &[], false),
@@ -762,6 +764,15 @@ pub struct PeerSettings {
     /// `peer-max-ops` (default 60000; `0`: unlimited): operations a peer
     /// may start per minute, over all its sessions.
     pub max_ops_per_minute: u64,
+    /// `peer-handshake-rate` (default 60; `0`: unlimited): inbound
+    /// handshakes admitted per minute from one source (an IPv4 address,
+    /// an IPv6 /64, or a relayed node id), refilling a bucket of
+    /// `peer-handshake-burst`; the rest are refused before any crypto
+    /// (`docs/m6-design.md` §8.3).
+    pub handshake_rate: u64,
+    /// `peer-handshake-burst` (default 30, at least 1): handshakes one
+    /// source may make at once.
+    pub handshake_burst: u32,
     /// `peer-reservations = off | on` (default `off`, `docs/m7-design.md`
     /// §5.2, M7d): as a builder, offer `ekabuild-reserve-1` and admit
     /// peers' builds through the weighted DRF grant table; as an
@@ -791,6 +802,8 @@ impl Default for PeerSettings {
             max_streams: 64,
             pending_quota: 8 << 30,
             max_ops_per_minute: 60_000,
+            handshake_rate: 60,
+            handshake_burst: 30,
             reservations: false,
             share: Vec::new(),
             reserve_ttl: 10,
@@ -1547,6 +1560,13 @@ impl DaemonSettings {
             }
             "peer-pending-quota" => self.peer.pending_quota = parse_int(n, value)?,
             "peer-max-ops" => self.peer.max_ops_per_minute = parse_int(n, value)?,
+            "peer-handshake-rate" => self.peer.handshake_rate = parse_int(n, value)?,
+            "peer-handshake-burst" => {
+                self.peer.handshake_burst = parse_int(n, value)
+                    .ok()
+                    .filter(|c: &u32| *c >= 1)
+                    .ok_or_else(|| ValueError::Int(n.to_owned(), value.to_owned()))?;
+            }
             "peer-reservations" => {
                 self.peer.reservations = match value.trim() {
                     "off" | "false" => false,
@@ -2020,6 +2040,12 @@ mod tests {
         assert_eq!(d.peer.max_ops_per_minute, 0);
         assert!(d.set("peer-max-ops", "many").is_err());
         assert!(d.set("peer-max-streams", "0").is_err());
+        assert_eq!((d.peer.handshake_rate, d.peer.handshake_burst), (60, 30));
+        d.set("peer-handshake-rate", "0").unwrap();
+        d.set("peer-handshake-burst", "5").unwrap();
+        assert_eq!((d.peer.handshake_rate, d.peer.handshake_burst), (0, 5));
+        assert!(d.set("peer-handshake-burst", "0").is_err());
+        assert!(d.set("peer-handshake-rate", "fast").is_err());
         // Reservations (M7d WP13): off by default.
         assert!(!d.peer.reservations);
         assert_eq!(d.peer.reserve_ttl, 10);
@@ -2048,6 +2074,8 @@ mod tests {
             "peer-max-streams",
             "peer-pending-quota",
             "peer-max-ops",
+            "peer-handshake-rate",
+            "peer-handshake-burst",
         ] {
             assert_eq!(lookup(n).unwrap().scope, Scope::Other, "{n}");
         }

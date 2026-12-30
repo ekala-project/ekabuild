@@ -128,3 +128,30 @@ async fn unknown_node_ids_are_refused() {
     assert!(round_trip(&fresh, &t, b"hi").await.is_ok());
     assert_eq!(served.load(Ordering::SeqCst), 2);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn handshakes_are_rate_limited_per_source() {
+    let keys: Vec<SecretKey> = (0..3).map(|_| SecretKey::generate()).collect();
+    let allow = AllowList::new(keys.iter().map(SecretKey::public));
+    // Two at once from one source (all of these are 127.0.0.1), then one
+    // a minute.
+    allow.limit_handshakes(1, 2);
+    let (server, served) = echo_server(allow.clone()).await;
+    let t = target(&server);
+    for k in &keys[..2] {
+        let c = IrohConnector::new(EndpointConfig::dial_only(k.clone()));
+        assert!(round_trip(&c, &t, b"hi").await.is_ok());
+    }
+    // The third node is allowed, but its source is over the limit.
+    let c = IrohConnector::new(EndpointConfig::dial_only(keys[2].clone()));
+    let r = tokio::time::timeout(Duration::from_secs(30), round_trip(&c, &t, b"hi"))
+        .await
+        .unwrap();
+    assert!(r.is_err(), "{r:?}");
+    assert_eq!(served.load(Ordering::SeqCst), 2);
+    // Unlimited again: admitted.
+    allow.limit_handshakes(0, 1);
+    let c = IrohConnector::new(EndpointConfig::dial_only(keys[2].clone()));
+    assert!(round_trip(&c, &t, b"hi").await.is_ok());
+    assert_eq!(served.load(Ordering::SeqCst), 3);
+}
