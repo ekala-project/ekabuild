@@ -89,6 +89,9 @@ impl Quota {
 
     /// Refuse an addition of `n` bytes that would cross the quota;
     /// otherwise charge it.
+    // `fetch_update` is deprecated for `try_update` on newer nightlies (the dev
+    // shell's); stable 1.98 has no `try_update`.
+    #[allow(deprecated)]
     pub fn try_charge(&self, n: u64) -> Result<(), String> {
         let limit = self.limit;
         self.used

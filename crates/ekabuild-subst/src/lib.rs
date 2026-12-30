@@ -21,6 +21,10 @@
 //!   (`docs/m4-design.md`), into a [`CasSink`], with per-path fallback to
 //!   the NAR.
 
+// The dev shell's nightly (1.100) overflows the default limit (128) proving
+// `cas::fetch`'s spawned future `Send`; stable 1.98 does not.
+#![recursion_limit = "256"]
+
 pub mod activity;
 pub mod cache;
 pub mod cache_info;

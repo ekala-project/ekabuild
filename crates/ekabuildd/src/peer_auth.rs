@@ -413,6 +413,9 @@ impl PeerSession {
     }
 
     /// Reserve `n` pushed bytes against `peer-pending-quota`.
+    // `fetch_update` is deprecated for `try_update` on newer nightlies (the dev
+    // shell's); stable 1.98 has no `try_update`.
+    #[allow(deprecated)]
     pub(crate) fn reserve(&self, n: u64) -> Result<(), String> {
         let quota = self.registry.pending_quota;
         let r = self
@@ -448,6 +451,9 @@ impl PeerSession {
 
     /// Release what this session reserved (its pushes were adopted, or
     /// its lease ended).
+    // `fetch_update` is deprecated for `try_update` on newer nightlies (the dev
+    // shell's); stable 1.98 has no `try_update`.
+    #[allow(deprecated)]
     pub(crate) fn release(&self) {
         let n = self.mine.swap(0, Ordering::SeqCst);
         let _ = self

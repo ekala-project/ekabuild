@@ -726,6 +726,9 @@ const CUT_FETCH_ENV: &str = "EKABUILD_TEST_CUT_FETCH_STREAM";
 
 /// The byte offset at which to cut this stream, if the hook is armed and
 /// has cuts left (taking one).
+// `fetch_update` is deprecated for `try_update` on newer nightlies (the dev
+// shell's); stable 1.98 has no `try_update`.
+#[allow(deprecated)]
 fn fault_cut() -> Option<u64> {
     use std::sync::OnceLock;
     use std::sync::atomic::{AtomicU64, Ordering};
