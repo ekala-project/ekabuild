@@ -3,7 +3,8 @@
 ekabuild is a Rust replacement for the Nix build daemon (`nix-daemon`), Linux first. It
 speaks the upstream worker protocol, so unmodified Nix clients (2.18 to 2.37) talk to it as
 they would to the C++ daemon. Where behaviour is observable (on the wire, in client output,
-in `/nix/store` and in setting semantics) it matches upstream Nix 2.37.
+in `/nix/store` and in setting semantics) it matches upstream Nix 2.37. Where it still
+differs, and why, is listed in [DIFFERENCES.md](DIFFERENCES.md).
 
 It adds:
 
@@ -118,6 +119,7 @@ Heavier checks, each described in [CLAUDE.md](CLAUDE.md) and [AGENTS.md](AGENTS.
 
 | Where | What |
 |---|---|
+| [DIFFERENCES.md](DIFFERENCES.md) | Where ekabuildd differs from upstream `nix-daemon` |
 | [docs/status.md](docs/status.md) | Current state, measured numbers, what is open |
 | [docs/beta-parity.md](docs/beta-parity.md) | Beta exit criteria and the triage of open issues |
 | [docs/concerns.md](docs/concerns.md) | Log of every issue and divergence found |
