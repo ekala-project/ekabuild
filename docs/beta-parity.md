@@ -119,11 +119,15 @@ blocks.
 | 253 (new) | Partly fixed 2026-12-28 (`nix-daemon`'s `LegacyArgs` and setting flags; `local?read-only=true` and `--readonly-mode` serve read-only; the store is upstream's `store` setting: `--store`, `--option store`, `nix.conf`/`NIX_CONFIG`, `NIX_REMOTE`; the local store's URI parameters `ignore-gc-delete-failure`, `trusted`, `priority`, `want-mass-query`, `path-info-cache-size`). The daemon serves only local stores (and, with `--stdio`, forwards to `daemon`/`unix://`): a socket daemon given `daemon`, `unix://` or another type refuses to start, where upstream would open that store per connection. A read-only store's refusals of writes have ekabuild's text ("the store is read-only"), where upstream's come from SQLite or the file system; only a substitution's is upstream's. |
 | 25 (c) | `s3://`: SSO, profile role assumption and `credential_process` are implemented as aws-c-auth 1.0.0 (2026-12-28). STS, SSO and expiring `credential_process` credentials are cached until 5 minutes before they expire (upstream asks its providers on every request); an endpoint override with a scheme is used as a URL (upstream takes it for a host name). A narinfo `URL` with a query keeps the cache's S3 parameters (upstream then drops them and falls back to `us-east-1` on AWS). |
 | 255 | harmonia ≥ 3 (`services.harmonia` in current nixpkgs) cannot serve an owner-mode store: it reads C++ Nix's `db.sqlite` itself, which ekabuild never writes (Decision 12), so ekabuild-era paths are missing and collected paths keep stale narinfos. Workaround: nix-serve (`services.nix-serve`) or harmonia 1.x, which ask the daemon (both tested in `vm-owner-tooling`). Decided as a known difference (user, 2026-12-28). |
+| 272 (new) | Found by `ekabuild-difftest ops` (2026-12-30), open: `QueryReferrers` of a path that is not valid is an error; upstream returns an empty set. |
+| 273 (new) | `CollectGarbage` reports fewer paths: upstream leaves a failed add's (or a wrong-hash FOD's) path and `.lock` file in the store dir and later lists and deletes them; ekabuild cleans up at once. Accepted. |
+| 274 (new) | Open: operation errors (`STDERR_ERROR`) lack upstream's ANSI magenta around paths and hashes (text otherwise identical). |
+| 275 (new) | Open: `AddToStoreNar`/`AddMultipleToStore` with both a wrong NAR hash and an invalid reference report the reference, upstream the hash mismatch. |
 
 ## 4. D: deferred until after the beta
 
-4, 5, 6, 7 (harness and process), 13 (GC liveness speed), 22 and 38 (guest
-mode, not the replacement mode), 37, 42, 54, 63, 68, 81, 82, 90 (recursive
+4, 5, 6, 7 (harness and process), 13 (GC liveness speed), 22 (guest
+mode, not the replacement mode; 38's temp roots fixed 2026-12-30, concern 271), 37, 42, 54, 63, 68, 81, 82, 90 (recursive
 daemon stop, tests only), 93, 94, 96, 100, 102, 103, 112, 114, 115, 117,
 118 (test hooks in release binaries; ekabuildd also has
 `EKABUILD_TEST_CUT_FETCH_STREAM` and `EKABUILD_TEST_LIE_TO_GRANTEES`, only

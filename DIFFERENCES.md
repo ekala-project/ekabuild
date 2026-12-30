@@ -71,6 +71,9 @@ The largest difference is by design: ekabuildd is not root (Decision 23).
   - `DeleteSpecific` reports a path in use as still alive (upstream: silently not deleted).
   - Stale `temproots/*` files are removed only by a GC holding `gc.lock`.
   - A missing `temproots/` directory yields no roots (upstream throws).
+  - Paths a failed add or a wrong-hash fixed-output build leaves are removed at once, so a later
+    `CollectGarbage` doesn't list them. Upstream leaves the path and its `.lock` file in the
+    store directory for the next GC to list and delete (#273).
 - **Auto-GC** (#202, #76):
   - One daemon-wide state (upstream: one per connection process).
   - Adds use the daemon's settings; builds use the session's.
@@ -209,6 +212,12 @@ The largest difference is by design: ekabuildd is not root (Decision 23).
   - `QueryActiveBuilds` (Determinate's op 48, which ekabuild never advertises) from an untrusted
     client is a recoverable error. Its entries carry extra keys (`sandbox`, `cgroup`, CPU and
     memory figures) (#89, #97).
+  - `QueryReferrers` of a path that isn't valid is an error; upstream returns an empty set
+    (#272).
+  - Operation errors (`STDERR_ERROR`) have upstream's text without its ANSI magenta around
+    paths and hashes (#274).
+  - An `AddToStoreNar` or `AddMultipleToStore` item with both a wrong NAR hash and a reference
+    that isn't valid reports the reference; upstream reports the hash mismatch (#275).
 - **Settings parsed but not acted on** (#252): `http3`, `build-poll-interval` (lock waits wake at
   once), `auto-allocate-uids`, `start-id`, `id-count`, `plugin-files`, `download-buffer-size`,
   `nar-buffer-size`.

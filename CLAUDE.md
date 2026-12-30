@@ -36,9 +36,12 @@ using nixpkgs and the pinned upstream Nix through its `extra` outputs. The first
 `nix develop` or `nix build .#ekabuild` needs ekapkgs' binary cache
 (`--option extra-substituters https://ekala-corepkgs.cachix.org --option
 extra-trusted-public-keys ekala-corepkgs.cachix.org-1:DcZV+vegWoEzacbSdXFXU4S7728C0eS9RfGpKeyHd6w=`);
-after that it works offline. Outside a dev shell, use any
-`/nix/store/*-gcc-wrapper-15*/bin` as the C compiler for `-sys` crates
-(`scripts/check.sh` picks one). If `git` is not on `PATH`, use
+after that it works offline. Outside a dev shell, use a
+`/nix/store/*-gcc-wrapper-15*/bin` whose `gcc -dumpmachine` is the host triple as the C
+compiler and linker for `-sys` crates (`CC`, `CARGO_TARGET_<TRIPLE>_LINKER`; the store
+also holds i686 and bootstrap wrappers that don't link x86_64). `scripts/check.sh` picks
+one that links a test program, times out the dev-shell probe, and without `../nix` uses
+the flake lock's `nix-upstream` source if it is in `/nix/store`. If `git` is not on `PATH`, use
 `$(ls -d /nix/store/*-git-2*/bin/git | head -1)`.
 
 ## Upstream functional tests (conformance)
@@ -101,6 +104,18 @@ nix run .#difftest -- --ekabuildd $PWD/target/debug/ekabuildd --probe trivial --
 nix build .#checks.x86_64-linux.difftest-control --builders '' -L   # in the sandbox
 ```
 
+Random operation sequences (`crates/ekabuild-difftest/src/ops.rs`): proptest generates
+worker-op sequences (adds, queries, roots, GC, optimise, verify, signatures, small FOD
+builds), runs each on both daemons on a fresh store and compares step by step; a
+divergence is shrunk and printed as JSON for `--replay FILE`. About 1 s per case with
+ekabuildd (default 64 cases); `--candidate cpp` is the self-check, `--exact-errors` also
+compares messages (ANSI-only differences stay notes):
+
+```sh
+nix run .#difftest-ops -- --cases 300 --seed 7
+target/debug/ekabuild-difftest ops --nix-bin DIR --ekabuildd target/debug/ekabuildd --shell $(command -v bash)
+```
+
 The full nixpkgs, FOD and stdenv runs, and how to read them, are in `docs/difftest-runbook.md`
 (run on a large machine). Real nixpkgs (network; both daemons in turn on fresh relocated stores with logical
 `/nix/store`, `sandbox = true` without fallback): `nix run .#difftest-nixpkgs`
@@ -135,7 +150,8 @@ ekabuildd builds.
 - Match upstream Nix exactly where behaviour is observable on the wire or on disk, and
   cite the upstream file (`nix:src/libstore/…`) in doc comments.
 - Upstream golden data (LGPL-2.1) is **read at test time** from `$EKABUILD_NIX_SRC`
-  (default: sibling checkout `../nix`, pinned at 2.37.0 `2984107c`). Never copy it
+  (default: sibling checkout `../nix`, pinned at 2.37.0 `2984107c`; `scripts/check.sh`
+  falls back to the pinned source in `/nix/store`). Never copy it
   into this repo.
 - No `unsafe` (workspace lint), except Decision 24: fd inheritance (socket activation, fence fd, `SCM_RIGHTS`) and sandbox-helper syscalls (`unshare`, `personality`, seccomp install; only in the single-threaded helper) in the single crate `ekabuild-sys`, with `SAFETY` comments. `unwrap`/`expect` are only allowed in tests.
 - Upstream reference checkouts: `../nix`, `../casita`, `../ekapkgs-cli`.

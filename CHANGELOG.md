@@ -1,0 +1,155 @@
+# Changelog
+
+What each feature adds, newest first. ekabuild has not been released yet (workspace version
+`0.0.0`), so everything is under **Unreleased**.
+
+Every change that adds or changes a feature adds a blurb here in the same change: one bullet
+under the fitting heading, what it adds and how to use it, with the setting or command name
+and the concern or Decision number. Upstream-parity fixes go under **Base**. Where ekabuildd
+still differs from upstream is in [DIFFERENCES.md](DIFFERENCES.md), not here.
+
+## Unreleased
+
+### Base: a drop-in `nix-daemon`
+
+Everything a stock Nix client (2.18–2.37) sees when it uses ekabuildd instead of the C++
+daemon: `nix build`, `nix-build`, `nix-store`, `nix copy`, `nix-collect-garbage` and the rest
+behave as with upstream Nix 2.37. The upstream functional suite passes (224 pass, 26 skip,
+3 inherent xfails, `conformance/upstream/expectations.toml`); differential builds against the
+C++ daemon give identical outputs apart from upstream's own non-determinism.
+
+- **Worker protocol** 1.18–1.38, with feature negotiation from 1.38 and Determinate's
+  `queryActiveBuilds`, `addTempRoots` and `queryPathInfos` (M2a, Decisions 1, 6).
+- **Store and database:** upstream store layout, path validity, references, signatures,
+  content addresses, `optimise-store`, `verify-store`, repair, read-only stores; ekabuild's own
+  metadata DB, with Nix's `db.sqlite` read only (M1, M2).
+- **Builds:** the exact builder environment and output registration, input-addressed,
+  fixed-output and content-addressed derivations, `--check`, `--repair`, `--keep-failed`,
+  build logs, timeouts, `post-build-hook`, `builtin:` builders (fetchurl, buildenv,
+  unpack-channel), structured attrs, recursive Nix (M3).
+- **Sandbox:** `sandbox = true` builds in an unprivileged namespace sandbox with the same view
+  as upstream's (mounts, `/proc`, network, seccomp), `sandbox-fallback` as upstream (M3b).
+- **Substitution:** binary caches over HTTP(S), `file://`, `s3://` (SigV4, the AWS credential
+  chain incl. SSO, roles and `credential_process`), and stores as substituters; parallel
+  queries, signature checks, netrc and `FileHash` verification (M2b, Decision 40 (b)).
+- **Garbage collection:** roots, temp roots, `gc-socket`, `keep-outputs`/`keep-derivations`,
+  `min-free`/`max-free` auto-GC, `nix-store --gc --print-*`; liveness and races as upstream
+  (M2b).
+- **Remote builders:** `builders`/`machines` files and `nix.buildMachines`, `ssh://`,
+  `ssh-ng://` and stock remote daemons, `builders-use-substitutes`, remote `post-build-hook`
+  (M5).
+- **Settings:** `nix.conf` and client overrides with upstream's trust rules; `-jN` and
+  `--cores` from every client, as upstream (Decision 40 (c)).
+- **Daemon command line:** `nix-daemon`/`nix daemon` flags, socket activation, `--stdio`,
+  `--force-trusted`/`--force-untrusted`, `--store` (M2a).
+
+### Privileges and isolation
+
+- **Unprivileged daemon:** ekabuildd runs as its own user; no `nixbld` users (Decisions 15, 23).
+- **Per-build subordinate uids** (`build-uid-broker = subuid`, the module default
+  `buildUsers = "subuid"`), via `newuidmap`, with per-user slot locks so daemons sharing a
+  range never share a uid (M7a, concerns 195, 200, 239).
+- **Landlock:** the abstract-socket scope always; filesystem rules opt-in
+  (`sandbox-landlock-filesystem`) (concern 237).
+- **`pasta` networking for fixed-output builds** by default (`fod-network`), with proxy ports
+  forwarded and private/LAN egress blocked for peers' and leases' builds (Decisions 27, 40 (a),
+  concern 196).
+- **cgroup v2** per build: `cgroup.kill` teardown, CPU and memory stats, `build-memory-max`
+  (M3b).
+- **Rootless `systemd --user` unit** (mode C) and an **AppArmor profile** for Ubuntu 24.04's
+  user-namespace restriction (M7a).
+- **`ekabuild-roots`:** a root-run, read-only reader of other users' GC roots (Decision 37 (a)).
+
+### Block content-addressed store (CAS)
+
+- **CAS beside `/nix/store`:** BLAKE3 blobs, FastCDC chunks, `directory.v1` trees, packs;
+  `/nix/store` stays authoritative (M1, Decisions 19, 30; `crates/ekacas/FORMATS.md`).
+- **Write-behind ingest and a cold tier:** paths can live only in the CAS and are
+  materialised on demand (M4, Decision 31, concern 203).
+- **Background compaction** after GC (M3c).
+
+### CAS transfers (ekabuild to ekabuild)
+
+- **CAS substitution and serving:** signed `ekm.v1` manifests, `CASSig`, `EKC1` closure
+  listings and a static `cas/v1` layout; `ekabuild push` publishes, and ekabuildd serves an
+  HTTP cache endpoint (M4a).
+- **Byte deltas** (`delta.v1`, `zstd --patch-from`) between package versions (M4b).
+- **`ekm.v2` manifests** relative to a base path, and per-base delta packs: a weekly channel
+  bump moves 8.03× fewer bytes than NARs, a rollback 0 bytes (M7c).
+- **Single-round-trip sync** (`ekabuild-cas-sync-1`): `CasSync` pulls paths in one request
+  with have hints (based `ekm.v2` manifests, deltas, objects in reference order, repairs on a
+  second session); `CasStage` stages from home with no round trip before the data, using
+  `CASRoot`s now carried in inventories. Older peers fall back unchanged; no new settings
+  (Decision 18, `research/cas/single-round-trip-sync.md`).
+- **Per-phase transfer timings** in the logs of peer fetches, staging and copy-back (dial,
+  handshake, grant, negotiation, data, adoption), for §8 of the sync proposal.
+
+### Scheduling
+
+- **One daemon-wide scheduler:** `max-jobs` and `cores` are daemon-wide; a client's `-jN` is a
+  weighted share; a derivation several clients want builds once (Decisions 22, 28, 40 (c)).
+- **`NIX_BUILD_CORES` from a CPU token pool** at admission (Decision 27).
+- **Build-time estimates** (`placement-estimates`, off by default) and **fair-share reservations**
+  across orchestrators (`peer-reservations`, off) (M7d).
+- **Speculative execution** (`speculative`, `speculative-max-share`; off by default) (M7e).
+
+### Remote builds and orchestration
+
+- **Built-in offloading** with placement by wait, ship and run cost; inventories of what each
+  builder holds (`InventorySince`) (M5).
+- **Signed imports by default** (`builder-trust`, `builder-keys`), and `verified` agreement
+  for untrusted builders (Decision 33).
+- **CAS staging and copy-back** with ekabuildd builders (`ekabuild-cas-1`), resumable streams
+  (M5, M6).
+- **Shorter inventory TTL for `ssh://` remotes:** half of `remote-inventory-ttl`
+  (concern 164).
+
+### Peers and leases
+
+- **iroh peers** (`ekabuild://` machines, `peer.*` settings): node keys, roles,
+  `PeerHello`, `Ping`, pushed inventories (`InventoryWatch`) (M6a).
+- **Peer-to-peer intermediates:** a builder fetches another builder's output directly under a
+  grant from home, with countersigned path infos (M6a).
+- **Chunk-level placement:** 1/64 chunk samples estimate the bytes each builder lacks
+  (M6c, Decision 35).
+- **On-demand peer deltas** (`CasDeltas`, `peer-delta-level`) (M6c).
+- **Leases:** lend a machine's build slots with a ticket (`ekabuild lease issue/accept/list/
+  revoke/drain`), with quotas and CPU accounting; `ekalease1` interop (M6b).
+- **Peer handshake rate limit** per source (IPv4 address, IPv6 /64, node id for relayed
+  connections): `peer-handshake-rate` (60/min) and `peer-handshake-burst` (30) (m6-design
+  §8.3, concerns 166 (c), 270).
+
+### Coexistence and deployment
+
+- **Coexistence modes:** `isolated` (a private store), `owner` (takes over `/nix/store` and
+  fences C++ Nix out, with an idmapped store view), `guest`, `auto` (Decisions 36, 41).
+- **Takeover and rollback:** in-place import of an existing store (`ekabuild-store-check
+  import-nix-db`), and `ekabuild rollback --to-nix` back to the C++ daemon (Decision 37 (b)).
+- **NixOS module** `services.ekabuild` (`nixosModules.default`) and VM tests.
+- **Guest mode publishes temp roots** to C++ Nix's GC (a per-session temp-roots file, and
+  `gc-socket` while a GC runs), so a C++ GC sharing the store keeps paths ekabuildd's clients
+  hold (concerns 38, 271).
+
+### Evaluator co-design (internal)
+
+- **`ekabuild-trees-1`** (`AddTrees`/`DirRef`): an unchanged source tree re-adds without
+  resending it (M7f).
+- **gRPC `NixRemote`** (`grpc-listen`, loopback only) (M7f).
+
+### Tools
+
+- **`ekabuild`**: `push`, `rollback --to-nix`, `lease …`, `machines`, `add-tree`.
+- **`ekabuild-store-check`**: `check`, `import`, `import-nix-db`, `export-validity`,
+  `compact`, `stats`.
+- **Differential testing** against the C++ daemon (`nix run .#difftest`, the nixpkgs sample and
+  the stdenv bootstrap chain).
+- **Random op-sequence differential testing:** `ekabuild-difftest ops` (`nix run
+  .#difftest-ops -- --cases N --seed S`) runs random worker-op sequences on the C++ daemon and
+  ekabuildd, compares them step by step and shrinks a divergence to a replayable minimal
+  sequence (`--replay FILE`) (conformance-testing §2.4 5(b); first findings concerns 272–275).
+- **Upstream conformance** gate (`ekabuild-conformance`, `conformance/run.sh`).
+- **Release readiness:** the soak (`nix run .#soak`), upgrade tests, owner-mode VM rehearsals.
+- **Decoder fuzzing:** proptest properties for every untrusted-input decoder (NAR parse,
+  restore and ingest, ATerm, worker and private ops, narinfo, every ekacas format):
+  arbitrary and mutated bytes never panic, accepted input re-encodes canonically.
+  `PROPTEST_CASES=N` for longer runs (Decision 13; findings concerns 276, 277).
