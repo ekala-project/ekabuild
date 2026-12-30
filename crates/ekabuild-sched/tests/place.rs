@@ -231,6 +231,9 @@ impl Executor for FakeRemote {
         Some(self)
     }
 
+    // `fetch_update` is deprecated for `try_update` on newer nightlies (the dev
+    // shell's); stable 1.98 has no `try_update`.
+    #[allow(deprecated)]
     fn run(
         &self,
         job: BuildJob,
@@ -335,6 +338,9 @@ impl RemoteExecutor for FakeRemote {
         futures::future::ready(Ok(())).boxed()
     }
 
+    // `fetch_update` is deprecated for `try_update` on newer nightlies (the dev
+    // shell's); stable 1.98 has no `try_update`.
+    #[allow(deprecated)]
     fn fetch(
         &self,
         paths: Vec<StorePath>,

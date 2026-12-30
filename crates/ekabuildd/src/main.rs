@@ -10,6 +10,10 @@
 //!
 //! One tokio process, one task per connection; see `docs/m2a-design.md`.
 
+// The dev shell's nightly (1.100) overflows the default limit (128) proving
+// spawned futures `Send`; stable 1.98 does not.
+#![recursion_limit = "256"]
+
 mod add;
 mod autogc;
 mod build_ops;

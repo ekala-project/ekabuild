@@ -371,6 +371,9 @@ impl Drop for RunningGuard {
 impl HedgeBook {
     /// Take a hedge slot if fewer than `cap` hedges run (and, for a
     /// fixed-output derivation, fewer than `fod_max` of those).
+    // `fetch_update` is deprecated for `try_update` on newer nightlies (the dev
+    // shell's); stable 1.98 has no `try_update`.
+    #[allow(deprecated)]
     pub fn try_slot(&self, cap: usize, fod: Option<usize>) -> Option<HedgeSlot> {
         if let Some(max) = fod {
             let ok = self
