@@ -121,6 +121,8 @@
           m3-builds = pkgs.callPackage ./nix/tests/m3-builds.nix args;
           # M7a WP5 (docs/m7-design.md §2.4): per-build subuids.
           uid-isolation = pkgs.callPackage ./nix/tests/uid-isolation.nix args;
+          # docs/m3-design.md §8 item 4: the CVE regression derivations.
+          cve = pkgs.callPackage ./nix/tests/cve.nix args;
           # M7a exit (concern 195): the upstream suite in a VM, `single`
           # then `subuid` (the build sandbox cannot run newuidmap).
           conformance-subuid = pkgs.callPackage ./nix/tests/conformance-vm.nix {
@@ -1067,6 +1069,11 @@
             # slot uid on the host, uid-range, keep-failed, fd store restart.
             # Needs KVM.
             vm-uid-isolation = vm.uid-isolation;
+
+            # docs/m3-design.md §8 item 4: hostile derivations for CVE-2024-27297,
+            # 2024-38531, 2025-46415/6, 2025-52991/2/3 and 2026-39860 (nix/tests/cve.nix).
+            # Needs KVM.
+            vm-cve = vm.cve;
 
             # M7a mode C (concern 194): nix/user-unit.nix's `systemd --user`
             # units installed by a lingering user; builds in per-build subuids
