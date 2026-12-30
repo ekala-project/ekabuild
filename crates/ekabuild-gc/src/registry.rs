@@ -3,16 +3,19 @@
 //! handshake. See the crate docs for the protocol and why it is race-free.
 
 use std::collections::hash_map::RandomState;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::hash::BuildHasher;
-use std::sync::Arc;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
-use ekabuild_core::StorePath;
+use ekabuild_core::{StoreDir, StorePath};
 use parking_lot::{Condvar, Mutex};
 
-use crate::roots::{CENSORED, Roots};
+use crate::error::GcError;
+use crate::roots::{CENSORED, GcLayout, Roots};
+use crate::temproots::TempRootsClient;
 
 const SHARDS: usize = 64;
 
@@ -44,6 +47,54 @@ pub struct TempRootRegistry {
     gc: Mutex<GcState>,
     /// Signalled when `pending` changes or a GC ends.
     wakeup: Condvar,
+    /// Where sessions also publish their roots for a C++ GC
+    /// ([`TempRootRegistry::publish_to_cpp`]).
+    cpp: OnceLock<CppTempRoots>,
+}
+
+/// A C++ Nix state dir whose GC must see this daemon's session roots
+/// (coexistence `guest`: the C++ daemon owns the store and runs the GC;
+/// `research/coexistence.md` §3.3, "follow `temproots` and the `gc-socket`
+/// client protocol when reading Nix-owned paths"). Each session publishes
+/// its roots through its own [`TempRootsClient`], created on its first
+/// root and removed when the session ends, as each upstream worker process
+/// has its own `temproots/<pid>` file (`nix:src/libstore/gc.cc`,
+/// `LocalStore::addTempRoot`).
+#[derive(Debug, Clone)]
+pub struct CppTempRoots {
+    pub store_dir: StoreDir,
+    pub temproots_dir: PathBuf,
+    pub gc_lock: PathBuf,
+    pub gc_socket: PathBuf,
+}
+
+impl CppTempRoots {
+    /// The upstream files of `layout`'s state dir.
+    pub fn of(layout: &GcLayout) -> Self {
+        Self {
+            store_dir: layout.store_dir.clone(),
+            temproots_dir: layout.temproots_dir(),
+            gc_lock: layout.gc_lock_path(),
+            gc_socket: layout.gc_socket_path(),
+        }
+    }
+
+    /// A new client (a new, locked temp-roots file).
+    pub fn client(&self) -> Result<TempRootsClient, GcError> {
+        TempRootsClient::create(
+            self.store_dir.clone(),
+            &self.temproots_dir,
+            &self.gc_lock,
+            &self.gc_socket,
+        )
+    }
+}
+
+/// A session's side of [`CppTempRoots`].
+#[derive(Default)]
+struct Published {
+    client: Option<TempRootsClient>,
+    paths: HashSet<StorePath>,
 }
 
 struct SessionEntry {
@@ -70,6 +121,7 @@ impl Default for TempRootRegistry {
             epoch: AtomicU64::new(0),
             gc: Mutex::new(GcState::default()),
             wakeup: Condvar::new(),
+            cpp: OnceLock::new(),
         }
     }
 }
@@ -78,6 +130,13 @@ impl TempRootRegistry {
     /// A new, empty registry.
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
+    }
+
+    /// From now on, every session also publishes its roots to the C++ GC
+    /// of `cpp` ([`CppTempRoots`]). Set once; later calls are ignored.
+    /// Roots held without a session ([`Self::hold`]) are not published.
+    pub fn publish_to_cpp(&self, cpp: CppTempRoots) {
+        let _ = self.cpp.set(cpp);
     }
 
     fn shard(&self, hash: &str) -> &Mutex<HashMap<HashPart, u32>> {
@@ -172,6 +231,7 @@ impl TempRootRegistry {
             registry: self.clone(),
             id,
             paths,
+            cpp: Mutex::default(),
         }
     }
 
@@ -243,6 +303,8 @@ pub struct TempRootSession {
     registry: Arc<TempRootRegistry>,
     id: u64,
     paths: Arc<Mutex<BTreeSet<StorePath>>>,
+    /// Its roots as published to a C++ GC, if the registry publishes.
+    cpp: Mutex<Published>,
 }
 
 impl fmt::Debug for TempRootSession {
@@ -264,21 +326,58 @@ impl TempRootSession {
     /// Blocks only while the GC deletes this exact path; call it from a
     /// blocking context (`spawn_blocking`/`block_in_place`) when
     /// [`TempRootRegistry::gc_running`].
+    ///
+    /// When the registry [publishes to a C++ GC](TempRootRegistry::publish_to_cpp),
+    /// the path is then also published; a failure there is logged (use
+    /// [`Self::try_add_all`] to see it).
     pub fn add(&self, path: &StorePath) {
-        if !self.paths.lock().insert(path.clone()) {
-            return;
-        }
-        let hash = path.hash_part();
-        self.registry.incr(hash);
-        self.registry.pin_for_running_gc(hash);
-        self.registry.wait_not_pending(hash);
+        self.add_all(std::slice::from_ref(path));
     }
 
     /// [`Self::add`] for several paths.
     pub fn add_all<'a>(&self, paths: impl IntoIterator<Item = &'a StorePath>) {
-        for p in paths {
-            self.add(p);
+        if let Err(e) = self.try_add_all(paths) {
+            tracing::warn!("publishing temp roots to the Nix garbage collector: {e}");
         }
+    }
+
+    /// [`Self::add_all`], failing if the roots could not be published to
+    /// the C++ GC (as upstream's `addTempRoot` throws; ops 11 and 49).
+    /// They are temp roots here either way, and a later call publishes
+    /// what is still unpublished.
+    pub fn try_add_all<'a>(
+        &self,
+        paths: impl IntoIterator<Item = &'a StorePath>,
+    ) -> Result<(), GcError> {
+        let paths: Vec<&StorePath> = paths.into_iter().collect();
+        for path in &paths {
+            if !self.paths.lock().insert((*path).clone()) {
+                continue;
+            }
+            let hash = path.hash_part();
+            self.registry.incr(hash);
+            self.registry.pin_for_running_gc(hash);
+            self.registry.wait_not_pending(hash);
+        }
+        let Some(cpp) = self.registry.cpp.get() else {
+            return Ok(());
+        };
+        let mut published = self.cpp.lock();
+        let new: Vec<StorePath> = paths
+            .into_iter()
+            .filter(|p| !published.paths.contains(*p))
+            .cloned()
+            .collect();
+        if new.is_empty() {
+            return Ok(());
+        }
+        let client = match &mut published.client {
+            Some(c) => c,
+            c @ None => c.insert(cpp.client()?),
+        };
+        client.add(&new)?;
+        published.paths.extend(new);
+        Ok(())
     }
 
     /// The roots this session holds.

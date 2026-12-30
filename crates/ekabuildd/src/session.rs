@@ -298,12 +298,15 @@ impl Session {
     }
 
     /// Temp-roots `paths` in this session (blocking while the GC deletes
-    /// one of them).
+    /// one of them). In coexistence `guest` they are published to the C++
+    /// GC as well, and a failure there fails the op, as upstream's
+    /// `addTempRoot` throws.
     async fn temp_root(&self, paths: Vec<StorePath>) -> OpResult<()> {
         let roots = Arc::clone(&self.roots);
         blocking(&self.daemon, move |_| {
-            roots.add_all(&paths);
-            Ok(())
+            roots
+                .try_add_all(&paths)
+                .map_err(|e| OpError::new(e.to_string()))
         })
         .await
     }

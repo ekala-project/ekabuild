@@ -764,3 +764,87 @@ async fn gc_progress_lines_reach_the_client() {
         .await;
     assert_eq!(log, "");
 }
+
+/// Concern 38: in coexistence `guest` the C++ daemon owns the store and
+/// runs the GC, so a session's temp roots are published to its
+/// `temproots/` (one locked file per session, removed when the session
+/// ends) and, while a GC holds `gc.lock`, sent over its `gc-socket` first.
+/// Everything is under a temporary relocated store; the "C++ GC" is
+/// ekabuild-gc's own `gc.lock` holder and `GcSocketServer`.
+#[tokio::test(flavor = "multi_thread")]
+async fn guest_publishes_temp_roots_to_the_cpp_gc() {
+    use ekabuild_gc::fsutil::GcLockFile;
+    use ekabuild_gc::{GcSocketServer, Roots, StaleTempRoots, TempRootRegistry, find_temp_roots};
+
+    let base = ekabuild_store::testutil::TestDir::new().unwrap();
+    let rel = base.path().canonicalize().unwrap().join("rel");
+    std::fs::create_dir_all(rel.join("nix/store")).unwrap();
+    let d = Daemon::start(
+        &["--coexistence", "guest", "--store", rel.to_str().unwrap()],
+        "",
+    );
+    let state = rel.join("nix/var/nix");
+    let temproots = state.join("temproots");
+    let live = |dir: &std::path::Path| {
+        let mut roots = Roots::new();
+        find_temp_roots(dir, &d.store_dir, StaleTempRoots::Keep, false, &mut roots).unwrap();
+        roots
+    };
+    let path = |c: char, name: &str| {
+        StorePath::from_base_name(&format!("{}-{name}", c.to_string().repeat(32))).unwrap()
+    };
+    let (a, b) = (path('a', "a"), path('b', "b"));
+
+    // No GC running: appended to the session's own file, live while the
+    // session lasts.
+    let mut c = d.connect().await;
+    c.call(&Request::AddTempRoot(a.clone())).await.unwrap();
+    let roots = live(&temproots);
+    assert_eq!(roots.keys().collect::<Vec<_>>(), [&a], "{roots:?}");
+    let files: Vec<_> = std::fs::read_dir(&temproots)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(
+        files.len(),
+        1,
+        "one file per session (the startup probe's is gone)"
+    );
+    assert_eq!(
+        std::fs::read(&files[0]).unwrap(),
+        format!("{}/{a}\0", d.store_dir.as_str()).into_bytes()
+    );
+
+    // A GC holds gc.lock: the root reaches it over gc-socket first.
+    let registry = TempRootRegistry::new();
+    let epoch = registry.begin_gc();
+    let lock = GcLockFile::acquire_exclusive(&state.join("gc.lock")).unwrap();
+    let server = GcSocketServer::start(
+        &state.join("gc-socket/socket"),
+        d.store_dir.clone(),
+        registry.clone(),
+    )
+    .unwrap();
+    c.call(&Request::AddTempRoot(b.clone())).await.unwrap();
+    assert!(registry.is_temp_root(&b), "sent over gc-socket");
+    assert!(!registry.is_temp_root(&a), "only new roots are sent");
+    let roots = live(&temproots);
+    assert!(
+        roots.contains_key(&a) && roots.contains_key(&b),
+        "{roots:?}"
+    );
+    server.stop();
+    drop(lock);
+    drop(epoch);
+
+    // The session ends: its file goes, as a C++ worker's does.
+    drop(c);
+    let t0 = Instant::now();
+    while std::fs::read_dir(&temproots).unwrap().next().is_some() {
+        assert!(
+            t0.elapsed() < Duration::from_secs(10),
+            "temp-roots file left"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}

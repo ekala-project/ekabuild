@@ -54,6 +54,19 @@ impl Member {
     }
 }
 
+/// The inventory TTL of executor `id`: `remote-inventory-ttl`, halved for
+/// `ssh://` machines (`docs/m5-design.md` §2.5, §3.1: without pins a
+/// remote GC can race staging, so what a legacy-serve remote holds is
+/// trusted for half as long). Executor ids of machines are their rendered
+/// store URIs (`ekabuild_peer::remote::MachineConfig::from_machine`).
+fn inventory_ttl_for(id: &ExecutorId, ttl: Duration) -> Duration {
+    if id.0.starts_with("ssh://") {
+        ttl / 2
+    } else {
+        ttl
+    }
+}
+
 /// Which remote executors a request may use (`docs/m5-design.md` D3).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum Remotes {
@@ -520,13 +533,13 @@ impl ExecutorSet {
     /// `QueryValidPaths` per executor).
     pub(crate) async fn probe(&self, cands: &[usize], closure: &[StorePath]) {
         let now = Instant::now();
-        let ttl = self.config.inventory_ttl;
         let mut probes = Vec::new();
         for &i in cands {
             let m = self.m(i);
             let Some(r) = m.exec.remote() else {
                 continue;
             };
+            let ttl = inventory_ttl_for(&m.exec.id(), self.config.inventory_ttl);
             let ask = r.inventory().to_probe(closure.iter(), ttl, now);
             if ask.is_empty() {
                 continue;
@@ -546,8 +559,12 @@ impl ExecutorSet {
         if self.holders.get(p).is_some_and(|h| h.holders.contains(&id)) {
             return Presence::Present;
         }
-        match self.m(i).exec.remote() {
-            Some(r) => r.inventory().presence(p, self.config.inventory_ttl, now),
+        let m = self.m(i);
+        match m.exec.remote() {
+            Some(r) => {
+                r.inventory()
+                    .presence(p, inventory_ttl_for(&id, self.config.inventory_ttl), now)
+            }
             None => Presence::Unknown,
         }
     }
@@ -1247,6 +1264,34 @@ impl Drop for HeldReservation {
             && let Some(r) = self.exec.remote()
         {
             r.cancel_reservation(t);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ssh_inventory_ttl_is_halved() {
+        let ttl = Duration::from_secs(600);
+        let id = |s: &str| ExecutorId(s.into());
+        assert_eq!(
+            inventory_ttl_for(&id("ssh://b"), ttl),
+            Duration::from_secs(300)
+        );
+        assert_eq!(
+            inventory_ttl_for(&id("ssh://user@b?remote-store=x"), ttl),
+            Duration::from_secs(300)
+        );
+        for other in [
+            "ssh-ng://b",
+            "ekabuild://abc",
+            "unix:///s",
+            "lease:1",
+            "local",
+        ] {
+            assert_eq!(inventory_ttl_for(&id(other), ttl), ttl, "{other}");
         }
     }
 }

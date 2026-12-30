@@ -207,6 +207,7 @@ pub(crate) async fn start(daemon: &Arc<Daemon>) -> Result<(), BoxError> {
     let cfg = endpoint_config(&mesh.key_path, &mesh.settings, true)()?;
     let allow = AllowList::new(allowed(&mesh.settings));
     allow.admit_for_grants(mesh.honours_grants());
+    allow.limit_handshakes(mesh.settings.handshake_rate, mesh.settings.handshake_burst);
     let ep = bind(&cfg, Some(allow.clone())).await?;
     let bound: Vec<String> = ep.bound_sockets().iter().map(ToString::to_string).collect();
     eprintln!(
