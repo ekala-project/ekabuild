@@ -223,7 +223,7 @@ fn read_blob(d: &Daemon, digest: BlobDigest) -> Result<Vec<u8>, String> {
 
 /// One pair's record: cached, or computed under the CPU and memory
 /// bounds. `None` if this store lacks either blob or no delta can be made.
-async fn record_for(
+pub(crate) async fn record_for(
     d: &Arc<Daemon>,
     w: DeltaWant,
     level: i32,
@@ -338,7 +338,11 @@ pub(crate) fn targets_in(wants: &[DeltaWant], keys: &HashSet<ObjectKey>) -> bool
 // Asker
 
 /// The chunks of `target` per `m`'s tree, with their lengths.
-fn target_chunks(m: &PathManifest, target: BlobDigest, size: u64) -> Option<Vec<(Digest, u64)>> {
+pub(crate) fn target_chunks(
+    m: &PathManifest,
+    target: BlobDigest,
+    size: u64,
+) -> Option<Vec<(Digest, u64)>> {
     match m.tree.blob_indexes().get(&target) {
         Some(idx) => Some(
             idx.chunks()
@@ -527,4 +531,4 @@ impl DeltaSink for Asker {
 
 #[cfg(test)]
 #[path = "peer_delta_tests.rs"]
-mod tests;
+pub(crate) mod tests;

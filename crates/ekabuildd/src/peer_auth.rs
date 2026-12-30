@@ -24,8 +24,8 @@
 //! |---|---|
 //! | any role | `SetOptions`, `SyncWithGC`, `PeerHello`, `Ping`, `PeerGrant` |
 //! | `build` or `serve` | path metadata (`IsValidPath`, `QueryPathInfo`, `QueryValidPaths`, …), `QueryMissing`, `NarFromPath`, `AddTempRoot(s)`, `CasMissing` |
-//! | `build` | `AddToStore`, `AddTextToStore`, `AddToStoreNar`, `AddMultipleToStore`, `BuildPaths`, `BuildPathsWithResults`, `BuildDerivation`, `EnsurePath`, `RegisterDrvOutput`, `CasPushPack`, `CasPushStream`, `CasAdoptPaths` |
-//! | `serve` | `QueryAllValidPaths`, `CasManifests`, `CasFetch`, `CasFetchStream`, `CasDeltas`, `InventorySince`, `InventoryWatch` |
+//! | `build` | `AddToStore`, `AddTextToStore`, `AddToStoreNar`, `AddMultipleToStore`, `BuildPaths`, `BuildPathsWithResults`, `BuildDerivation`, `EnsurePath`, `RegisterDrvOutput`, `CasPushPack`, `CasPushStream`, `CasAdoptPaths`, `CasStage` |
+//! | `serve` | `QueryAllValidPaths`, `CasManifests`, `CasFetch`, `CasFetchStream`, `CasDeltas`, `CasSync`, `InventorySince`, `InventoryWatch` |
 //! | `orchestrate` | `PeerFetch` |
 //! | never | `AddIndirectRoot`, `AddPermRoot`, `FindRoots`, `CollectGarbage`, `OptimiseStore`, `VerifyStore`, `AddSignatures`, `AddBuildLog`, `QueryActiveBuilds`, and the recursive-Nix and removed operations |
 //!
@@ -117,11 +117,12 @@ pub(crate) fn need(op: Op) -> Need {
         | CasPushPack
         | CasPushStream
         | CasAdoptPaths
+        | CasStage
         | ReserveSlot
         | ReserveCancel
         | ReserveStatus
         | ReserveBind => Need::Build,
-        QueryAllValidPaths | CasManifests | CasFetch | CasFetchStream | CasDeltas
+        QueryAllValidPaths | CasManifests | CasFetch | CasFetchStream | CasDeltas | CasSync
         | InventorySince | InventoryWatch => Need::Serve,
         AddIndirectRoot | AddPermRoot | FindRoots | CollectGarbage | OptimiseStore
         | VerifyStore | AddSignatures | AddBuildLog | QueryActiveBuilds | SubmitOutput
@@ -294,7 +295,7 @@ pub(crate) struct GrantScope {
 pub(crate) fn granted_op(op: Op) -> bool {
     matches!(
         op,
-        Op::CasManifests | Op::CasFetch | Op::CasFetchStream | Op::CasDeltas
+        Op::CasManifests | Op::CasFetch | Op::CasFetchStream | Op::CasDeltas | Op::CasSync
     )
 }
 
@@ -576,6 +577,8 @@ mod tests {
             (Op::CasFetch, Need::Serve),
             (Op::CasFetchStream, Need::Serve),
             (Op::CasDeltas, Need::Serve),
+            (Op::CasSync, Need::Serve),
+            (Op::CasStage, Need::Build),
             (Op::InventorySince, Need::Serve),
             (Op::InventoryWatch, Need::Serve),
         ] {

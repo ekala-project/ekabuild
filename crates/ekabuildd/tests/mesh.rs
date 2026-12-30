@@ -644,10 +644,16 @@ async fn peer_roles_authorise_operations_and_quotas_hold() {
 
 /// Open an `InventoryWatch` from `(epoch, seq)` on a peer session.
 async fn start_watch(s: &mut PeerClient, epoch: u64, seq: u64) {
+    start_watch_with(s, epoch, seq, false).await;
+}
+
+/// As [`start_watch`], asking for roots (`ekabuild-cas-sync-1`) or not.
+async fn start_watch_with(s: &mut PeerClient, epoch: u64, seq: u64, roots: bool) {
     let req = WatchRequest {
         epoch,
         seq,
         samples: false,
+        roots,
     };
     s.send(&Request::Private(Op::InventoryWatch)).await;
     aio::write_framed(&mut s.w, &req.encode(), 4096)
@@ -744,6 +750,20 @@ async fn inventory_watch_pushes_and_resumes() {
         d.added.contains(&first) && d.added.contains(&third),
         "{d:?}"
     );
+
+    // With roots (`ekabuild-cas-sync-1`, the hints of `CasStage`): one per
+    // added path, its CAS root's id.
+    let (mut s3, _conn3) = peer_session(&c, &target).await.unwrap();
+    start_watch_with(&mut s3, 0, 0, true).await;
+    let mut src = aio::FramedSource::new(&mut s3.r, u64::MAX);
+    let snap = match ekabuild_wire::cas::read_item(&mut src).await.unwrap() {
+        Some(StreamItem::Record(b)) => InventoryDelta::decode_with(&b, true).unwrap(),
+        other => panic!("{other:?}"),
+    };
+    assert!(snap.full && snap.added.contains(&first), "{snap:?}");
+    assert_eq!(snap.roots.len(), snap.added.len());
+    assert!(snap.roots.iter().all(|r| *r != [0; 32]), "{snap:?}");
+    assert_ne!(snap.roots[0], snap.roots[snap.roots.len() - 1]);
 }
 
 /// An input-addressed derivation with input sources `srcs`.
@@ -954,6 +974,8 @@ struct MeshOpts {
     features: bool,
     /// B's `EKABUILD_TEST_CUT_FETCH_STREAM` (`<bytes>,<cuts>`).
     b_cut: Option<&'static str>,
+    /// B runs without `ekabuild-cas-sync-1` (`EKABUILD_TEST_NO_CAS_SYNC`).
+    b_no_sync: bool,
 }
 
 /// Home (`max-jobs = 0`, logging to a file) and two iroh peers A and B.
@@ -991,13 +1013,19 @@ impl Mesh3 {
             b.env
                 .push(("EKABUILD_TEST_CUT_FETCH_STREAM", cut.to_owned()));
         }
+        if opts.b_no_sync {
+            b.env.push(("EKABUILD_TEST_NO_CAS_SYNC", "1".to_owned()));
+        }
         let fa = if opts.features { "on-a" } else { "-" };
         let fb = if opts.features { "on-b" } else { "-" };
-        a.start(&format!(
-            "peer-listen = 127.0.0.1:{ap}\npeer-allow = {home_id}=build,serve,orchestrate\n\
-             max-jobs = 1\nbuilders =\nsystem-features = on-a\n\
-             trusted-public-keys = {up_pk}\nsecret-key-files = {a_sec}\n"
-        ));
+        a.start_logged(
+            &format!(
+                "peer-listen = 127.0.0.1:{ap}\npeer-allow = {home_id}=build,serve,orchestrate\n\
+                 max-jobs = 1\nbuilders =\nsystem-features = on-a\n\
+                 trusted-public-keys = {up_pk}\nsecret-key-files = {a_sec}\n"
+            ),
+            Some("warn,ekabuildd=info"),
+        );
         // Without `orchestrate` for home, B honours another node's grants,
         // so A is admitted and its grant (by home) refused.
         let b_roles = if opts.b_orchestrate {
@@ -1233,6 +1261,7 @@ async fn intermediates_go_peer_to_peer() {
         b_signs: true,
         features: true,
         b_cut: None,
+        b_no_sync: false,
     });
     let (s1, s2) = pipeline(true, "e1");
     let mut c = m.home.connect().await;
@@ -1329,6 +1358,24 @@ async fn intermediates_go_peer_to_peer() {
     );
     let log = m.home.log();
     assert!(log.contains("peer to peer"), "{log}");
+    // Every peer has `ekabuild-cas-sync-1`, but no path here has a base on
+    // its receiver, so every transfer kept the complete sequence (concern
+    // 269); `cas_sync_tests` cover the single-round-trip ops.
+    print_phases(&m);
+}
+
+/// Print the per-phase timings of the transfers (§8 step 1 of the sync
+/// proposal) from A's and home's logs.
+fn print_phases(m: &Mesh3) {
+    let (a, home) = (m.a.log(), m.home.log());
+    for l in a.lines().chain(home.lines()).filter(|l| {
+        l.contains("directly from peer")
+            || l.contains("copy-back from")
+            || l.contains("staged ")
+            || l.contains("staging to")
+    }) {
+        eprintln!("phases: {l}");
+    }
 }
 
 /// B does not honour home's grants (home has no `orchestrate` there), so it
@@ -1347,6 +1394,7 @@ async fn refused_grant_falls_back_to_a_relay() {
         b_signs: true,
         features: true,
         b_cut: None,
+        b_no_sync: false,
     });
     let (s1, s2) = pipeline(true, "refused");
     let mut c = m.home.connect().await;
@@ -1410,6 +1458,7 @@ async fn unsigned_intermediate_from_a_strict_machine_is_refused() {
         b_signs: false,
         features: true,
         b_cut: None,
+        b_no_sync: false,
     });
     let (s1, s2) = pipeline(true, "unsigned");
     let mut c = m.home.connect().await;
@@ -1452,6 +1501,7 @@ async fn lost_holder_is_rebuilt_elsewhere() {
         b_signs: true,
         features: false,
         b_cut: None,
+        b_no_sync: false,
     });
     let (s1, s2) = pipeline(false, "lost");
     let (o1, o2) = (out_of(&s1), out_of(&s2));
@@ -1521,6 +1571,7 @@ async fn peer_fetch_cut_mid_transfer_resumes() {
         b_signs: true,
         features: true,
         b_cut: Some("262144,3"),
+        b_no_sync: false,
     });
     let mut c = m.home.connect().await;
     let mut peer_bytes = Vec::new();
@@ -1567,6 +1618,51 @@ async fn peer_fetch_cut_mid_transfer_resumes() {
         cut <= whole + whole / 20,
         "the cut fetch sent {cut} bytes, the uncut one {whole}"
     );
+}
+
+/// A source peer without `ekabuild-cas-sync-1` (B, with the test hook
+/// `EKABUILD_TEST_NO_CAS_SYNC`): A fetches the intermediate from it with
+/// the complete sequence (`CasManifests`, `CasDeltas`, `CasFetchStream`),
+/// still peer to peer; home stages to B and copies back from it the same
+/// way.
+#[tokio::test(flavor = "multi_thread")]
+async fn peer_without_cas_sync_falls_back() {
+    if !sandbox_shell() {
+        return;
+    }
+    let m = Mesh3::start(MeshOpts {
+        b_orchestrate: true,
+        b_signs: true,
+        features: true,
+        b_cut: None,
+        b_no_sync: true,
+    });
+    let (s1, s2) = pipeline(true, "nosync");
+    let mut c = m.home.connect().await;
+    let drv = upload_drv(&mut c, &s2, &[&s1]).await;
+    let r = build_drv(&mut c, &drv).await;
+    assert!(
+        matches!(r.outcome, BuildOutcome::Success(_)),
+        "{r:?}\n{}",
+        m.home.log()
+    );
+    assert_eq!(
+        std::fs::read_to_string(real(&m.home, &out_of(&s2))).unwrap(),
+        format!("{LINES}\n")
+    );
+    assert!(real(&m.a, &out_of(&s1)).exists());
+    let st = m.status(|v| {
+        v["machines"].as_array().is_some_and(|ms| {
+            ms.iter()
+                .any(|x| x["transfer"]["peerPaths"] == 1 && x["transfer"]["fetchedPaths"] == 1)
+        })
+    });
+    assert_eq!(st["homeLink"]["relayedBytes"], 0, "{st}");
+    assert_eq!(st["homeLink"]["relayFallbacks"], 0, "{st}");
+    let alog = m.a.log();
+    assert!(alog.contains("directly from peer"), "{alog}");
+    assert!(!alog.contains("by sync"), "{alog}");
+    print_phases(&m);
 }
 
 // ---------------------------------------------------------------------

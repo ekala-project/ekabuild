@@ -204,6 +204,14 @@ ops! {
     /// ekabuild `ekabuild-cas-delta-1`: on-demand byte deltas between
     /// blobs (`docs/m6-design.md` §7).
     CasDeltas = 0x6b08, Private;
+    /// ekabuild `ekabuild-cas-sync-1`: wanted paths and have hints, answered
+    /// by one stream of based manifests, deltas and objects after
+    /// `STDERR_LAST` (`research/cas/single-round-trip-sync.md` §3).
+    CasSync = 0x6b09, Private;
+    /// ekabuild `ekabuild-cas-sync-1`: a pushed stream of based manifests
+    /// and objects, answered per path: adopted, refused or the missing
+    /// objects (§4).
+    CasStage = 0x6b0a, Private;
     /// ekabuild `ekabuild-peer-1`: exchange node information.
     PeerHello = 0x6b10, Private;
     /// ekabuild `ekabuild-peer-1`: the daemon's load now.

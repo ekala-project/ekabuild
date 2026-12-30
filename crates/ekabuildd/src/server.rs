@@ -809,6 +809,13 @@ where
         // and ekabuildd orchestrators over ssh.
         crate::cas_ops::FEATURE_EKABUILD_PEER,
     ]);
+    // Single-round-trip sync (`research/cas/single-round-trip-sync.md`).
+    if ekabuild_peer::remote::sync_offered() {
+        config.version = config
+            .version
+            .clone()
+            .with_features([ekabuild_wire::version::FEATURE_EKABUILD_CAS_SYNC]);
+    }
     // Slot reservations (`docs/m7-design.md` §5.2, M7d), only with
     // `peer-reservations = on`.
     if crate::reserve::enabled(&daemon) {

@@ -27,6 +27,8 @@
 //! | [`CasPushStream`](Op::CasPushStream) | a record stream ([`StreamItem`]) | [`PushSummary`] |
 //! | [`CasFetchStream`](Op::CasFetchStream) | keys | a record stream, one entry per key, **streamed** |
 //! | [`CasDeltas`](Op::CasDeltas) | [`DeltaWant`]s: (base, target, budget) | per want: a `delta.v1` record or none |
+//! | [`CasSync`](Op::CasSync) | [`SyncRequest`]: wanted paths, have hints | a sync stream ([`SyncItem`]), **streamed** |
+//! | [`CasStage`](Op::CasStage) | a sync stream (manifests, objects, path ends) | per path a [`StageResult`] |
 //!
 //! # Streamed transfers (`docs/m6-design.md` §6, M6 WP3)
 //!
@@ -84,7 +86,7 @@ pub const MAX_RESPONSE: u64 = 1 << 30;
 pub const PACK_TARGET: u64 = 64 << 20;
 
 /// The private operations, in opcode order.
-pub const OPS: [Op; 9] = [
+pub const OPS: [Op; 11] = [
     Op::CasMissing,
     Op::CasPushPack,
     Op::CasAdoptPaths,
@@ -94,12 +96,14 @@ pub const OPS: [Op; 9] = [
     Op::CasPushStream,
     Op::CasFetchStream,
     Op::CasDeltas,
+    Op::CasSync,
+    Op::CasStage,
 ];
 
 /// Whether `op`'s response is a record stream sent after `STDERR_LAST`
 /// while it is produced ([`StreamWriter`]), rather than a buffered body.
 pub fn streams_response(op: Op) -> bool {
-    matches!(op, Op::CasFetchStream | Op::InventoryWatch)
+    matches!(op, Op::CasFetchStream | Op::InventoryWatch | Op::CasSync)
 }
 
 /// Builds a body.
@@ -438,31 +442,105 @@ pub struct InventoryDelta {
     pub full: bool,
     pub added: Vec<StorePath>,
     pub removed: Vec<StorePath>,
+    /// With `ekabuild-cas-sync-1`, when asked: the [`root_id`] of each path
+    /// of `added`, in the same order (all zero for a path without content
+    /// in the CAS). Empty otherwise.
+    pub roots: Vec<[u8; 32]>,
 }
 
 impl InventoryDelta {
     pub fn encode(&self) -> Vec<u8> {
+        self.encode_with(false)
+    }
+
+    /// The answer, with the roots section when `roots` was asked
+    /// (`ekabuild-cas-sync-1`): a count equal to `added`'s, then 32 bytes
+    /// per path.
+    pub fn encode_with(&self, roots: bool) -> Vec<u8> {
         let mut w = Writer::new();
         w.u64(self.epoch)
             .u64(self.seq)
             .u64(u64::from(self.full))
             .paths(self.added.iter())
             .paths(self.removed.iter());
+        if roots {
+            write_roots(&mut w, &self.added, &self.roots);
+        }
         w.finish()
     }
 
     pub fn decode(b: &[u8]) -> Result<Self> {
+        Self::decode_with(b, false)
+    }
+
+    /// Decodes an answer that has the roots section (`roots`) or not.
+    pub fn decode_with(b: &[u8], roots: bool) -> Result<Self> {
         let mut r = Reader::new(b);
-        let d = Self {
+        let mut d = Self {
             epoch: r.u64()?,
             seq: r.u64()?,
             full: r.u64()? != 0,
             added: r.paths()?,
             removed: r.paths()?,
+            roots: Vec::new(),
         };
+        if roots {
+            d.roots = read_roots(&mut r, d.added.len())?;
+        }
         r.end()?;
         Ok(d)
     }
+}
+
+/// The roots section of an inventory answer: one root id per added path.
+pub(crate) fn write_roots(w: &mut Writer, added: &[StorePath], roots: &[[u8; 32]]) {
+    w.u64(added.len() as u64);
+    for i in 0..added.len() {
+        w.raw(roots.get(i).unwrap_or(&[0; 32]));
+    }
+}
+
+/// Reads a roots section for `n` added paths.
+pub(crate) fn read_roots(r: &mut Reader<'_>, n: usize) -> Result<Vec<[u8; 32]>> {
+    if r.count(32)? != n {
+        return Err(bad("the roots do not match the added paths"));
+    }
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        let mut d = [0u8; 32];
+        d.copy_from_slice(r.take(32, "truncated root")?);
+        out.push(d);
+    }
+    Ok(out)
+}
+
+/// `InventorySince` request: `(epoch, seq)`, and with
+/// `ekabuild-cas-sync-1` a third `u64`, `1`, asking for the roots
+/// section ([`InventoryDelta::encode_with`]).
+pub fn encode_inventory_since(epoch: u64, seq: u64, roots: bool) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.u64(epoch).u64(seq);
+    if roots {
+        w.u64(1);
+    }
+    w.finish()
+}
+
+/// `InventorySince` request: `(epoch, seq, roots)`.
+pub fn decode_inventory_since(b: &[u8]) -> Result<(u64, u64, bool)> {
+    let mut r = Reader::new(b);
+    let epoch = r.u64()?;
+    let seq = r.u64()?;
+    let roots = if r.0.is_empty() {
+        false
+    } else {
+        match r.u64()? {
+            1 => true,
+            _ => return Err(bad("roots flag")),
+        }
+    };
+    r.end()?;
+    Ok((epoch, seq, roots))
 }
 
 // ---------------------------------------------------------------------
@@ -849,6 +927,18 @@ impl<W: AsyncWrite + Unpin> StreamWriter<W> {
         self.push(record).await
     }
 
+    /// One sync stream entry ([`SyncItem`]).
+    pub async fn item(&mut self, item: &SyncItem) -> io::Result<()> {
+        match item {
+            SyncItem::Record(r) => self.record(r).await,
+            other => {
+                let mut e = Vec::new();
+                encode_sync_item(&mut e, other);
+                self.push(&e).await
+            }
+        }
+    }
+
     /// One absent-object entry.
     pub async fn absent(&mut self, key: &ObjectKey) -> io::Result<()> {
         let mut e = Vec::with_capacity(41);
@@ -926,6 +1016,302 @@ where
     Ok(())
 }
 
+// ---------------------------------------------------------------------
+// Single-round-trip sync (`research/cas/single-round-trip-sync.md`)
+
+/// The identity of a path's content used by have hints and inventories:
+/// BLAKE3 of its `CASRoot` text ([`ekacas::fingerprint::cas_root`]). Two
+/// copies of a path with the same id have the same tree.
+pub fn root_id(node: &ekacas::Node) -> [u8; 32] {
+    *ekacas::Digest::of(ekacas::fingerprint::cas_root(node).as_bytes()).as_bytes()
+}
+
+/// Have hints: paths with their [`root_id`].
+pub type Hints = Vec<(StorePath, [u8; 32])>;
+
+/// Most wanted paths in one `CasSync` request.
+pub const MAX_SYNC_WANT: usize = 1 << 16;
+/// Most have hints in one `CasSync` request (two base candidates per
+/// wanted path, plus the wanted paths themselves).
+pub const MAX_SYNC_HINTS: usize = 3 * MAX_SYNC_WANT;
+
+/// `CasSync` request (§3.1): the paths to fetch, references first, and
+/// **have hints**: paths the asker holds with their [`root_id`]. The
+/// hints decide only what the sender leaves out; the asker diffs what
+/// arrives against its own store exactly.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SyncRequest {
+    pub want: Vec<StorePath>,
+    pub have: Vec<(StorePath, [u8; 32])>,
+    /// The asker accepts `delta.v1` records ([`SyncItem::Delta`]).
+    pub deltas: bool,
+    /// Delta record bytes the asker accepts in all.
+    pub budget: u64,
+}
+
+impl SyncRequest {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = Writer::new();
+        w.paths(self.want.iter());
+        w.u64(self.have.len() as u64);
+        for (p, root) in &self.have {
+            w.path(p).raw(root);
+        }
+        w.u64(u64::from(self.deltas)).u64(self.budget);
+        w.finish()
+    }
+
+    pub fn decode(b: &[u8]) -> Result<Self> {
+        let mut r = Reader::new(b);
+        let want = r.paths()?;
+        if want.len() > MAX_SYNC_WANT {
+            return Err(bad("too many wanted paths"));
+        }
+        let n = r.count(40)?;
+        if n > MAX_SYNC_HINTS {
+            return Err(bad("too many have hints"));
+        }
+        let mut have = Vec::with_capacity(n);
+        for _ in 0..n {
+            let p = r.path()?;
+            let mut root = [0u8; 32];
+            root.copy_from_slice(r.take(32, "truncated root")?);
+            have.push((p, root));
+        }
+        let deltas = match r.u64()? {
+            0 => false,
+            1 => true,
+            _ => return Err(bad("deltas flag")),
+        };
+        let budget = r.u64()?;
+        r.end()?;
+        Ok(Self {
+            want,
+            have,
+            deltas,
+            budget,
+        })
+    }
+}
+
+/// What a `CasSync` sender did ([`SyncItem::Trailer`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SyncTrailer {
+    /// Wanted paths whose manifest was sent.
+    pub paths: u64,
+    /// Of those, manifests based on a hinted path.
+    pub based: u64,
+    /// Object records sent, and their bytes.
+    pub objects: u64,
+    pub object_bytes: u64,
+    /// Delta records sent, and their bytes.
+    pub deltas: u64,
+    pub delta_bytes: u64,
+    /// Objects left out only because a hinted base holds them.
+    pub skipped: u64,
+}
+
+impl SyncTrailer {
+    fn encode(&self, w: &mut Writer) {
+        w.u64(self.paths)
+            .u64(self.based)
+            .u64(self.objects)
+            .u64(self.object_bytes)
+            .u64(self.deltas)
+            .u64(self.delta_bytes)
+            .u64(self.skipped);
+    }
+
+    fn decode(r: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            paths: r.u64()?,
+            based: r.u64()?,
+            objects: r.u64()?,
+            object_bytes: r.u64()?,
+            deltas: r.u64()?,
+            delta_bytes: r.u64()?,
+            skipped: r.u64()?,
+        })
+    }
+}
+
+/// One entry of a **sync stream**: the response of `CasSync` and the
+/// request body of `CasStage`. A record stream's entries (tags `1`, `2`)
+/// plus, each as a `u64` tag then a `u64` length and a body:
+/// `3` a path's manifest (path, `ekm.v2` bytes), `4` a wanted path the
+/// sender does not hold, `5` a `delta.v1` record, `6` the end of a path's
+/// objects, `7` the trailer (`CasSync` only, last). A path's entries come
+/// in this order: its manifest, its deltas, its objects (each object once
+/// in the stream, with the first path that needs it), its end; paths in
+/// the request's (reference) order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SyncItem {
+    Record(Vec<u8>),
+    Absent(ObjectKey),
+    Manifest { path: StorePath, manifest: Vec<u8> },
+    Unavailable(StorePath),
+    Delta(Vec<u8>),
+    PathDone(StorePath),
+    Trailer(SyncTrailer),
+}
+
+const TAG_MANIFEST: u64 = 3;
+const TAG_UNAVAILABLE: u64 = 4;
+const TAG_DELTA: u64 = 5;
+const TAG_PATH_DONE: u64 = 6;
+const TAG_TRAILER: u64 = 7;
+
+/// Appends `item` to `out`.
+pub fn encode_sync_item(out: &mut Vec<u8>, item: &SyncItem) {
+    let body = |out: &mut Vec<u8>, tag: u64, b: Vec<u8>| {
+        out.extend_from_slice(&tag.to_le_bytes());
+        out.extend_from_slice(&(b.len() as u64).to_le_bytes());
+        out.extend_from_slice(&b);
+    };
+    match item {
+        SyncItem::Record(r) => encode_record_entry(out, r),
+        SyncItem::Absent(k) => encode_absent_entry(out, k),
+        SyncItem::Manifest { path, manifest } => {
+            let mut w = Writer::new();
+            w.path(path).bytes(manifest);
+            body(out, TAG_MANIFEST, w.finish());
+        }
+        SyncItem::Unavailable(p) => {
+            let mut w = Writer::new();
+            w.path(p);
+            body(out, TAG_UNAVAILABLE, w.finish());
+        }
+        SyncItem::Delta(r) => body(out, TAG_DELTA, r.clone()),
+        SyncItem::PathDone(p) => {
+            let mut w = Writer::new();
+            w.path(p);
+            body(out, TAG_PATH_DONE, w.finish());
+        }
+        SyncItem::Trailer(t) => {
+            let mut w = Writer::new();
+            t.encode(&mut w);
+            body(out, TAG_TRAILER, w.finish());
+        }
+    }
+}
+
+/// Reads one entry of a sync stream; `None` at its end.
+pub async fn read_sync_item<R: AsyncRead + Unpin + ?Sized>(r: &mut R) -> Result<Option<SyncItem>> {
+    let mut tag = [0u8; 8];
+    let mut n = 0;
+    while n < tag.len() {
+        let k = r.read(&mut tag[n..]).await?;
+        if k == 0 {
+            return if n == 0 {
+                Ok(None)
+            } else {
+                Err(WireError::Truncated)
+            };
+        }
+        n += k;
+    }
+    let tag = u64::from_le_bytes(tag);
+    if tag == TAG_ABSENT {
+        let mut k = [0u8; 33];
+        r.read_exact(&mut k).await?;
+        return Ok(Some(SyncItem::Absent(k)));
+    }
+    if !(TAG_RECORD..=TAG_TRAILER).contains(&tag) {
+        return Err(WireError::InvalidTag {
+            what: "sync stream entry",
+            value: tag,
+        });
+    }
+    let mut len = [0u8; 8];
+    r.read_exact(&mut len).await?;
+    let len = u64::from_le_bytes(len);
+    if len == 0 || len > MAX_RECORD {
+        return Err(bad("sync entry length"));
+    }
+    let mut b = Vec::new();
+    let got = (&mut *r).take(len).read_to_end(&mut b).await?;
+    if got as u64 != len {
+        return Err(WireError::Truncated);
+    }
+    let one_path = |b: &[u8]| -> Result<StorePath> {
+        let mut rd = Reader::new(b);
+        let p = rd.path()?;
+        rd.end()?;
+        Ok(p)
+    };
+    Ok(Some(match tag {
+        TAG_RECORD => SyncItem::Record(b),
+        TAG_MANIFEST => {
+            let mut rd = Reader::new(&b);
+            let path = rd.path()?;
+            let manifest = rd.bytes()?.to_vec();
+            rd.end()?;
+            SyncItem::Manifest { path, manifest }
+        }
+        TAG_UNAVAILABLE => SyncItem::Unavailable(one_path(&b)?),
+        TAG_DELTA => SyncItem::Delta(b),
+        TAG_PATH_DONE => SyncItem::PathDone(one_path(&b)?),
+        _ => {
+            let mut rd = Reader::new(&b);
+            let t = SyncTrailer::decode(&mut rd)?;
+            rd.end()?;
+            SyncItem::Trailer(t)
+        }
+    }))
+}
+
+/// What a `CasStage` receiver did with one path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StageResult {
+    /// The path is valid now.
+    Adopted,
+    /// It was refused (a signature, its content, a reference); the sender
+    /// may copy it another way.
+    Refused(String),
+    /// Its tree is known, but these objects are still missing: push them
+    /// and adopt it (`CasPushStream`, `CasAdoptPaths`).
+    Missing(Vec<ObjectKey>),
+    /// Its manifest could not be resolved here (a hinted base it does not
+    /// hold in full): use the complete sequence for it.
+    NoTree,
+}
+
+/// `CasStage` response: per path, in the order of the stream.
+pub fn encode_stage_results(rs: &[(StorePath, StageResult)]) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.u64(rs.len() as u64);
+    for (p, r) in rs {
+        w.path(p);
+        match r {
+            StageResult::Adopted => w.u64(0),
+            StageResult::Refused(e) => w.u64(1).bytes(e.as_bytes()),
+            StageResult::Missing(keys) => w.u64(2).keys(keys),
+            StageResult::NoTree => w.u64(3),
+        };
+    }
+    w.finish()
+}
+
+/// `CasStage` response.
+pub fn decode_stage_results(b: &[u8]) -> Result<Vec<(StorePath, StageResult)>> {
+    let mut r = Reader::new(b);
+    let n = r.count(16)?;
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        let p = r.path()?;
+        let res = match r.u64()? {
+            0 => StageResult::Adopted,
+            1 => StageResult::Refused(String::from_utf8_lossy(r.bytes()?).into_owned()),
+            2 => StageResult::Missing(r.keys()?),
+            3 => StageResult::NoTree,
+            _ => return Err(bad("stage result tag")),
+        };
+        out.push((p, res));
+    }
+    r.end()?;
+    Ok(out)
+}
+
 /// Checks a request body before `STDERR_LAST` is sent for an op whose
 /// response is streamed ([`streams_response`]): afterwards, errors close
 /// the connection.
@@ -937,6 +1323,7 @@ pub fn check_stream_request(op: Op, body: &[u8]) -> Result<()> {
             r.end()
         }
         Op::InventoryWatch => crate::peer::WatchRequest::decode(body).map(drop),
+        Op::CasSync => SyncRequest::decode(body).map(drop),
         _ => Err(bad("not a streamed operation")),
     }
 }
@@ -1001,8 +1388,148 @@ mod tests {
             full: true,
             added: vec![p("a")],
             removed: vec![p("b")],
+            roots: Vec::new(),
         };
         assert_eq!(InventoryDelta::decode(&d.encode()).unwrap(), d);
+        // With roots (`ekabuild-cas-sync-1`): one per added path.
+        let r = InventoryDelta {
+            roots: vec![[5; 32]],
+            ..d.clone()
+        };
+        let b = r.encode_with(true);
+        assert_eq!(b.len(), d.encode().len() + 8 + 32);
+        assert_eq!(InventoryDelta::decode_with(&b, true).unwrap(), r);
+        assert!(InventoryDelta::decode(&b).is_err());
+        assert!(InventoryDelta::decode_with(&d.encode(), true).is_err());
+        // A path without a root is sent as zeros.
+        let none = InventoryDelta::decode_with(&d.encode_with(true), true).unwrap();
+        assert_eq!(none.roots, vec![[0; 32]]);
+        // The request: two numbers, or three with the roots flag.
+        assert_eq!(
+            decode_inventory_since(&encode_inventory_since(3, 4, false)).unwrap(),
+            (3, 4, false)
+        );
+        assert_eq!(
+            decode_inventory_since(&encode_inventory_since(3, 4, true)).unwrap(),
+            (3, 4, true)
+        );
+        let mut bad = encode_inventory_since(3, 4, true);
+        bad[16] = 2;
+        assert!(decode_inventory_since(&bad).is_err());
+    }
+
+    #[test]
+    fn sync_request_round_trips() {
+        let req = SyncRequest {
+            want: vec![p("a"), p("b")],
+            have: vec![(p("old"), [7; 32])],
+            deltas: true,
+            budget: 1 << 20,
+        };
+        let b = req.encode();
+        assert_eq!(SyncRequest::decode(&b).unwrap(), req);
+        assert!(check_stream_request(Op::CasSync, &b).is_ok());
+        assert!(SyncRequest::decode(&b[..b.len() - 1]).is_err());
+        let mut long = b.clone();
+        long.push(0);
+        assert!(SyncRequest::decode(&long).is_err());
+        // The deltas flag is 0 or 1.
+        let mut bad = b.clone();
+        let at = bad.len() - 16;
+        bad[at] = 2;
+        assert!(SyncRequest::decode(&bad).is_err());
+        let empty = SyncRequest::default();
+        assert_eq!(SyncRequest::decode(&empty.encode()).unwrap(), empty);
+        assert!(streams_response(Op::CasSync) && !streams_response(Op::CasStage));
+        assert!(OPS.contains(&Op::CasSync) && OPS.contains(&Op::CasStage));
+    }
+
+    #[tokio::test]
+    async fn sync_stream_round_trips() {
+        let (k1, r1) = rec(b"one");
+        let items = vec![
+            SyncItem::Manifest {
+                path: p("a"),
+                manifest: b"EKM2...".to_vec(),
+            },
+            SyncItem::Delta(b"EKDL...".to_vec()),
+            SyncItem::Record(r1.clone()),
+            SyncItem::Absent(k1),
+            SyncItem::PathDone(p("a")),
+            SyncItem::Unavailable(p("b")),
+            SyncItem::Trailer(SyncTrailer {
+                paths: 1,
+                based: 1,
+                objects: 1,
+                object_bytes: r1.len() as u64,
+                deltas: 1,
+                delta_bytes: 7,
+                skipped: 12,
+            }),
+        ];
+        let mut out = StreamWriter::new(Vec::new());
+        for i in &items {
+            out.item(i).await.unwrap();
+        }
+        out.finish().await.unwrap();
+        let framed = out.w;
+        let mut src = crate::aio::FramedSource::new(&framed[..], u64::MAX);
+        for i in &items {
+            assert_eq!(read_sync_item(&mut src).await.unwrap().as_ref(), Some(i));
+        }
+        assert_eq!(read_sync_item(&mut src).await.unwrap(), None);
+        // A record stream is a sync stream; unknown tags and truncation
+        // are errors.
+        let mut e = Vec::new();
+        encode_record_entry(&mut e, &r1);
+        assert_eq!(
+            read_sync_item(&mut &e[..]).await.unwrap(),
+            Some(SyncItem::Record(r1.clone()))
+        );
+        assert!(read_sync_item(&mut &e[..e.len() - 1]).await.is_err());
+        assert!(read_sync_item(&mut &8u64.to_le_bytes()[..]).await.is_err());
+        let mut m = Vec::new();
+        encode_sync_item(&mut m, &items[0]);
+        assert!(read_sync_item(&mut &m[..m.len() - 2]).await.is_err());
+        // A manifest entry with trailing bytes in its body.
+        let mut body = Writer::new();
+        body.path(&p("a")).bytes(b"x").u64(0);
+        let body = body.finish();
+        let mut bad = Vec::new();
+        bad.extend_from_slice(&TAG_MANIFEST.to_le_bytes());
+        bad.extend_from_slice(&(body.len() as u64).to_le_bytes());
+        bad.extend_from_slice(&body);
+        assert!(read_sync_item(&mut &bad[..]).await.is_err());
+    }
+
+    #[test]
+    fn stage_results_round_trip() {
+        let rs = vec![
+            (p("a"), StageResult::Adopted),
+            (p("b"), StageResult::Refused("no signature".into())),
+            (p("c"), StageResult::Missing(vec![[1; 33], [2; 33]])),
+            (p("d"), StageResult::NoTree),
+        ];
+        assert_eq!(
+            decode_stage_results(&encode_stage_results(&rs)).unwrap(),
+            rs
+        );
+        let mut bad = encode_stage_results(&rs[..1]);
+        let at = bad.len() - 8;
+        bad[at] = 9;
+        assert!(decode_stage_results(&bad).is_err());
+    }
+
+    #[test]
+    fn root_ids_follow_the_cas_root() {
+        let a = ekacas::Node::Symlink {
+            target: ekacas::name::SymlinkTarget::new(b"x".to_vec()).unwrap(),
+        };
+        let b = ekacas::Node::Symlink {
+            target: ekacas::name::SymlinkTarget::new(b"y".to_vec()).unwrap(),
+        };
+        assert_eq!(root_id(&a), root_id(&a.clone()));
+        assert_ne!(root_id(&a), root_id(&b));
     }
 
     fn rec(raw: &[u8]) -> (ObjectKey, Vec<u8>) {

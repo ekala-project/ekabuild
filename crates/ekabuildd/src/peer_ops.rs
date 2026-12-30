@@ -175,7 +175,19 @@ async fn inventory(d: &Arc<Daemon>, epoch: u64, seq: u64) -> Result<InventoryDel
         full: a.full,
         added: a.added,
         removed: a.removed,
+        roots: Vec::new(),
     })
+}
+
+/// `inv` with the roots of its added paths (`ekabuild-cas-sync-1`).
+async fn with_roots(d: &Arc<Daemon>, mut inv: InventoryDelta) -> Result<InventoryDelta, OpError> {
+    let d = Arc::clone(d);
+    tokio::task::spawn_blocking(move || {
+        inv.roots = crate::cas_sync::roots_of(&d, &inv.added);
+        inv
+    })
+    .await
+    .map_err(|e| OpError::new(format!("internal error: {e}")))
 }
 
 /// The chunk samples to send with an inventory entry `inv`: the `±samples`
@@ -228,8 +240,12 @@ pub(crate) async fn watch(
     let weak = Arc::downgrade(d);
     let mut seen = d.store.inventory_generation();
     let mut cur = inventory(d, req.epoch, req.seq).await?;
+    if req.roots {
+        cur = with_roots(d, cur).await?;
+    }
     let mut sample_seq = 0;
     let first = WatchEntry {
+        roots: req.roots,
         samples: if req.samples {
             let (s, seq) = samples(d, None, &cur).await?;
             sample_seq = seq;
@@ -261,7 +277,10 @@ pub(crate) async fn watch(
         let now_gen = d.store.inventory_generation();
         let delta = if now_gen != seen {
             seen = now_gen;
-            let next = inventory(&d, cur.epoch, cur.seq).await?;
+            let mut next = inventory(&d, cur.epoch, cur.seq).await?;
+            if req.roots {
+                next = with_roots(&d, next).await?;
+            }
             let smp = if req.samples {
                 let (s, seq) = samples(&d, Some(sample_seq), &next).await?;
                 sample_seq = seq;
@@ -277,6 +296,7 @@ pub(crate) async fn watch(
             .then_some(WatchEntry {
                 inventory: next,
                 samples: smp,
+                roots: req.roots,
             })
         } else {
             None
@@ -298,6 +318,7 @@ pub(crate) async fn watch(
                     ..InventoryDelta::default()
                 },
                 samples: req.samples.then(SampleDelta::default),
+                roots: req.roots,
             },
             None => continue,
         };

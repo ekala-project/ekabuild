@@ -255,28 +255,47 @@ pub struct WatchRequest {
     pub epoch: u64,
     pub seq: u64,
     pub samples: bool,
+    /// With `ekabuild-cas-sync-1`: every entry carries the root of each
+    /// added path ([`InventoryDelta::roots`]). Encoded as a fourth `u64`
+    /// only when set, so a watch without it is unchanged.
+    pub roots: bool,
 }
 
 impl WatchRequest {
     pub fn encode(&self) -> Vec<u8> {
         let mut w = Writer::new();
         w.u64(self.epoch).u64(self.seq).u64(u64::from(self.samples));
+        if self.roots {
+            w.u64(1);
+        }
         w.finish()
     }
 
     pub fn decode(b: &[u8]) -> Result<Self> {
         let mut r = Reader::new(b);
-        let q = Self {
-            epoch: r.u64()?,
-            seq: r.u64()?,
-            samples: match r.u64()? {
-                0 => false,
+        let flag = |r: &mut Reader<'_>, what: &str| match r.u64()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(bad(what)),
+        };
+        let epoch = r.u64()?;
+        let seq = r.u64()?;
+        let samples = flag(&mut r, "samples flag")?;
+        let roots = if r.clone().end().is_ok() {
+            false
+        } else {
+            match r.u64()? {
                 1 => true,
-                _ => return Err(bad("samples flag")),
-            },
+                _ => return Err(bad("roots flag")),
+            }
         };
         r.end()?;
-        Ok(q)
+        Ok(Self {
+            epoch,
+            seq,
+            samples,
+            roots,
+        })
     }
 }
 
@@ -326,6 +345,9 @@ impl SampleDelta {
 pub struct WatchEntry {
     pub inventory: InventoryDelta,
     pub samples: Option<SampleDelta>,
+    /// The watch asked for roots: the entry ends with the roots section of
+    /// [`InventoryDelta::encode_with`], after the samples.
+    pub roots: bool,
 }
 
 fn digests(b: &[u8]) -> Result<Vec<[u8; 32]>> {
@@ -359,25 +381,36 @@ impl WatchEntry {
                 w.bytes(&ks.concat());
             }
         }
+        if self.roots {
+            crate::cas::write_roots(&mut w, &i.added, &i.roots);
+        }
         w.finish()
     }
 
     /// Decodes an entry of a watch that asked for samples (`samples`) or
     /// not.
     pub fn decode(b: &[u8], samples: bool) -> Result<Self> {
+        Self::decode_with(b, samples, false)
+    }
+
+    /// Decodes an entry of a watch that asked for samples and roots, or
+    /// not.
+    pub fn decode_with(b: &[u8], samples: bool, roots: bool) -> Result<Self> {
         if !samples {
             return Ok(Self {
-                inventory: InventoryDelta::decode(b)?,
+                inventory: InventoryDelta::decode_with(b, roots)?,
                 samples: None,
+                roots,
             });
         }
         let mut r = Reader::new(b);
-        let inventory = InventoryDelta {
+        let mut inventory = InventoryDelta {
             epoch: r.u64()?,
             seq: r.u64()?,
             full: r.u64()? != 0,
             added: r.paths()?,
             removed: r.paths()?,
+            roots: Vec::new(),
         };
         let full = match r.u64()? {
             0 => false,
@@ -408,9 +441,13 @@ impl WatchEntry {
         for p in ps {
             paths.push((p, digests(r.bytes()?)?));
         }
+        if roots {
+            inventory.roots = crate::cas::read_roots(&mut r, inventory.added.len())?;
+        }
         r.end()?;
         Ok(Self {
             inventory,
+            roots,
             samples: Some(SampleDelta {
                 full,
                 added,
@@ -1092,10 +1129,18 @@ mod tests {
             epoch: 9,
             seq: 42,
             samples: false,
+            roots: false,
         };
         assert_eq!(WatchRequest::decode(&q.encode()).unwrap(), q);
+        assert_eq!(q.encode().len(), 24, "unchanged without roots");
         let mut bad = q.encode();
         bad[16] = 2;
+        assert!(WatchRequest::decode(&bad).is_err());
+        // With `ekabuild-cas-sync-1`: a fourth flag, which must be 1.
+        let qr = WatchRequest { roots: true, ..q };
+        assert_eq!(WatchRequest::decode(&qr.encode()).unwrap(), qr);
+        let mut bad = qr.encode();
+        bad[24] = 0;
         assert!(WatchRequest::decode(&bad).is_err());
         assert!(NodeInfo::decode(&n.encode()[..20]).is_err());
         let mut long = l.encode();
@@ -1112,10 +1157,12 @@ mod tests {
             full: false,
             added: vec![p("x")],
             removed: vec![p("y")],
+            roots: Vec::new(),
         };
         let plain = WatchEntry {
             inventory: inventory.clone(),
             samples: None,
+            roots: false,
         };
         // Without samples: exactly an `InventoryDelta`.
         assert_eq!(plain.encode(), inventory.encode());
@@ -1137,8 +1184,23 @@ mod tests {
                 removed: vec![[3; 32]],
                 paths: vec![(p("x"), vec![[1; 32], [2; 32]]), (p("z"), vec![])],
             }),
+            roots: false,
         };
         assert_eq!(WatchEntry::decode(&e.encode(), true).unwrap(), e);
+        // Roots (`ekabuild-cas-sync-1`), with and without samples: one per
+        // added path, after everything else.
+        for samples in [false, true] {
+            let mut r = e.clone();
+            r.roots = true;
+            r.inventory.roots = vec![[9; 32]];
+            if !samples {
+                r.samples = None;
+            }
+            let b = r.encode();
+            assert_eq!(WatchEntry::decode_with(&b, samples, true).unwrap(), r);
+            assert!(WatchEntry::decode_with(&b, samples, false).is_err());
+            assert!(WatchEntry::decode_with(&b[..b.len() - 1], samples, true).is_err());
+        }
         let empty = WatchEntry {
             samples: Some(SampleDelta::default()),
             ..WatchEntry::default()

@@ -193,23 +193,31 @@ async fn watch_on(weak: &Weak<Core>, conn: &mut RemoteConn) -> Result<bool, Stri
         .hello
         .as_ref()
         .is_some_and(|h| h.sample_divisor == SAMPLE_DIVISOR);
+    let Client::Worker(c) = &mut conn.client else {
+        return Err("not a worker-protocol connection".into());
+    };
+    // Each added path's root (`ekabuild-cas-sync-1`): the bases staging
+    // may build manifests on.
+    let roots = c.has_cas_sync();
     let req = WatchRequest {
         epoch,
         seq,
         samples,
-    };
-    let Client::Worker(c) = &mut conn.client else {
-        return Err("not a worker-protocol connection".into());
+        roots,
     };
     let mut stream = c.inventory_watch(&req).await.map_err(|e| e.to_string())?;
     let mut got = false;
     let mut refreshed = Instant::now();
     loop {
-        let next =
-            tokio::time::timeout(WATCH_HEARTBEAT * 3, stream.next_watch_entry(samples)).await;
+        let next = tokio::time::timeout(
+            WATCH_HEARTBEAT * 3,
+            stream.next_watch_entry_with(samples, roots),
+        )
+        .await;
         let WatchEntry {
             inventory: d,
             samples: smp,
+            ..
         } = match next {
             Err(_) => return Err("the watch went silent".into()),
             Ok(Err(e)) => return Err(e.to_string()),
