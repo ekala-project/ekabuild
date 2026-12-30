@@ -4,8 +4,8 @@
 # sandbox on (no fallback), then the store verifies.
 #
 # Run it with `nix build .#checks.<system>.vm-m3-builds -L` (needs KVM).
-# Still to come: the CVE regression drvs (CVE-2024-27297, 2024-38531,
-# 2025-46415/6, 2025-52991/2/3, 2026-39860).
+# The CVE regression drvs (CVE-2024-27297, 2024-38531, 2025-46415/6,
+# 2025-52991/2/3, 2026-39860) are in nix/tests/cve.nix (`vm-cve`).
 {
   testers,
   nix-cli,
