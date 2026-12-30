@@ -115,14 +115,14 @@ pub(crate) fn hold_lease(d: &Daemon, roots: Roots) {
     });
 }
 
-fn key_of(k: &ObjectKey) -> Result<(ObjectKind, Digest), String> {
+pub(crate) fn key_of(k: &ObjectKey) -> Result<(ObjectKind, Digest), String> {
     let kind = ObjectKind::from_u8(k[0]).ok_or_else(|| format!("unknown object kind {}", k[0]))?;
     let mut d = [0u8; 32];
     d.copy_from_slice(&k[1..]);
     Ok((kind, Digest::from_bytes(d)))
 }
 
-fn wire_key(kind: ObjectKind, digest: &Digest) -> ObjectKey {
+pub(crate) fn wire_key(kind: ObjectKind, digest: &Digest) -> ObjectKey {
     let mut k = [0u8; 33];
     k[0] = kind as u8;
     k[1..].copy_from_slice(digest.as_bytes());
@@ -472,6 +472,7 @@ fn inventory(d: &Daemon, epoch: u64, seq: u64) -> Result<InventoryDelta, String>
         full: a.full,
         added: a.added,
         removed: a.removed,
+        roots: Vec::new(),
     })
 }
 
@@ -488,9 +489,9 @@ pub(crate) struct Caller<'a> {
 
 /// A [`StoreSink`] that charges each batch to a peer's pending quota
 /// before storing it (§8.3).
-struct QuotaSink<'a, H: HasObjects> {
-    inner: StoreSink<H>,
-    peer: Option<&'a Arc<PeerSession>>,
+pub(crate) struct QuotaSink<'a, H: HasObjects> {
+    pub(crate) inner: StoreSink<H>,
+    pub(crate) peer: Option<&'a Arc<PeerSession>>,
 }
 
 impl<H: HasObjects> wcas::PushSink for QuotaSink<'_, H> {
@@ -541,6 +542,10 @@ pub(crate) async fn serve_op(
             sum.commits
         );
         return Ok(sum.encode());
+    }
+    // Single-round-trip staging: a streamed body too.
+    if op == Op::CasStage {
+        return crate::cas_sync::receive_stage(daemon, roots, caller, payload).await;
     }
     let body = payload
         .read_to_end_bounded(wcas::MAX_REQUEST)
@@ -673,6 +678,16 @@ pub(crate) async fn serve_stream(
     }
     if op == Op::InventoryWatch {
         return crate::peer_ops::watch(daemon, &body, out).await;
+    }
+    if op == Op::CasSync {
+        let lie = match fault_lie() {
+            Some(l) if peer.is_some_and(|p| p.scoped(op).is_some()) => Some(match l {
+                Lie::Chunk => crate::cas_sync::SyncLie::Chunk,
+                Lie::NarHash => crate::cas_sync::SyncLie::NarHash,
+            }),
+            _ => None,
+        };
+        return crate::cas_sync::serve_sync(daemon, peer, &body, out, lie, fault_cut()).await;
     }
     if op != Op::CasFetchStream {
         return Err(OpError::unsupported(op));
@@ -878,11 +893,12 @@ fn serve_blocking(
             pack_of(d, &keys)
         }
         Op::InventorySince => {
-            let mut r = Reader::new(body);
-            let epoch = r.u64().map_err(bad)?;
-            let seq = r.u64().map_err(bad)?;
-            r.end().map_err(bad)?;
-            Ok(inventory(d, epoch, seq)?.encode())
+            let (epoch, seq, roots) = wcas::decode_inventory_since(body).map_err(bad)?;
+            let mut inv = inventory(d, epoch, seq)?;
+            if roots {
+                inv.roots = crate::cas_sync::roots_of(d, &inv.added);
+            }
+            Ok(inv.encode_with(roots))
         }
         other => Err(format!(
             "operation {} is not an ekabuild CAS operation",
@@ -922,6 +938,41 @@ impl CasSource for HomeCas {
     fn pack(&self, keys: Vec<ObjectKey>) -> BoxFuture<'static, Result<Bytes, String>> {
         let d = self.0.clone();
         Box::pin(async move { with_daemon(&d, move |d| pack_of(d, &keys).map(Bytes::from)).await })
+    }
+
+    fn stage_body(
+        &self,
+        paths: Vec<StorePath>,
+        hints: Vec<(StorePath, [u8; 32])>,
+        deltas: bool,
+        sigs: std::collections::HashMap<
+            StorePath,
+            std::collections::BTreeSet<ekabuild_core::Signature>,
+        >,
+    ) -> Option<Box<dyn wcas::BodySource + Send>> {
+        let d = self.0.upgrade()?;
+        if !crate::cas_sync::every_path_based(&d, &paths, &hints) {
+            return None;
+        }
+        Some(Box::new(
+            crate::cas_sync::StageBody::new(&d, paths, hints, deltas).with_sigs(sigs),
+        ))
+    }
+
+    fn root_ids(
+        &self,
+        paths: Vec<StorePath>,
+    ) -> BoxFuture<'static, Result<Vec<Option<[u8; 32]>>, String>> {
+        let d = self.0.clone();
+        Box::pin(async move {
+            with_daemon(&d, move |d| {
+                Ok(paths
+                    .iter()
+                    .map(|p| crate::cas_sync::root_of(d, p))
+                    .collect())
+            })
+            .await
+        })
     }
 }
 
@@ -978,6 +1029,33 @@ impl CasImport for CasImporter {
             },
             record,
         )
+    }
+
+    fn syncs(&self) -> bool {
+        true
+    }
+
+    fn sync_hints(
+        &self,
+        want: Vec<StorePath>,
+    ) -> BoxFuture<'static, Result<ekabuild_wire::cas::Hints, String>> {
+        let d = self.daemon.clone();
+        Box::pin(async move { with_daemon(&d, move |d| crate::cas_sync::hints(d, &want)).await })
+    }
+
+    fn sync_resolve(
+        &self,
+        path: StorePath,
+        manifest: Bytes,
+    ) -> BoxFuture<'static, Result<ekabuild_sched::executor::ResolvedManifest, String>> {
+        let d = self.daemon.clone();
+        Box::pin(async move {
+            with_daemon(&d, move |d| {
+                crate::cas_sync::resolve(d, &path, &manifest)
+                    .map(|t| (Bytes::from(t.manifest), t.keys))
+            })
+            .await
+        })
     }
 
     fn adopt(

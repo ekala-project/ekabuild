@@ -108,6 +108,7 @@ fn imports(op: Op) -> bool {
             | CasPushPack
             | CasPushStream
             | CasAdoptPaths
+            | CasStage
             | EnsurePath
             | RegisterDrvOutput
     )

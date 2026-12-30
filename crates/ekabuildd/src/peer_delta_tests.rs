@@ -28,7 +28,7 @@ use tokio::io::{DuplexStream, ReadHalf, WriteHalf};
 use super::*;
 use crate::session::Session;
 
-fn daemon(dir: &Path) -> Arc<Daemon> {
+pub(crate) fn daemon(dir: &Path) -> Arc<Daemon> {
     let mut paths = NixPaths::from_vars(|_| None).unwrap();
     paths.relocate(&dir.join("home"), &BTreeMap::new()).unwrap();
     for d in [
@@ -52,7 +52,7 @@ fn daemon(dir: &Path) -> Arc<Daemon> {
     Arc::new(Daemon::new(store, paths, settings, tmp, subst))
 }
 
-fn pseudo(len: usize, seed: u64) -> Vec<u8> {
+pub(crate) fn pseudo(len: usize, seed: u64) -> Vec<u8> {
     let mut out = vec![0u8; len];
     let mut h = blake3::Hasher::new();
     h.update(&seed.to_le_bytes());
@@ -63,7 +63,7 @@ fn pseudo(len: usize, seed: u64) -> Vec<u8> {
 /// The 1 MiB "binary" of a package: `rebuild` rewrites 24 bytes every
 /// 32 KiB, as a hash-only rebuild rewrites embedded store paths, so most
 /// of its chunks change.
-fn binary(rebuild: u64) -> Vec<u8> {
+pub(crate) fn binary(rebuild: u64) -> Vec<u8> {
     let mut b = pseudo(1 << 20, 7);
     if rebuild > 0 {
         for at in (0..b.len()).step_by(32 << 10) {
@@ -74,7 +74,7 @@ fn binary(rebuild: u64) -> Vec<u8> {
 }
 
 /// `foo-1.0`'s NAR: `bin/foo` and a small unique `share/notes`.
-fn nar(rebuild: u64) -> Vec<u8> {
+pub(crate) fn nar(rebuild: u64) -> Vec<u8> {
     let mut w = NarWriter::new(Vec::new()).unwrap();
     w.directory().unwrap();
     w.entry(b"bin").unwrap();
@@ -95,7 +95,7 @@ fn nar(rebuild: u64) -> Vec<u8> {
     w.finish().unwrap()
 }
 
-fn info(hash_char: char, nar: &[u8]) -> ValidPathInfo {
+pub(crate) fn info(hash_char: char, nar: &[u8]) -> ValidPathInfo {
     let mut info = UnkeyedValidPathInfo::new(Hash::compute(HashAlgo::Sha256, nar));
     info.nar_size = nar.len() as u64;
     ValidPathInfo {
@@ -105,18 +105,18 @@ fn info(hash_char: char, nar: &[u8]) -> ValidPathInfo {
     }
 }
 
-fn add(d: &Arc<Daemon>, info: &ValidPathInfo, nar: &[u8]) {
+pub(crate) fn add(d: &Arc<Daemon>, info: &ValidPathInfo, nar: &[u8]) {
     let roots = d.temp_roots.session("test");
     crate::add::add_nar_with_info(d, &roots, info.clone(), nar, false).unwrap();
 }
 
 /// Old (`a…-foo-1.0`) and rebuilt (`b…-foo-1.0`) paths.
-struct Fixture {
-    old: (ValidPathInfo, Vec<u8>),
-    new: (ValidPathInfo, Vec<u8>),
+pub(crate) struct Fixture {
+    pub(crate) old: (ValidPathInfo, Vec<u8>),
+    pub(crate) new: (ValidPathInfo, Vec<u8>),
 }
 
-fn fixture() -> Fixture {
+pub(crate) fn fixture() -> Fixture {
     let (o, n) = (nar(0), nar(1));
     Fixture {
         old: (info('a', &o), o),

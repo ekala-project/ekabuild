@@ -281,6 +281,21 @@ impl CasSource for Countersigned {
     fn pack(&self, keys: Vec<ObjectKey>) -> BoxFuture<'static, Result<Bytes, String>> {
         self.inner.pack(keys)
     }
+
+    fn stage_body(
+        &self,
+        paths: Vec<StorePath>,
+        hints: Vec<(StorePath, [u8; 32])>,
+        deltas: bool,
+        mut sigs: HashMap<StorePath, BTreeSet<Signature>>,
+    ) -> Option<Box<dyn ekabuild_wire::cas::BodySource + Send>> {
+        for p in &paths {
+            if let Some(s) = self.sigs.get(p) {
+                sigs.entry(p.clone()).or_default().extend(s.iter().cloned());
+            }
+        }
+        self.inner.stage_body(paths, hints, deltas, sigs)
+    }
 }
 
 /// Upload `missing` (all invalid on the remote) from their sources.

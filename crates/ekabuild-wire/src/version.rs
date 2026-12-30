@@ -96,6 +96,19 @@ pub const FEATURE_EKABUILD_CAS_STREAM: &str = "ekabuild-cas-stream-1";
 /// without it the asker fetches chunks.
 pub const FEATURE_EKABUILD_CAS_DELTA: &str = "ekabuild-cas-delta-1";
 
+/// ekabuild extension: single-round-trip CAS sync
+/// (`research/cas/single-round-trip-sync.md`; [`crate::cas`]): `CasSync`
+/// (pull: wanted paths plus have hints, answered by one stream of based
+/// manifests, deltas and objects in reference order) and `CasStage` (push:
+/// based manifests and objects in one stream, answered per path), opcodes
+/// `0x6b09`–`0x6b0a`; and the `CASRoot` of each added path in
+/// `InventorySince` and `InventoryWatch` answers when asked. Only
+/// meaningful with [`FEATURE_EKABUILD_CAS`] and
+/// [`FEATURE_EKABUILD_CAS_STREAM`]; without it on either side the
+/// `CasManifests`/`CasDeltas`/`CasFetchStream` and
+/// `CasMissing`/`CasPushStream`/`CasAdoptPaths` sequences run unchanged.
+pub const FEATURE_EKABUILD_CAS_SYNC: &str = "ekabuild-cas-sync-1";
+
 /// ekabuild extension: the peer operations between ekabuildd peers
 /// (`docs/m6-design.md` §2.3; [`crate::peer`]): `PeerHello`, `Ping` and
 /// `InventoryWatch`, opcodes `0x6b10`–`0x6b12`. Independent of

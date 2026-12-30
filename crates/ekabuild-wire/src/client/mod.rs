@@ -28,6 +28,7 @@
 
 pub mod cas;
 mod serve;
+pub mod sync;
 mod worker;
 
 use std::io;

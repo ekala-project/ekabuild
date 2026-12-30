@@ -31,7 +31,10 @@ use ekabuild_peer::iroh::{EndpointId, IrohConnector, PeerTarget};
 use ekabuild_peer::remote::grant::verify_grant;
 use ekabuild_wire::cas::{self as wcas, ObjectKey, Reader};
 use ekabuild_wire::client::cas::{
-    CasLink, DeltaSink, PackSink, ResumeOptions, fetch_deltas, fetch_resumable,
+    CasLink, DeltaSink, PackSink, ResumeOptions, TransferError, fetch_deltas, fetch_resumable,
+};
+use ekabuild_wire::client::sync::{
+    AdoptFail, ResolvedTree, SyncOptions, SyncOutcome, SyncSink, sync_paths,
 };
 use ekabuild_wire::client::{WorkerClient, WorkerClientConfig};
 use ekabuild_wire::daemon::OpError;
@@ -187,6 +190,14 @@ pub(crate) fn check_scope(
                 return Err(outside("a delta target"));
             }
         }
+        // Single-round-trip sync: the wanted paths; what is sent is their
+        // trees' objects and deltas to their files.
+        Op::CasSync => {
+            let req = wcas::SyncRequest::decode(body).map_err(op_err)?;
+            if req.want.iter().any(|p| !scope.paths.contains(p)) {
+                return Err(outside("a path"));
+            }
+        }
         _ => return Err(outside("the operation")),
     }
     Ok(())
@@ -203,17 +214,35 @@ struct SourceLink {
     grant: SignedGrant,
     client: Option<WorkerClient<RecvStream, SendStream>>,
     _conn: Option<Connection>,
+    /// The phases of the last [`Self::open`] (§8 step 1 of the sync
+    /// proposal): dial (or a stream on a cached connection), handshake,
+    /// grant.
+    phases: [Duration; 3],
 }
 
 impl SourceLink {
+    fn new(daemon: &Daemon, target: PeerTarget, grant: SignedGrant) -> Self {
+        Self {
+            connector: daemon.mesh.connector(),
+            target,
+            grant,
+            client: None,
+            _conn: None,
+            phases: [Duration::ZERO; 3],
+        }
+    }
+
     /// Dial, handshake, present the grant.
     async fn open(&mut self) -> Result<(), String> {
         self.client = None;
+        let t = Instant::now();
         let (send, recv, conn) = self
             .connector
             .open(&self.target)
             .await
             .map_err(|e| e.to_string())?;
+        self.phases[0] = t.elapsed();
+        let t = Instant::now();
         let mut cfg = WorkerClientConfig::new(ekabuild_core::StoreDir::default());
         cfg.version = cfg.version.with_features([
             ekabuild_wire::version::FEATURE_EKABUILD_CAS,
@@ -221,6 +250,11 @@ impl SourceLink {
             ekabuild_wire::version::FEATURE_EKABUILD_CAS_DELTA,
             ekabuild_wire::version::FEATURE_EKABUILD_PEER,
         ]);
+        if sync_offered() {
+            cfg.version = cfg
+                .version
+                .with_features([ekabuild_wire::version::FEATURE_EKABUILD_CAS_SYNC]);
+        }
         let mut c = tokio::time::timeout(
             Duration::from_secs(30),
             WorkerClient::handshake(recv, send, cfg),
@@ -228,14 +262,27 @@ impl SourceLink {
         .await
         .map_err(|_| "no handshake within 30 s".to_owned())?
         .map_err(|e| e.to_string())?;
+        self.phases[1] = t.elapsed();
         if !c.has_cas() || !c.has_peer() {
             return Err("the source does not offer CAS transfers".into());
         }
+        let t = Instant::now();
         c.peer_grant(&self.grant).await.map_err(|e| e.to_string())?;
+        self.phases[2] = t.elapsed();
         self.client = Some(c);
         self._conn = Some(conn);
         Ok(())
     }
+
+    fn syncs(&self) -> bool {
+        self.client.as_ref().is_some_and(|c| c.has_cas_sync())
+    }
+}
+
+pub(crate) use ekabuild_peer::remote::sync_offered;
+
+fn millis(d: Duration) -> String {
+    format!("{:.1} ms", d.as_secs_f64() * 1000.0)
 }
 
 impl CasLink for SourceLink {
@@ -281,6 +328,99 @@ impl PackSink for LocalPacks {
                 crate::cas_ops::ingest_pack(d, &pack).map(drop)
             })
             .await
+        })
+    }
+}
+
+/// This store as the receiving side of a `CasSync` (`PeerFetch`): the
+/// manifest of each path is checked against what the orchestrator
+/// vouched for and countersigned before it is adopted under this daemon's
+/// rule for peers, as in the complete sequence.
+struct LocalSync {
+    d: std::sync::Weak<Daemon>,
+    roots: Roots,
+    keys: crate::keys::PublicKeys,
+    items: Arc<BTreeMap<StorePath, ekabuild_wire::peer::FetchItem>>,
+}
+
+impl PackSink for LocalSync {
+    fn missing(&self, keys: Vec<ObjectKey>) -> BoxFuture<'static, Result<Vec<ObjectKey>, String>> {
+        LocalPacks(self.d.clone()).missing(keys)
+    }
+
+    fn commit_pack(&self, pack: Vec<u8>) -> BoxFuture<'static, Result<(), String>> {
+        LocalPacks(self.d.clone()).commit_pack(pack)
+    }
+}
+
+impl SyncSink for LocalSync {
+    fn hints(
+        &self,
+        want: Vec<StorePath>,
+    ) -> BoxFuture<'static, Result<ekabuild_wire::cas::Hints, String>> {
+        let d = self.d.clone();
+        Box::pin(async move {
+            crate::cas_ops::with_daemon(&d, move |d| crate::cas_sync::hints(d, &want)).await
+        })
+    }
+
+    fn resolve(
+        &self,
+        path: StorePath,
+        manifest: Vec<u8>,
+    ) -> BoxFuture<'static, Result<ResolvedTree, String>> {
+        let d = self.d.clone();
+        Box::pin(async move {
+            crate::cas_ops::with_daemon(&d, move |d| crate::cas_sync::resolve(d, &path, &manifest))
+                .await
+        })
+    }
+
+    fn apply_delta(
+        &self,
+        want: wcas::DeltaWant,
+        record: Vec<u8>,
+    ) -> BoxFuture<'static, Result<(), String>> {
+        crate::peer_delta::Asker::apply_to(&self.d, want, record)
+    }
+
+    fn adopt(
+        &self,
+        path: StorePath,
+        manifest: Vec<u8>,
+    ) -> BoxFuture<'static, Result<(), AdoptFail>> {
+        let d = self.d.clone();
+        let (roots, keys, items) = (
+            Arc::clone(&self.roots),
+            self.keys.clone(),
+            Arc::clone(&self.items),
+        );
+        Box::pin(async move {
+            let r = crate::cas_ops::with_daemon(&d, move |d| {
+                let Some(item) = items.get(&path) else {
+                    return Ok(Err(format!("'{}' was not asked for", d.print(&path))));
+                };
+                let b = match countersigned(d, item, &manifest) {
+                    Ok(b) => b,
+                    Err(why) => return Ok(Err(why)),
+                };
+                Ok(
+                    match crate::cas_ops::adopt_pushed(d, &roots, Some(&keys), &[&b]) {
+                        Ok(mut v) => match v.pop() {
+                            Some((_, None)) => Ok(()),
+                            Some((_, Some(e))) => Err(e),
+                            None => Err("nothing adopted".into()),
+                        },
+                        Err(e) => Err(e),
+                    },
+                )
+            })
+            .await;
+            match r {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(e)) => Err(AdoptFail::Refused(e)),
+                Err(e) => Err(AdoptFail::Abort(e)),
+            }
         })
     }
 }
@@ -359,14 +499,19 @@ pub(crate) async fn fetch(
             return finish(report, status);
         }
     };
-    let mut link = SourceLink {
-        connector: daemon.mesh.connector(),
-        target,
-        grant: req.grant.clone(),
-        client: None,
-        _conn: None,
+    let mut link = SourceLink::new(daemon, target.clone(), req.grant.clone());
+    // With `ekabuild-cas-sync-1`, a second session for repairs is opened
+    // and handshaked alongside the first, before it is known to be needed
+    // (§3.3 step 2).
+    let mut repair = SourceLink::new(daemon, target, req.grant.clone());
+    let t_open = Instant::now();
+    let (opened, repair_open) = if sync_offered() {
+        let (a, b) = tokio::join!(link.open(), repair.open());
+        (a, b.is_ok())
+    } else {
+        (link.open().await, false)
     };
-    if let Err(e) = link.open().await {
+    if let Err(e) = opened {
         tracing::info!(
             "cannot fetch from peer {} directly: {e}",
             short(&req.source.node)
@@ -374,9 +519,84 @@ pub(crate) async fn fetch(
         give_up(&mut status, &format!("cannot reach the source: {e}"));
         return finish(report, status);
     }
+    let open_time = t_open.elapsed();
+    let paths: Vec<StorePath> = todo.iter().map(|i| i.path.clone()).collect();
+    if link.syncs() {
+        let sink: Arc<dyn SyncSink> = Arc::new(LocalSync {
+            d: Arc::downgrade(daemon),
+            roots: Arc::clone(roots),
+            keys: crate::keys::PublicKeys::from_settings(caller.settings),
+            items: Arc::new(
+                todo.iter()
+                    .map(|i| (i.path.clone(), (*i).clone()))
+                    .collect(),
+            ),
+        });
+        let rep_link = (repair_open && repair.syncs()).then_some(&mut repair);
+        let res = sync_paths(&mut link, rep_link, &paths, &sink, &SyncOptions::default()).await;
+        match res {
+            Ok(r) => {
+                report.bytes += r.bytes + r.request_bytes;
+                report.resumes = u64::from(r.resumes);
+                for (p, o) in &r.outcomes {
+                    let st = match o {
+                        SyncOutcome::Adopted => FetchStatus::Done,
+                        SyncOutcome::Unavailable => {
+                            FetchStatus::Unreachable("the source has no manifest for it".into())
+                        }
+                        SyncOutcome::Refused(e) => FetchStatus::Rejected(e.clone()),
+                        SyncOutcome::Failed(e) => {
+                            FetchStatus::Unreachable(format!("fetching from the source: {e}"))
+                        }
+                    };
+                    status.insert(p.clone(), st);
+                }
+                tracing::info!(
+                    "fetched {} paths directly from peer {} by sync: {} bytes in {:.2} s \
+                     ({} resumes; dial {}, handshake {}, grant {}, both sessions {}; first entry {}, \
+                     stream {}, repairs {} ({} paths), adoption {}; {} based, {} deltas)",
+                    r.adopted(),
+                    short(&req.source.node),
+                    report.bytes,
+                    t0.elapsed().as_secs_f64(),
+                    report.resumes,
+                    millis(link.phases[0]),
+                    millis(link.phases[1]),
+                    millis(link.phases[2]),
+                    millis(open_time),
+                    r.first_entry.map_or_else(|| "-".to_owned(), millis),
+                    millis(r.stream),
+                    millis(r.repair),
+                    r.repaired_paths,
+                    millis(r.adopt),
+                    r.based,
+                    r.deltas_applied
+                );
+                return finish(report, status);
+            }
+            Err(TransferError::Remote(e)) => {
+                tracing::info!(
+                    "peer {} refused CasSync ({e}); using the complete sequence",
+                    short(&req.source.node)
+                );
+            }
+            Err(e) => {
+                give_up(&mut status, &format!("fetching from the source: {e}"));
+                return finish(report, status);
+            }
+        }
+    }
+    drop(repair);
+    // A sync that broke the session (or gave up on it) leaves it unusable.
+    if link.client.as_ref().is_none_or(|c| c.is_broken())
+        && let Err(e) = link.reconnect().await
+    {
+        give_up(&mut status, &format!("cannot reach the source: {e}"));
+        return finish(report, status);
+    }
+    let t_neg = Instant::now();
 
     // Manifests, checked against what the orchestrator vouched for.
-    let paths: Vec<StorePath> = todo.iter().map(|i| i.path.clone()).collect();
     let ms = match link.client.as_mut() {
         Some(c) => c.cas_manifests(&paths).await,
         None => unreachable!("opened above"),
@@ -415,6 +635,8 @@ pub(crate) async fn fetch(
     // Deltas from older versions this store holds (§7, M6c), then the
     // objects still missing, resumably.
     let keys: Vec<ObjectKey> = keys.into_iter().collect();
+    let t_manifests = t_neg.elapsed();
+    let t_deltas = Instant::now();
     let sink: Arc<dyn PackSink> = Arc::new(LocalPacks(Arc::downgrade(daemon)));
     if let Some(c) = link.client.as_mut()
         && c.has_cas_delta()
@@ -434,6 +656,8 @@ pub(crate) async fn fetch(
             );
         }
     }
+    let t_deltas = t_deltas.elapsed();
+    let t_data = Instant::now();
     match fetch_resumable(&mut link, &keys, &sink, &ResumeOptions::default()).await {
         Ok(t) => {
             report.bytes += t.bytes + t.key_bytes;
@@ -444,7 +668,10 @@ pub(crate) async fn fetch(
             return finish(report, status);
         }
     }
+    let phases = link.phases;
     drop(link);
+    let t_data = t_data.elapsed();
+    let t_adopt = Instant::now();
 
     // Adoption, references first, under this daemon's rule for peers.
     let pk = crate::keys::PublicKeys::from_settings(caller.settings);
@@ -469,11 +696,19 @@ pub(crate) async fn fetch(
         status.insert(p, st);
     }
     tracing::info!(
-        "fetched {done} paths directly from peer {}: {} bytes in {:.2} s ({} resumes)",
+        "fetched {done} paths directly from peer {}: {} bytes in {:.2} s ({} resumes; \
+         dial {}, handshake {}, grant {}; manifests {}, deltas {}, data {}, adoption {})",
         short(&req.source.node),
         report.bytes,
         t0.elapsed().as_secs_f64(),
-        report.resumes
+        report.resumes,
+        millis(phases[0]),
+        millis(phases[1]),
+        millis(phases[2]),
+        millis(t_manifests),
+        millis(t_deltas),
+        millis(t_data),
+        millis(t_adopt.elapsed())
     );
     finish(report, status)
 }

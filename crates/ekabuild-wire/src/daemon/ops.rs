@@ -35,9 +35,9 @@ use crate::primitives::{
 };
 use crate::version::{
     FEATURE_ADD_TO_STORE_SCANNING, FEATURE_DELETE_DEAD_SPECIFIC_REFERRERS, FEATURE_EKABUILD_CAS,
-    FEATURE_EKABUILD_CAS_DELTA, FEATURE_EKABUILD_CAS_STREAM, FEATURE_EKABUILD_PEER,
-    FEATURE_EKABUILD_RESERVE, FEATURE_EKABUILD_TREES, FEATURE_QUERY_ACTIVE_BUILDS,
-    FEATURE_QUERY_PATH_INFOS, VersionNumber, WorkerVersion,
+    FEATURE_EKABUILD_CAS_DELTA, FEATURE_EKABUILD_CAS_STREAM, FEATURE_EKABUILD_CAS_SYNC,
+    FEATURE_EKABUILD_PEER, FEATURE_EKABUILD_RESERVE, FEATURE_EKABUILD_TREES,
+    FEATURE_QUERY_ACTIVE_BUILDS, FEATURE_QUERY_PATH_INFOS, VersionNumber, WorkerVersion,
 };
 use crate::worker::{BuildMode, GcAction, Op};
 
@@ -212,6 +212,14 @@ pub fn op_info(op: Op) -> OpInfo {
         // their own feature.
         Op::CasDeltas => {
             info.feature = Some(FEATURE_EKABUILD_CAS_DELTA);
+            info.trust = TrustRequirement::TrustedRecoverable;
+            info.input = InputStream::Framed;
+        }
+        // Single-round-trip sync (`research/cas/single-round-trip-sync.md`):
+        // the same rules, under their own feature. `CasSync`'s response is
+        // a stream after `STDERR_LAST`; `CasStage`'s request body is.
+        Op::CasSync | Op::CasStage => {
+            info.feature = Some(FEATURE_EKABUILD_CAS_SYNC);
             info.trust = TrustRequirement::TrustedRecoverable;
             info.input = InputStream::Framed;
         }
@@ -1234,6 +1242,8 @@ impl Request {
             | Op::CasPushStream
             | Op::CasFetchStream
             | Op::CasDeltas
+            | Op::CasSync
+            | Op::CasStage
             | Op::PeerHello
             | Op::Ping
             | Op::InventoryWatch
@@ -1554,6 +1564,8 @@ impl Response {
             | Op::CasPushStream
             | Op::CasFetchStream
             | Op::CasDeltas
+            | Op::CasSync
+            | Op::CasStage
             | Op::PeerHello
             | Op::Ping
             | Op::InventoryWatch
@@ -1754,6 +1766,8 @@ async fn read_response_raw<R: AsyncRead + Unpin + ?Sized>(
         | Op::CasPushStream
         | Op::CasFetchStream
         | Op::CasDeltas
+        | Op::CasSync
+        | Op::CasStage
         | Op::PeerHello
         | Op::Ping
         | Op::InventoryWatch

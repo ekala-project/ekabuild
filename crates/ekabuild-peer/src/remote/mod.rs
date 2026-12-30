@@ -70,7 +70,7 @@ use futures::stream::BoxStream;
 use parking_lot::{Mutex, RwLock};
 use tokio::time::Instant;
 
-pub use self::cas::{CasSource, PACK_KEYS};
+pub use self::cas::{CasSource, PACK_KEYS, sync_offered};
 pub use self::grant::Granter;
 pub use self::stage::StageBytes;
 
@@ -692,6 +692,11 @@ impl Core {
                         ekabuild_wire::version::FEATURE_EKABUILD_CAS_DELTA,
                         ekabuild_wire::version::FEATURE_EKABUILD_PEER,
                     ]);
+                    if cas::sync_offered() {
+                        cfg.version = cfg
+                            .version
+                            .with_features([ekabuild_wire::version::FEATURE_EKABUILD_CAS_SYNC]);
+                    }
                     if self.settings.reservations {
                         cfg.version = cfg
                             .version

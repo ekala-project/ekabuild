@@ -458,6 +458,13 @@ pub trait ImportSink: Send + Sync + 'static {
 /// target blob digest, and the largest record worth receiving.
 pub type DeltaPair = ([u8; 32], [u8; 32], u64);
 
+/// Have hints of a sync: paths with their root ids (`ekabuild-cas-sync-1`).
+pub type SyncHints = Vec<(StorePath, [u8; 32])>;
+
+/// A resolved sync manifest: the complete `ekm.v1` manifest and the
+/// object keys of its tree.
+pub type ResolvedManifest = (Bytes, Vec<[u8; 33]>);
+
 pub trait CasImport: Send + Sync {
     /// Of `keys`, those home's CAS does not have.
     fn missing(&self, keys: Vec<[u8; 33]>) -> BoxFuture<'static, Result<Vec<[u8; 33]>, String>>;
@@ -503,6 +510,32 @@ pub trait CasImport: Send + Sync {
     ) -> BoxFuture<'static, Result<(), String>> {
         let _ = (pair, record);
         Box::pin(async { Err("deltas are not supported here".to_owned()) })
+    }
+
+    /// Whether this sink can take part in single-round-trip sync
+    /// (`ekabuild-cas-sync-1`, `research/cas/single-round-trip-sync.md`):
+    /// [`Self::sync_hints`] and [`Self::sync_resolve`]. No by default.
+    fn syncs(&self) -> bool {
+        false
+    }
+
+    /// Have hints for `want`: base candidates home holds, by name, with
+    /// their root ids (BLAKE3 of the `CASRoot` text).
+    fn sync_hints(&self, want: Vec<StorePath>) -> BoxFuture<'static, Result<SyncHints, String>> {
+        let _ = want;
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    /// Resolve a received `ekm.v2` manifest of `path` against home's CAS:
+    /// the complete `ekm.v1` manifest and every object key of its tree. An
+    /// error means "not here" (the complete manifest is fetched instead).
+    fn sync_resolve(
+        &self,
+        path: StorePath,
+        manifest: Bytes,
+    ) -> BoxFuture<'static, Result<ResolvedManifest, String>> {
+        let _ = (path, manifest);
+        Box::pin(async { Err("sync is not supported here".to_owned()) })
     }
 }
 

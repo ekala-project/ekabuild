@@ -13,8 +13,8 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use super::{ClientError, ClientResult, PrivateStream, WorkerClient};
 use crate::cas::{
     self, BodySource, BoxFuture, CommitWindow, DeltaWant, InventoryDelta, MAX_DELTA_PAIRS,
-    MAX_DELTA_RESPONSE, MAX_RESPONSE, ObjectKey, PathManifestBody, PushSummary, Reader, StreamItem,
-    Writer,
+    MAX_DELTA_RESPONSE, MAX_RESPONSE, ObjectKey, PathManifestBody, PushSummary, Reader,
+    StageResult, StreamItem, SyncRequest, Writer,
 };
 use crate::peer::{
     NodeInfo, PeerFetchReport, PeerFetchRequest, PeerLoad, SignedGrant, WatchRequest,
@@ -131,14 +131,40 @@ where
     }
 
     /// `InventorySince`: the remote's valid paths changed since
-    /// `(epoch, seq)`, or all of them (epoch 0 asks for everything).
+    /// `(epoch, seq)`, or all of them (epoch 0 asks for everything). With
+    /// `ekabuild-cas-sync-1` negotiated, the answer carries the root of
+    /// each added path ([`InventoryDelta::roots`]).
     pub async fn inventory_since(&mut self, epoch: u64, seq: u64) -> ClientResult<InventoryDelta> {
-        let mut w = Writer::new();
-        w.u64(epoch).u64(seq);
+        let roots = self.has_cas_sync();
         let b = self
-            .private_call(Op::InventorySince, &w.finish(), MAX_RESPONSE)
+            .private_call(
+                Op::InventorySince,
+                &cas::encode_inventory_since(epoch, seq, roots),
+                MAX_RESPONSE,
+            )
             .await?;
-        decode(InventoryDelta::decode(&b))
+        decode(InventoryDelta::decode_with(&b, roots))
+    }
+
+    /// `CasSync` (`ekabuild-cas-sync-1`): the sync stream answering `req`,
+    /// read as it arrives ([`PrivateStream::next_sync_item`]). Every
+    /// record must still be verified, and every manifest resolved against
+    /// the local store ([`crate::client::sync`]).
+    pub async fn cas_sync(&mut self, req: &SyncRequest) -> ClientResult<PrivateStream<'_, R>> {
+        self.private_call_stream_response(Op::CasSync, &req.encode())
+            .await
+    }
+
+    /// `CasStage` (`ekabuild-cas-sync-1`): push the sync stream `body`
+    /// produces; per path, what the remote did with it.
+    pub async fn cas_stage(
+        &mut self,
+        body: &mut (dyn BodySource + Send),
+    ) -> ClientResult<Vec<(StorePath, StageResult)>> {
+        let b = self
+            .private_call_streamed(Op::CasStage, body, MAX_RESPONSE)
+            .await?;
+        decode(cas::decode_stage_results(&b))
     }
 }
 
@@ -213,10 +239,20 @@ impl<R: AsyncRead + Unpin> PrivateStream<'_, R> {
         &mut self,
         samples: bool,
     ) -> ClientResult<Option<crate::peer::WatchEntry>> {
+        self.next_watch_entry_with(samples, false).await
+    }
+
+    /// As [`Self::next_watch_entry`], for a watch that asked for roots
+    /// (`roots`, `ekabuild-cas-sync-1`) or not.
+    pub async fn next_watch_entry_with(
+        &mut self,
+        samples: bool,
+        roots: bool,
+    ) -> ClientResult<Option<crate::peer::WatchEntry>> {
         match self.next_item().await? {
             None => Ok(None),
             Some(StreamItem::Record(b)) => {
-                decode(crate::peer::WatchEntry::decode(&b, samples)).map(Some)
+                decode(crate::peer::WatchEntry::decode_with(&b, samples, roots)).map(Some)
             }
             Some(StreamItem::Absent(_)) => Err(ClientError::Protocol(
                 "an absent-object entry in an inventory watch".into(),
@@ -315,35 +351,35 @@ pub enum TransferError {
 }
 
 /// One attempt's failure.
-enum Fail {
+pub(crate) enum Fail {
     Local(String),
     /// The remote's error, and whether the connection was lost.
     Remote(String, bool),
 }
 
 impl Fail {
-    fn client(e: &ClientError, broken: bool) -> Self {
+    pub(crate) fn client(e: &ClientError, broken: bool) -> Self {
         Fail::Remote(e.to_string(), broken || !e.is_recoverable())
     }
 }
 
 /// Decides, after each attempt, whether to go on.
-struct Attempts<'o> {
-    opts: &'o ResumeOptions,
-    stalls: u32,
-    best: usize,
+pub(crate) struct Attempts<'o> {
+    pub(crate) opts: &'o ResumeOptions,
+    pub(crate) stalls: u32,
+    pub(crate) best: usize,
 }
 
 impl Attempts<'_> {
     /// `missing` objects remain at the start of an attempt.
-    fn start(&mut self, missing: usize) {
+    pub(crate) fn start(&mut self, missing: usize) {
         if missing < self.best {
             self.best = missing;
             self.stalls = 0;
         }
     }
 
-    fn failed(&mut self, why: &str) -> Result<(), TransferError> {
+    pub(crate) fn failed(&mut self, why: &str) -> Result<(), TransferError> {
         self.stalls += 1;
         if self.stalls > self.opts.max_stalls {
             return Err(TransferError::Remote(format!(
@@ -357,7 +393,7 @@ impl Attempts<'_> {
 
 /// Handle one failed attempt: reconnect after a lost connection, give up
 /// on a refusal or too many stalls.
-async fn recover<L: CasLink + ?Sized>(
+pub(crate) async fn recover<L: CasLink + ?Sized>(
     link: &mut L,
     att: &mut Attempts<'_>,
     report: &mut TransferReport,
@@ -588,14 +624,14 @@ pub async fn fetch_resumable<L: CasLink + ?Sized>(
 }
 
 /// A receiver's uncommitted, verified records.
-struct FetchWindow {
+pub(crate) struct FetchWindow {
     pack: PackBuilder,
     records: usize,
     window: CommitWindow,
 }
 
 impl FetchWindow {
-    fn new(window: CommitWindow) -> Self {
+    pub(crate) fn new(window: CommitWindow) -> Self {
         Self {
             pack: PackBuilder::published(),
             records: 0,
@@ -603,13 +639,17 @@ impl FetchWindow {
         }
     }
 
-    fn push(&mut self, rec: &[u8]) {
+    pub(crate) fn push(&mut self, rec: &[u8]) {
         self.pack.push_bytes(rec);
         self.records += 1;
         self.window.add(rec.len() as u64);
     }
 
-    async fn commit(&mut self, sink: &Arc<dyn PackSink>) -> Result<(), Fail> {
+    pub(crate) fn due(&self) -> bool {
+        self.window.due()
+    }
+
+    pub(crate) async fn commit(&mut self, sink: &Arc<dyn PackSink>) -> Result<(), Fail> {
         if self.records == 0 {
             return Ok(());
         }
@@ -620,7 +660,7 @@ impl FetchWindow {
     }
 }
 
-fn hex_key(k: &ObjectKey) -> String {
+pub(crate) fn hex_key(k: &ObjectKey) -> String {
     k.iter().map(|b| format!("{b:02x}")).collect()
 }
 

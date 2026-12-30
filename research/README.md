@@ -34,6 +34,7 @@ Plus snix, attic and harmonia clones, GitHub issues/PRs/advisories/RFCs, and pro
 | [experiments/dedup-results.md](experiments/dedup-results.md) | **Measured** dedup/compression ratios and **update deltas** on this machine's `/nix/store` (tool in `experiments/dedup-measure/`) |
 | [architecture-roadmap.md](architecture-roadmap.md) | **Start here for the plan**: consolidated architecture, workspace layout, milestones M0–M7, risks, open items |
 | [substitution-protocol.md](substitution-protocol.md) | ekacas substitution design: signed manifests, client-computed missing set, static S3 layout, trust |
+| [cas/single-round-trip-sync.md](cas/single-round-trip-sync.md) | Proposal (deferred, Decision 39): one-round-trip peer pull (`CasSync`) and push (`CasStage`) with have-path hints, based manifests and overlapped repair |
 | [coexistence.md](coexistence.md) | Living alongside C++ Nix: read-only `db.sqlite`, detection, the verified GC hazard, fence mode, gcroots, Determinate GC improvements |
 | [privilege-model.md](privilege-model.md) | Root vs privsep vs unprivileged daemon, CVE mapping, root helper API |
 | [rust-stack.md](rust-stack.md) | MIT/Apache crate stack, in-house components, licence risks |

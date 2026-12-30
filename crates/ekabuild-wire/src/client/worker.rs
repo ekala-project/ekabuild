@@ -757,6 +757,17 @@ where
         self.has_cas() && self.version.has_feature(FEATURE_EKABUILD_CAS_DELTA)
     }
 
+    /// Whether the daemon also negotiated single-round-trip CAS sync
+    /// ([`crate::cas`], `ekabuild-cas-sync-1`): `CasSync`, `CasStage` and
+    /// `CASRoot`s in inventory answers. It needs the streamed transfers
+    /// too (the repair path).
+    pub fn has_cas_sync(&self) -> bool {
+        self.has_cas_stream()
+            && self
+                .version
+                .has_feature(crate::version::FEATURE_EKABUILD_CAS_SYNC)
+    }
+
     /// Whether the daemon negotiated the peer operations
     /// ([`crate::peer`], `ekabuild-peer-1`).
     pub fn has_peer(&self) -> bool {
@@ -821,6 +832,11 @@ where
         }
         if op == crate::worker::Op::CasDeltas && !self.has_cas_delta() {
             return Err(self.unsupported(op.name(), "needs the ekabuild-cas-delta-1 feature"));
+        }
+        if matches!(op, crate::worker::Op::CasSync | crate::worker::Op::CasStage)
+            && !self.has_cas_sync()
+        {
+            return Err(self.unsupported(op.name(), "needs the ekabuild-cas-sync-1 feature"));
         }
         self.ready()
     }
@@ -964,6 +980,26 @@ impl<R: AsyncRead + Unpin> PrivateStream<'_, R> {
             return Ok(None);
         }
         match crate::cas::read_item(&mut self.src).await {
+            Ok(Some(i)) => Ok(Some(i)),
+            Ok(None) => {
+                self.done = true;
+                Ok(None)
+            }
+            Err(e) => {
+                self.done = true;
+                *self.broken = true;
+                Err(ClientError::Wire(e))
+            }
+        }
+    }
+
+    /// The next entry of a sync stream (`CasSync`), or `None` at its end.
+    /// An error breaks the connection.
+    pub async fn next_sync_item(&mut self) -> ClientResult<Option<crate::cas::SyncItem>> {
+        if self.done {
+            return Ok(None);
+        }
+        match crate::cas::read_sync_item(&mut self.src).await {
             Ok(Some(i)) => Ok(Some(i)),
             Ok(None) => {
                 self.done = true;
