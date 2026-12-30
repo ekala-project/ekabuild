@@ -20,6 +20,7 @@
 pub mod backend;
 pub mod client;
 pub mod nixpkgs;
+pub mod ops;
 pub mod peers;
 pub mod record;
 

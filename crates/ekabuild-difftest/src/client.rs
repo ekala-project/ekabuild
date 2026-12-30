@@ -135,6 +135,40 @@ impl Client {
         Ok(Ok(res))
     }
 
+    /// Sends `req` followed by `payload` as a framed stream (the body of
+    /// `AddToStore` ≥ 1.25, `AddToStoreNar` ≥ 1.23 and
+    /// `AddMultipleToStore`, `nix:src/libstore/remote-store.cc`), then
+    /// reads the stderr phase and the response. The payloads here are
+    /// small, so they are written whole before anything is read.
+    pub async fn op_with_payload(
+        &mut self,
+        req: &Request,
+        payload: &[u8],
+        stderr: &mut Stderr,
+    ) -> Result<OpOutcome<ekabuild_wire::daemon::Response>, Error> {
+        let mut buf = Vec::new();
+        req.write(&self.ctx, &mut buf)?;
+        ekabuild_wire::primitives::write_framed(&mut buf, payload, 32 << 10)?;
+        self.w.write_all(&buf).await.map_err(io_err)?;
+        self.w.flush().await.map_err(io_err)?;
+        if let Err(e) = self.stderr_phase(stderr).await? {
+            return Ok(Err(e));
+        }
+        let res = ekabuild_wire::daemon::Response::read(
+            req.op(),
+            &self.ctx,
+            &mut self.r,
+            ReadLimits::default(),
+        )
+        .await?;
+        Ok(Ok(res))
+    }
+
+    /// The negotiated protocol context (store dir, version).
+    pub fn wire_context(&self) -> &WireContext {
+        &self.ctx
+    }
+
     /// `SetOptions`.
     pub async fn set_options(&mut self, settings: ClientSettings) -> Result<OpOutcome<()>, Error> {
         let mut ignored = Stderr::default();

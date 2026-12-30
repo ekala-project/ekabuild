@@ -17,6 +17,8 @@ serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
+ekabuild-nar.workspace = true
+proptest.workspace = true
 
 [lints]
 workspace = true
