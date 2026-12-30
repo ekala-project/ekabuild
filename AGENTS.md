@@ -73,6 +73,10 @@ Benchmarks, tuning and new features are deferred. The parity triage and exit cri
   40 GB free.
 - **Record what you find:** a new concern row in `docs/concerns.md` (check the highest number
   right before appending), and update `docs/beta-parity.md` when a parity item changes.
+- **Changelog:** every change that adds or changes a feature adds a blurb to
+  [CHANGELOG.md](CHANGELOG.md) under **Unreleased**, in the same change: what it adds and how
+  to use it (setting or command), with the concern or Decision number. Upstream-parity fixes
+  go under **Base**.
 - **Don't push**, and never send anything to external projects or services without the user's
   approval of the exact text.
 
