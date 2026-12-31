@@ -86,6 +86,22 @@ fn usable() -> Option<(String, String, (u32, u32))> {
     Some((sh, sleep, r))
 }
 
+/// A build root for subuid builds, as `build-dir = …` (and the directory,
+/// removed on drop). Like upstream with build users, ekabuildd refuses one
+/// with a world-writable ancestor such as `/tmp` (1777), where the daemons'
+/// own test directories are (concern 290), so it lives under Cargo's
+/// target tmp dir. `None` (skipped, with a message) if that is below a
+/// world-writable directory too.
+fn build_root() -> Option<(ekabuild_store::testutil::TestDir, String)> {
+    let d = ekabuild_store::testutil::TestDir::new_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    if let Err(e) = ekabuild_build::builddir::check_not_world_writable(d.path()) {
+        eprintln!("SKIPPED: no build root without a world-writable ancestor: {e}");
+        return None;
+    }
+    let line = format!("build-dir = {}\n", d.path().display());
+    Some((d, line))
+}
+
 struct Drvs {
     store_dir: StoreDir,
     cache: MaskedHashCache,
@@ -195,11 +211,16 @@ async fn concurrent_builds_get_distinct_subuids() {
     let Some((sh, sleep, (base, count))) = usable() else {
         return;
     };
+    let Some((_builds, build_dir)) = build_root() else {
+        return;
+    };
     let me = rustix::process::getuid().as_raw();
     let d = Daemon::start(
         &["--force-trusted"],
-        "sandbox = true\nsandbox-fallback = false\nsandbox-paths = /nix/store\nmax-jobs = 2\n\
-         build-uid-broker = subuid\nbuild-userns-spawn = true\nbuild-userns-hold = 2\n",
+        &format!(
+            "sandbox = true\nsandbox-fallback = false\nsandbox-paths = /nix/store\nmax-jobs = 2\n\
+             build-uid-broker = subuid\nbuild-userns-spawn = true\nbuild-userns-hold = 2\n{build_dir}"
+        ),
     );
     let mut c = d.connect().await;
     let drvs = Drvs {
@@ -431,10 +452,13 @@ async fn uid_range_builds_in_a_wide_slot() {
         eprintln!("SKIPPED: the subordinate range {base}:{count} has no room for a uid-range slot");
         return;
     }
+    let Some((_builds, build_dir)) = build_root() else {
+        return;
+    };
     let d = Daemon::start(
         &["--force-trusted"],
         &format!(
-            "{conf}build-uid-broker = subuid\nbuild-userns-spawn = true\nbuild-userns-hold = 0\nbuild-subuid-slots = 4\n"
+            "{conf}build-uid-broker = subuid\nbuild-userns-spawn = true\nbuild-userns-hold = 0\nbuild-subuid-slots = 4\n{build_dir}"
         ),
     );
     let mut c = d.connect().await;
@@ -479,11 +503,17 @@ async fn keep_failed_dirs_are_the_daemons() {
     let Some((sh, sleep, _)) = usable() else {
         return;
     };
+    let Some((builds, build_dir)) = build_root() else {
+        return;
+    };
     let me = rustix::process::getuid().as_raw();
     let d = Daemon::start(
         &["--force-trusted"],
-        "sandbox = true\nsandbox-fallback = false\nsandbox-paths = /nix/store\n\
-         keep-failed = true\nbuild-uid-broker = subuid\nbuild-userns-spawn = true\nbuild-userns-hold = 0\n",
+        &format!(
+            "sandbox = true\nsandbox-fallback = false\nsandbox-paths = /nix/store\n\
+             keep-failed = true\nbuild-uid-broker = subuid\nbuild-userns-spawn = true\nbuild-userns-hold = 0\n\
+             {build_dir}"
+        ),
     );
     let mut c = d.connect().await;
     let drvs = Drvs {
@@ -506,8 +536,7 @@ async fn keep_failed_dirs_are_the_daemons() {
         "{r:?}"
     );
     assert!(msgs.contains("keeping build directory"), "{msgs}");
-    let builds = d.root().join("var/nix/builds");
-    let kept: Vec<_> = std::fs::read_dir(&builds)
+    let kept: Vec<_> = std::fs::read_dir(builds.path())
         .unwrap()
         .flatten()
         .map(|e| e.path())
@@ -541,12 +570,17 @@ async fn two_daemons_never_share_a_slot() {
     let Some((sh, sleep, (base, count))) = usable() else {
         return;
     };
-    let conf = "sandbox = true\nsandbox-fallback = false\nsandbox-paths = /nix/store\n\
-                max-jobs = 1\nbuild-uid-broker = subuid\nbuild-userns-spawn = true\n\
-                build-userns-hold = 2\n";
+    let Some((_builds, build_dir)) = build_root() else {
+        return;
+    };
+    let conf = format!(
+        "sandbox = true\nsandbox-fallback = false\nsandbox-paths = /nix/store\n\
+         max-jobs = 1\nbuild-uid-broker = subuid\nbuild-userns-spawn = true\n\
+         build-userns-hold = 2\n{build_dir}"
+    );
     let (d1, d2) = (
-        Daemon::start(&["--force-trusted"], conf),
-        Daemon::start(&["--force-trusted"], conf),
+        Daemon::start(&["--force-trusted"], &conf),
+        Daemon::start(&["--force-trusted"], &conf),
     );
     let (mut c1, mut c2) = (d1.connect().await, d2.connect().await);
     let tag = format!("ekabuild-two-daemons-{}", std::process::id());
@@ -652,4 +686,50 @@ fn slot_lock_above(pid: u32) -> Option<String> {
             .ok()?;
     }
     None
+}
+
+/// Concern 290: with subordinate uids, a world-writable `build-dir` is
+/// refused with upstream's `checkNotWorldWritable` error, and the build
+/// fails without creating anything in it.
+#[tokio::test(flavor = "multi_thread")]
+async fn world_writable_build_dir_is_refused() {
+    use std::os::unix::fs::PermissionsExt;
+    let Some((sh, _, _)) = usable() else {
+        return;
+    };
+    let Some((builds, _)) = build_root() else {
+        return;
+    };
+    let ww = builds.path().join("ww");
+    std::fs::create_dir(&ww).unwrap();
+    std::fs::set_permissions(&ww, std::fs::Permissions::from_mode(0o777)).unwrap();
+    let d = Daemon::start(
+        &["--force-trusted"],
+        &format!(
+            "sandbox = true\nsandbox-fallback = false\nsandbox-paths = /nix/store\n\
+             build-uid-broker = subuid\nbuild-userns-spawn = true\nbuild-userns-hold = 0\n\
+             build-dir = {}\n",
+            ww.display()
+        ),
+    );
+    let mut c = d.connect().await;
+    let drvs = Drvs {
+        store_dir: d.store_dir.clone(),
+        cache: MaskedHashCache::default(),
+        sh,
+    };
+    let drv = drvs.make("ww", "echo built > $out");
+    let p = drvs.add(&mut c, &drv).await;
+    let (r, msgs) = tokio::time::timeout(Duration::from_secs(60), build(&mut c, &[&p]))
+        .await
+        .expect("the build does not hang");
+    let BuildOutcome::Failure(f) = &r[0].result.outcome else {
+        panic!("{r:?} {msgs}")
+    };
+    assert!(
+        f.msg
+            .contains("is world-writable or a symlink. That's not allowed for security."),
+        "{f:?}"
+    );
+    assert_eq!(std::fs::read_dir(&ww).unwrap().count(), 0);
 }

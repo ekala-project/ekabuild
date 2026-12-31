@@ -571,7 +571,9 @@ testers.runNixOSTest {
         # Otherwise another user can swap the daemon's 0700 build directory
         # for a symlink, and the daemon's cleanup follows it.
         machine.succeed("install -d -m 0777 /ekabuild/var/nix/ww")
-        machine.succeed(f"({env} nix-build --no-out-link --option build-dir /ekabuild/var/nix/ww /etc/ekabuild-test/open-build-dir.nix --argstr tag ww > /tmp/ww.out 2>/tmp/ww.log; echo $? > /tmp/ww.rc) < /dev/null > /dev/null 2>&1 &")
+        # The driver's shell has `set -e`: record a failing nix-build's
+        # status with `||`, or the subshell exits before writing it.
+        machine.succeed(f"({env} nix-build --no-out-link --option build-dir /ekabuild/var/nix/ww /etc/ekabuild-test/open-build-dir.nix --argstr tag ww > /tmp/ww.out 2>/tmp/ww.log && echo 0 > /tmp/ww.rc || echo $? > /tmp/ww.rc) < /dev/null > /dev/null 2>&1 &")
         machine.wait_until_succeeds("test -s /tmp/ww.rc || test -n \"$(ls /ekabuild/var/nix/ww/nix-*/build/syncPoint 2>/dev/null)\"", timeout=120)
         ww = machine.succeed("ls -d /ekabuild/var/nix/ww/nix-* 2>/dev/null || true").strip()
         if ww:

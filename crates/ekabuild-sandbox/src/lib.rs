@@ -424,6 +424,26 @@ pub struct NamespaceSpec {
     /// own cgroup).
     #[serde(default)]
     pub cgroup_namespace: bool,
+    /// The build's top directory (`topTmpDir`), as the daemon created and
+    /// holds it (concern 290). Stage 1 opens its path once, before
+    /// anything else, without following a symlink at its name, and fails
+    /// unless the device and inode match. [`IdMap::give`] and
+    /// [`IdMap::hand_back`] paths below it are then reached through that
+    /// fd, following no symlink, and a bind source below it must be the
+    /// file reached that way, so renaming the directory or anything on its
+    /// path cannot redirect a chown or a bind mount.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_dir: Option<Box<DirIdentity>>,
+}
+
+/// A directory by path and identity ([`NamespaceSpec::build_dir`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DirIdentity {
+    #[serde(with = "os::path")]
+    pub path: PathBuf,
+    pub dev: u64,
+    pub ino: u64,
 }
 
 /// One entry of [`NamespaceSpec::paths`]: bind `source` (host) at `target`
@@ -452,6 +472,7 @@ impl NamespaceSpec {
             kvm: false,
             ca_file: None,
             cgroup_namespace: false,
+            build_dir: None,
         }
     }
 
@@ -480,6 +501,16 @@ impl NamespaceSpec {
         };
         abs("sandbox root", &self.root)?;
         abs("store dir", &self.store_dir)?;
+        if let Some(b) = &self.build_dir {
+            abs("build dir", &b.path)?;
+            if b.path.parent().is_none()
+                || b.path
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+            {
+                return Err(SpecError::BadPath(b.path.clone()));
+            }
+        }
         if self.store_dir.parent().is_none() {
             return Err(SpecError::BadPath(self.store_dir.clone()));
         }

@@ -11,7 +11,7 @@ use rustix::event::{PollFd, PollFlags, Timespec};
 use rustix::io::Errno;
 use rustix::process::{Pid, PidfdFlags, Resource, Rlimit, Signal};
 
-use super::{STAGE2_ARG, isolation, pasta, procs, setup_failure_message, userns};
+use super::{STAGE2_ARG, builddir, isolation, pasta, procs, setup_failure_message, userns};
 use crate::{BuilderStatus, EXIT_SETUP_FAILED, MAX_SPEC_BYTES, Report, SandboxSpec};
 
 /// What stage 2 writes on its status pipe right before `exec`. On a
@@ -105,9 +105,12 @@ fn supervise() -> Result<Report, String> {
     });
     let lifeline_input = !early_input.is_empty() && control.is_none();
 
+    // Concern 290: the build directory the daemon created, opened and
+    // checked first; spec paths below it are reached through it.
+    let build_dir = builddir::BuildDir::open(&spec)?;
     // M7a: adopt the anchor namespace fd (marking it close-on-exec) and
     // open the hand-back trees while still in the host's mount namespace.
-    let slot = userns::Slot::open(&spec, passed_fd)?;
+    let slot = userns::Slot::open(&spec, passed_fd, build_dir.as_ref())?;
 
     // No inherited fd may reach the builder. Mark every fd above 2
     // close-on-exec (upstream's `closeExtraFDs`, concern 31); on a kernel
@@ -125,6 +128,7 @@ fn supervise() -> Result<Report, String> {
     let result = supervise_spec(
         &spec,
         slot.as_ref(),
+        build_dir.as_ref(),
         control,
         &early_input,
         lifeline_input,
@@ -151,6 +155,7 @@ fn supervise() -> Result<Report, String> {
 fn supervise_spec(
     spec: &SandboxSpec,
     slot: Option<&userns::Slot>,
+    build_dir: Option<&builddir::BuildDir>,
     control: Option<Control>,
     early_input: &[u8],
     lifeline_input: bool,
@@ -176,9 +181,9 @@ fn supervise_spec(
         _ => Vec::new(),
     };
     if let Some(slot) = slot {
-        slot.enter()?;
+        slot.enter(build_dir)?;
     }
-    isolation::enter(&spec.isolation, slot.is_some())?;
+    isolation::enter(&spec.isolation, slot.is_some(), build_dir)?;
     let pasta_pids = match launcher {
         Some(l) => l.start()?,
         None => Vec::new(),

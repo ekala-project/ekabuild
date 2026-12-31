@@ -387,9 +387,12 @@ impl Slot {
     /// before the mount namespace is unshared.
     /// `passed`: an fd that came with the spec over stdin
     /// ([`SandboxSpec::userns_fd_passed`]).
+    /// `build_dir`: hand-back trees in it are opened through it
+    /// (concern 290).
     pub(super) fn open(
         spec: &SandboxSpec,
         passed: Option<OwnedFd>,
+        build_dir: Option<&super::builddir::BuildDir>,
     ) -> Result<Option<Self>, String> {
         let Some(map) = &spec.id_map else {
             return Ok(None);
@@ -405,7 +408,10 @@ impl Slot {
         };
         let mut trees = Vec::new();
         for p in &map.hand_back {
-            match open_dir(rustix::fs::CWD, p) {
+            let opened = build_dir
+                .and_then(|b| b.open_dir(p))
+                .unwrap_or_else(|| open_dir(rustix::fs::CWD, p));
+            match opened {
                 Ok(fd) => trees.push((p.clone(), fd)),
                 // Created later (by the builder) or never: nothing to hand back.
                 Err(rustix::io::Errno::NOENT) => {}
@@ -420,8 +426,13 @@ impl Slot {
     }
 
     /// Step 2: enter the anchor as root, drop supplementary groups, give
-    /// the build its directories and the PTY on stderr.
-    pub(super) fn enter(&self) -> Result<(), String> {
+    /// the build its directories and the PTY on stderr. Paths in
+    /// `build_dir` are reached through it, without following symlinks
+    /// (concern 290); the others (the chroot's, in the store) by path.
+    pub(super) fn enter(
+        &self,
+        build_dir: Option<&super::builddir::BuildDir>,
+    ) -> Result<(), String> {
         enter(&self.anchor)?;
         if !rustix::process::getuid().is_root() {
             return Err("this daemon is not root in the build user namespace".into());
@@ -432,12 +443,17 @@ impl Slot {
             .map_err(|e| format!("dropping supplementary groups: {e}"))?;
         let m = &self.map;
         let (uid, gid) = (Uid::from_raw(m.uid), Gid::from_raw(m.gid));
+        let chown = |p: &Path, uid: Option<Uid>, gid: Option<Gid>| {
+            build_dir
+                .and_then(|b| b.chown(p, uid, gid))
+                .unwrap_or_else(|| rustix::fs::chown(p, uid, gid))
+        };
         for p in &m.give {
-            rustix::fs::chown(p, Some(uid), Some(gid))
+            chown(p, Some(uid), Some(gid))
                 .map_err(|e| format!("changing ownership of {}: {e}", p.display()))?;
         }
         for p in &m.give_group {
-            rustix::fs::chown(p, None, Some(gid))
+            chown(p, None, Some(gid))
                 .map_err(|e| format!("changing the group of {}: {e}", p.display()))?;
         }
         // The log PTY's slave (or pipe), so the builder can reopen

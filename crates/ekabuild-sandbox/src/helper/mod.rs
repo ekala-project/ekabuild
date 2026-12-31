@@ -5,6 +5,7 @@
 
 use std::io::Write;
 
+mod builddir;
 mod isolation;
 mod landlock;
 mod mounts;

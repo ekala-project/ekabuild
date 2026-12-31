@@ -12,8 +12,12 @@ use rustix::mount::{MountFlags, MoveMountFlags, OpenTreeFlags};
 
 /// Bind `source` (host path) at `target` (absolute, inside the chroot at
 /// `root`, opened as `root_fd`). `read_only` also means `nosuid`.
+///
+/// A `source` in `build_dir` must be the file reached through it, following
+/// no symlink (concern 290).
 pub(super) fn bind(
     source: &Path,
+    build_dir: Option<&super::builddir::BuildDir>,
     root_fd: &OwnedFd,
     root: &Path,
     target: &Path,
@@ -49,6 +53,12 @@ pub(super) fn bind(
     };
     let st = rustix::fs::fstat(&src)
         .map_err(|e| format!("getting attributes of path {}: {e}", source.display()))?;
+    // `open_tree` clones only mounts of this (new) mount namespace, so the
+    // source is opened by path here; in the build directory it must be the
+    // same file as the one reached through the verified fd (concern 290).
+    if let Some(b) = build_dir {
+        b.check_same(source, &st)?;
+    }
     let parent = open_dirs(
         root_fd.as_fd(),
         rel.parent().unwrap_or(Path::new("")),

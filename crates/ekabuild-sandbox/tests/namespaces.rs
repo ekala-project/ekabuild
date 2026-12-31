@@ -1083,3 +1083,46 @@ fn pasta_inner(pasta: &Path, port: u16) {
     assert_eq!(ok(&run(&spec)).trim(), "lo");
     println!("pasta checks passed");
 }
+
+/// Concern 290: with [`NamespaceSpec::build_dir`], the helper binds the
+/// build directory the daemon created, and refuses to run when another
+/// directory (or a symlink) has taken its name.
+#[test]
+fn build_dir_identity() {
+    use std::os::unix::fs::MetadataExt;
+    let Some(sb) = Sandbox::new() else { return };
+    let top = sb.dir.path().join("top");
+    let with_id = |mut spec: SandboxSpec, of: &Path| {
+        let m = std::fs::metadata(of).unwrap();
+        if let Isolation::Namespaces(ns) = &mut spec.isolation {
+            ns.build_dir = Some(Box::new(ekabuild_sandbox::DirIdentity {
+                path: top.clone(),
+                dev: m.dev(),
+                ino: m.ino(),
+            }));
+        }
+        spec
+    };
+    let spec = with_id(sb.spec("echo x > /build/f; echo ok=1", true), &top);
+    assert_eq!(ok(&run(&spec)).trim(), "ok=1");
+    assert!(top.join("build/f").exists());
+
+    // Renamed aside, another directory in its place: refused.
+    let aside = sb.dir.path().join("aside");
+    let spec = sb.spec("echo ran > /build/g", true);
+    let spec = with_id(spec, &top);
+    std::fs::rename(&top, &aside).unwrap();
+    std::fs::create_dir_all(top.join("build")).unwrap();
+    let out = run(&spec);
+    let err = out.report.setup_error.clone().unwrap_or_default();
+    assert!(err.contains("not the one the daemon created"), "{out:?}");
+    assert!(!top.join("build/g").exists() && !aside.join("build/g").exists());
+
+    // A symlink to it: refused too (opened without following it).
+    std::fs::remove_dir_all(&top).unwrap();
+    std::os::unix::fs::symlink(&aside, &top).unwrap();
+    let out = run(&spec);
+    assert!(out.report.setup_error.is_some(), "{out:?}");
+    assert!(!aside.join("build/g").exists());
+    std::fs::remove_file(&top).unwrap();
+}

@@ -66,7 +66,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -959,7 +959,8 @@ fn prepare(
         .build_dir
         .clone()
         .unwrap_or_else(|| c.default_build_dir.clone());
-    let build_dir = BuildDir::create(&build_root).map_err(|e| misc(e.to_string()))?;
+    let build_dir =
+        BuildDir::create(&build_root, uid.userns.is_some()).map_err(|e| misc(e.to_string()))?;
     let layout = if use_chroot {
         let l = BuildDirLayout::sandboxed(
             build_dir.top().to_owned(),
@@ -969,15 +970,9 @@ fn prepare(
                 .unwrap_or_else(|| PathBuf::from(ekabuild_sandbox::DEFAULT_SANDBOX_BUILD_DIR)),
         );
         l.check(sd).map_err(env_failure)?;
-        std::fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&l.tmp_dir)
-            .map_err(|e| {
-                misc(format!(
-                    "creating directory \"{}\": {e}",
-                    l.tmp_dir.display()
-                ))
-            })?;
+        build_dir
+            .create_dir(&l.tmp_dir)
+            .map_err(|e| misc(e.to_string()))?;
         l
     } else {
         BuildDirLayout::unsandboxed(build_dir.top().to_owned())
@@ -1043,7 +1038,9 @@ fn prepare(
     )
     .map_err(env_failure)?;
     for (name, contents) in &benv.extra_files {
-        BuildDir::write_file(&layout.tmp_dir, name, contents).map_err(|e| misc(e.to_string()))?;
+        build_dir
+            .write_file(&layout.tmp_dir, name, contents)
+            .map_err(|e| misc(e.to_string()))?;
     }
 
     if layout.needs_hash_rewrite() && Path::new(crate::env::HOME_DIR).exists() {
@@ -1083,12 +1080,15 @@ fn prepare(
             if inner.recursive.get().is_none() {
                 return Err(misc("recursive Nix is not available in this daemon"));
             }
-            let listener = bind_socket(&layout.tmp_dir).map_err(|e| {
-                misc(format!(
-                    "creating the recursive Nix socket in '{}': {e}",
-                    layout.tmp_dir.display()
-                ))
-            })?;
+            let listener = build_dir
+                .fd_path(&layout.tmp_dir)
+                .and_then(|d| bind_socket(&d))
+                .map_err(|e| {
+                    misc(format!(
+                        "creating the recursive Nix socket in '{}': {e}",
+                        layout.tmp_dir.display()
+                    ))
+                })?;
             let mut ctx = RestrictionContext::new(
                 sd.clone(),
                 job.drv_path.clone(),
@@ -1118,7 +1118,8 @@ fn prepare(
     let (builder, args) = if drv.is_builtin() {
         let name = bytes_to_string(&drv.builder["builtin:".len()..]);
         let ctx = builtin_context(drv, &settings.builtins)?;
-        BuildDir::write_file(&layout.tmp_dir, BUILTIN_CONTEXT_FILE, ctx.as_bytes())
+        build_dir
+            .write_file(&layout.tmp_dir, BUILTIN_CONTEXT_FILE, ctx.as_bytes())
             .map_err(|e| misc(e.to_string()))?;
         (
             c.builtins.clone(),
@@ -1295,6 +1296,8 @@ fn prepare(
         ns.kvm = c.system_features.contains("kvm");
         // As upstream, a build with a cgroup sees it as its root.
         ns.cgroup_namespace = c.cgroups.is_some();
+        // Concern 290: the helper reaches the build directory by identity.
+        ns.build_dir = Some(Box::new(build_dir.identity()));
         ns.ca_file = Some(
             settings
                 .builtins

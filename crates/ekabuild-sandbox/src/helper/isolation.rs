@@ -24,6 +24,7 @@ use rustix::fs::{CWD, Mode, OFlags};
 use rustix::mount::{MountFlags, MountPropagationFlags, UnmountFlags};
 use rustix::thread::{CapabilitySet, CapabilitySets};
 
+use super::builddir::BuildDir;
 use super::{mounts, netlink};
 use crate::{Isolation, NamespaceSpec, SANDBOX_GID, SANDBOX_UID};
 
@@ -36,7 +37,11 @@ use crate::{Isolation, NamespaceSpec, SANDBOX_GID, SANDBOX_UID};
 /// user namespace is created here (stage 2 makes the builder's nested one
 /// after `pivot_root`) and no ambient capabilities are needed: stage 2 is
 /// root there and keeps its capabilities across `exec`.
-pub(super) fn enter(isolation: &Isolation, anchored: bool) -> Result<(), String> {
+pub(super) fn enter(
+    isolation: &Isolation,
+    anchored: bool,
+    build_dir: Option<&BuildDir>,
+) -> Result<(), String> {
     match isolation {
         Isolation::None => Ok(()),
         Isolation::Namespaces(ns) if anchored => {
@@ -52,7 +57,7 @@ pub(super) fn enter(isolation: &Isolation, anchored: bool) -> Result<(), String>
             }
             ekabuild_sys::sandbox::unshare(flags)
                 .map_err(|e| format!("cannot create the sandbox namespaces: {e}"))?;
-            setup_mounts(ns)
+            setup_mounts(ns, build_dir)
         }
         Isolation::Namespaces(ns) => {
             let mut flags = UnshareFlags::NEWUSER
@@ -67,7 +72,7 @@ pub(super) fn enter(isolation: &Isolation, anchored: bool) -> Result<(), String>
                 flags |= UnshareFlags::NEWCGROUP;
             }
             unshare_and_map(flags)?;
-            setup_mounts(ns)?;
+            setup_mounts(ns, build_dir)?;
             raise_ambient_capabilities()
         }
     }
@@ -163,7 +168,7 @@ fn log(msg: &str) {
 
 /// Stage 1, in its new namespaces: everything of `enterChroot` up to the
 /// `/proc` mount, which needs a process in the new PID namespace.
-fn setup_mounts(ns: &NamespaceSpec) -> Result<(), String> {
+fn setup_mounts(ns: &NamespaceSpec, build_dir: Option<&BuildDir>) -> Result<(), String> {
     if ns.private_network || ns.pasta.is_some() {
         netlink::loopback_up().map_err(|e| format!("cannot set loopback interface flags: {e}"))?;
     }
@@ -290,7 +295,9 @@ fn setup_mounts(ns: &NamespaceSpec) -> Result<(), String> {
         }
         // Anything at the logical store location is read-only and nosuid.
         let in_store = target.starts_with(&ns.store_dir) && *target != ns.store_dir;
-        mounts::bind(source, &root_fd, root, target, *optional, in_store)?;
+        mounts::bind(
+            source, build_dir, &root_fd, root, target, *optional, in_store,
+        )?;
     }
 
     // A private /dev/shm, cleaned up with the namespace.
@@ -330,6 +337,7 @@ fn setup_mounts(ns: &NamespaceSpec) -> Result<(), String> {
             Err(rustix::io::Errno::INVAL) => {
                 mounts::bind(
                     Path::new("/dev/pts"),
+                    None,
                     &root_fd,
                     root,
                     Path::new("/dev/pts"),
@@ -338,6 +346,7 @@ fn setup_mounts(ns: &NamespaceSpec) -> Result<(), String> {
                 )?;
                 mounts::bind(
                     Path::new("/dev/ptmx"),
+                    None,
                     &root_fd,
                     root,
                     Path::new("/dev/ptmx"),

@@ -55,7 +55,7 @@ static NO_OPENAT2: AtomicBool = AtomicBool::new(false);
 /// Uses `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS |
 /// RESOLVE_NO_MAGICLINKS)` where available, else [`open_dir_walk`], which
 /// enforces the same rules one component at a time (concern 58).
-pub(crate) fn open_dir_beneath(dirfd: BorrowedFd<'_>, rel: &[u8]) -> io::Result<OwnedFd> {
+pub fn open_dir_beneath(dirfd: BorrowedFd<'_>, rel: &[u8]) -> io::Result<OwnedFd> {
     let rel: &[u8] = if rel.is_empty() { b"." } else { rel };
     if !NO_OPENAT2.load(Ordering::Relaxed) {
         match openat2(
