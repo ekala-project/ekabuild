@@ -631,6 +631,64 @@
           grep -q 'LoadCredential=dialin-token:/run/keys/dialin' $out/builder.service
           grep -q 'TimeoutStopSec=30m 60s' $out/builder.service
         '';
+
+      # Decision 42 (b): `grpcListen` renders `grpc-listen` and accepts
+      # only loopback addresses (or a Unix socket).
+      moduleGrpc =
+        pkgs:
+        let
+          lib = nixpkgs.lib;
+          evalWith =
+            ekabuild:
+            lib.nixosSystem {
+              system = pkgs.stdenv.hostPlatform.system;
+              modules = [
+                testModule
+                {
+                  services.ekabuild = {
+                    enable = true;
+                    storeDir = "/ekabuild/nix/store";
+                    stateDir = "/ekabuild/nix/var/nix";
+                    logDir = "/ekabuild/nix/var/log/nix";
+                    socketPath = "/run/ekabuild/socket";
+                  }
+                  // ekabuild;
+                  fileSystems."/" = {
+                    device = "none";
+                    fsType = "tmpfs";
+                  };
+                  boot.loader.grub.enable = false;
+                  system.stateVersion = "26.11";
+                }
+              ];
+            };
+          failed =
+            e: map (a: a.message) (builtins.filter (a: !a.assertion) (evalWith e).config.assertions);
+          conf = e: (evalWith e).config.environment.etc."ekabuild/nix.conf".source;
+          good = map (a: { grpcListen = a; }) [
+            "127.0.0.1:50051"
+            "127.1.2.3:1"
+            "[::1]:50051"
+            "unix:/run/ekabuild/grpc.sock"
+            "/run/ekabuild/grpc.sock"
+          ];
+          bad = [
+            { grpcListen = "0.0.0.0:50051"; }
+            { grpcListen = "[::]:50051"; }
+            { grpcListen = "192.168.1.2:50051"; }
+            { grpcListen = "localhost:50051"; }
+            # The setting itself, bypassing the option, is checked too.
+            { settings.grpc-listen = "10.0.0.1:50051"; }
+          ];
+          goodFailed = lib.concatMap failed good;
+        in
+        assert lib.assertMsg (goodFailed == [ ]) (lib.concatLines goodFailed);
+        assert lib.all (e: failed e != [ ]) bad;
+        pkgs.runCommand "ekabuild-module-grpc" { } ''
+          grep -qx 'grpc-listen = 127.0.0.1:50051' ${conf { grpcListen = "127.0.0.1:50051"; }}
+          ! grep -q '^grpc-listen' ${conf { }}
+          touch $out
+        '';
     in
     ekapkgs.lib.mkFlake {
       inherit systems;
@@ -1186,6 +1244,9 @@
             # The peer and lease options render and assert (M6 WP9).
             module-peer-units = modulePeerUnits pkgs;
             module-dialin-units = moduleDialinUnits pkgs;
+
+            # Decision 42 (b): `grpcListen` renders and is loopback-only.
+            module-grpc = moduleGrpc pkgs;
 
             # M7a WP4: the subuid, AppArmor and roots-daemon options render;
             # the AppArmor profiles parse.

@@ -239,6 +239,10 @@ C++ daemon give identical outputs apart from upstream's own non-determinism.
   by root is staged while it is hashed and renamed into its computed path, one render
   instead of two (write-behind adds; concerns 204, 213). No setting.
 - **gRPC `NixRemote`** (`grpc-listen`, loopback only) (M7f).
+- **`services.ekabuild.grpcListen`**: the NixOS module option for `grpc-listen`, e.g.
+  `grpcListen = "127.0.0.1:50051";` or `"unix:/run/ekabuild/grpc.sock"`. gRPC stays
+  loopback-only (Decision 42 (b), concern 214): the module refuses any other TCP address,
+  and ekabuildd keeps its own check.
 - **`ekabuild-trees-1` is offered to trusted clients only** (Decision 42 (f), concerns 212,
   216): an untrusted session never negotiates it, and its `TreesMissing`/`TreesPush`/`TreesAdd`
   are refused; untrusted clients use plain `AddToStore` (`ekabuild add-tree` falls back to it).
