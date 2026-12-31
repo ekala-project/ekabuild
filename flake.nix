@@ -205,6 +205,17 @@
           # E2/E3: a peer fetch cut three times (link drop, receiver and
           # sender killed), a peer lost mid-build;
           peer-faults = pkgs.callPackage ./nix/tests/peer-faults.nix { inherit (args) module; };
+          # research/cas/single-round-trip-sync.md §8 (concern 300): peer
+          # fetch and staging under netem latency and rate, with and
+          # without `ekabuild-cas-sync-1`. The full grid (about 30 min) is
+          # not a check; `peer-latency-smoke` (one point) is.
+          peer-latency = pkgs.callPackage ./nix/tests/peer-latency.nix { inherit (args) module; };
+          peer-latency-smoke = pkgs.callPackage ./nix/tests/peer-latency.nix {
+            inherit (args) module;
+            netemRtts = [ 80 ];
+            netemRates = [ "20mbit" ];
+            name = "ekabuild-peer-latency-smoke";
+          };
           # Concern 166 (D4): peers reachable only through a local iroh
           # relay (UDP between the VMs dropped).
           peer-relay = pkgs.callPackage ./nix/tests/peer-relay.nix {
@@ -1120,6 +1131,9 @@
             # fault injection: a cut peer fetch resumes (E2), builds survive
             # a lost peer (E3);
             vm-peer-faults = vm.peer-faults;
+            # CasSync/CasStage vs the complete sequence at 80 ms, 20 Mbit/s
+            # (the full grid: vmTests.<system>.peer-latency);
+            vm-peer-latency = vm.peer-latency-smoke;
             # peers that reach each other only through a local relay;
             vm-peer-relay = vm.peer-relay;
             # leases between VMs and an ekalease1 lender.

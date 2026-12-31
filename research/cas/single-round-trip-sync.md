@@ -1,9 +1,10 @@
 # Single-round-trip CAS sync between ekabuildd peers
 
-*Proposal, 2026-12-30. **Implemented 2026-12-30** (§§1–4 and §8 step 1; §5 fast open and §8
-steps 2–3 not done), on the project owner's explicit approval over Decision 39's freeze; see
+*Proposal, 2026-12-30. **Implemented 2026-12-30** (§§1–4 and §8 step 1; §5 fast open not
+done), on the project owner's explicit approval over Decision 39's freeze; see
 [§11](#11-implementation-2026-12-30) for what was built, where the code diverges from this text,
-and the decisions taken. It implements the "single-round-trip negotiation" of Decision 18 and
+and the decisions taken. **Measured 2026-12-31** (§8 steps 2–3): see [§12](#12-measured);
+verdict no-go for further negotiation work, keep the ops after fixing concern 301. It implements the "single-round-trip negotiation" of Decision 18 and
 the optional server (c) of
 [substitution-protocol.md §2.2, §4.8](../substitution-protocol.md#22-options), which
 `docs/m4-design.md` scheduled for M6 as "server-side have-root pruning" and M6 did not build.*
@@ -359,6 +360,167 @@ the raw bytes of its chunks the sender would otherwise send (as `CasDeltas`).
 entry, the stream, repairs and adoption (`fetched … by sync: … (…)`), and for the complete
 sequence dial, handshake, grant, manifests, deltas, data and adoption. Staging and copy-back
 log their phases at debug (`staged … by CasStage`, `copy-back from … by sync`, and the
-complete sequence's `staging to …` and `copy-back from …` lines). Steps 2–3 (`netem` latency
-runs in `vm-peers`, time to first build) were not run, so the go/no-go of §8 is still open.
+complete sequence's `staging to …` and `copy-back from …` lines). Steps 2–3: §12.
+
+## 12. Measured
+
+*2026-12-31, commit `525ecd7` plus the test below; concerns 300–303.*
+
+### 12.1 Setup
+
+`vmTests.x86_64-linux.peer-latency` (`nix/tests/peer-latency.nix`; `checks.*.vm-peer-latency`
+is its one-point smoke, 80 ms and 20 Mbit/s): the `vm-peers` fleet (home with `max-jobs = 0`,
+ekabuildd peers A and B over iroh, direct addresses, warm connections), every VM's eth1 egress
+shaped with `netem delay RTT/2 rate R`. So every link has the round-trip time RTT and R each
+way. The grid is RTT ∈ {0, 20, 80, 150} ms × R ∈ {20 Mbit/s, 1 Gbit/s} × mode ∈ {`sync`,
+`nosync`}. `nosync` restarts all three daemons with `EKABUILD_TEST_NO_CAS_SYNC`, so they run
+the complete sequence. Each point uses fresh path names. Workloads:
+
+- **W1**: the `vm-peers` pipeline (two fresh 32 MiB intermediates, A ↔ B). No base exists, so
+  `require_bases` keeps `CasSync` off in both modes. W1 in `sync` mode measures what offering
+  the feature costs: the repair session is handshaked alongside the main one.
+- **Peer bump**: 16 paths of 40 files (~48 KiB of base64 text each, 31 MiB of NAR) built on B
+  and fetched by A (`1.0`). Then their next version is built on B: one file in ten is
+  regenerated, the others get a new first line. A job on A fetches it while A holds `1.0`, by
+  `CasSync` (`sync`) or by `CasManifests` → `CasDeltas` → `CasFetchStream` (`nosync`). Every file
+  is below the chunking threshold (one chunk per file), so every file is new at the object level
+  and the transfer is all deltas plus the regenerated tenth.
+- **Stage bump**: the same shape added at home and staged to A for a job there (`1.0` by the
+  complete sequence, no base), then the next version: `CasStage` (`sync`) or `CasMissing` + push
+  + `CasAdoptPaths` (`nosync`).
+
+The test records the daemons' phase lines, the iptables bytes on the links and the job's
+`nix-build` wall clock. The full grid took 30 min.
+
+### 12.2 Results
+
+**Peer bump** (A's `fetched 16 paths …` line; MB on the A↔B link, both directions):
+
+| R | RTT | `CasSync` total | first entry | MB | complete total | manifests | deltas | data | adoption | MB | job wall, sync / complete |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| 20 Mbit/s | 0 | 7,260 ms | 18 | 17.6 | 2,800 ms | 28 | 1,267 | 1,048 | 449 | 2.67 | 7.9 / 3.4 s |
+| 20 Mbit/s | 20 | 6,800 | 35 | 16.2 | 5,480 | 59 | 3,699 | 1,098 | 503 | 2.67 | 8.0 / 8.9 |
+| 20 Mbit/s | 80 | 7,100 | 95 | 16.2 | 3,010 | 108 | 1,053 | 1,120 | 391 | 2.67 | 10.2 / 6.3 |
+| 20 Mbit/s | 150 | 7,460 | 166 | 16.3 | 4,700 | 185 | 2,019 | 1,261 | 584 | 2.67 | 12.7 / 10.4 |
+| 1 Gbit/s | 0 | 670 | 7 | 14.9 | 1,070 | 6 | 732 | 68 | 255 | 2.67 | 1.2 / 1.5 |
+| 1 Gbit/s | 20 | 1,040 | 65 | 14.9 | 1,480 | 27 | 878 | 116 | 370 | 2.67 | 2.2 / 2.7 |
+| 1 Gbit/s | 80 | 2,010 | 160 | 16.2 | 2,140 | 86 | 1,046 | 285 | 393 | 2.67 | 5.1 / 5.3 |
+| 1 Gbit/s | 150 | 2,920 | 209 | 14.9 | 3,130 | 157 | 1,476 | 521 | 362 | 2.67 | 8.1 / 8.8 |
+
+Both modes also spend the session setup before any of this: on a warm connection the worker
+handshake takes 3 RTT and the grant 1 RTT (247 + 85 ms at 80 ms; 458 + 155 ms at 150 ms).
+`CasSync` opens its two sessions in parallel, so that cost is the same. The complete sequence's
+`deltas` phase is mostly B computing 640 deltas two at a time (`COMPUTE_SLOTS`): 0.7–1.3 s at
+0 ms, up to 3.7 s in one noisy run. `CasDeltas` asked 640, applied 576, and the regenerated tenth
+went whole: 2.56 MB in all. **`CasSync` sent 14.4–17.0 MB, 5.6–6.6× more,** with only 180–252
+deltas (sender trailer: `16 based on 32 hints`). The cause is concern 301, a base-selection bug,
+not the design. Fixed, `CasSync` would plan the same deltas as `CasDeltas` (the planners are the
+same code). Because of it, `CasSync` is slower than the complete sequence at 20 Mbit/s and only
+slightly faster at 1 Gbit/s, where it also computes fewer deltas.
+
+**Stage bump** (home's debug lines; MB on the home↔A link):
+
+| R | RTT | `CasStage` stream + adoption | MB | complete: missing + push | adoption | MB | tiny staging (1 path, ~1.8 KB): `CasStage` / complete |
+|---|---|---|---|---|---|---|---|
+| 20 Mbit/s | 0 | 1,357 ms | 2.62 | 10,001 ms | 455 | 24.45 | 10 / 13 ms |
+| 20 Mbit/s | 20 | 1,378 | 2.62 | 10,093 | 437 | 24.46 | 32 / 78 |
+| 20 Mbit/s | 80 | 1,432 | 2.62 | 10,158 | 478 | 24.44 | 91 / 254 |
+| 20 Mbit/s | 150 | 1,955 | 2.62 | 10,321 | 729 | 24.44 | 160 / 480 |
+| 1 Gbit/s | 0 | 1,162 | 2.61 | 622 | 348 | 24.37 | 9 / 8 |
+| 1 Gbit/s | 20 | 1,362 | 2.61 | 877 | 397 | 24.70 | 29 / 71 |
+| 1 Gbit/s | 80 | 1,343 | 2.61 | 2,129 | 478 | 24.34 | 89 / 254 |
+| 1 Gbit/s | 150 | 1,995 | 2.61 | 3,835 | 584 | 24.34 | 163 / 463 |
+
+`CasStage` carries `delta.v1` records and the complete push does not, so its 9.4× fewer bytes
+come from deltas on push, not from the round trips (concern 302). For the same reason it is
+*slower* at 1 Gbit/s and low RTT: home computes 576 deltas one at a time per stream (~1.1 s),
+where pushing 23.6 MB takes 0.6 s. The tiny staging (one path, a few KB, which every job
+has) shows the round trips alone: 1 RTT for `CasStage` against 3 for the complete sequence
+(`CasMissing`, push, `CasAdoptPaths`).
+
+**W1** (fresh intermediates, the complete sequence in both modes): fetch totals with and
+without the feature agree within noise (80 ms, 20 Mbit/s: 15,280 vs 15,370 ms; 150 ms,
+1 Gbit/s: 6,610 vs 6,340 ms), so the parallel repair session costs nothing visible. The data
+phase is 94% (20 Mbit/s) to 81% (1 Gbit/s, 150 ms) of each fetch. Pipeline wall: 31–40 s at
+20 Mbit/s, 5.5–22 s at 1 Gbit/s.
+
+**Time to first build** (§8 step 3). The job whose inputs come from a peer cannot start before
+its fetch ends, so the fetch total above is a lower bound. Its `nix-build` wall (the "job wall"
+column) is an upper bound: it adds dispatch, the build (a few ms) and copy-back of its small
+output. The builder's own start time is recorded too (`ttfbMs` in `latency.json`), but it is
+measured against journald's receive time of the fetch's end line, and that lags by up to ~0.8 s
+(the start sometimes precedes the line). Treat it as indicative only. The column shows that
+**about 35–40 RTT of each job's wall is outside the fetch**: 3.0 s at 80 ms and 5.2 s at 150 ms
+(1 Gbit/s, sync), 0.55 s at 0 ms. That is ten to twenty times what `CasSync` can save. Where
+it goes (placement, grants, the build session, small stagings, copy-back, status) was not
+broken down (concern 300).
+
+### 12.3 Go / no-go
+
+§8's criterion: go if, at ≥ 50 ms, negotiation (round trips plus key-list bytes) is ≥ ~10% of
+staging wall time on either workload. Negotiation here means what the ops remove: 2 RTT per
+peer fetch (`CasManifests` and `CasDeltas` before `CasFetchStream`'s, which `CasSync` keeps)
+and 2 RTT per staging (`CasMissing`, and the separate `CasAdoptPaths`). The key lists are ~700
+keys (23 KB) per direction, about 9 ms at 20 Mbit/s: under 1% everywhere.
+
+| Workload | 80 ms, 20 Mbit/s | 80 ms, 1 Gbit/s | 150 ms, 20 Mbit/s | 150 ms, 1 Gbit/s |
+|---|---|---|---|---|
+| W1 peer fetch (2 RTT / complete fetch) | 1.0% | 4.0% | 1.9% | 4.7% |
+| Peer bump (2 RTT / complete fetch) | 5.3% | 7.5% | 6.4% | 9.6% |
+| Stage bump (2 RTT / complete staging) | 1.5% | 6.1% | 2.7% | 6.8% |
+| Tiny staging (measured: 1 − `CasStage` / complete) | 64% | 65% | 67% | 65% |
+
+**No-go** for both bulk workloads: below 10% at every point, at most 9.6% (bump, 150 ms,
+1 Gbit/s). The time goes, as §8 anticipated, to the data, to delta computation (1–1.5 s for
+576 small deltas, two at a time or one per stream), to adoption (0.3–0.7 s), to the session
+setup (4 RTT per fetch even on a warm connection) and to per-job orchestration (~35–40 RTT).
+The criterion is met only by small stagings, which save 2 RTT (160 ms at 80 ms), a small
+fraction of the per-job overhead.
+
+### 12.4 The skip-list fix, on paper
+
+Proposed: the sender streams the manifests first, then the objects. The receiver diffs the
+manifests against its whole CAS and sends a skip list back on the same bidirectional stream;
+the sender drops skipped objects not yet sent. Waste is at most one bandwidth-delay product,
+plus the receiver's diff time × R.
+
+- **It would not have helped the measured bump.** That workload wasted bytes on wrong bases and
+  missing deltas (concern 301). Every object `CasSync` sent was new to A (one chunk per file,
+  every file edited), so a skip list removes nothing. The base-selection fix brings `CasSync` to
+  the complete sequence's 2.56 MB.
+- **It bounds concern 269** (objects held outside the hinted bases, such as a one-byte edit of a
+  2 MiB file under another name). The BDP is 200 KB at 80 ms and 20 Mbit/s, which saves ~1.8 MB
+  or ~0.75 s there. It is 10 MB at 80 ms and 1 Gbit/s, larger than the 2 MiB, so it saves nothing,
+  but 2 MiB at 1 Gbit/s costs only 17 ms. Because BDP / R = RTT, the wasted time is at most ~1 RTT
+  whatever the transfer. A sync with the skip list is therefore never more than ~1 RTT worse than
+  ideal, and at least ~1 RTT better than the complete sequence.
+- **It would let `require_bases` go,** so fresh intermediates (W1) would sync too. By the table
+  above that saves 2 RTT: 1–4.7% of a W1 fetch.
+- **Costs**: up to one BDP of extra bytes per sync on metered uplinks (lease borrowers at
+  20 Mbit/s: 200 KB at 80 ms, 375 KB at 150 ms), a bidirectional exchange inside one
+  worker-protocol op (today every op is request, then response; concern 154's framing review
+  applies), and receiver diff work overlapping the stream.
+- **Net**: the gain is bounded by the same 2 RTT that the go/no-go above already found to be
+  under 10%. It is not worth the protocol change now.
+
+### 12.5 Recommendation
+
+**Keep the ops, after fixing concern 301; do not implement the skip-list fix; do not remove
+them.**
+
+- `CasSync` as it is today is a byte regression on version bumps (5.6–6.6× the complete
+  sequence's bytes, slower at 20 Mbit/s). The fix is small and inside the current design:
+  choose the base by trying every hinted candidate until files match, as `CasDeltas`' planner
+  does, and never offer or accept a `.drv` as the base of a non-`.drv` path. Until it is fixed,
+  `CasSync` should not be used for pulls (falling back costs nothing, see W1).
+- `CasStage` stays. Its 2 RTT matter for the small stagings every job has, and today it is the
+  only staging path with deltas (concern 302). Its serial delta computation makes it slower than
+  the complete push on fast, close links (1 Gbit/s, ≤ 20 ms). Computing deltas `COMPUTE_SLOTS`
+  at a time, or skipping deltas when the raw bytes are cheap at the link's rate, would fix that.
+- The next latency work is not negotiation. In order of measured size: per-job orchestration
+  (~35–40 RTT outside the transfer; break it down first), the session setup (4 RTT per peer fetch
+  on a warm connection; §5's "keep a handshaked idle stream" saves twice what `CasSync` does),
+  delta computation parallelism, and adoption.
+- The fault tests do not cover the new path (concern 303): `vm-peer-faults`' E2 cuts never ran a
+  `CasSync` stream (its paths are fresh, so `require_bases` falls back).
 
