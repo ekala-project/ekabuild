@@ -114,7 +114,30 @@ async fn start_minio(bin: &Path) -> Minio {
 }
 
 /// A signed PUT (bucket creation or object upload) with our signer.
+///
+/// MinIO's `/minio/health/ready` can answer before its object layer is up:
+/// the first PUT then gets 503 `XMinioServerNotInitialized` (concern 392).
+/// A 503 is retried, re-signed, for up to 30 s.
 async fn put(client: &reqwest::Client, url: &str, body: Vec<u8>) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        match try_put(client, url, body.clone()).await {
+            Ok(()) => return,
+            Err(e)
+                if e.0 == reqwest::StatusCode::SERVICE_UNAVAILABLE && Instant::now() < deadline =>
+            {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            Err(e) => panic!("PUT {url}: {}: {:?}", e.0, e.1),
+        }
+    }
+}
+
+async fn try_put(
+    client: &reqwest::Client,
+    url: &str,
+    body: Vec<u8>,
+) -> Result<(), (reqwest::StatusCode, String)> {
     let url = Url::parse(url).unwrap();
     let date = sigv4::amz_date(SystemTime::now());
     let hash = sigv4::sha256_hex(&body);
@@ -144,11 +167,11 @@ async fn put(client: &reqwest::Client, url: &str, body: Vec<u8>) {
     }
     let resp = req.send().await.unwrap();
     let status = resp.status();
-    assert!(
-        status.is_success(),
-        "PUT {url}: {status}: {:?}",
-        resp.text().await
-    );
+    if status.is_success() {
+        Ok(())
+    } else {
+        Err((status, resp.text().await.unwrap_or_default()))
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
