@@ -71,3 +71,25 @@
 | `ekabuild-wire` | Gains async server-side session machinery: the handshake, op request and response codecs for every op above, the stderr logger, and error framing |
 | `ekabuildd` | Acceptor, trust, session dispatch, op handlers over `ekabuild-store`, CLI |
 | `conformance/` + `nix/` | Nix package for `ekabuildd`, the shim backend switch, `overrides.sh` (`doClearStore` restarts the daemon), a runner comparing outcomes to `expectations.toml` |
+
+## GC additions (Decision 42 (j))
+
+Post-beta additions to the M2b garbage collector. Each is a daemon-wide setting (clients
+cannot override it). With the defaults, every answer a client sees (`nix-store --gc` output,
+`--print-dead`/`--print-live`, `--max-freed`, `bytesFreed`) is upstream's.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `gc-trash` | `true` | A deleting GC renames dead paths into `<ekabuild state>/gc-trash` and unlinks them in the background once `gc.lock` is released (concern 430, `ekabuild_gc::trash`). |
+
+**Trash.** The store first deletes the path's row (as before), then one `rename(2)` moves the
+tree out of the store dir; a path is never valid without its tree, and nothing in the trash
+has a row. The trash must be on the store dir's file system (`st_dev`), else trees are deleted
+in place. Bytes freed are upstream's `deletePath` estimate over the moved tree, with the links
+the run already moved subtracted from each multiply linked file's link count, which gives
+exactly upstream's sequential total; the `.links` cleanup uses the same adjustment, so its
+lines are upstream's. The next deleting run (and an auto-GC, before it measures free space)
+waits until the trash is empty. A crash leaves at most entries in the trash, unlinked at the
+next start, also in guest mode. In guest mode ekabuildd runs no GC; the trash lives in its own
+state dir, which a C++ GC never reads.
+

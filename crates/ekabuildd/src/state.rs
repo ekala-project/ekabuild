@@ -58,6 +58,9 @@ pub(crate) struct Daemon {
     pub(crate) reservations: std::sync::OnceLock<Option<Arc<crate::reserve::Reservations>>>,
     /// `ignore-gc-delete-failure` of the served store's URI (concern 253).
     pub(crate) ignore_gc_delete_failure: bool,
+    /// The GC trash (`gc-trash`, Decision 42 (j)): `None` when off, in
+    /// guest mode, or on another file system than the store dir.
+    pub(crate) gc_trash: Option<Arc<ekabuild_gc::Trash>>,
     path_locks: Arc<PathLocks>,
     spool_seq: AtomicU64,
 }
@@ -149,6 +152,30 @@ fn publish_temp_roots_to_cpp(registry: &TempRootRegistry, layout: &GcLayout) {
     registry.publish_to_cpp(cpp);
 }
 
+/// The GC trash of `store` (`<ekabuild state>/gc-trash`): opened with
+/// `gc-trash` outside guest mode. Whatever a crash left in it is unlinked
+/// in the background now, also when the setting was turned off since.
+fn open_gc_trash(
+    store: &Store,
+    settings: &DaemonSettings,
+    store_dir_path: &std::path::Path,
+) -> Option<Arc<ekabuild_gc::Trash>> {
+    let dir = store.state_dir().join("gc-trash");
+    let wanted = settings.gc_trash && store.mode() != StoreMode::Guest;
+    if !wanted && !dir.exists() {
+        return None;
+    }
+    let trash = match ekabuild_gc::Trash::open(&dir, store_dir_path) {
+        Ok(t) => t?,
+        Err(e) => {
+            tracing::warn!("cannot open the GC trash '{}': {e}", dir.display());
+            return None;
+        }
+    };
+    trash.empty_in_background();
+    wanted.then_some(trash)
+}
+
 impl Daemon {
     pub(crate) fn new(
         store: Store,
@@ -179,6 +206,7 @@ impl Daemon {
         if store.mode() == StoreMode::Guest {
             publish_temp_roots_to_cpp(&temp_roots, &gc_layout);
         }
+        let gc_trash = open_gc_trash(&store, &settings, &store_dir_path);
         Self {
             store,
             paths,
@@ -199,6 +227,7 @@ impl Daemon {
             uid_broker: std::sync::OnceLock::new(),
             reservations: std::sync::OnceLock::new(),
             ignore_gc_delete_failure: false,
+            gc_trash,
             path_locks: Arc::default(),
             spool_seq: AtomicU64::new(0),
         }

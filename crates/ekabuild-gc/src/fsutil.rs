@@ -131,6 +131,18 @@ pub struct LinksStats {
 /// with link count 1. Freed bytes are not counted (the deletions already
 /// were). A missing directory is fine (upstream always has one).
 pub fn clean_links_dir(links_dir: &Path) -> io::Result<LinksStats> {
+    clean_links_dir_adjusted(links_dir, &crate::trash::MovedLinks::new())
+}
+
+/// [`clean_links_dir`] after a run that moved dead paths to the
+/// [`crate::trash::Trash`] instead of unlinking them: each entry's link
+/// count is taken less the links of it the run moved, which is what
+/// upstream sees after unlinking the same paths. An entry left with one
+/// link is used by the trash only and is unlinked.
+pub fn clean_links_dir_adjusted(
+    links_dir: &Path,
+    moved: &crate::trash::MovedLinks,
+) -> io::Result<LinksStats> {
     let entries = match fs::read_dir(links_dir) {
         Ok(e) => e,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(LinksStats::default()),
@@ -141,9 +153,11 @@ pub fn clean_links_dir(links_dir: &Path) -> io::Result<LinksStats> {
     for entry in entries {
         let path: PathBuf = entry?.path();
         let st = fs::symlink_metadata(&path)?;
-        if st.nlink() != 1 {
+        let gone = moved.get(&(st.dev(), st.ino())).copied().unwrap_or(0);
+        let nlink = st.nlink().saturating_sub(gone);
+        if nlink != 1 {
             actual += st.size() as i64;
-            unshared += (st.nlink() as i64 - 1) * st.size() as i64;
+            unshared += (nlink as i64 - 1) * st.size() as i64;
             continue;
         }
         crate::client_log!(

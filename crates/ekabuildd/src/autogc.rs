@@ -21,6 +21,11 @@
 //! bytes`), one at a time. A failed run leaves the last "free after GC"
 //! unchanged.
 //!
+//! With `gc-trash` the run's dead paths are unlinked before the run
+//! counts as finished (unlike an explicit GC, which replies first), so the
+//! free space measured after it and the adds waiting for it see the
+//! freed bytes.
+//!
 //! Divergences: the daemon is one process, so the check state is
 //! daemon-wide, not per client connection; the thresholds are the
 //! session's settings (a trusted client may override them, as upstream's
@@ -269,7 +274,13 @@ fn collect(d: &Daemon, s: &DaemonSettings, max_freed: u64) -> bool {
         ignore_liveness: false,
         max_freed,
     };
-    match crate::gc::collect_garbage(d, s, opts) {
+    let r = crate::gc::collect_garbage(d, s, opts);
+    // The run is for free space: its trash (`gc-trash`) is unlinked before
+    // the free space after it is measured and the waiting adds go on.
+    if let Some(t) = &d.gc_trash {
+        t.wait_idle();
+    }
+    match r {
         Ok((r, cas)) => {
             tracing::info!(
                 "auto-GC deleted {} paths, freeing {} bytes",

@@ -50,6 +50,12 @@ C++ daemon give identical outputs apart from upstream's own non-determinism.
   arguments and environment, the build directories, the store and the outputs; the program
   prints `"\2\n"` once set up, then its output is the build log and its exit status the
   builder's. Without the feature such a build fails with upstream's error.
+- **GC trash with background unlink** (`gc-trash`, default `true`; Decision 42 (j), concern
+  430): a deleting GC renames each dead path into `<ekabuild state>/gc-trash` (same file
+  system as the store, else it deletes in place) after invalidating it, releases `gc.lock`,
+  replies, and unlinks the trash in parallel in the background. `bytesFreed`, the
+  `.links` cleanup and every output line are upstream's; leftovers of a crash are unlinked at
+  start; an auto-GC waits for its trash before it measures free space.
 - **`QueryReferrers` of a path that is not valid** returns an empty set, as the C++ daemon
   (`LocalStore::queryReferrers` does no validity check), instead of failing with "path '…'
   is not valid" (concern 280).

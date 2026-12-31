@@ -23,6 +23,9 @@
 //!   implementing [`GcStore`].
 //! - [`fsutil`]: `gc.lock`, upstream's `deletePath` byte accounting, the
 //!   `tmp-*` lock rule and `.links` cleanup, for store backends to reuse.
+//! - [`Trash`]: dead paths renamed out of the store dir and unlinked in
+//!   the background after the run (Decision 42 (j)), with upstream's byte
+//!   accounting.
 //!
 //! # Semantics
 //!
@@ -110,6 +113,7 @@ pub mod registry;
 pub mod roots;
 pub mod socket;
 pub mod temproots;
+pub mod trash;
 
 pub use collect::{
     AliveReason, CppInterop, GarbageCollector, GcAction, GcObserver, GcOptions, GcPathInfo,
@@ -120,3 +124,4 @@ pub use registry::{CppTempRoots, GcEpoch, TempRootHold, TempRootRegistry, TempRo
 pub use roots::{CENSORED, GcLayout, PathValidity, Roots, RuntimeRoots};
 pub use socket::GcSocketServer;
 pub use temproots::{StaleTempRoots, TempRootsClient, find_temp_roots};
+pub use trash::Trash;

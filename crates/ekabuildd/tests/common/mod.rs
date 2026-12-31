@@ -166,6 +166,16 @@ impl Daemon {
         child
     }
 
+    /// Kill the daemon with `SIGKILL` (a crash) and start it again on the
+    /// same store and state, with `flags`.
+    pub fn crash_and_restart(&mut self, flags: &[&str]) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let root = self.root();
+        let _ = std::fs::remove_file(&self.socket);
+        self.child = Self::spawn(&root, &self.socket, flags, &[]);
+    }
+
     pub fn root(&self) -> PathBuf {
         self.dir.path().canonicalize().unwrap()
     }
