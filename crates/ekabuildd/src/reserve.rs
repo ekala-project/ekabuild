@@ -42,6 +42,8 @@ use ekabuild_wire::worker::Op;
 use tokio::sync::Notify;
 use tokio::time::Instant;
 
+use ekabuild_core::StorePath;
+
 use crate::peer_auth::PeerSession;
 use crate::state::{Daemon, lock, op_err};
 
@@ -75,6 +77,9 @@ pub(crate) struct Reservations {
     origin: Instant,
     changed: Notify,
     ttl: Duration,
+    /// The derivations each held reservation's build request targets
+    /// (by token id), for `QueryActiveBuilds` (concern 228).
+    running: Mutex<std::collections::BTreeMap<u64, Vec<StorePath>>>,
 }
 
 impl Reservations {
@@ -110,6 +115,7 @@ impl Reservations {
             origin: Instant::now(),
             changed: Notify::new(),
             ttl: Duration::from_secs(d.settings.peer.reserve_ttl.max(1)),
+            running: Mutex::new(std::collections::BTreeMap::new()),
         }
     }
 
@@ -263,8 +269,72 @@ pub(crate) struct Held {
     token: Token,
 }
 
+impl Held {
+    /// The build request this reservation admitted targets `drvs`: shown
+    /// on their `QueryActiveBuilds` entries until it is released
+    /// (concern 228).
+    pub(crate) fn attach(self, drvs: Vec<StorePath>) -> Self {
+        if !drvs.is_empty() {
+            lock(&self.res.running).insert(self.token.id, drvs);
+        }
+        self
+    }
+}
+
+/// The reservation and grant state of the builds running under one, by
+/// derivation, as extra keys of Determinate's `ActiveBuildInfo`
+/// (`QueryActiveBuilds`, concern 228; `docs/m7-design.md` §5.2
+/// "Visibility"): the reserving orchestrator, the reservation's state, and
+/// that orchestrator's weight and share of this builder (its granted,
+/// bound and queued reservations and its dominant share). Empty when
+/// reservations are off. Determinate's parser reads its keys with
+/// `json::at` and ignores others, so the object stays compatible.
+pub(crate) fn active_reservations(
+    d: &Arc<Daemon>,
+) -> std::collections::BTreeMap<StorePath, serde_json::Value> {
+    let mut out = std::collections::BTreeMap::new();
+    let Some(res) = table(d) else {
+        return out;
+    };
+    let running = lock(&res.running).clone();
+    if running.is_empty() {
+        return out;
+    }
+    let t = lock(&res.table);
+    let shares = t.shares();
+    let epoch = t.epoch();
+    for (id, drvs) in running {
+        let token = Token { epoch, id };
+        let Some(orch) = t.owner(token).map(str::to_owned) else {
+            continue;
+        };
+        let state = match t.peek(token) {
+            Ok(State::Bound) => "bound",
+            Ok(State::Granted { .. }) => "granted",
+            Ok(State::Queued { .. }) => "queued",
+            Err(_) => continue,
+        };
+        let share = shares.iter().find(|s| s.orchestrator == orch);
+        let v = serde_json::json!({
+            "token": format!("{epoch:x}-{id}"),
+            "orchestrator": orch,
+            "state": state,
+            "weight": share.map(|s| s.weight),
+            "granted": share.map(|s| s.granted),
+            "bound": share.map(|s| s.bound),
+            "queued": share.map(|s| s.queued),
+            "dominantShare": share.map(|s| s.dominant),
+        });
+        for drv in drvs {
+            out.insert(drv, v.clone());
+        }
+    }
+    out
+}
+
 impl Drop for Held {
     fn drop(&mut self) {
+        lock(&self.res.running).remove(&self.token.id);
         let t = self.token;
         self.res.with(&self.daemon, |q, now| q.release(t, now));
         self.res.changed.notify_waiters();
@@ -518,5 +588,58 @@ mod tests {
         }
         assert_eq!(orchestrator(None, ""), "local");
         assert_eq!(orchestrator(None, "home"), "home");
+    }
+
+    /// Concern 228: a build running under a reservation shows it, and its
+    /// orchestrator's share, as an extra `reservation` key of its
+    /// `QueryActiveBuilds` entry, until the reservation is released; off,
+    /// there is none.
+    #[tokio::test]
+    async fn active_builds_show_their_reservation() {
+        let dir = tempfile::tempdir().unwrap();
+        let off = crate::trees::tests::daemon(&dir.path().join("off"), "");
+        assert!(active_reservations(&off).is_empty());
+
+        let d = crate::trees::tests::daemon_with(&dir.path().join("on"), "", |s| {
+            s.set("peer-reservations", "on").unwrap();
+            s.set("peer-share", "orch-a=2").unwrap();
+            s.set("max-jobs", "2").unwrap();
+        });
+        let res = Arc::clone(table(&d).unwrap());
+        let drv = StorePath::from_base_name("ffffffffffffffffffffffffffffffff-x.drv").unwrap();
+        let t = res
+            .with(&d, |q, now| {
+                let (t, _) =
+                    q.reserve_unstated("orch-a", Demand::default(), DEFAULT_EST, res.ttl, now)?;
+                q.bind_when_granted(t, now).map(|_| t)
+            })
+            .unwrap();
+        let held = Held {
+            res: Arc::clone(&res),
+            daemon: Arc::clone(&d),
+            token: t,
+        }
+        .attach(vec![drv.clone()]);
+        let shown = active_reservations(&d);
+        let r = &shown[&drv];
+        assert_eq!(r["orchestrator"], "orch-a");
+        assert_eq!(r["state"], "bound");
+        assert_eq!(r["token"], format!("{:x}-{}", t.epoch, t.id));
+        assert!((r["weight"].as_f64().unwrap() - 2.0).abs() < 1e-9, "{r}");
+        assert_eq!(
+            (r["granted"].as_u64(), r["bound"].as_u64()),
+            (Some(0), Some(1))
+        );
+        assert_eq!(r["queued"], 0);
+        assert!(r["dominantShare"].as_f64().unwrap() > 0.0, "{r}");
+        // A plain object: Determinate's `ActiveBuildInfo` parser reads its
+        // own keys with `json::at` and ignores this one.
+        assert!(r.is_object());
+        drop(held);
+        assert!(active_reservations(&d).is_empty());
+        // The whole reply stays an array of builds (none run here).
+        let v: serde_json::Value =
+            serde_json::from_str(&crate::build_ops::active_builds_json(&d)).unwrap();
+        assert!(v.as_array().unwrap().is_empty());
     }
 }

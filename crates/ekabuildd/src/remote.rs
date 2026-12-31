@@ -76,6 +76,8 @@ pub(crate) struct ActiveRemote {
     pub(crate) drv_path: StorePath,
     pub(crate) machine: String,
     pub(crate) start_time: i64,
+    /// The builder's grant the build was placed with (late binding).
+    pub(crate) reservation: Option<ekabuild_sched::place::reserve::Token>,
 }
 
 type Active = Arc<Mutex<BTreeMap<u64, ActiveRemote>>>;
@@ -895,6 +897,7 @@ impl Executor for Tracked {
                 drv_path: job.drv_path.clone(),
                 machine: self.uri.clone(),
                 start_time: unix_now(),
+                reservation: job.reservation,
             },
         );
         let guard = ActiveGuard {

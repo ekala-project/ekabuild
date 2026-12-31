@@ -770,7 +770,10 @@ impl OpHandler for Session {
     async fn build_paths(&mut self, cx: &OpContext, req: BuildPathsRequest) -> OpResult<()> {
         let targets = build_ops::path_targets(&req.paths);
         let slot = self.lease_slot().await?;
-        let reserved = self.reservation().await;
+        let reserved = self
+            .reservation()
+            .await
+            .map(|h| h.attach(build_ops::target_drvs(&targets)));
         let results = build_ops::run(
             &self.request_cx(),
             cx,
@@ -1090,7 +1093,10 @@ impl OpHandler for Session {
         })
         .await?;
         let slot = self.lease_slot().await?;
-        let reserved = self.reservation().await;
+        let reserved = self
+            .reservation()
+            .await
+            .map(|h| h.attach(build_ops::target_drvs(std::slice::from_ref(&target))));
         let results = build_ops::run(
             &self.request_cx(),
             cx,
@@ -1302,7 +1308,10 @@ impl OpHandler for Session {
     ) -> OpResult<Vec<KeyedBuildResult>> {
         let targets = build_ops::path_targets(&req.paths);
         let slot = self.lease_slot().await?;
-        let reserved = self.reservation().await;
+        let reserved = self
+            .reservation()
+            .await
+            .map(|h| h.attach(build_ops::target_drvs(&targets)));
         let results = build_ops::run(
             &self.request_cx(),
             cx,
