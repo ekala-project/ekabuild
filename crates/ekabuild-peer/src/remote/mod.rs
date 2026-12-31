@@ -234,6 +234,10 @@ pub struct RemoteSettings {
     /// bucket, shared by every machine, for all bytes home sends on its
     /// connections to them (staging, requests); unlimited without one.
     pub upload_bucket: crate::bandwidth::SharedBucket,
+    /// Whether an `ekabuild://` machine takes part in direct peer-to-peer
+    /// fetches (`docs/m6-design.md` §4.2): `false` for a dial-in builder,
+    /// which does not listen (`docs/m8-dialin-design.md` §2).
+    pub direct_fetch: bool,
 }
 
 impl Default for RemoteSettings {
@@ -249,6 +253,7 @@ impl Default for RemoteSettings {
             reservations: false,
             reserve_ttl: Duration::from_secs(10),
             upload_bucket: crate::bandwidth::SharedBucket::default(),
+            direct_fetch: true,
         }
     }
 }
@@ -597,7 +602,7 @@ impl RemoteMachine {
     /// `docs/m6-design.md` §4.2).
     pub fn peer_target(&self) -> Option<crate::iroh::PeerTarget> {
         match &self.0.endpoint.transport {
-            Transport::Iroh { target, .. } => Some(target.clone()),
+            Transport::Iroh { target, .. } if self.0.settings.direct_fetch => Some(target.clone()),
             _ => None,
         }
     }
@@ -853,7 +858,9 @@ impl Core {
     /// from other peers: home has a granter to authorise it.
     fn peer_node(&self) -> Option<String> {
         match &self.endpoint.transport {
-            Transport::Iroh { target, .. } if self.relays.granter().is_some() => {
+            Transport::Iroh { target, .. }
+                if self.settings.direct_fetch && self.relays.granter().is_some() =>
+            {
                 Some(target.node.to_string())
             }
             _ => None,

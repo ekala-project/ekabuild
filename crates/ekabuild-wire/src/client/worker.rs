@@ -826,6 +826,8 @@ where
                 | Op::LeaseRedeem
                 | Op::LeaseStatus
                 | Op::LeaseAdmin
+                | Op::DialinJoin
+                | Op::DialinAdmin
         ) {
             if !self.has_peer() {
                 return Err(self.unsupported(op.name(), "needs the ekabuild-peer-1 feature"));

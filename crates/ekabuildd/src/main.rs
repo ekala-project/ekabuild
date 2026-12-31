@@ -24,6 +24,7 @@ mod cas_sync;
 mod cli;
 mod cold;
 mod compactor;
+mod dialin;
 mod drv;
 mod gc;
 mod grpc;

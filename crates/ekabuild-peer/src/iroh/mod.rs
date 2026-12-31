@@ -18,6 +18,7 @@ mod endpoint;
 
 pub use self::accept::{
     Admit, AllowList, HandshakeLimiter, HandshakeSource, PeerStream, StreamHandler, accept_loop,
+    serve_connection,
 };
 pub use self::connect::{ConnectInit, IrohConnector, PeerTarget};
 pub use self::endpoint::{

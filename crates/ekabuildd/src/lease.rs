@@ -38,7 +38,7 @@
 //!
 //! **Borrower.** `ekabuild lease accept <ticket>` redeems the ticket and
 //! adds executor `lease:<id>` to the [`ExecutorSet`](ekabuild_sched::ExecutorSet)
-//! (`crate::remote::RemoteBuilders::add_lease`), persisted until the lease
+//! (`crate::remote::RemoteBuilders::add_dynamic`), persisted until the lease
 //! ends. Its class is `verified` by default (Decision 7): outputs are
 //! imported only when a second machine agrees; `--trust trusted` pins the
 //! lender's signing key (from the ticket or `--key`) as its `builder-keys`;
@@ -706,7 +706,10 @@ async fn issue(d: &Arc<Daemon>, req: AdminRequest) -> Result<serde_json::Value, 
 
 /// The direct addresses to put in a ticket: `explicit`, else the
 /// endpoint's (its bound sockets that are not wildcards first).
-fn ticket_addrs(ep: &Endpoint, explicit: &[String]) -> Result<Vec<std::net::SocketAddr>, String> {
+pub(crate) fn ticket_addrs(
+    ep: &Endpoint,
+    explicit: &[String],
+) -> Result<Vec<std::net::SocketAddr>, String> {
     if !explicit.is_empty() {
         return explicit
             .iter()
@@ -1364,20 +1367,27 @@ fn add_borrowed(
         connector: connector.clone(),
     });
     let gate = Arc::clone(&b);
-    d.builds().remotes.add_lease(crate::remote::LeaseMachine {
-        id: r.id.clone(),
-        target,
-        connector,
-        systems: terms.systems.iter().cloned().collect(),
-        features: terms.features.iter().cloned().collect(),
-        jobs: terms.jobs,
-        speed,
-        trust,
-        keys: terms.keys,
-        // ekapkgs's lender holds at most 2·jobs + 2 sessions.
-        transfer_connections: (kind == 1).then_some(1),
-        gate: Arc::new(move |job: &JobShape| gate.placeable(job)),
-    })?;
+    d.builds().remotes.add_dynamic(
+        crate::remote::DynamicMachine {
+            kind: crate::remote::DynamicKind::Lease,
+            id: r.id.clone(),
+            target,
+            connector,
+            systems: terms.systems.iter().cloned().collect(),
+            features: terms.features.iter().cloned().collect(),
+            mandatory_features: std::collections::BTreeSet::new(),
+            jobs: terms.jobs,
+            speed,
+            trust,
+            keys: terms.keys,
+            // ekapkgs's lender holds at most 2·jobs + 2 sessions.
+            transfer_connections: (kind == 1).then_some(1),
+            gate: Arc::new(move |job: &JobShape| gate.placeable(job)),
+            direct_fetch: true,
+            extra: None,
+        },
+        false,
+    )?;
     d.mesh
         .leases
         .borrowed
@@ -1406,7 +1416,9 @@ fn set_borrowed(d: &Arc<Daemon>, b: &Borrowed, state: LeaseState) {
         tracing::warn!("persisting borrowed lease {}: {e}", b.id);
     }
     if state.ended() {
-        d.builds().remotes.remove_lease(&b.id);
+        d.builds()
+            .remotes
+            .remove_dynamic(crate::remote::DynamicKind::Lease, &b.id);
     }
     tracing::info!("borrowed lease {} is {}", b.id, state.as_str());
 }

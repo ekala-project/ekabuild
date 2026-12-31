@@ -7,18 +7,21 @@
 //!               INSTALLABLE...
 //! ekabuild machines [--json] [--state-dir DIR]
 //! ekabuild lease issue|accept|list|revoke|drain …
+//! ekabuild dialin token issue|list|revoke …, dialin join|leave|status …
 //! ekabuild add-tree [--name NAME] [--mode nar|git|flat] [--hash-algo ALGO] [--json] PATH
 //! ekabuild rollback --to-nix [--state-dir DIR] [--nix-state-dir DIR] [--dry-run]
 //! ```
 //!
 //! See [`push`] and `docs/m4-design.md` §4; [`machines`] and
-//! `docs/m5-design.md` §7; [`lease`] and `docs/m6-design.md` §3;
+//! `docs/m5-design.md` §7; [`lease`] and `docs/m6-design.md` §3; [`dialin`]
+//! and `docs/m8-dialin-design.md`;
 //! [`trees`] (experimental) and `docs/m7-design.md` §7; [`rollback`] and
 //! `docs/release-readiness.md` §4.3.
 
 mod client;
 mod decompose;
 mod deltas;
+mod dialin;
 mod error;
 mod journal;
 mod lease;
@@ -70,6 +73,10 @@ store directory ($NIX_STORE_DIR, default /nix/store; DIR/nix/store with \
     /// Lend build slots to another ekabuildd, or borrow them (tickets).
     #[command(subcommand)]
     Lease(lease::LeaseCommand),
+    /// Dial-in builders: join tokens on the orchestrator; join and leave
+    /// on a builder.
+    #[command(subcommand)]
+    Dialin(dialin::DialinCommand),
     /// Add a file system tree, sending only the objects the daemon lacks
     /// (experimental: needs an ekabuildd with `experimental-features =
     /// ekabuild-trees`).
@@ -294,6 +301,29 @@ fn main() -> ExitCode {
             };
             let socket = PathBuf::from(daemon_socket());
             return match rt.block_on(lease::run(&socket, cmd)) {
+                Ok(s) => {
+                    print!("{s}");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
+        Command::Dialin(cmd) => {
+            let rt = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let socket = PathBuf::from(daemon_socket());
+            return match rt.block_on(dialin::run(&socket, cmd)) {
                 Ok(s) => {
                     print!("{s}");
                     ExitCode::SUCCESS

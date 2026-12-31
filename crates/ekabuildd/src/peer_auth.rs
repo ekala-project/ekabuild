@@ -22,7 +22,7 @@
 //!
 //! | Need | Operations |
 //! |---|---|
-//! | any role | `SetOptions`, `SyncWithGC`, `PeerHello`, `Ping`, `PeerGrant` |
+//! | any role | `SetOptions`, `SyncWithGC`, `PeerHello`, `Ping`, `PeerGrant`, `LeaseRedeem`, `LeaseStatus`, `DialinJoin` |
 //! | `build` or `serve` | path metadata (`IsValidPath`, `QueryPathInfo`, `QueryValidPaths`, …), `QueryMissing`, `NarFromPath`, `AddTempRoot(s)`, `CasMissing` |
 //! | `build` | `AddToStore`, `AddTextToStore`, `AddToStoreNar`, `AddMultipleToStore`, `BuildPaths`, `BuildPathsWithResults`, `BuildDerivation`, `EnsurePath`, `RegisterDrvOutput`, `CasPushPack`, `CasPushStream`, `CasAdoptPaths`, `CasStage` |
 //! | `serve` | `QueryAllValidPaths`, `CasManifests`, `CasFetch`, `CasFetchStream`, `CasDeltas`, `CasSync`, `InventorySince`, `InventoryWatch` |
@@ -81,9 +81,8 @@ pub(crate) enum Need {
 pub(crate) fn need(op: Op) -> Need {
     use Op::*;
     match op {
-        SetOptions | SyncWithGC | PeerHello | Ping | PeerGrant | LeaseRedeem | LeaseStatus => {
-            Need::Any
-        }
+        SetOptions | SyncWithGC | PeerHello | Ping | PeerGrant | LeaseRedeem | LeaseStatus
+        | DialinJoin => Need::Any,
         PeerFetch => Need::Orchestrate,
         IsValidPath
         | QueryReferrers
@@ -127,7 +126,9 @@ pub(crate) fn need(op: Op) -> Need {
         AddIndirectRoot | AddPermRoot | FindRoots | CollectGarbage | OptimiseStore
         | VerifyStore | AddSignatures | AddBuildLog | QueryActiveBuilds | SubmitOutput
         | AddToStoreScanning | HasSubstitutes | QueryPathHash | QueryReferences | ExportPath
-        | QueryFailedPaths | ClearFailedPaths | ImportPaths | LeaseAdmin => Need::Never,
+        | QueryFailedPaths | ClearFailedPaths | ImportPaths | LeaseAdmin | DialinAdmin => {
+            Need::Never
+        }
         // Experimental tree uploads are for socket clients (M7f WP17).
         TreesMissing | TreesPush | TreesAdd => Need::Never,
     }
@@ -209,6 +210,7 @@ impl PeerRegistry {
             mine: AtomicU64::new(0),
             grant: Mutex::new(None),
             lent: std::sync::OnceLock::new(),
+            conn: std::sync::OnceLock::new(),
             _permit: permit,
         }))
     }
@@ -318,6 +320,9 @@ pub(crate) struct PeerSession {
     grant: Mutex<Option<Arc<GrantScope>>>,
     /// The lease this session's node redeemed (M6b, [`crate::lease`]).
     lent: std::sync::OnceLock<Arc<crate::lease::Lent>>,
+    /// The iroh connection the session arrived on (a dial-in builder's
+    /// join keeps it, `crate::dialin`).
+    conn: std::sync::OnceLock<iroh::endpoint::Connection>,
     _permit: tokio::sync::OwnedSemaphorePermit,
 }
 
@@ -340,6 +345,16 @@ impl PeerSession {
     /// The lease the session works under, if any.
     pub(crate) fn lent(&self) -> Option<&Arc<crate::lease::Lent>> {
         self.lent.get()
+    }
+
+    /// The connection the session arrived on.
+    pub(crate) fn conn(&self) -> Option<&iroh::endpoint::Connection> {
+        self.conn.get()
+    }
+
+    /// Record the connection the session arrived on.
+    pub(crate) fn set_conn(&self, c: iroh::endpoint::Connection) {
+        let _ = self.conn.set(c);
     }
 
     /// Bind the session to its node's lease.

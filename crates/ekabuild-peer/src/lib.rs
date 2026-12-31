@@ -11,12 +11,16 @@
 //!
 //! [`lease`] is the M6b lease executor's protocol side (§3): `ekalease2`
 //! and ekapkgs `ekalease1` tickets, redemption, limits and drain.
+//!
+//! [`dialin`] is the dial-in builders' protocol side
+//! (`docs/m8-dialin-design.md`): join tokens and the `DialinJoin` bodies.
 
 // The dev shell's nightly (1.100) overflows the default limit (128) proving
 // the remote executor's boxed futures `Send`; stable 1.98 does not.
 #![recursion_limit = "256"]
 
 pub mod bandwidth;
+pub mod dialin;
 pub mod iroh;
 pub mod lease;
 pub mod remote;

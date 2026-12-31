@@ -235,7 +235,9 @@ pub fn op_info(op: Op) -> OpInfo {
         | Op::PeerFetch
         | Op::LeaseRedeem
         | Op::LeaseStatus
-        | Op::LeaseAdmin => {
+        | Op::LeaseAdmin
+        | Op::DialinJoin
+        | Op::DialinAdmin => {
             info.feature = Some(FEATURE_EKABUILD_PEER);
             info.trust = TrustRequirement::TrustedRecoverable;
             info.input = InputStream::Framed;
@@ -1252,6 +1254,8 @@ impl Request {
             | Op::LeaseRedeem
             | Op::LeaseStatus
             | Op::LeaseAdmin
+            | Op::DialinJoin
+            | Op::DialinAdmin
             | Op::TreesMissing
             | Op::TreesPush
             | Op::TreesAdd
@@ -1574,6 +1578,8 @@ impl Response {
             | Op::LeaseRedeem
             | Op::LeaseStatus
             | Op::LeaseAdmin
+            | Op::DialinJoin
+            | Op::DialinAdmin
             | Op::TreesMissing
             | Op::TreesPush
             | Op::TreesAdd
@@ -1776,6 +1782,8 @@ async fn read_response_raw<R: AsyncRead + Unpin + ?Sized>(
         | Op::LeaseRedeem
         | Op::LeaseStatus
         | Op::LeaseAdmin
+        | Op::DialinJoin
+        | Op::DialinAdmin
         | Op::TreesMissing
         | Op::TreesPush
         | Op::TreesAdd

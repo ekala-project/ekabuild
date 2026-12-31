@@ -554,6 +554,18 @@ async fn run_socket(
             }
         }
     }
+    // A dial-in builder drains first (ASG scale-in, `systemctl stop`):
+    // the orchestrator's running builds here finish, nothing new comes,
+    // then it leaves (`docs/m8-dialin-design.md` §4). The daemon keeps
+    // serving meanwhile; a second signal stops at once.
+    if !args.stdio_server && daemon.mesh.dialin.joined() {
+        eprintln!("ekabuildd: leaving the orchestrator (signal again to stop now)");
+        tokio::select! {
+            _ = crate::dialin::leave(&daemon) => {}
+            _ = term.recv() => eprintln!("ekabuildd: stopping without draining"),
+            _ = int.recv() => eprintln!("ekabuildd: stopping without draining"),
+        }
+    }
     // The socket goes first, so that no new client finds it (a new
     // `--stdio` session then starts the next server, which waits for this
     // one's store lock); connections already in the backlog are still

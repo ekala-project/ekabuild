@@ -645,6 +645,9 @@ pub(crate) async fn serve_op(
         Op::LeaseRedeem => return crate::lease::redeem(daemon, caller.peer, &body).await,
         Op::LeaseStatus => return crate::lease::status(daemon, caller.peer, &body).await,
         Op::LeaseAdmin => return crate::lease::admin(daemon, caller, &body).await,
+        // Dial-in builders (`docs/m8-dialin-design.md`).
+        Op::DialinJoin => return crate::dialin::join(daemon, caller.peer, &body).await,
+        Op::DialinAdmin => return crate::dialin::admin(daemon, caller, &body).await,
         _ => {}
     }
     // A peer reading under a grant stays within it, and one under a lease
