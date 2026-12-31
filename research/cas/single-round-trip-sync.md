@@ -4,7 +4,8 @@
 done), on the project owner's explicit approval over Decision 39's freeze; see
 [§11](#11-implementation-2026-12-30) for what was built, where the code diverges from this text,
 and the decisions taken. **Measured 2026-12-31** (§8 steps 2–3): see [§12](#12-measured);
-verdict no-go for further negotiation work, keep the ops after fixing concern 301. It implements the "single-round-trip negotiation" of Decision 18 and
+verdict no-go for further negotiation work, keep the ops; concern 301 (a base-selection bug) is
+fixed, and `CasSync` now moves the complete sequence's bytes on a bump ([§12.6](#126-after-the-fix-of-concern-301)). It implements the "single-round-trip negotiation" of Decision 18 and
 the optional server (c) of
 [substitution-protocol.md §2.2, §4.8](../substitution-protocol.md#22-options), which
 `docs/m4-design.md` scheduled for M6 as "server-side have-root pruning" and M6 did not build.*
@@ -413,10 +414,11 @@ handshake takes 3 RTT and the grant 1 RTT (247 + 85 ms at 80 ms; 458 + 155 ms at
 `deltas` phase is mostly B computing 640 deltas two at a time (`COMPUTE_SLOTS`): 0.7–1.3 s at
 0 ms, up to 3.7 s in one noisy run. `CasDeltas` asked 640, applied 576, and the regenerated tenth
 went whole: 2.56 MB in all. **`CasSync` sent 14.4–17.0 MB, 5.6–6.6× more,** with only 180–252
-deltas (sender trailer: `16 based on 32 hints`). The cause is concern 301, a base-selection bug,
-not the design. Fixed, `CasSync` would plan the same deltas as `CasDeltas` (the planners are the
-same code). Because of it, `CasSync` is slower than the complete sequence at 20 Mbit/s and only
-slightly faster at 1 Gbit/s, where it also computes fewer deltas.
+deltas (sender trailer: `16 based on 32 hints`). The cause was concern 301, a base-selection bug,
+not the design: the receiver hinted each old output's `.drv` too, and the sender based most
+manifests on it. Because of it, `CasSync` was slower than the complete sequence at 20 Mbit/s and
+only slightly faster at 1 Gbit/s. The table above is before the fix; §12.6 has the point
+measured after it.
 
 **Stage bump** (home's debug lines; MB on the home↔A link):
 
@@ -486,8 +488,8 @@ plus the receiver's diff time × R.
 
 - **It would not have helped the measured bump.** That workload wasted bytes on wrong bases and
   missing deltas (concern 301). Every object `CasSync` sent was new to A (one chunk per file,
-  every file edited), so a skip list removes nothing. The base-selection fix brings `CasSync` to
-  the complete sequence's 2.56 MB.
+  every file edited), so a skip list removes nothing. The base-selection fix brought `CasSync` to
+  the complete sequence's bytes (§12.6).
 - **It bounds concern 269** (objects held outside the hinted bases, such as a one-byte edit of a
   2 MiB file under another name). The BDP is 200 KB at 80 ms and 20 Mbit/s, which saves ~1.8 MB
   or ~0.75 s there. It is 10 MB at 80 ms and 1 Gbit/s, larger than the 2 MiB, so it saves nothing,
@@ -505,14 +507,13 @@ plus the receiver's diff time × R.
 
 ### 12.5 Recommendation
 
-**Keep the ops, after fixing concern 301; do not implement the skip-list fix; do not remove
-them.**
+**Keep the ops; do not implement the skip-list fix; do not remove them.**
 
-- `CasSync` as it is today is a byte regression on version bumps (5.6–6.6× the complete
-  sequence's bytes, slower at 20 Mbit/s). The fix is small and inside the current design:
-  choose the base by trying every hinted candidate until files match, as `CasDeltas`' planner
-  does, and never offer or accept a `.drv` as the base of a non-`.drv` path. Until it is fixed,
-  `CasSync` should not be used for pulls (falling back costs nothing, see W1).
+- `CasSync` was a byte regression on version bumps (5.6–6.6× the complete sequence's bytes,
+  slower at 20 Mbit/s) until concern 301 was fixed inside the current design: each file's delta
+  base is chosen over every hinted candidate as `CasDeltas`' planner chooses it, and a `.drv` is
+  never offered or accepted as the base of an output. It now moves the complete sequence's bytes
+  and is faster (§12.6).
 - `CasStage` stays. Its 2 RTT matter for the small stagings every job has, and today it is the
   only staging path with deltas (concern 302). Its serial delta computation makes it slower than
   the complete push on fast, close links (1 Gbit/s, ≤ 20 ms). Computing deltas `COMPUTE_SLOTS`
@@ -524,3 +525,32 @@ them.**
 - The fault tests do not cover the new path (concern 303): `vm-peer-faults`' E2 cuts never ran a
   `CasSync` stream (its paths are fresh, so `require_bases` falls back).
 
+### 12.6 After the fix of concern 301
+
+*2026-12-31, `checks.x86_64-linux.vm-peer-latency` (80 ms, 20 Mbit/s, both modes).*
+
+Cause, confirmed by a unit test before the fix: `versionless("lpk1-t-1.0.drv")` is `lpk1-t`,
+the same key as `lpk1-t-1.0`, so A hinted both the old output and its `.drv` (both held, since
+A ran jobs on them). The sender sorted the candidates by store path and took the first with a
+matching root, which was the `.drv` for about two thirds of the paths: nothing was elided and no
+file matched for deltas. The fix keys `NameIndex`'s tiers by kind (a `.drv` is a base only of a
+`.drv`), bases the manifest on the hinted candidate holding most of the tree's objects, and picks
+each file's delta base over all hinted candidates with the planner code `CasDeltas` uses
+(`peer_delta::BaseFiles`).
+
+| Peer bump, 80 ms, 20 Mbit/s | `CasSync` before | `CasSync` after | complete sequence |
+|---|---|---|---|
+| A↔B link bytes | 16.2 MB | **2.61 MB** | 2.67 MB |
+| sender trailer | `16 based on 32 hints` | `16 based on 16 hints` | — |
+| deltas | 180–252 | **576** (89.9 KB) | 576 of 640 asked (99.6 KB) |
+| fetch total | 7,100 ms | **1,550 ms** | 2,760 ms |
+| job wall | 10.2 s | **4.5 s** | 6.0 s |
+
+After the fix, the sync's phases were: sessions 331 ms (handshake 246, grant 85, in parallel),
+first entry 117 ms, stream 1,180 ms, adoption 360 ms; the complete sequence's: manifests 106 ms,
+deltas 919 ms, data 1,118 ms, adoption 286 ms. `CasSync` saves the 2 RTT and overlaps delta
+computation with the stream, so it is now about 1.2 s faster on this point. The stage bump is
+unchanged (2.62 MB, 1.19 s stream and adoption, against 24.5 MB by the complete push). The
+check now fails if the sync's bump moves more than 1.2× the complete sequence's link bytes.
+The full grid was not rerun; the §12.3 go/no-go is unchanged, since it measured the round trips,
+not the bytes.

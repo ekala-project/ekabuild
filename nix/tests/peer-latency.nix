@@ -37,7 +37,9 @@
 # The full grid (4 RTTs x 2 rates x 2 modes) takes about 30 min and is a
 # `vmTests` output only (`nix build .#vmTests.x86_64-linux.peer-latency`);
 # `checks.*.vm-peer-latency` runs one point (80 ms, 20 Mbit/s) in both
-# modes and keeps the assertions (sync used where expected, not otherwise).
+# modes and keeps the assertions (sync used where expected, not otherwise;
+# the bump by `CasSync` within 1.2x the complete sequence's link bytes,
+# concern 301).
 {
   lib,
   pkgs,
@@ -334,6 +336,12 @@ testers.runNixOSTest {
             for rtt in RTTS:
                 with subtest(f"{mode} {rate} {rtt} ms"):
                     run_point(mode, rate, rtt)
+
+    with subtest("CasSync moves no more than the complete sequence on a bump (concern 301)"):
+        for s in [r for r in results if r["mode"] == "sync"]:
+            n = next(r for r in results if r["mode"] == "nosync" and r["rate"] == s["rate"] and r["rttMs"] == s["rttMs"])
+            sw, nw = s["peerBump"]["abWire"], n["peerBump"]["abWire"]
+            assert sw <= 1.2 * nw, f"{s['rate']} {s['rttMs']} ms: CasSync {sw} B on the A-B link, the complete sequence {nw} B"
 
     with subtest("signed imports only; the home store verifies"):
         i = imports(home, 1)
