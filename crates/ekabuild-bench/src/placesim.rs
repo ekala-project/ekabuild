@@ -393,6 +393,7 @@ fn simulate_with(
                                 missing_paths: paths,
                                 missing_bytes: bytes,
                                 peer_secs: 0.0,
+                                subst_bytes: 0.0,
                                 missing_cas_bytes: None,
                                 stats: ExecStats {
                                     bw_in: home_bw,

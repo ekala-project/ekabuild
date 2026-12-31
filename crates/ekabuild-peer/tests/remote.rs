@@ -625,6 +625,44 @@ async fn concurrent_ekabuildd_sessions() {
     assert!(m.counters().connections >= 2, "{:?}", m.counters());
 }
 
+/// `QueryMissing` on an ekabuildd machine (`remote-query-missing-threshold`,
+/// `docs/m5-design.md` §3.1): over the worker protocol the remote answers
+/// (it substitutes nothing here: `substitute = false`); a staged path is
+/// not missing.
+#[tokio::test(flavor = "multi_thread")]
+async fn query_missing_on_an_ekabuildd_machine() {
+    if !have_nix() {
+        return;
+    }
+    let Some(daemon) = ekabuildd() else {
+        return;
+    };
+    let env = Env::new();
+    let home = env.path("home");
+    let (a, b) = inputs(&env, &home).await;
+    let r5 = env.path("r5");
+    let mut opts = env.options();
+    opts.ekabuildd = daemon;
+    opts.env
+        .push(("NIX_CONF_DIR".into(), env.path("ekabuild-conf").into()));
+    opts.remote_options = vec![
+        ("builders".into(), String::new()),
+        ("substitute".into(), "false".into()),
+    ];
+    let line = format!("{} x86_64-linux - 1", r5.display());
+    let (exec, m) = env.machine(&line, &opts, env.home_source(&home), Relays::default());
+    let r = exec.remote().unwrap();
+    let q = m.query_missing(vec![a.clone(), b.clone()]).await.unwrap();
+    let q = q.expect("a worker-protocol remote answers QueryMissing");
+    assert!(q.will_substitute.is_empty(), "{q:?}");
+    assert_eq!(q.download_size, 0);
+    r.stage(plan(std::slice::from_ref(&a)), EventSink::channel().0)
+        .await
+        .unwrap();
+    let q = r.query_missing(vec![a.clone()]).await.unwrap().unwrap();
+    assert!(q.will_substitute.is_empty());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn concurrent_stagings_share_uploads() {
     if !have_nix() {
