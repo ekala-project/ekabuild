@@ -1126,7 +1126,7 @@ async fn build_activities_end_per_build() {
                         .iter()
                         .map(|f| match f {
                             Field::Int(n) => *n,
-                            Field::String(_) => panic!(),
+                            Field::String(_) | Field::Json(_) => panic!(),
                         })
                         .collect();
                     progress.push((i, v));
@@ -1230,22 +1230,29 @@ async fn explicit_cores_stay_within_build_cpus() {
     }
 }
 
-/// Determinate Nix's build provenance (Decision 42 (i)):
+/// Determinate Nix's build provenance and named results (Decision 42 (i)):
 /// with `experimental-features = provenance`, a local build's outputs get
 /// a `build` record whose `next` is the provenance the derivation was
-/// added with. A stock client does not see it.
+/// added with; a client with `stringly-results` gets `nix.build.result`
+/// on the build's activity. A stock client sees neither.
 #[tokio::test(flavor = "multi_thread")]
-async fn builds_record_provenance() {
-    use ekabuild_wire::daemon::{AddToStoreRequest, DumpFormat};
-    use ekabuild_wire::version::FEATURE_PROVENANCE;
+async fn builds_record_provenance_and_named_results() {
+    use ekabuild_wire::daemon::{AddToStoreRequest, DumpFormat, Field};
+    use ekabuild_wire::version::{
+        FEATURE_NAMED_ACTIVITIES, FEATURE_PROVENANCE, FEATURE_STRINGLY_RESULTS,
+    };
     let d = Daemon::start(
         &["--force-trusted"],
         "sandbox = false\nexperimental-features = provenance\nhost-name = test-host\n\
          build-provenance-tags = ci=1 team=core\n",
     );
-    let det = ekabuild_wire::WorkerVersion::latest().with_features([FEATURE_PROVENANCE]);
+    let det = ekabuild_wire::WorkerVersion::latest().with_features([
+        FEATURE_PROVENANCE,
+        FEATURE_NAMED_ACTIVITIES,
+        FEATURE_STRINGLY_RESULTS,
+    ]);
     let mut c = d.connect_with(&det).await;
-    assert!(c.version.has_feature(FEATURE_PROVENANCE));
+    assert!(c.version.has_feature(FEATURE_STRINGLY_RESULTS));
     let mut drvs = Drvs::new(d.store_dir.clone());
     let drv = drvs.make("prov", &["out"], "echo hi > $out", &[]);
     let text = String::from_utf8(drv.to_aterm(&d.store_dir).unwrap()).unwrap();
@@ -1283,7 +1290,7 @@ async fn builds_record_provenance() {
         mode: BuildMode::Normal,
     });
     c.send(&req).await;
-    let (_, err) = c.messages().await;
+    let (msgs, err) = c.messages().await;
     assert!(err.is_none(), "{err:?}");
     let Response::KeyedBuildResults(r) = Response::read(
         req.op(),
@@ -1296,6 +1303,20 @@ async fn builds_record_provenance() {
         panic!()
     };
     assert!(matches!(r[0].result.outcome, BuildOutcome::Success(_)));
+    let named: Vec<_> = msgs
+        .iter()
+        .filter_map(|m| match m {
+            StderrMessage::ResultStringly { metadata, .. } => Some(metadata.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(named.len(), 1, "{msgs:?}");
+    assert_eq!(named[0][0].0, "nix.build.result");
+    let Field::Json(j) = &named[0][0].1 else {
+        panic!("{named:?}")
+    };
+    let j: serde_json::Value = serde_json::from_str(j).unwrap();
+    assert_eq!(j, serde_json::json!({"success": true, "status": "Built"}));
 
     let out = drvs.out(&drv_path, "out");
     let Response::PathInfo(Some(info)) =
@@ -1317,7 +1338,7 @@ async fn builds_record_provenance() {
         })
     );
 
-    // A stock client: no provenance.
+    // A stock client: no provenance, and no stringly messages.
     let mut stock = d.connect().await;
     let Response::PathInfo(Some(info)) = stock
         .call(&Request::QueryPathInfo(out.clone()))
@@ -1334,8 +1355,15 @@ async fn builds_record_provenance() {
         mode: BuildMode::Normal,
     });
     stock.send(&req).await;
-    let (_, err) = stock.messages().await;
+    let (msgs, err) = stock.messages().await;
     assert!(err.is_none(), "{err:?}");
+    assert!(
+        !msgs.iter().any(|m| matches!(
+            m,
+            StderrMessage::ResultStringly { .. } | StderrMessage::StartActivityStringly { .. }
+        )),
+        "{msgs:?}"
+    );
     let _ = Response::read(
         req.op(),
         &stock.ctx,

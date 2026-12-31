@@ -47,10 +47,18 @@ pub enum StderrCode {
     StartActivity = 0x5354_5254,
     StopActivity = 0x5354_4f50,
     Result = 0x5253_4c54,
+    /// Determinate Nix: a named activity (`STDERR_START_ACTIVITY_STRINGLY`,
+    /// `det:src/libstore/daemon.cc:203-220`), sent only with the
+    /// `named-activities` feature.
+    StartActivityStringly = 0x5354_524e,
+    /// Determinate Nix: a result with named fields (`STDERR_RESULT_STRINGLY`,
+    /// `det:src/libstore/daemon.cc:241-258`), sent only with the
+    /// `stringly-results` feature.
+    ResultStringly = 0x5253_4c4e,
 }
 
 impl StderrCode {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 10] = [
         Self::Next,
         Self::Read,
         Self::Write,
@@ -59,6 +67,8 @@ impl StderrCode {
         Self::StartActivity,
         Self::StopActivity,
         Self::Result,
+        Self::StartActivityStringly,
+        Self::ResultStringly,
     ];
 
     pub fn from_u64(n: u64) -> Option<Self> {
