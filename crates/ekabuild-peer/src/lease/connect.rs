@@ -20,7 +20,7 @@ use iroh::Endpoint;
 use iroh::endpoint::Connection;
 
 use super::ekalease1;
-use super::wire::{RedeemReply, RedeemRequest, StatusReply};
+use super::wire::{RedeemReply, RedeemRequest, StatusReply, StatusRequest};
 use crate::iroh::{ConnectInit, IrohConnector, PeerTarget};
 
 /// Longest lease answer.
@@ -75,6 +75,27 @@ pub async fn lease_status(
     target: &PeerTarget,
 ) -> Result<StatusReply, String> {
     let b = call(connector, target, Op::LeaseStatus, &[]).await?;
+    serde_json::from_slice(&b).map_err(|e| format!("invalid LeaseStatus answer: {e}"))
+}
+
+/// `LeaseStatus` at `target` as a long poll ([`StatusRequest`]): answered
+/// when the lease's state or ending differs from `known`, or after `wait`
+/// (at most 25 s, within the call timeout). An older lender answers at
+/// once.
+pub async fn lease_status_wait(
+    connector: &IrohConnector,
+    target: &PeerTarget,
+    known: &StatusReply,
+    wait: Duration,
+) -> Result<StatusReply, String> {
+    let req = StatusRequest {
+        wait_ms: u64::try_from(wait.min(Duration::from_secs(25)).as_millis()).unwrap_or(0),
+        state: Some(known.state),
+        ending: known.ending,
+        ..StatusRequest::default()
+    };
+    let body = serde_json::to_vec(&req).map_err(|e| e.to_string())?;
+    let b = call(connector, target, Op::LeaseStatus, &body).await?;
     serde_json::from_slice(&b).map_err(|e| format!("invalid LeaseStatus answer: {e}"))
 }
 

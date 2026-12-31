@@ -653,6 +653,12 @@ impl RemoteBuilders {
                         "speed": h.speed.get(),
                     })),
                     "inventory": remote.as_ref().map(|(n, _)| *n),
+                    // Pushed by the builder (`InventoryWatch`), and the
+                    // entries it delivered.
+                    "inventoryWatch": {
+                        "live": e.machine.inventory_watch().0,
+                        "entries": e.machine.inventory_watch().1,
+                    },
                     "stats": remote.as_ref().map(|(_, s)| serde_json::json!({
                         "cFixed": s.c_fixed,
                         "cPath": s.c_path,

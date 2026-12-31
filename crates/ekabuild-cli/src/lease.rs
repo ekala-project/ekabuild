@@ -5,6 +5,7 @@
 //! ekabuild lease issue  [--for 4h] [--jobs N] [--cores N] [--disk 20G]
 //!                       [--system S]... [--feature F]... [--addr HOST:PORT]...
 //!                       [--timeout 4h] [--max-silent-time 30m] [--max-log-size 64M]
+//!                       [--cpu 10h]
 //! ekabuild lease accept TICKET|- [--trust verified|untrusted|trusted|trusted-unsigned]
 //!                       [--speed F] [--key NAME:KEY]
 //! ekabuild lease list   [--json]
@@ -91,6 +92,11 @@ pub(crate) struct IssueArgs {
     /// daemon's).
     #[arg(long = "max-log-size", value_name = "SIZE")]
     max_log_size: Option<String>,
+    /// CPU time the borrower's builds may use in all (`90m`, `10h`;
+    /// default: none). Counted as each build ends; once it is used up, no
+    /// new builds are taken.
+    #[arg(long, value_name = "DURATION")]
+    cpu: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -131,6 +137,7 @@ pub(crate) fn request(cmd: &LeaseCommand, stdin: impl FnOnce() -> String) -> Res
                     .transpose()?
                     .unwrap_or(0),
                 "max_log_size": a.max_log_size.as_deref().map(parse_size).transpose()?.unwrap_or(0),
+                "cpu": a.cpu.as_deref().map(parse_duration).transpose()?.unwrap_or(0),
             })
         }
         LeaseCommand::Accept(a) => {
@@ -364,7 +371,7 @@ mod tests {
                 "action": "issue", "duration": 7200, "jobs": 4, "cores": 0,
                 "disk": 1u64 << 30, "systems": [], "features": [],
                 "addrs": ["10.0.0.1:7461"], "timeout": 0, "max_silent_time": 0,
-                "max_log_size": 0,
+                "max_log_size": 0, "cpu": 0,
             })
         );
         let caps = req(&[
@@ -380,6 +387,7 @@ mod tests {
         assert_eq!(caps["timeout"], 3600);
         assert_eq!(caps["max_silent_time"], 600);
         assert_eq!(caps["max_log_size"], 64u64 << 20);
+        assert_eq!(req(&["issue", "--cpu", "10h"]).unwrap()["cpu"], 36000);
         assert_eq!(req(&["issue"]).unwrap()["duration"], 4 * 3600);
         assert!(req(&["issue", "--for", "2w"]).is_err());
         assert!(req(&["issue", "--disk", "1P"]).is_err());

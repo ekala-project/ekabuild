@@ -565,7 +565,15 @@ pub(crate) async fn serve_op(
                 theirs.version,
                 theirs.systems.join(" ")
             );
-            return Ok(crate::peer_ops::node_info(daemon, roles).encode());
+            let mut info = crate::peer_ops::node_info(daemon, roles);
+            if caller.peer.is_some_and(|p| p.lent().is_some()) {
+                // A lease session may watch its lease set's inventory
+                // (`crate::lease::watch`), without chunk samples.
+                info.roles
+                    .push(ekabuild_wire::peer::ROLE_LEASE_INVENTORY.to_owned());
+                info.sample_divisor = 0;
+            }
+            return Ok(info.encode());
         }
         Op::Ping => {
             Reader::new(&body).end().map_err(op_err)?;
@@ -603,7 +611,7 @@ pub(crate) async fn serve_op(
         Op::PeerFetch => return crate::peer_fetch::fetch(daemon, roots, caller, &body).await,
         // Leases (§3, M6b).
         Op::LeaseRedeem => return crate::lease::redeem(daemon, caller.peer, &body).await,
-        Op::LeaseStatus => return crate::lease::status(daemon, caller.peer, &body),
+        Op::LeaseStatus => return crate::lease::status(daemon, caller.peer, &body).await,
         Op::LeaseAdmin => return crate::lease::admin(daemon, caller, &body).await,
         _ => {}
     }
@@ -677,6 +685,13 @@ pub(crate) async fn serve_stream(
         crate::lease::check_read(daemon, p, l, op, &body).await?;
     }
     if op == Op::InventoryWatch {
+        // A lease session without `serve`: its lease set only.
+        if let Some(p) = peer
+            && p.peer.may(op).is_err()
+            && let Some(l) = p.lent()
+        {
+            return crate::lease::watch(daemon, l, &body, out).await;
+        }
         return crate::peer_ops::watch(daemon, &body, out).await;
     }
     if op == Op::CasSync {

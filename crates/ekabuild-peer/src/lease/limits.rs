@@ -36,6 +36,11 @@ pub struct Limits {
     pub timeout: u64,
     /// Upper bound of `max-build-log-size` (bytes; 0: the lender's).
     pub max_log_size: u64,
+    /// CPU time the lease's builds may use, seconds (`--cpu`; 0: none).
+    /// Counted from the builds' cgroups when each ends; once used up, no
+    /// new builds are taken (running ones finish).
+    #[serde(default)]
+    pub cpu_seconds: u64,
 }
 
 impl Limits {

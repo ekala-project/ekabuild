@@ -150,6 +150,10 @@ C++ daemon give identical outputs apart from upstream's own non-determinism.
 - **On-demand peer deltas** (`CasDeltas`, `peer-delta-level`) (M6c).
 - **Leases:** lend a machine's build slots with a ticket (`ekabuild lease issue/accept/list/
   revoke/drain`), with quotas and CPU accounting; `ekalease1` interop (M6b).
+- **Lease follow-ups:** a CPU-time limit (`ekabuild lease issue --cpu 10h`); drains,
+  revocations and `LeaseEnding` reach the borrower at once (long-polled `LeaseStatus`); the
+  borrower watches its lease set's inventory instead of probing; CPU usage is persisted as
+  builds end (concerns 179, 315).
 - **Peer handshake rate limit** per source (IPv4 address, IPv6 /64, node id for relayed
   connections): `peer-handshake-rate` (60/min) and `peer-handshake-burst` (30) (m6-design
   §8.3, concerns 166 (c), 270).

@@ -21,7 +21,7 @@ pub mod wire;
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-pub use self::connect::{ekalease1_connector, lease_status, redeem};
+pub use self::connect::{ekalease1_connector, lease_status, lease_status_wait, redeem};
 pub use self::limits::{DRAIN_FACTOR, ENDING_WINDOW, Limits, Quota, placeable};
 pub use self::ticket::{LeaseId, Ticket};
 
