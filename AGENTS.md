@@ -43,7 +43,7 @@ Benchmarks, tuning and new features are deferred. The parity triage and exit cri
 | `crates/ekabuild-difftest`, `-conformance`, `-bench` | Test and benchmark tools |
 | `nix/` | NixOS module (`services.ekabuild`), user unit, AppArmor profile, VM tests |
 | `conformance/` | Upstream suite harness, difftest probes and samples, soak, benches |
-| `research/README.md` | **Decisions 1–41: authoritative**. Read the relevant ones before design changes |
+| `research/README.md` | **Decisions 1–42: authoritative**. Read the relevant ones before design changes |
 | `research/architecture-roadmap.md` | Architecture and milestones M0–M7 |
 | `docs/concerns.md` | Log of every issue and divergence (~260 rows). Append new findings here |
 | `docs/release-readiness.md` | Soak, owner-mode takeover and rollback, the dev-machine guide |
