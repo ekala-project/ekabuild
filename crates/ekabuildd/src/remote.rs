@@ -252,6 +252,7 @@ pub(crate) fn place_config(r: &RemoteBuildSettings) -> PlaceConfig {
                 }
             },
             max_share: f64::from(r.speculative_max_share) / 1000.0,
+            critical_slowdown: f64::from(r.speculative_critical_slowdown) / 1000.0,
             reconnect_cost: secs(r.reconnect_cost),
             ..ekabuild_sched::place::HedgeConfig::default()
         },
@@ -1295,10 +1296,24 @@ mod tests {
         assert!(h.set("placement-estimates", "exact").is_err());
         // M7e: `speculative` is off by default.
         assert_eq!(p.hedge.mode, ekabuild_sched::place::Speculative::Off);
+        // Concern 231: `critical-path`'s factor defaults to today's 1.5.
+        assert_eq!(
+            p.hedge.critical_slowdown,
+            ekabuild_sched::place::HedgeConfig::default().critical_slowdown
+        );
+        assert!((p.hedge.critical_slowdown - 1.5).abs() < 1e-9);
         h.set("speculative", "critical-path").unwrap();
         h.set("speculative-max-share", "0.2").unwrap();
         h.set("remote-reconnect-cost", "30s").unwrap();
+        h.set("speculative-critical-slowdown", "1.0").unwrap();
         let hp = place_config(&h.remote).hedge;
+        assert!((hp.critical_slowdown - 1.0).abs() < 1e-9);
+        for bad in ["0", "-1", "nan", "101", "x"] {
+            assert!(
+                h.set("speculative-critical-slowdown", bad).is_err(),
+                "{bad}"
+            );
+        }
         assert_eq!(hp.mode, ekabuild_sched::place::Speculative::CriticalPath);
         assert!((hp.max_share - 0.2).abs() < 1e-9);
         assert_eq!(hp.reconnect_cost, Duration::from_secs(30));

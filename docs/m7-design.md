@@ -270,7 +270,7 @@ Against the exit criteria:
 
 - **Policy**, all within idle capacity only and capped at `speculative-max-share` (10% of fleet slots):
   - `stragglers`: a run past 2× its estimate plus 30 s gets a second run elsewhere, if that run is expected to finish in under half the remaining time;
-  - `critical-path`: additionally hedge a job within 3% of the top critical-path rank, if a second executor is idle and expected within 1.5× of the first.
+  - `critical-path`: additionally hedge a job within 3% of the top critical-path rank, if a second executor is idle and expected within 1.5× of the first (as built: the factor is `speculative-critical-slowdown`, default 1.5; `critical-path` is a mode of `speculative`, not a placement weight; concern 231).
 - **Correctness:**
   - input-addressed: the first run to **commit at the consumer site** wins, and the loser is cancelled (connection drop, or `Cancel` to peers). The loser's inventory entry is marked "different NAR" so it is never a staging source;
   - floating CA: the first realisation wins;

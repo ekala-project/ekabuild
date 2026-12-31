@@ -293,6 +293,7 @@ pub static KNOWN_SETTINGS: &[SettingInfo] = &[
     o("placement-estimates", &[], false),
     o("speculative", &[], false),
     o("speculative-max-share", &[], false),
+    o("speculative-critical-slowdown", &[], false),
     o("remote-reconnect-cost", &[], false),
     // ekabuild's own: ekabuildd peers over iroh (docs/m6-design.md §2.5,
     // [`PeerSettings`]). Daemon-wide.
@@ -645,6 +646,12 @@ pub struct RemoteBuildSettings {
     /// slots speculative runs may hold at once (at least one), in
     /// thousandths.
     pub speculative_max_share: u32,
+    /// `speculative-critical-slowdown` (default 1.5; concern 231): with
+    /// `speculative = critical-path`, the head of the running frontier is
+    /// hedged only when the second run is expected to finish within this
+    /// multiple of its remaining time (1.0: only where it is expected to
+    /// finish first). In thousandths.
+    pub speculative_critical_slowdown: u32,
     /// `remote-reconnect-cost` (default 10s): a race that would cancel a
     /// run on a stock `ssh-ng` builder (closing its session) is started
     /// only when it saves more than this.
@@ -683,6 +690,7 @@ impl Default for RemoteBuildSettings {
             placement_estimates: false,
             speculative: Speculative::Off,
             speculative_max_share: 100,
+            speculative_critical_slowdown: 1500,
             reconnect_cost: 10,
         }
     }
@@ -1548,6 +1556,22 @@ impl DaemonSettings {
                             n.to_owned(),
                             value.to_owned(),
                             "expected a fraction between 0 and 1".to_owned(),
+                        )
+                    })?;
+            }
+            "speculative-critical-slowdown" => {
+                self.remote.speculative_critical_slowdown = value
+                    .trim()
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|f| *f > 0.0 && *f <= 100.0)
+                    .map(|f| (f * 1000.0).round() as u32)
+                    .filter(|t| *t > 0)
+                    .ok_or_else(|| {
+                        ValueError::Invalid(
+                            n.to_owned(),
+                            value.to_owned(),
+                            "expected a positive factor of at most 100".to_owned(),
                         )
                     })?;
             }
