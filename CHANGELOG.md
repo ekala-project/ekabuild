@@ -218,6 +218,33 @@ C++ daemon give identical outputs apart from upstream's own non-determinism.
   connections): `peer-handshake-rate` (60/min) and `peer-handshake-burst` (30) (m6-design
   §8.3, concerns 166 (c), 270).
 
+### Determinate Nix compatibility
+
+Determinate Nix's negotiated worker-protocol features (Decision 42 (i)). ekabuildd
+advertises each in the 1.38 feature exchange only to a client that offers it, so a stock
+Nix reads the same feature set as from upstream's daemon and sees no change at all.
+
+- **`queryActiveBuilds` now reachable:** op 48 (`nix ps`) was served but never advertised,
+  so no client could negotiate it; it is now advertised to a client that offers it
+  (concern 450).
+
+- **`provenance`** (with `experimental-features = provenance`, as Determinate): an
+  unsigned provenance JSON per path, stored in the ekabuild DB (store migration 9), read
+  from `AddToStore`/`AddToStoreNar`/`AddMultipleToStore`, sent with every path info, kept by
+  `nix copy` to the daemon, served as a `Provenance:` narinfo line by the HTTP cache and
+  published by `ekabuild push`. Local builds record a `build` record (`host-name`,
+  `build-provenance-tags`) whose `next` is the derivation's provenance; substitutions from a
+  binary cache record `copied{from}` around the narinfo's (concerns 420, 421).
+- **`versionedAddToStoreMultiple`:** `AddMultipleToStore`'s path infos at the negotiated
+  version, so provenance survives `nix copy` (concern 421).
+- **`open-telemetry`:** the client's W3C `traceparent` (once per session, once per
+  operation) is read and logged as `trace_id`/`parent_span_id` on the daemon's per-operation
+  `tracing` span (`EKABUILD_LOG=ekabuild_wire=debug`); there is no exporter (concern 422).
+- **`named-activities` / `stringly-results`:** `STDERR_START_ACTIVITY_STRINGLY` and
+  `STDERR_RESULT_STRINGLY` with JSON fields (tag 2): `nix.build.result` (and `error.type`)
+  as each build ends, and a `nix.gc` activity with `nix.gc.deleted_paths`/`freed_bytes`
+  (concern 423).
+
 ### Coexistence and deployment
 
 - **Coexistence modes:** `isolated` (a private store), `owner` (takes over `/nix/store` and
