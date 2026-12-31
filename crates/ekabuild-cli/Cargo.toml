@@ -14,6 +14,7 @@ path = "src/main.rs"
 
 [dependencies]
 ekabuild-coexist.workspace = true
+ekabuild-config.workspace = true
 ekabuild-core.workspace = true
 ekabuild-db.workspace = true
 ekabuild-nar.workspace = true

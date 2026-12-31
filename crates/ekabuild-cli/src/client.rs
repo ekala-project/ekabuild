@@ -48,4 +48,13 @@ impl Client {
     ) -> Result<Option<UnkeyedValidPathInfo>> {
         self.0.query_path_info(path).await.map_err(error)
     }
+
+    /// `QueryDerivationOutputMap`: every output of `drv` with its path, if
+    /// known.
+    pub(crate) async fn query_derivation_output_map(
+        &mut self,
+        drv: &StorePath,
+    ) -> Result<std::collections::BTreeMap<String, Option<StorePath>>> {
+        self.0.query_derivation_output_map(drv).await.map_err(error)
+    }
 }

@@ -2,8 +2,9 @@
 //!
 //! ```text
 //! ekabuild push --to <CACHE> [--key FILE]... [--no-nar] [--no-listing]
-//!               [--store-root DIR] [--delta-base PATH[,PATH...]]...
-//!               [--manifest-version 1|2] PATH...
+//!               [--store URI] [--store-root DIR] [-j N|auto]
+//!               [--delta-base PATH[,PATH...]]... [--manifest-version 1|2]
+//!               INSTALLABLE...
 //! ekabuild machines [--json] [--state-dir DIR]
 //! ekabuild lease issue|accept|list|revoke|drain …
 //! ekabuild add-tree [--name NAME] [--mode nar|git|flat] [--hash-algo ALGO] [--json] PATH
@@ -24,6 +25,7 @@ mod lease;
 mod machines;
 mod push;
 mod rollback;
+mod source;
 mod target;
 mod trees;
 
@@ -49,10 +51,18 @@ CACHE is a directory (`file:///srv/cache` or a plain path) or the push \
 endpoint of an ekabuild/ekapkgs-serve cache (`https://host`). For S3 or R2, \
 push to a directory and mirror it, e.g. `aws s3 sync DIR s3://bucket`.
 
-Path metadata comes from the daemon at $NIX_DAEMON_SOCKET_PATH; contents are \
-read from the store directory ($NIX_STORE_DIR, default /nix/store; \
-DIR/nix/store with --store-root). A rerun \
-resumes an interrupted push.")]
+INSTALLABLE is a store path or a symlink to one (e.g. `./result`; a `.drv` \
+is the derivation file itself, as with `nix copy`), or DRV^OUTPUTS \
+(`/nix/store/…-hello.drv^out`, `^out,dev`, `^*`) for outputs of a \
+derivation, which must already be valid: nothing is built. Flake \
+references and attribute paths need an evaluator and are refused; push \
+the result of `nix build` instead.
+
+Path metadata comes from the daemon at $NIX_DAEMON_SOCKET_PATH, or from \
+--store: `daemon`, `unix://SOCKET`, `auto`, or a local store read \
+read-only (`local`, `local?root=DIR`, `/DIR`). Contents are read from the \
+store directory ($NIX_STORE_DIR, default /nix/store; DIR/nix/store with \
+--store-root or a store `root`). A rerun resumes an interrupted push.")]
     Push(PushArgs),
     /// Show the daemon's build machines: slots, health, inventory and
     /// transfers, and the remote-import counters.
@@ -145,9 +155,22 @@ struct PushArgs {
     token_file: Option<PathBuf>,
     /// Read path contents from the store relocated under DIR (as
     /// `--store local?root=DIR`): `DIR/nix/store/<name>`, whatever
-    /// `$NIX_STORE_DIR` is (upstream's `realStoreDir`).
+    /// `$NIX_STORE_DIR` is (upstream's `realStoreDir`). Metadata still
+    /// comes from the daemon.
     #[arg(long, value_name = "DIR")]
     store_root: Option<PathBuf>,
+    /// The store to read paths from, as upstream's `--store`: `daemon`,
+    /// `unix://SOCKET`, `auto`, or a local store opened read-only
+    /// (`local`, `local?root=DIR`, `/DIR`; parameters `root`, `store`,
+    /// `state`, `real`). Default: the daemon at $NIX_DAEMON_SOCKET_PATH.
+    #[arg(long, value_name = "URI")]
+    store: Option<String>,
+    /// Decompose this many paths at once, and keep this many pack uploads
+    /// in flight to an HTTP cache (`auto`: one per CPU). The published
+    /// result does not depend on it.
+    #[arg(short = 'j', long, value_name = "N", default_value = "1",
+          value_parser = parse_jobs)]
+    jobs: usize,
     /// zstd level of the published records and manifests (1-22; the
     /// local store's 3 copies records as they are).
     #[arg(long, value_name = "N", default_value_t = push::PUBLISH_ZSTD_LEVEL,
@@ -175,9 +198,20 @@ struct PushArgs {
     /// Pack size in bytes.
     #[arg(long, hide = true, default_value_t = push::DEFAULT_PACK_SIZE)]
     pack_size: u64,
-    /// Store paths, or symlinks to them (e.g. `./result`).
-    #[arg(value_name = "PATH", required = true)]
+    /// Store paths, symlinks to them (e.g. `./result`), or `DRV^OUTPUTS`.
+    #[arg(value_name = "INSTALLABLE", required = true)]
     paths: Vec<String>,
+}
+
+/// `-j`: a positive number, or `auto` (the available parallelism).
+fn parse_jobs(s: &str) -> Result<usize, String> {
+    if s == "auto" {
+        return Ok(std::thread::available_parallelism().map_or(1, usize::from));
+    }
+    match s.parse::<usize>() {
+        Ok(n) if n > 0 => Ok(n),
+        _ => Err(format!("'{s}' is not a positive number or 'auto'")),
+    }
 }
 
 fn env_or(name: &str, default: impl FnOnce() -> String) -> String {
@@ -307,16 +341,26 @@ fn main() -> ExitCode {
             };
         }
     };
-    let store_dir = env_or("NIX_STORE_DIR", || "/nix/store".to_owned());
-    let socket = daemon_socket();
+    let env = source::Env {
+        store_dir: env_or("NIX_STORE_DIR", || "/nix/store".to_owned()),
+        state_dir: env_or("NIX_STATE_DIR", || "/nix/var/nix".to_owned()).into(),
+        ekabuild_state_dir: machines::default_state_dir(),
+        socket: daemon_socket().into(),
+    };
+    let store = match source::Spec::parse(a.store.as_deref(), a.store_root.as_deref(), &env) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
     let opts = push::Options {
         to: a.to,
         keys: a.keys,
         nar: !a.no_nar,
         listing: !a.no_listing,
-        socket: socket.into(),
-        store_dir: StoreDir::new(store_dir.trim_end_matches('/')),
-        store_root: a.store_root,
+        store,
+        jobs: a.jobs,
         token_file: a.token_file,
         pack_size: a.pack_size,
         zstd_level: a.zstd_level,

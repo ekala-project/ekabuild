@@ -211,7 +211,8 @@ struct Task {
 /// their contents (and their bases') are on disk.
 pub(crate) struct Input<'a> {
     pub(crate) store_dir: &'a StoreDir,
-    pub(crate) store_root: Option<&'a Path>,
+    /// Where path contents are (`realStoreDir`); `None`: the store dir.
+    pub(crate) real_store_dir: Option<&'a Path>,
     /// Each new path with its tree and root.
     pub(crate) paths: Vec<(&'a StorePath, &'a Tree, &'a Node)>,
     /// Published record lengths of the objects (chunks) of those trees.
@@ -224,12 +225,7 @@ pub(crate) struct Input<'a> {
 
 impl Input<'_> {
     fn on_disk(&self, p: &StorePath) -> PathBuf {
-        let full = self.store_dir.display(p);
-        match self.store_root {
-            // `DIR/nix/store`, as `local?root=DIR` (see `push::prepare`).
-            Some(root) => root.join("nix/store").join(p.base_name()),
-            None => PathBuf::from(full),
-        }
+        crate::source::on_disk(self.store_dir, self.real_store_dir, p)
     }
 }
 

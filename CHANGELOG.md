@@ -190,6 +190,13 @@ C++ daemon give identical outputs apart from upstream's own non-determinism.
 ### Tools
 
 - **`ekabuild`**: `push`, `rollback --to-nix`, `lease …`, `machines`, `add-tree`.
+- **`ekabuild push` installables, `--store` and `-j`:** `ekabuild push --to CACHE
+  /nix/store/…-hello.drv^out` (or `^*`, `^out,dev`) pushes a derivation's already-built
+  outputs (nothing is built; flake references are refused with a hint to push the result of
+  `nix build`); `--store local?root=DIR` (or `/DIR`, `local`, `daemon`, `unix://SOCKET`,
+  `auto`) picks the store to read from, a local one opened read-only; `-j N` (or `-j auto`)
+  decomposes N paths at once and keeps N pack uploads in flight to an HTTP cache, publishing
+  the same bytes as `-j 1` (concerns 119, 340).
 - **`ekabuild-store-check`**: `check`, `import`, `import-nix-db`, `export-validity`,
   `compact`, `stats`.
 - **Differential testing** against the C++ daemon (`nix run .#difftest`, the nixpkgs sample and

@@ -1033,6 +1033,7 @@ dependencies = [
  "blake3",
  "clap",
  "ekabuild-coexist",
+ "ekabuild-config",
  "ekabuild-core",
  "ekabuild-db",
  "ekabuild-nar",

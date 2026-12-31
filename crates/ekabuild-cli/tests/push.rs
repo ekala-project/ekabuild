@@ -953,3 +953,408 @@ async fn pushes_byte_deltas_to_an_ekabuildd_endpoint() {
     c.call(&Request::EnsurePath(new.clone())).await.unwrap();
     assert_eq!(c.nar_from_path(&new).await, new_nar);
 }
+
+/// Every file of the cache by its path below it, with its contents.
+fn contents(cache: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    snapshot(cache)
+        .into_iter()
+        .map(|(p, (b, _))| (p.strip_prefix(cache).unwrap().to_owned(), b))
+        .collect()
+}
+
+/// A chain of `n` paths, each with its own noise and referring to the
+/// previous one. Returns them root last, with their NARs.
+async fn seed_chain(d: &Daemon, n: u8) -> Vec<(StorePath, Vec<u8>)> {
+    let mut c = d.connect().await;
+    let mut out: Vec<(StorePath, Vec<u8>)> = Vec::new();
+    for i in 0..n {
+        let p = store_path(10 + i, &format!("chain-{i}"));
+        let nar = lib_nar(&noise(40 << 10, u64::from(i) + 100));
+        let refs: Vec<&StorePath> = out.last().map(|(q, _)| q).into_iter().collect();
+        c.add(info(&p, &nar, &refs), &nar).await;
+        out.push((p, nar));
+    }
+    out
+}
+
+/// `-j N`: decomposing in parallel (and uploading packs concurrently to an
+/// HTTP cache) publishes exactly what `-j 1` does.
+#[tokio::test(flavor = "multi_thread")]
+async fn parallel_jobs_publish_the_same_result() {
+    let d = Daemon::start("");
+    let chain = seed_chain(&d, 8).await;
+    let root_path = chain.last().unwrap().0.clone();
+    let root = d.store_dir.display(&root_path);
+    let home = TestDir::new().unwrap();
+    let key_file = write_key(home.path());
+    let key_arg = key_file.to_str().unwrap();
+    let push = |cache: &str, jobs: &str| {
+        let h = home.path().join(format!("home-{cache}"));
+        std::fs::create_dir_all(&h).unwrap();
+        let to = format!("file://{}", home.path().join(cache).display());
+        let args = [
+            "--to",
+            &to,
+            "--key",
+            key_arg,
+            "--pack-size",
+            "65536",
+            "-j",
+            jobs,
+            &root,
+        ];
+        d.push(&h, &args)
+    };
+    let serial = push("serial", "1");
+    let parallel = push("parallel", "4");
+    let auto = push("auto", "auto");
+    assert_eq!((serial.pushed, serial.closure), (8, 8));
+    assert!(serial.packs > 1, "{serial:?}");
+    assert_eq!(serial, parallel);
+    assert_eq!(serial, auto);
+    let a = contents(&home.path().join("serial"));
+    assert_eq!(a, contents(&home.path().join("parallel")));
+    assert_eq!(a, contents(&home.path().join("auto")));
+    verify_cache(
+        &home.path().join("parallel"),
+        &d.store_dir,
+        &chain,
+        &[&root_path],
+    );
+
+    // `-j` takes a positive number or `auto`.
+    for bad in ["0", "many"] {
+        let to = format!("file://{}", home.path().join("bad").display());
+        let out = d
+            .push_cmd(home.path(), &["--to", &to, "-j", bad, &root])
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(!home.path().join("bad").exists());
+    }
+
+    // To an ekabuildd endpoint, with several packs in flight.
+    let pk = key().to_public_key().unwrap().to_string_repr();
+    let conf = format!(
+        "{}trusted-public-keys = {pk}\n",
+        Daemon::serve_conf(home.path(), Some("s3cret"))
+    );
+    let t = Daemon::start_relocated(&d.store_dir, &conf);
+    let token = home.path().join("token");
+    std::fs::write(&token, "s3cret\n").unwrap();
+    let url = t.cache_url.clone().unwrap();
+    let s = d.push(
+        home.path(),
+        &[
+            "--to",
+            &url,
+            "--token-file",
+            token.to_str().unwrap(),
+            "--key",
+            key_arg,
+            "--pack-size",
+            "65536",
+            "-j",
+            "4",
+            &root,
+        ],
+    );
+    assert_eq!((s.pushed, s.closure, s.packs), (8, 8, serial.packs));
+    let mut c = t.connect().await;
+    for (p, nar) in &chain {
+        assert_eq!(&c.nar_from_path(p).await, nar);
+    }
+}
+
+/// A derivation with outputs `out` and `dev` (`dev` refers to `out`),
+/// added to `d`, with both outputs valid if `built`. Returns the `.drv`
+/// path and the outputs with their NARs.
+async fn seed_drv(
+    d: &Daemon,
+    name: &str,
+    seed: u64,
+    built: bool,
+) -> (StorePath, Vec<(StorePath, Vec<u8>)>) {
+    use ekabuild_core::derivation::{
+        Derivation, DerivationError, DerivationInputs, DerivationOutput, ExperimentalFeatures,
+        MaskedHashCache, Masker,
+    };
+    use ekabuild_wire::daemon::{AddTextToStoreRequest, Response};
+    let sd = &d.store_dir;
+    let outputs = ["out", "dev"];
+    let mut env: BTreeMap<_, _> = [("builder", "/bin/sh"), ("name", name), ("system", "x")]
+        .into_iter()
+        .map(|(k, v)| (k.as_bytes().into(), v.as_bytes().into()))
+        .collect();
+    for o in outputs {
+        env.insert(o.as_bytes().into(), b"".as_slice().into());
+    }
+    let mut drv = Derivation {
+        name: name.to_owned(),
+        outputs: outputs
+            .iter()
+            .map(|o| ((*o).to_owned(), DerivationOutput::Deferred))
+            .collect(),
+        inputs: DerivationInputs::default(),
+        platform: b"x".as_slice().into(),
+        builder: b"/bin/sh".as_slice().into(),
+        args: vec![],
+        env,
+        structured_attrs: None,
+    };
+    let read = |p: &StorePath| -> Result<Derivation, DerivationError> {
+        Err(DerivationError::Read(p.to_string()))
+    };
+    let cache = MaskedHashCache::default();
+    Masker {
+        store_dir: sd,
+        read: &read,
+        cache: &cache,
+        xp: ExperimentalFeatures::default(),
+    }
+    .fill_in_output_paths(&mut drv)
+    .unwrap();
+    let paths = drv.outputs_and_opt_paths(sd).unwrap();
+    let out = paths["out"].1.clone().unwrap();
+    let dev = paths["dev"].1.clone().unwrap();
+    let mut c = d.connect().await;
+    let Response::Path(drv_path) = c
+        .call(&Request::AddTextToStore(AddTextToStoreRequest {
+            name: format!("{name}.drv"),
+            text: String::from_utf8(drv.to_aterm(sd).unwrap()).unwrap(),
+            references: drv.inputs.references(),
+        }))
+        .await
+        .unwrap()
+    else {
+        panic!("AddTextToStore")
+    };
+    assert_eq!(drv_path, drv.store_path(sd).unwrap());
+    let out_nar = lib_nar(&noise(100 << 10, seed));
+    let dev_nar = app_nar(&sd.display(&out));
+    if built {
+        let mut i = info(&out, &out_nar, &[]);
+        i.info.deriver = Some(drv_path.clone());
+        c.add(i, &out_nar).await;
+        let mut i = info(&dev, &dev_nar, &[&out]);
+        i.info.deriver = Some(drv_path.clone());
+        c.add(i, &dev_nar).await;
+    }
+    (drv_path, vec![(out, out_nar), (dev, dev_nar)])
+}
+
+/// Installables: `DRV^OUTPUTS` is resolved to the outputs (`^*`, names),
+/// a bare `.drv` is the derivation file, and flake references are refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn pushes_derivation_outputs() {
+    let d = Daemon::start("");
+    let (drv, outs) = seed_drv(&d, "two", 5, true).await;
+    let (out, dev) = (&outs[0].0, &outs[1].0);
+    let home = TestDir::new().unwrap();
+    let key_file = write_key(home.path());
+    let cache = home.path().join("cache");
+    let to = format!("file://{}", cache.display());
+    let drv_full = d.store_dir.display(&drv);
+    let push = |what: &str| {
+        let args = ["--to", &to, "--key", key_file.to_str().unwrap(), what];
+        d.push_cmd(home.path(), &args).output().unwrap()
+    };
+    let fails = |what: &str, msg: &str| {
+        let out = push(what);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{what}: {err}");
+        assert!(err.contains(msg), "{what}: {err}");
+    };
+
+    let s = PushSummary::of(&push(&format!("{drv_full}^out")));
+    assert_eq!((s.pushed, s.closure), (1, 1));
+    assert!(cache.join(manifest_path(out.hash_part()).unwrap()).exists());
+    assert!(!cache.join(manifest_path(dev.hash_part()).unwrap()).exists());
+    assert!(!cache.join(manifest_path(drv.hash_part()).unwrap()).exists());
+    let s = PushSummary::of(&push(&format!("{drv_full}^*")));
+    assert_eq!((s.pushed, s.closure), (1, 2));
+    verify_cache(&cache, &d.store_dir, &outs, &[out, dev]);
+
+    // Named outputs and `^*`, each in a fresh cache: the same files.
+    let fresh = |name: &str, what: &str| {
+        let dir = home.path().join(name);
+        let to = format!("file://{}", dir.display());
+        let s = d.push(
+            home.path(),
+            &["--to", &to, "--key", key_file.to_str().unwrap(), what],
+        );
+        assert_eq!((s.pushed, s.closure), (2, 2));
+        contents(&dir)
+    };
+    assert_eq!(
+        fresh("all", &format!("{drv_full}^*")),
+        fresh("named", &format!("{drv_full}^dev,out"))
+    );
+
+    // A bare `.drv` is the derivation file itself (`nix copy` does the
+    // same), not its outputs.
+    let s = PushSummary::of(&push(&drv_full));
+    assert_eq!((s.pushed, s.closure), (1, 1));
+    assert!(cache.join(manifest_path(drv.hash_part()).unwrap()).exists());
+
+    let before = contents(&cache);
+    fails(
+        &format!("{drv_full}^lib"),
+        &format!("derivation '{drv_full}' does not have an output named 'lib'"),
+    );
+    fails(
+        &format!("{}^out", d.store_dir.display(out)),
+        "is not a derivation",
+    );
+    fails(&format!("{drv_full}^out^bin"), "dynamic derivations");
+    for flake in [
+        "nixpkgs#hello",
+        ".#hello",
+        "github:NixOS/nixpkgs#hello",
+        "hello",
+    ] {
+        fails(flake, "is a flake reference or attribute path");
+    }
+    // Outputs that are not valid: nothing is built.
+    let (unbuilt, unbuilt_outs) = seed_drv(&d, "unbuilt", 9, false).await;
+    fails(
+        &format!("{}^out", d.store_dir.display(&unbuilt)),
+        &format!(
+            "path '{}' is not valid",
+            d.store_dir.display(&unbuilt_outs[0].0)
+        ),
+    );
+    assert_eq!(contents(&cache), before);
+}
+
+/// `--store`: a relocated local store read in-process (no daemon socket),
+/// a daemon socket named in the URI, and refused store types.
+#[tokio::test(flavor = "multi_thread")]
+async fn pushes_from_a_store_uri() {
+    let logical = StoreDir::new("/ekabuild-test-nonexistent/store");
+    let d = Daemon::start_relocated(&logical, "");
+    let lib = store_path(1, "lib-1.0");
+    let app = store_path(2, "app-1.0");
+    let lib_nar = lib_nar(&noise(200 << 10, 7));
+    let app_nar = app_nar(&logical.display(&lib));
+    let mut c = d.connect().await;
+    c.add(info(&lib, &lib_nar, &[]), &lib_nar).await;
+    c.add(info(&app, &app_nar, &[&lib]), &app_nar).await;
+    drop(c);
+    let (drv, outs) = seed_drv(&d, "two", 3, true).await;
+    let mut all = vec![(lib.clone(), lib_nar), (app.clone(), app_nar)];
+    all.extend(outs.iter().cloned());
+
+    let home = TestDir::new().unwrap();
+    let key_file = write_key(home.path());
+    let chroot = d.root().join("chroot");
+    let app_full = logical.display(&app);
+    let drv_out = format!("{}^*", logical.display(&drv));
+    let push = |cache: &str, store: &str, what: &[&str]| {
+        let to = format!("file://{}", home.path().join(cache).display());
+        let mut args = vec![
+            "--to",
+            &to,
+            "--key",
+            key_file.to_str().unwrap(),
+            "--store",
+            store,
+        ];
+        args.extend_from_slice(what);
+        // No daemon at the default socket: only `--store` names one.
+        d.push_cmd(home.path(), &args)
+            .env("NIX_DAEMON_SOCKET_PATH", home.path().join("no-socket"))
+            .env_remove("NIX_STATE_DIR")
+            .env_remove("EKABUILD_STATE_DIR")
+            .output()
+            .unwrap()
+    };
+
+    // The local store, read-only while its daemon runs.
+    let local = format!("local?root={}", chroot.display());
+    let s = PushSummary::of(&push("local", &local, &[&app_full, &drv_out]));
+    assert_eq!((s.pushed, s.closure), (4, 4));
+    verify_cache(
+        &home.path().join("local"),
+        &logical,
+        &all,
+        &[&app, &outs[0].0, &outs[1].0],
+    );
+    // A path is `local?root=PATH`.
+    let s = PushSummary::of(&push(
+        "path",
+        chroot.to_str().unwrap(),
+        &[&app_full, &drv_out],
+    ));
+    assert_eq!((s.pushed, s.closure), (4, 4));
+    // The daemon by its socket, with the root for the contents.
+    let unix = format!("unix://{}?root={}", d.socket.display(), chroot.display());
+    let s = PushSummary::of(&push("unix", &unix, &[&app_full, &drv_out]));
+    assert_eq!((s.pushed, s.closure), (4, 4));
+    let a = contents(&home.path().join("local"));
+    assert_eq!(a, contents(&home.path().join("path")));
+    assert_eq!(a, contents(&home.path().join("unix")));
+
+    // Without the root the contents are looked for at the logical dir.
+    let out = push(
+        "bad",
+        &format!("unix://{}", d.socket.display()),
+        &[&app_full],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    for (store, msg) in [
+        ("ssh://host", "unsupported store 'ssh://host'"),
+        ("https://cache.example", "unsupported store"),
+        ("file:///srv/cache", "unsupported store"),
+        ("local?root=relative", "must be an absolute path"),
+    ] {
+        let out = push("bad", store, &[&app_full]);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{store}: {err}");
+        assert!(err.contains(msg), "{store}: {err}");
+    }
+    let out = push(
+        "bad",
+        &local,
+        &["--store-root", chroot.to_str().unwrap(), &app_full],
+    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("--store-root conflicts"), "{err}");
+    // A local store without a database.
+    let empty = home.path().join("empty");
+    std::fs::create_dir_all(&empty).unwrap();
+    let out = push("bad", empty.to_str().unwrap(), &[&app_full]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("has no database"), "{err}");
+}
+
+/// `--store local` reads the store at `$NIX_STATE_DIR` (here a test
+/// daemon's, never the host's).
+#[tokio::test(flavor = "multi_thread")]
+async fn pushes_from_the_local_store_of_the_environment() {
+    let (d, paths) = seeded(100 << 10).await;
+    let home = TestDir::new().unwrap();
+    let key_file = write_key(home.path());
+    let cache = home.path().join("cache");
+    let to = format!("file://{}", cache.display());
+    let app_full = d.store_dir.display(&paths[1].0);
+    let args = [
+        "--to",
+        &to,
+        "--key",
+        key_file.to_str().unwrap(),
+        "--store",
+        "local",
+        &app_full,
+    ];
+    let out = d
+        .push_cmd(home.path(), &args)
+        .env("NIX_DAEMON_SOCKET_PATH", home.path().join("no-socket"))
+        .env("NIX_STATE_DIR", d.root().join("var/nix"))
+        .env_remove("EKABUILD_STATE_DIR")
+        .output()
+        .unwrap();
+    let s = PushSummary::of(&out);
+    assert_eq!((s.pushed, s.closure), (2, 2));
+    verify_cache(&cache, &d.store_dir, &paths, &[&paths[1].0]);
+}
