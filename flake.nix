@@ -225,6 +225,9 @@
           # M6b: lease issue/accept/build/drain/revoke between VMs, and an
           # ekapkgs `ekalease1` lender (the pin's nix daemon behind the
           # test lender).
+          # Dial-in builders (docs/m8-dialin-design.md): join, drain on
+          # `systemctl stop`, rejoin, revoke.
+          dialin = pkgs.callPackage ./nix/tests/dialin.nix { inherit (args) module; };
           lease = pkgs.callPackage ./nix/tests/lease.nix {
             inherit (args) module;
             nixPin = nix-upstream.packages.${system}.nix;
@@ -555,6 +558,78 @@
           grep -q '^remote-pin-lease = 15m$' $out/nix.conf
           grep -q '^sandbox-fallback = false$' $out/nix.conf
           grep -q 'install -D -m 0600 -o ekabuild -g ekabuild /run/keys/node.key /ekabuild/nix/var/nix/ekabuild/peer/node.key' $out/ekabuild.service
+        '';
+
+      # Dial-in builders (docs/m8-dialin-design.md): an orchestrator's and a
+      # builder's settings and unit; `dialin.enable` without a listener
+      # fails its assertion.
+      moduleDialinUnits =
+        pkgs:
+        let
+          system = pkgs.stdenv.hostPlatform.system;
+          evalWith =
+            extra:
+            nixpkgs.lib.nixosSystem {
+              inherit system;
+              modules = [
+                testModule
+                {
+                  services.ekabuild = {
+                    enable = true;
+                    storeDir = "/ekabuild/nix/store";
+                    stateDir = "/ekabuild/nix/var/nix";
+                    logDir = "/ekabuild/nix/var/log/nix";
+                    socketPath = "/run/ekabuild/socket";
+                  }
+                  // extra;
+                  fileSystems."/" = {
+                    device = "none";
+                    fsType = "tmpfs";
+                  };
+                  boot.loader.grub.enable = false;
+                  system.stateVersion = "26.11";
+                }
+              ];
+            };
+          failed =
+            extra: map (a: a.message) (builtins.filter (a: !a.assertion) (evalWith extra).config.assertions);
+          orchestrator = evalWith {
+            peer.listen = [ "0.0.0.0:7461" ];
+            dialin = {
+              enable = true;
+              heartbeat = "5s";
+              heartbeatMisses = 4;
+            };
+          };
+          builder = evalWith {
+            dialin = {
+              tokenFile = "/run/keys/dialin";
+              maxJobs = 3;
+              speedFactor = 2;
+              drainTimeout = "30m";
+            };
+          };
+          lib = nixpkgs.lib;
+          builderFailed = failed { dialin.tokenFile = "/run/keys/dialin"; };
+          noListen = failed { dialin.enable = true; };
+        in
+        assert lib.assertMsg (builderFailed == [ ]) (lib.concatLines builderFailed);
+        assert noListen != [ ];
+        pkgs.runCommand "ekabuild-module-dialin-units" { } ''
+          mkdir $out
+          cp ${orchestrator.config.environment.etc."ekabuild/nix.conf".source} $out/orchestrator.conf
+          cp ${builder.config.environment.etc."ekabuild/nix.conf".source} $out/builder.conf
+          cp ${builder.config.systemd.units."ekabuild.service".unit}/ekabuild.service $out/builder.service
+          grep -q '^dialin = true$' $out/orchestrator.conf
+          grep -q '^dialin-heartbeat = 5s$' $out/orchestrator.conf
+          grep -q '^dialin-heartbeat-misses = 4$' $out/orchestrator.conf
+          ! grep -q '^dialin-token-file' $out/orchestrator.conf
+          grep -q '^dialin-token-file = /run/credentials/ekabuild.service/dialin-token$' $out/builder.conf
+          grep -q '^dialin-max-jobs = 3$' $out/builder.conf
+          grep -q '^dialin-speed-factor = 2$' $out/builder.conf
+          grep -q '^dialin-drain-timeout = 30m$' $out/builder.conf
+          grep -q 'LoadCredential=dialin-token:/run/keys/dialin' $out/builder.service
+          grep -q 'TimeoutStopSec=30m 60s' $out/builder.service
         '';
     in
     ekapkgs.lib.mkFlake {
@@ -1093,6 +1168,7 @@
 
             # The peer and lease options render and assert (M6 WP9).
             module-peer-units = modulePeerUnits pkgs;
+            module-dialin-units = moduleDialinUnits pkgs;
 
             # M7a WP4: the subuid, AppArmor and roots-daemon options render;
             # the AppArmor profiles parse.
@@ -1166,6 +1242,8 @@
             vm-peer-relay = vm.peer-relay;
             # leases between VMs and an ekalease1 lender.
             vm-lease = vm.lease;
+            # a dial-in builder: join with a token, drain on stop, revoke.
+            vm-dialin = vm.dialin;
 
             # M7b WP8 (docs/m7-design.md §3.2 item 3, concern 170), needs KVM:
             # owner mode on the VM's /nix/store; takeover from the C++

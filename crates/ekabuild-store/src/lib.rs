@@ -40,6 +40,7 @@ pub mod check;
 pub mod coexist;
 pub mod cold;
 pub mod compact;
+pub mod dialin;
 mod error;
 mod fsutil;
 pub mod history;

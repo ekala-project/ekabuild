@@ -234,6 +234,12 @@ ops! {
     /// ekabuild `ekabuild-peer-1`: `ekabuild lease` (issue, accept, list,
     /// revoke, drain); trusted socket clients only.
     LeaseAdmin = 0x6b22, Private;
+    /// ekabuild `ekabuild-peer-1`: a dial-in builder joins, drains or
+    /// leaves its orchestrator (`docs/m8-dialin-design.md` §4).
+    DialinJoin = 0x6b23, Private;
+    /// ekabuild `ekabuild-peer-1`: `ekabuild dialin` (tokens, join, leave,
+    /// status); trusted socket clients only.
+    DialinAdmin = 0x6b24, Private;
     /// ekabuild `ekabuild-trees-1` (experimental): which objects of a tree
     /// the store lacks ([`crate::trees`]).
     TreesMissing = 0x6b30, Private;

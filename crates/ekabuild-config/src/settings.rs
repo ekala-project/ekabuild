@@ -306,6 +306,15 @@ pub static KNOWN_SETTINGS: &[SettingInfo] = &[
     o("peer-max-ops", &[], false),
     o("peer-handshake-rate", &[], false),
     o("peer-handshake-burst", &[], false),
+    // ekabuild's own: dial-in builders (docs/m8-dialin-design.md §5,
+    // [`DialinSettings`]). Daemon-wide.
+    o("dialin", &[], false),
+    o("dialin-heartbeat", &[], false),
+    o("dialin-heartbeat-misses", &[], false),
+    o("dialin-token-file", &[], false),
+    o("dialin-max-jobs", &[], false),
+    o("dialin-speed-factor", &[], false),
+    o("dialin-drain-timeout", &[], false),
     // ekabuild's own: slot reservations and fair share across orchestrators
     // (docs/m7-design.md §5.2, M7d WP13). Daemon-wide.
     o("peer-reservations", &[], false),
@@ -359,6 +368,7 @@ pub fn is_ekabuild_only(name: &str) -> bool {
         "remote-",
         "speculative",
         "peer-",
+        "dialin",
         "build-subuid-",
         "build-subgid-",
         "build-userns-",
@@ -840,6 +850,56 @@ impl PeerSettings {
     }
 }
 
+/// Dial-in builders (`docs/m8-dialin-design.md` §5): the orchestrator's
+/// side (`dialin`, heartbeats) and the builder's (`dialin-token-file`,
+/// what it announces, the drain). All daemon-wide.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DialinSettings {
+    /// `dialin` (default `false`): accept builders that dial in with a
+    /// join token (needs `peer-listen`).
+    pub enable: bool,
+    /// `dialin-heartbeat` (default 10s, at least 1s): how often the
+    /// orchestrator pings each dial-in builder.
+    pub heartbeat: u64,
+    /// `dialin-heartbeat-misses` (default 3, at least 1): failed pings in
+    /// a row before a builder is removed.
+    pub heartbeat_misses: u32,
+    /// `dialin-token-file` (default empty): a file holding an
+    /// `ekadialin1` token; the daemon joins that orchestrator at start.
+    pub token_file: String,
+    /// `dialin-max-jobs` (default 0: `max-jobs`): the slots a builder
+    /// announces.
+    pub max_jobs: u32,
+    /// `dialin-speed-factor` (default 1, positive): the speed a builder
+    /// announces, in thousandths (`2.5` is 2500; at least 0.001).
+    pub speed_factor_milli: u32,
+    /// `dialin-drain-timeout` (default 1h; `0`: no limit): how long a
+    /// builder waits for its running builds when it leaves (SIGTERM,
+    /// `ekabuild dialin leave`).
+    pub drain_timeout: u64,
+}
+
+impl DialinSettings {
+    /// `dialin-speed-factor` as a number.
+    pub fn speed_factor(&self) -> f32 {
+        self.speed_factor_milli as f32 / 1000.0
+    }
+}
+
+impl Default for DialinSettings {
+    fn default() -> Self {
+        Self {
+            enable: false,
+            heartbeat: 10,
+            heartbeat_misses: 3,
+            token_file: String::new(),
+            max_jobs: 0,
+            speed_factor_milli: 1000,
+            drain_timeout: 3600,
+        }
+    }
+}
+
 /// A `peer-share` value: `<node-id>=<weight> …`, weights positive, in
 /// thousandths.
 pub fn parse_peer_share(value: &str) -> Result<Vec<(String, u64)>, String> {
@@ -1179,6 +1239,8 @@ pub struct DaemonSettings {
     pub remote: RemoteBuildSettings,
     /// The `peer-*` settings (ekabuild, M6).
     pub peer: PeerSettings,
+    /// The `dialin*` settings (ekabuild, dial-in builders).
+    pub dialin: DialinSettings,
     /// The `build-uid-broker` settings (ekabuild, M7a).
     pub build_uids: BuildUidSettings,
     /// Other known settings, by canonical name, as written.
@@ -1258,6 +1320,7 @@ impl DaemonSettings {
             builder_keys: Vec::new(),
             remote: RemoteBuildSettings::default(),
             peer: PeerSettings::default(),
+            dialin: DialinSettings::default(),
             build_uids: BuildUidSettings::default(),
             other: default_sandbox_shell()
                 .map(|sh| ("sandbox-paths".to_owned(), format!("/bin/sh={sh}")))
@@ -1636,6 +1699,39 @@ impl DaemonSettings {
                     .ok_or_else(|| ValueError::Int(n.to_owned(), value.to_owned()))?;
             }
             "local-reserved-slots" => self.peer.local_reserved_slots = parse_int(n, value)?,
+            "dialin" => self.dialin.enable = b(value)?,
+            "dialin-heartbeat" => {
+                self.dialin.heartbeat = parse_duration(n, value)
+                    .ok()
+                    .filter(|d| *d >= 1)
+                    .ok_or_else(|| ValueError::Int(n.to_owned(), value.to_owned()))?;
+            }
+            "dialin-heartbeat-misses" => {
+                self.dialin.heartbeat_misses =
+                    parse_int(n, value)
+                        .ok()
+                        .filter(|c: &u32| *c >= 1)
+                        .ok_or_else(|| ValueError::Int(n.to_owned(), value.to_owned()))?;
+            }
+            "dialin-token-file" => self.dialin.token_file = value.trim().to_owned(),
+            "dialin-max-jobs" => self.dialin.max_jobs = parse_int(n, value)?,
+            "dialin-speed-factor" => {
+                self.dialin.speed_factor_milli = value
+                    .trim()
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|f| f.is_finite() && *f > 0.0 && *f < 1e6)
+                    .map(|f| (f * 1000.0).round() as u32)
+                    .filter(|m| *m >= 1)
+                    .ok_or_else(|| {
+                        ValueError::Invalid(
+                            n.to_owned(),
+                            value.to_owned(),
+                            "expected a positive number".to_owned(),
+                        )
+                    })?;
+            }
+            "dialin-drain-timeout" => self.dialin.drain_timeout = parse_duration(n, value)?,
             "build-uid-broker" => {
                 self.build_uids.broker = match value.trim() {
                     "single" => UidBrokerKind::Single,
@@ -2030,6 +2126,35 @@ mod tests {
     }
 
     #[test]
+    fn dialin_settings() {
+        let mut d = DaemonSettings::default();
+        assert_eq!(d.dialin, DialinSettings::default());
+        assert!(!d.dialin.enable);
+        assert_eq!((d.dialin.heartbeat, d.dialin.heartbeat_misses), (10, 3));
+        assert_eq!(d.dialin.drain_timeout, 3600);
+        assert_eq!(d.dialin.speed_factor(), 1.0);
+        d.set("dialin", "true").unwrap();
+        d.set("dialin-heartbeat", "2s").unwrap();
+        d.set("dialin-heartbeat-misses", "5").unwrap();
+        d.set("dialin-token-file", " /run/keys/dialin ").unwrap();
+        d.set("dialin-max-jobs", "8").unwrap();
+        d.set("dialin-speed-factor", "2.5").unwrap();
+        d.set("dialin-drain-timeout", "0").unwrap();
+        assert!(d.dialin.enable);
+        assert_eq!((d.dialin.heartbeat, d.dialin.heartbeat_misses), (2, 5));
+        assert_eq!(d.dialin.token_file, "/run/keys/dialin");
+        assert_eq!(d.dialin.max_jobs, 8);
+        assert_eq!(d.dialin.speed_factor(), 2.5);
+        assert_eq!(d.dialin.drain_timeout, 0);
+        assert!(d.set("dialin-heartbeat", "0").is_err());
+        assert!(d.set("dialin-heartbeat-misses", "0").is_err());
+        assert!(d.set("dialin-speed-factor", "0").is_err());
+        assert!(d.set("dialin-speed-factor", "fast").is_err());
+        assert!(is_ekabuild_only("dialin"));
+        assert!(is_ekabuild_only("dialin-token-file"));
+    }
+
+    #[test]
     fn peer_settings() {
         let mut d = DaemonSettings::default();
         assert_eq!(d.peer, PeerSettings::default());
@@ -2126,6 +2251,13 @@ mod tests {
             "peer-max-ops",
             "peer-handshake-rate",
             "peer-handshake-burst",
+            "dialin",
+            "dialin-heartbeat",
+            "dialin-heartbeat-misses",
+            "dialin-token-file",
+            "dialin-max-jobs",
+            "dialin-speed-factor",
+            "dialin-drain-timeout",
         ] {
             assert_eq!(lookup(n).unwrap().scope, Scope::Other, "{n}");
         }

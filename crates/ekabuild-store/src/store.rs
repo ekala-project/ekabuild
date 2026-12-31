@@ -212,7 +212,11 @@ impl Store {
             state_dir.join("db/ekabuild.sqlite"),
             DbOptions {
                 // The lease tables are their own domain (M6b).
-                migrations: vec![STORE_MIGRATIONS, crate::lease::LEASE_MIGRATIONS],
+                migrations: vec![
+                    STORE_MIGRATIONS,
+                    crate::lease::LEASE_MIGRATIONS,
+                    crate::dialin::DIALIN_MIGRATIONS,
+                ],
                 readers: config.readers.max(1),
                 sync_log: config.sync_log.as_ref().map(|d| d.join(WAL_SYNC_LOG)),
                 ..DbOptions::default()

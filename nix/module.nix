@@ -32,6 +32,12 @@
 #   node key (0600, the daemon user's) before each start; `ekabuild://`
 #   machines go in `machines`; `peer.lease.lend` checks a lender's
 #   prerequisites (sandbox, no fallback) and sets the pin grace.
+# - Dial-in builders (docs/m8-dialin-design.md): `dialin.enable` makes an
+#   orchestrator accept builders that dial in with a join token (needs
+#   `peer.listen`); `dialin.tokenFile` makes this daemon such a builder: the
+#   token is a root-only credential (`LoadCredential=`), the daemon starts at
+#   boot to join, and `TimeoutStopSec` covers the drain on stop (SIGTERM
+#   drains, so auto-scaling lifecycle hooks can just stop the unit).
 # - Build users (docs/m7-design.md §2, M7a, Decision 36): `buildUsers =
 #   "subuid"` gives the daemon user a subordinate range (`/etc/subuid`,
 #   `/etc/subgid`) and each sandboxed build its own uid from it. The setuid
@@ -148,6 +154,10 @@ let
         path = netrcFile;
       }
     ])
+    ++ lib.optional dialinBuilder {
+      name = "dialin-token";
+      path = toString cfg.dialin.tokenFile;
+    }
     ++ lib.mapAttrsToList (name: path: {
       inherit name;
       path = toString path;
@@ -334,6 +344,10 @@ let
     lib.toList (if lib.isList cfg.peer.relays then cfg.peer.relays else [ ])
   );
   peering = cfg.peer.listen != [ ];
+  dialinBuilder = cfg.dialin.tokenFile != null;
+  # The drain at stop, plus a minute to shut down (`0`: no limit).
+  dialinStopTimeout =
+    if cfg.dialin.drainTimeout == "0" then "infinity" else "${cfg.dialin.drainTimeout} 60s";
 
   subuid = cfg.buildUsers == "subuid";
   idRange = "${toString cfg.subUidRange.start}:${toString cfg.subUidRange.count}";
@@ -913,6 +927,70 @@ in
       };
     };
 
+    dialin = {
+      enable = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = ''
+          `dialin`: accept builders that dial in with a join token
+          (docs/m8-dialin-design.md), e.g. from an auto-scaling group. Needs
+          {option}`services.ekabuild.peer.listen`. Issue tokens with
+          `ekabuild dialin token issue [--key NAME:KEY]`; joined builders
+          appear in `ekabuild machines` as `dialin:<node-id>`.
+        '';
+      };
+
+      heartbeat = lib.mkOption {
+        type = lib.types.str;
+        default = "10s";
+        description = "`dialin-heartbeat`: how often each dial-in builder is pinged.";
+      };
+
+      heartbeatMisses = lib.mkOption {
+        type = lib.types.ints.positive;
+        default = 3;
+        description = "`dialin-heartbeat-misses`: failed pings in a row before a builder is removed.";
+      };
+
+      tokenFile = lib.mkOption {
+        type = lib.types.nullOr (lib.types.either lib.types.str lib.types.path);
+        default = null;
+        example = "/run/keys/ekabuild-dialin-token";
+        description = ''
+          A file holding an `ekadialin1` join token (`dialin-token-file`):
+          this daemon joins that orchestrator as a dial-in builder at boot,
+          rejoins after disconnects, and drains on stop. Read with
+          `LoadCredential=` (it may be root-only); keep it out of the Nix
+          store. The orchestrator's uploads need a signature by a key in
+          this daemon's `trusted-public-keys` (its
+          `remote-upload-secret-key-file`), and its outputs are signed with
+          `secret-key-files`.
+        '';
+      };
+
+      maxJobs = lib.mkOption {
+        type = lib.types.nullOr lib.types.ints.unsigned;
+        default = null;
+        description = "`dialin-max-jobs`: the slots announced (default: `max-jobs`).";
+      };
+
+      speedFactor = lib.mkOption {
+        type = lib.types.nullOr (lib.types.either lib.types.int lib.types.float);
+        default = null;
+        description = "`dialin-speed-factor`: the speed announced (default 1).";
+      };
+
+      drainTimeout = lib.mkOption {
+        type = lib.types.str;
+        default = "1h";
+        description = ''
+          `dialin-drain-timeout`: how long a stopping builder waits for the
+          orchestrator's running builds (`"0"`: no limit). The unit's
+          `TimeoutStopSec` is this plus a minute.
+        '';
+      };
+    };
+
     delegateSubgroup = lib.mkOption {
       type = lib.types.str;
       default = "supervisor";
@@ -969,6 +1047,10 @@ in
           {
             assertion = lib.all (roles: roles != [ ]) (lib.attrValues cfg.peer.allow);
             message = "services.ekabuild.peer.allow: every node id needs at least one role (build, serve, orchestrate).";
+          }
+          {
+            assertion = !cfg.dialin.enable || peering;
+            message = "services.ekabuild.dialin.enable needs peer.listen (builders dial the peer endpoint).";
           }
           {
             assertion = (cfg.peer.allow == { } && !cfg.peer.lease.lend) || peering;
@@ -1064,6 +1146,19 @@ in
           );
           remote-pin-lease = lib.mkIf cfg.peer.lease.lend (lib.mkDefault cfg.peer.lease.grace);
           sandbox-fallback = lib.mkIf cfg.peer.lease.lend (lib.mkDefault false);
+          dialin = lib.mkIf cfg.dialin.enable (lib.mkDefault true);
+          dialin-heartbeat = lib.mkIf cfg.dialin.enable (lib.mkDefault cfg.dialin.heartbeat);
+          dialin-heartbeat-misses = lib.mkIf cfg.dialin.enable (
+            lib.mkDefault cfg.dialin.heartbeatMisses
+          );
+          dialin-token-file = lib.mkIf dialinBuilder (lib.mkDefault "${credentialsDir}/dialin-token");
+          dialin-max-jobs = lib.mkIf (dialinBuilder && cfg.dialin.maxJobs != null) (
+            lib.mkDefault cfg.dialin.maxJobs
+          );
+          dialin-speed-factor = lib.mkIf (dialinBuilder && cfg.dialin.speedFactor != null) (
+            lib.mkDefault (toString cfg.dialin.speedFactor)
+          );
+          dialin-drain-timeout = lib.mkIf dialinBuilder (lib.mkDefault cfg.dialin.drainTimeout);
           build-uid-broker = lib.mkIf subuid (lib.mkDefault "subuid");
           build-subuid-range = lib.mkIf subuid (lib.mkDefault idRange);
           build-subgid-range = lib.mkIf subuid (lib.mkDefault idRange);
@@ -1144,7 +1239,8 @@ in
           stopIfChanged = lib.mkIf usesFdStore false;
           # A peer endpoint must listen before any client connects, so a
           # peering daemon starts at boot instead of on socket activation.
-          wantedBy = lib.mkIf peering [ "multi-user.target" ];
+          # A dial-in builder too: it joins its orchestrator at start.
+          wantedBy = lib.mkIf (peering || dialinBuilder) [ "multi-user.target" ];
           # ssh for `ssh://` and `ssh-ng://` machines and substituters;
           # getent for user and group names through NSS (concern 20).
           path = [
@@ -1213,6 +1309,9 @@ in
             Restart = "on-failure";
             # SIGTERM to the daemon; leftover build helpers get SIGKILL.
             KillMode = "mixed";
+            # A dial-in builder drains on SIGTERM (its orchestrator's
+            # running builds finish) before it exits.
+            TimeoutStopSec = lib.mkIf dialinBuilder dialinStopTimeout;
             UMask = "0022";
             LimitNOFILE = 1048576;
 

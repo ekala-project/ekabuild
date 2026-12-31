@@ -23,10 +23,13 @@
 //!   holder's path info, countersigns it with `remote-upload-secret-key-file`,
 //!   and signs the grant for a direct fetch with its node key.
 //! - **Leases** (`docs/m6-design.md` §3, [`crate::lease`]): a borrowed
-//!   lease is executor `lease:<id>` ([`RemoteBuilders::add_lease`]), an
+//!   lease is executor `lease:<id>` ([`RemoteBuilders::add_dynamic`]), an
 //!   iroh worker-protocol machine among the daemon's own, behind a gate
 //!   that stops placement on a draining or ending lease, until it is
-//!   retired ([`RemoteBuilders::remove_lease`]).
+//!   retired ([`RemoteBuilders::remove_dynamic`]).
+//! - **Dial-in builders** (`docs/m8-dialin-design.md`, [`crate::dialin`]):
+//!   a builder that joined is executor `dialin:<node>`, added the same way
+//!   over the connection it dialled, until it leaves, is lost or kicked.
 //! - **Status**: `<ekabuild state>/remote/machines.json`, rewritten when it
 //!   changes, is what `ekabuild machines` prints; `QueryActiveBuilds` lists
 //!   remote builds with their `machine`.
@@ -91,19 +94,52 @@ struct Entry {
     trust: MachineTrust,
     /// Among the daemon's machines now.
     daemon: bool,
-    /// A borrowed lease's executor: among the daemon's machines until the
-    /// lease ends, whatever `builders` says.
-    lease: bool,
+    /// A borrowed lease's or a dial-in builder's executor: among the
+    /// daemon's machines until it is removed, whatever `builders` says.
+    dynamic: Option<DynamicKind>,
+    /// More status for the machine (a dial-in member's state).
+    extra: Option<StatusFn>,
 }
 
-/// A borrowed lease as a machine ([`RemoteBuilders::add_lease`]).
-pub(crate) struct LeaseMachine {
-    /// The lease id; the executor is `lease:<id>`.
+/// Extra fields of a machine's status.
+pub(crate) type StatusFn = Arc<dyn Fn() -> serde_json::Value + Send + Sync>;
+
+/// What added a machine outside `builders`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DynamicKind {
+    /// A borrowed lease (`docs/m6-design.md` §3).
+    Lease,
+    /// A dial-in builder (`docs/m8-dialin-design.md`).
+    Dialin,
+}
+
+impl DynamicKind {
+    /// The executor id's prefix and the status's `source`.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Lease => "lease",
+            Self::Dialin => "dialin",
+        }
+    }
+
+    /// The executor id of `id`.
+    pub(crate) fn key(self, id: &str) -> String {
+        format!("{}:{id}", self.as_str())
+    }
+}
+
+/// A machine added at run time over iroh ([`RemoteBuilders::add_dynamic`]):
+/// a borrowed lease or a dial-in builder.
+pub(crate) struct DynamicMachine {
+    pub(crate) kind: DynamicKind,
+    /// The lease id or the builder's node id; the executor is
+    /// `<kind>:<id>`.
     pub(crate) id: String,
     pub(crate) target: PeerTarget,
     pub(crate) connector: IrohConnector,
     pub(crate) systems: BTreeSet<String>,
     pub(crate) features: BTreeSet<String>,
+    pub(crate) mandatory_features: BTreeSet<String>,
     pub(crate) jobs: u32,
     pub(crate) speed: f32,
     pub(crate) trust: MachineTrust,
@@ -111,8 +147,14 @@ pub(crate) struct LeaseMachine {
     pub(crate) keys: Vec<String>,
     /// Override of `remote-transfer-connections`.
     pub(crate) transfer_connections: Option<usize>,
-    /// Whether a job may be placed on the lease now (drain, §3.2).
+    /// Whether a job may be placed on the machine now (a lease's or a
+    /// builder's drain).
     pub(crate) gate: Arc<dyn Fn(&JobShape) -> bool + Send + Sync>,
+    /// Whether the machine takes part in direct peer-to-peer fetches
+    /// (`false` for a dial-in builder, which does not listen).
+    pub(crate) direct_fetch: bool,
+    /// More status fields.
+    pub(crate) extra: Option<StatusFn>,
 }
 
 /// A lease executor: the machine's, refusing jobs its gate refuses.
@@ -396,7 +438,7 @@ impl RemoteBuilders {
         // set still names them (those are retired when they are replaced).
         let mut gone = Vec::new();
         for (k, e) in st.by_key.iter_mut() {
-            if e.lease {
+            if e.dynamic.is_some() {
                 idx.insert(e.idx);
                 continue;
             }
@@ -479,32 +521,42 @@ impl RemoteBuilders {
                 line: m.clone(),
                 trust,
                 daemon: false,
-                lease: false,
+                dynamic: None,
+                extra: None,
             },
         );
         Ok((key, idx))
     }
 
-    /// Add a borrowed lease's executor `lease:<id>` to the daemon's
-    /// machines (`docs/m6-design.md` §3.1).
-    pub(crate) fn add_lease(&self, l: LeaseMachine) -> Result<usize, String> {
-        let key = format!("lease:{}", l.id);
+    /// Add a borrowed lease's executor `lease:<id>` (`docs/m6-design.md`
+    /// §3.1) or a dial-in builder's `dialin:<node>`
+    /// (`docs/m8-dialin-design.md` §2) to the daemon's machines. An
+    /// existing one is kept, unless `replace`, which retires it first.
+    pub(crate) fn add_dynamic(&self, l: DynamicMachine, replace: bool) -> Result<usize, String> {
+        let key = l.kind.key(&l.id);
         let mut st = lock(&self.state);
         if let Some(e) = st.by_key.get(&key) {
-            return Ok(e.idx);
+            if !replace {
+                return Ok(e.idx);
+            }
+            if let Some(e) = st.by_key.remove(&key) {
+                self.retire(&e);
+                self.relays.remove(e.machine.id());
+            }
         }
         let class = crate::remote_import::class_of(l.trust);
         let mut settings = self.settings.clone();
         if let Some(n) = l.transfer_connections {
             settings.transfer_connections = n;
         }
+        settings.direct_fetch = l.direct_fetch;
         let config = MachineConfig {
             id: ExecutorId(key.clone()),
             uri: key.clone(),
             spec: MachineSpec {
                 systems: l.systems.clone(),
                 supported_features: l.features.clone(),
-                mandatory_features: BTreeSet::new(),
+                mandatory_features: l.mandatory_features.clone(),
                 max_jobs: l.jobs.max(1),
                 speed_factor: f64::from(l.speed),
                 class,
@@ -529,7 +581,7 @@ impl RemoteBuilders {
             l.jobs.max(1),
             l.speed,
             l.features,
-            BTreeSet::new(),
+            l.mandatory_features,
             String::new(),
         )
         .map_err(|e| e.to_string())?;
@@ -563,23 +615,24 @@ impl RemoteBuilders {
                 line,
                 trust: l.trust,
                 daemon: false,
-                lease: true,
+                dynamic: Some(l.kind),
+                extra: l.extra,
             },
         );
         let defaults: BTreeSet<usize> = st
             .by_key
             .values()
-            .filter(|e| e.daemon || e.lease)
+            .filter(|e| e.daemon || e.dynamic.is_some())
             .map(|e| e.idx)
             .collect();
         self.set.set_default_remotes(defaults);
         Ok(idx)
     }
 
-    /// Retire a lease's executor (it ended): its running jobs finish or
-    /// are lost, nothing new is placed.
-    pub(crate) fn remove_lease(&self, id: &str) {
-        let key = format!("lease:{id}");
+    /// Retire a lease's or a dial-in builder's executor (it ended or
+    /// left): its running jobs finish or are lost, nothing new is placed.
+    pub(crate) fn remove_dynamic(&self, kind: DynamicKind, id: &str) {
+        let key = kind.key(id);
         let mut st = lock(&self.state);
         if let Some(e) = st.by_key.remove(&key) {
             self.retire(&e);
@@ -588,10 +641,18 @@ impl RemoteBuilders {
         let defaults: BTreeSet<usize> = st
             .by_key
             .values()
-            .filter(|e| e.daemon || e.lease)
+            .filter(|e| e.daemon || e.dynamic.is_some())
             .map(|e| e.idx)
             .collect();
         self.set.set_default_remotes(defaults);
+    }
+
+    /// The builds running on a run-time machine now (its slots in use),
+    /// `None` if it is not there.
+    pub(crate) fn dynamic_running(&self, kind: DynamicKind, id: &str) -> Option<u64> {
+        let idx = lock(&self.state).by_key.get(&kind.key(id))?.idx;
+        let exec = self.set.get(idx)?;
+        Some(exec.pool().in_use().0 as u64)
     }
 
     fn retire(&self, e: &Entry) {
@@ -640,7 +701,12 @@ impl RemoteBuilders {
                         Some(MachineKind::Serve) => "serve",
                         _ => "worker",
                     },
-                    "source": if e.lease { "lease" } else if e.daemon { "daemon" } else { "client" },
+                    "source": match e.dynamic {
+                        Some(k) => k.as_str(),
+                        None if e.daemon => "daemon",
+                        None => "client",
+                    },
+                    "dialin": e.extra.as_ref().map(|f| f()),
                     "systems": join(&m.system_types),
                     "maxJobs": m.max_jobs,
                     "speedFactor": m.speed_factor,

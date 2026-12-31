@@ -174,6 +174,22 @@ C++ daemon give identical outputs apart from upstream's own non-determinism.
   remote orchestrator (peer node) runs at most that many builds at once on this daemon, in
   the reservation grant table with `peer-reservations = on`, by a per-node semaphore
   otherwise (Decision 6, concern 314).
+- **Dial-in builders** (Decision 42 (k), `docs/m8-dialin-design.md`, concern 440): builders,
+  e.g. in an auto-scaling group, dial a central orchestrator over iroh and hold the
+  connection; the orchestrator builds on them as `dialin:<node-id>` machines (in
+  `remote/machines.json` and `ekabuild machines`, `"source": "dialin"`). Orchestrator:
+  `dialin = true` (needs `peer-listen`), `dialin-heartbeat` (10s) and
+  `dialin-heartbeat-misses` (3), and `ekabuild dialin token issue [--for 30d]
+  [--max-builders N] [--trust CLASS] [--key NAME:KEY]` / `token list` / `token revoke ID`:
+  multi-use `ekadialin1` join tokens (orchestrator address and secret, signed with its node
+  key) with expiry, a builder cap, the builders' trust class and pinned signing keys
+  (Decision 33); revoking kicks the builders that joined with it. Builder:
+  `dialin-token-file` or `ekabuild dialin join TOKEN` (kept across restarts),
+  `dialin-max-jobs`, `dialin-speed-factor`; `ekabuild dialin leave` and SIGTERM drain (the
+  orchestrator's running builds finish, nothing new is placed, up to `dialin-drain-timeout`,
+  1h) then leave; `ekabuild dialin status` on either side. A builder that disconnects or
+  misses its pings is removed and its builds are rescheduled. NixOS:
+  `services.ekabuild.dialin.{enable,heartbeat,heartbeatMisses,tokenFile,maxJobs,speedFactor,drainTimeout}`.
 
 ### Peers and leases
 

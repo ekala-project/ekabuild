@@ -161,7 +161,7 @@ pub(crate) fn request(cmd: &LeaseCommand, stdin: impl FnOnce() -> String) -> Res
 }
 
 /// `90s`, `30m`, `4h`, `1d`; a bare number is minutes. Seconds.
-fn parse_duration(s: &str) -> Result<u64, String> {
+pub(crate) fn parse_duration(s: &str) -> Result<u64, String> {
     let s = s.trim();
     let split = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
     let (digits, unit) = s.split_at(split);

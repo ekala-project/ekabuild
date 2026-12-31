@@ -25,6 +25,12 @@
 //!   [`GRANT_DEADLINE`] unless they did; the node that redeemed it is then
 //!   admitted, and its sessions hold role `build` within the lease.
 //!
+//! - **Dial-in builders** (`docs/m8-dialin-design.md`, [`crate::dialin`]):
+//!   with `dialin = true`, unknown nodes are admitted to join with a
+//!   token, closed after [`GRANT_DEADLINE`] unless they did. On a builder,
+//!   the orchestrator it joined holds `build` and `serve` on the
+//!   connection the builder dialled.
+//!
 //! Peer sessions are **never trusted users** (§8.2): each stream is served
 //! with a [`crate::peer_auth::PeerSession`] (the node id, its `peer-allow`
 //! roles), which authorises every operation by role and charges the
@@ -74,6 +80,9 @@ pub(crate) struct Mesh {
     /// `remote-orchestrator-max-slots` without reservations: each
     /// orchestrator node's build slots here (Decision 6).
     orchestrators: parking_lot::Mutex<HashMap<String, Arc<tokio::sync::Semaphore>>>,
+    /// Dial-in builders: the orchestrator's members and tokens, the
+    /// builder's membership.
+    pub(crate) dialin: crate::dialin::DialinBook,
 }
 
 /// A grant whose nonce was seen: its encoding and expiry.
@@ -95,6 +104,7 @@ impl Mesh {
             leases: crate::lease::LeaseBook::default(),
             bandwidth: ekabuild_peer::bandwidth::PeerBuckets::new(settings.bandwidth),
             orchestrators: parking_lot::Mutex::new(HashMap::new()),
+            dialin: crate::dialin::DialinBook::default(),
         }
     }
 
@@ -139,6 +149,17 @@ impl Mesh {
         self.settings.roles(node).is_some()
     }
 
+    /// The roles `node` holds here: its `peer-allow` entry, or `build` and
+    /// `serve` for the orchestrator this builder joined.
+    fn roles(&self, node: &str) -> Option<std::collections::BTreeSet<PeerRole>> {
+        let mut r = self.settings.roles(node);
+        if self.dialin.is_orchestrator(node) {
+            r.get_or_insert_with(Default::default)
+                .extend([PeerRole::Build, PeerRole::Serve]);
+        }
+        r
+    }
+
     /// The node key (created if there is none): this daemon's identity,
     /// and what signs its grants.
     pub(crate) fn node_key(&self) -> Result<SecretKey, String> {
@@ -170,7 +191,7 @@ impl Mesh {
     /// A node without one that holds a live lease here gets `build`
     /// within the lease (M6b).
     pub(crate) fn open_session(&self, node: &str) -> Option<Arc<PeerSession>> {
-        let roles = self.settings.roles(node);
+        let roles = self.roles(node);
         if roles.is_none()
             && let Some(l) = self.leases.bound(node)
         {
@@ -238,14 +259,18 @@ fn allowed(s: &PeerSettings) -> Vec<EndpointId> {
 pub(crate) async fn start(daemon: &Arc<Daemon>) -> Result<(), BoxError> {
     let mesh = &daemon.mesh;
     if mesh.settings.listen.is_empty() {
-        // Borrowed leases still come back (they dial out).
+        // Borrowed leases still come back (they dial out), and a dial-in
+        // builder joins its orchestrator.
         crate::lease::start(daemon, None);
+        crate::dialin::start(daemon);
         return Ok(());
     }
     let cfg = endpoint_config(&mesh.key_path, &mesh.settings, true)()?;
     let allow = AllowList::new(allowed(&mesh.settings));
     allow.admit_for_grants(mesh.honours_grants());
     allow.limit_handshakes(mesh.settings.handshake_rate, mesh.settings.handshake_burst);
+    // Dial-in builders present a token (`docs/m8-dialin-design.md` §3).
+    allow.admit_for_join(daemon.settings.dialin.enable);
     let ep = bind(&cfg, Some(allow.clone())).await?;
     let bound: Vec<String> = ep.bound_sockets().iter().map(ToString::to_string).collect();
     eprintln!(
@@ -257,10 +282,15 @@ pub(crate) async fn start(daemon: &Arc<Daemon>) -> Result<(), BoxError> {
     mesh.connector.set_endpoint(ep.clone()).await;
     *crate::state::lock(&mesh.endpoint) = Some(ep.clone());
     crate::lease::start(daemon, Some(allow.clone()));
-    let weak = Arc::downgrade(daemon);
-    let handler: StreamHandler = Arc::new(move |s: PeerStream| Box::pin(session(weak.clone(), s)));
-    tokio::spawn(accept_loop(ep, allow, handler));
+    tokio::spawn(accept_loop(ep, allow, handler(daemon)));
+    crate::dialin::start(daemon);
     Ok(())
+}
+
+/// What serves each peer stream: one worker-protocol session.
+pub(crate) fn handler(daemon: &Arc<Daemon>) -> StreamHandler {
+    let weak = Arc::downgrade(daemon);
+    Arc::new(move |s: PeerStream| Box::pin(session(weak.clone(), s)))
 }
 
 /// One peer stream: a worker-protocol session of a [`PeerSession`]
@@ -285,10 +315,11 @@ async fn session(daemon: Weak<Daemon>, s: PeerStream) {
         return;
     };
     tracing::debug!("session from peer {node}");
+    peer.set_conn(conn.clone());
     if let Some(l) = peer.lent() {
         // Closed when the lease ends (M6b).
         l.track(conn.clone());
-    } else if daemon.mesh.settings.roles(&node.to_string()).is_none() {
+    } else if daemon.mesh.roles(&node.to_string()).is_none() {
         // Admitted only to present a grant (§4.2) or redeem a lease
         // (§3.1): closed unless the node did so in time.
         let state = peer.node_state();
@@ -297,10 +328,13 @@ async fn session(daemon: Weak<Daemon>, s: PeerStream) {
         let id = node.to_string();
         tokio::spawn(async move {
             tokio::time::sleep(GRANT_DEADLINE).await;
-            let leased = weak
-                .upgrade()
-                .is_some_and(|d| d.mesh.leases.bound(&id).is_some());
-            if !state.granted() && !leased {
+            let (leased, member) = weak.upgrade().map_or((false, false), |d| {
+                (
+                    d.mesh.leases.bound(&id).is_some(),
+                    d.mesh.dialin.is_member(&id),
+                )
+            });
+            if !state.granted() && !leased && !member {
                 tracing::info!(
                     "closing the connection of peer {}: no valid grant",
                     node.fmt_short()

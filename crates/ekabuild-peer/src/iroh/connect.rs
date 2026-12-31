@@ -89,6 +89,8 @@ struct Inner {
     /// one peer never waits for another.
     conns: Mutex<HashMap<EndpointId, Arc<tokio::sync::Mutex<Option<Connection>>>>>,
     connect_timeout: Duration,
+    /// Never dial: only the connections given ([`IrohConnector::inbound`]).
+    dial: bool,
 }
 
 /// Dials `ekabuild://` machines for the M5 connection pool. Cheap to
@@ -141,7 +143,28 @@ impl IrohConnector {
             init,
             conns: Mutex::new(HashMap::new()),
             connect_timeout: Duration::from_secs(20),
+            dial: true,
         }))
+    }
+
+    /// A connector that only uses `conn`, a connection the peer dialled
+    /// (a dial-in builder, `docs/m8-dialin-design.md` §2): its streams are
+    /// opened on it, and once it closes opening fails instead of dialling
+    /// a peer that does not listen.
+    pub fn inbound(endpoint: Endpoint, conn: Connection) -> Self {
+        let node = conn.remote_id();
+        let me = Self(Arc::new(Inner {
+            source: tokio::sync::Mutex::new(Source::Bound(endpoint)),
+            alpn: ALPN.to_vec(),
+            init: None,
+            conns: Mutex::new(HashMap::new()),
+            connect_timeout: Duration::from_secs(20),
+            dial: false,
+        }));
+        me.0.conns
+            .lock()
+            .insert(node, Arc::new(tokio::sync::Mutex::new(Some(conn))));
+        me
     }
 
     fn with_source(source: Source) -> Self {
@@ -151,6 +174,7 @@ impl IrohConnector {
             init: None,
             conns: Mutex::new(HashMap::new()),
             connect_timeout: Duration::from_secs(20),
+            dial: true,
         }))
     }
 
@@ -186,6 +210,15 @@ impl IrohConnector {
             return Ok(c.clone());
         }
         *slot = None;
+        if !self.0.dial {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                format!(
+                    "dial-in builder {} is not connected",
+                    target.node.fmt_short()
+                ),
+            ));
+        }
         let ep = self.endpoint().await?;
         let c = tokio::time::timeout(
             self.0.connect_timeout,
@@ -232,7 +265,7 @@ impl IrohConnector {
                 Ok((send, recv)) => return Ok((send, recv, c)),
                 // A cached connection that died since: dial once more
                 // ([`Self::connection`] replaces a closed connection).
-                Err(_) if !retried => retried = true,
+                Err(_) if !retried && self.0.dial => retried = true,
                 Err(e) => {
                     return Err(io::Error::new(
                         io::ErrorKind::ConnectionAborted,

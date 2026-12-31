@@ -36,6 +36,10 @@ use super::endpoint::{ALPN, CLOSE_REFUSED};
 /// is not redeemed yet, §3.1), other nodes are admitted to redeem it, under
 /// the same rule.
 ///
+/// With [`AllowList::admit_for_join`] (the daemon accepts dial-in
+/// builders, `docs/m8-dialin-design.md` §3), other nodes are admitted to
+/// present a join token, under the same rule.
+///
 /// It also carries the per-source [`HandshakeLimiter`] the accept loop
 /// applies (unlimited unless [`AllowList::limit_handshakes`] is called).
 #[derive(Clone, Default)]
@@ -43,6 +47,7 @@ pub struct AllowList {
     ids: Arc<RwLock<BTreeSet<EndpointId>>>,
     grants: Arc<AtomicBool>,
     redeem: Arc<AtomicBool>,
+    join: Arc<AtomicBool>,
     handshakes: Arc<HandshakeLimiter>,
 }
 
@@ -60,6 +65,7 @@ impl AllowList {
             ids: Arc::new(RwLock::new(ids.into_iter().collect())),
             grants: Arc::default(),
             redeem: Arc::default(),
+            join: Arc::default(),
             handshakes: Arc::default(),
         }
     }
@@ -99,12 +105,19 @@ impl AllowList {
         self.redeem.store(on, Ordering::SeqCst);
     }
 
+    /// Admit unknown nodes to join as dial-in builders (see the type's
+    /// docs).
+    pub fn admit_for_join(&self, on: bool) {
+        self.join.store(on, Ordering::SeqCst);
+    }
+
     /// Whether a connection from `id` is accepted: it is listed, or
-    /// unknown nodes may present grants or redeem a lease.
+    /// unknown nodes may present grants, redeem a lease or join.
     pub fn admits(&self, id: &EndpointId) -> bool {
         self.contains(id)
             || self.grants.load(Ordering::SeqCst)
             || self.redeem.load(Ordering::SeqCst)
+            || self.join.load(Ordering::SeqCst)
     }
 }
 
@@ -315,7 +328,10 @@ impl HandshakeLimiter {
 }
 
 /// Hand each stream of `conn` to `handler` until the connection ends.
-async fn serve_connection(conn: Connection, node: EndpointId, handler: StreamHandler) {
+/// Also used on an outbound connection whose peer opens streams back (a
+/// dial-in builder serving its orchestrator, `docs/m8-dialin-design.md`
+/// §2).
+pub async fn serve_connection(conn: Connection, node: EndpointId, handler: StreamHandler) {
     loop {
         match conn.accept_bi().await {
             Ok((send, recv)) => {
