@@ -66,6 +66,10 @@ pub(crate) struct Session {
     /// The grant `ReserveBind` bound the session's next build to
     /// (`ekabuild-reserve-1`, [`crate::reserve`]).
     reserved: Option<crate::reserve::Held>,
+    /// The session has done evaluation-style traffic (adds, validity
+    /// queries) since its last build request: Decision 42 (d),
+    /// [`build_ops::request_priority`].
+    eval_traffic: bool,
 }
 
 async fn blocking<T, F>(daemon: &Arc<Daemon>, f: F) -> OpResult<T>
@@ -191,6 +195,7 @@ impl Session {
             settings,
             peer: None,
             reserved: None,
+            eval_traffic: false,
         }
     }
 
@@ -571,7 +576,20 @@ impl Session {
             nested: false,
             peer: self.peer.is_some(),
             lease: self.peer.as_ref().and_then(|p| p.lent()).cloned(),
+            priority: ekabuild_sched::Priority::Interactive,
         }
+    }
+
+    /// The admission class of a build request from this session, and the
+    /// start of a new window of evaluation-style traffic (Decision 42 (d)).
+    fn build_priority(
+        &mut self,
+        op: build_ops::BuildOp,
+        targets: &[ekabuild_sched::Target],
+        mode: ekabuild_sched::BuildMode,
+    ) -> ekabuild_sched::Priority {
+        let traffic = std::mem::take(&mut self.eval_traffic);
+        build_ops::request_priority(op, targets, mode, traffic, self.peer.is_some())
     }
 
     /// The context of build requests from a running build (recursive Nix).
@@ -662,6 +680,7 @@ impl OpHandler for Session {
     }
 
     async fn is_valid_path(&mut self, _: &OpContext, path: StorePath) -> OpResult<bool> {
+        self.eval_traffic = true;
         blocking(&self.daemon, move |d| d.is_valid(&path)).await
     }
 
@@ -693,6 +712,7 @@ impl OpHandler for Session {
         req: AddToStoreRequest,
         payload: &mut Payload<'_>,
     ) -> OpResult<ValidPathInfo> {
+        self.eval_traffic = true;
         let d = Arc::clone(&self.daemon);
         let roots = Arc::clone(&self.roots);
         let opt = crate::optimise::auto_optimise(&self.settings);
@@ -799,6 +819,7 @@ impl OpHandler for Session {
         _: &OpContext,
         req: AddTextToStoreRequest,
     ) -> OpResult<StorePath> {
+        self.eval_traffic = true;
         let roots = Arc::clone(&self.roots);
         let opt = crate::optimise::auto_optimise(&self.settings);
         let r = blocking(&self.daemon, move |d| {
@@ -826,13 +847,18 @@ impl OpHandler for Session {
 
     async fn build_paths(&mut self, cx: &OpContext, req: BuildPathsRequest) -> OpResult<()> {
         let targets = build_ops::path_targets(&req.paths);
+        let mode = build_ops::sched_mode(req.mode);
+        let priority = self.build_priority(build_ops::BuildOp::Paths, &targets, mode);
         let slot = self.lease_slot().await?;
         let reserved = self
             .reservation()
             .await
             .map(|h| h.attach(build_ops::target_drvs(&targets)));
         let results = build_ops::run(
-            &self.request_cx(),
+            &build_ops::RequestCx {
+                priority,
+                ..self.request_cx()
+            },
             cx,
             targets.clone(),
             build_ops::sched_mode(req.mode),
@@ -1057,6 +1083,7 @@ impl OpHandler for Session {
         path: StorePath,
     ) -> OpResult<Option<UnkeyedValidPathInfo>> {
         let prov = cx.version.has_feature(FEATURE_PROVENANCE);
+        self.eval_traffic = true;
         blocking(&self.daemon, move |d| {
             Ok(d.valid_record(&path)?.map(|r| {
                 let mut info = r.info.info;
@@ -1174,16 +1201,22 @@ impl OpHandler for Session {
             build_ops::derivation_target(d, trusted, drv_path, drv)
         })
         .await?;
+        let targets = vec![target];
+        let mode = build_ops::sched_mode(mode);
+        let priority = self.build_priority(build_ops::BuildOp::Derivation, &targets, mode);
         let slot = self.lease_slot().await?;
         let reserved = self
             .reservation()
             .await
             .map(|h| h.attach(build_ops::target_drvs(std::slice::from_ref(&target))));
         let results = build_ops::run(
-            &self.request_cx(),
+            &build_ops::RequestCx {
+                priority,
+                ..self.request_cx()
+            },
             cx,
-            vec![target],
-            build_ops::sched_mode(mode),
+            targets,
+            mode,
         )
         .await?;
         drop(slot);
@@ -1273,6 +1306,7 @@ impl OpHandler for Session {
         req: AddToStoreNarRequest,
         payload: &mut Payload<'_>,
     ) -> OpResult<()> {
+        self.eval_traffic = true;
         log::with_lines(&cx.logger, self.add_to_store_nar_inner(req, payload)).await
     }
 
@@ -1389,18 +1423,15 @@ impl OpHandler for Session {
         req: BuildPathsRequest,
     ) -> OpResult<Vec<KeyedBuildResult>> {
         let targets = build_ops::path_targets(&req.paths);
+        let mode = build_ops::sched_mode(req.mode);
+        // Ends the window of evaluation-style traffic; never prioritised.
+        let _ = self.build_priority(build_ops::BuildOp::PathsWithResults, &targets, mode);
         let slot = self.lease_slot().await?;
         let reserved = self
             .reservation()
             .await
             .map(|h| h.attach(build_ops::target_drvs(&targets)));
-        let results = build_ops::run(
-            &self.request_cx(),
-            cx,
-            targets,
-            build_ops::sched_mode(req.mode),
-        )
-        .await?;
+        let results = build_ops::run(&self.request_cx(), cx, targets, mode).await?;
         drop(slot);
         drop(reserved);
         self.lease_record(crate::lease::built_paths(&results), true)

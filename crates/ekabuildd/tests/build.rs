@@ -1384,3 +1384,102 @@ async fn builds_record_provenance_and_named_results() {
     assert_eq!(p["type"], "build");
     assert_eq!(p["next"], serde_json::Value::Null);
 }
+
+/// Decision 42 (d): with the one slot busy, a single-derivation
+/// `BuildPaths` from a session that has just instantiated it
+/// (evaluation-style traffic: an IFD) is admitted before an earlier
+/// `BuildPaths` of several derivations (a plain `nix-build` of many),
+/// which is not prioritised.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_evaluation_blocking_build_is_admitted_first() {
+    let Some(sleep) = tool("sleep") else {
+        eprintln!("no sleep on PATH; skipping");
+        return;
+    };
+    let d = Daemon::start(&["--force-trusted"], "sandbox = false\nmax-jobs = 1\n");
+    let root = d.root();
+    let started = root.join("gate-started");
+    let release = root.join("release");
+    let order = root.join("order");
+    let mut drvs = Drvs::new(d.store_dir.clone());
+    let gate = drvs.make(
+        "gate",
+        &["out"],
+        &format!(
+            "echo > {s}; i=0; while [ ! -e {r} ]; do i=$((i+1)); [ $i -gt 1200 ] && exit 1; {sleep} 0.05; done; echo gate >> {o}; echo > $out",
+            s = started.display(),
+            r = release.display(),
+            o = order.display(),
+        ),
+        &[],
+    );
+    let step = |name: &str| format!("echo {name} >> {}; echo > $out", order.display());
+    let x1 = drvs.make("x1", &["out"], &step("x1"), &[]);
+    let x2 = drvs.make("x2", &["out"], &step("x2"), &[]);
+    let y = drvs.make("y", &["out"], &step("y"), &[]);
+
+    let mut ca = d.connect().await;
+    let gate = drvs.add(&mut ca, gate).await;
+    let ta = tokio::spawn(async move { build(&mut ca, vec![all(&gate)], BuildMode::Normal).await });
+    for _ in 0..600 {
+        if started.exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(started.exists(), "the gate never started");
+
+    // A plain `nix-build` of two attributes: adds, then one `BuildPaths`.
+    let mut cb = d.connect().await;
+    let x1 = drvs.add(&mut cb, x1).await;
+    let x2 = drvs.add(&mut cb, x2).await;
+    let tb = tokio::spawn(async move {
+        cb.call(&Request::BuildPaths(BuildPathsRequest {
+            paths: vec![all(&x1), all(&x2)],
+            mode: BuildMode::Normal,
+        }))
+        .await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    // An evaluator: instantiates one derivation, checks its output and
+    // blocks on building it.
+    let mut cc = d.connect().await;
+    let y = drvs.add(&mut cc, y).await;
+    assert!(!cc.is_valid(&drvs.out(&y, "out")).await);
+    let tc = tokio::spawn(async move {
+        cc.call(&Request::BuildPaths(BuildPathsRequest {
+            paths: vec![all(&y)],
+            mode: BuildMode::Normal,
+        }))
+        .await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    std::fs::write(&release, "").unwrap();
+    let t = std::time::Duration::from_secs(60);
+    let (ra, la, _) = tokio::time::timeout(t, ta)
+        .await
+        .expect("the gate hangs")
+        .unwrap();
+    assert!(
+        matches!(ra[0].result.outcome, BuildOutcome::Success(_)),
+        "{:?} {la:?}",
+        ra[0].result
+    );
+    tokio::time::timeout(t, tb)
+        .await
+        .expect("x hangs")
+        .unwrap()
+        .unwrap();
+    tokio::time::timeout(t, tc)
+        .await
+        .expect("y hangs")
+        .unwrap()
+        .unwrap();
+    let got: Vec<String> = std::fs::read_to_string(&order)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(got.len(), 4, "{got:?}");
+    assert_eq!(&got[..2], ["gate", "y"], "{got:?}");
+}
