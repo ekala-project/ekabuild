@@ -828,6 +828,8 @@ where
     config.version = config.version.clone().with_features([
         ekabuild_wire::version::FEATURE_VERSIONED_ADD_TO_STORE_MULTIPLE,
         ekabuild_wire::version::FEATURE_OPEN_TELEMETRY,
+        ekabuild_wire::version::FEATURE_NAMED_ACTIVITIES,
+        ekabuild_wire::version::FEATURE_STRINGLY_RESULTS,
     ]);
     // Provenance, only with `experimental-features = provenance`, as
     // Determinate's daemon (`det:src/libstore/daemon.cc:1297`).

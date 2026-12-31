@@ -83,6 +83,30 @@ impl std::fmt::Debug for Builds {
 }
 
 /// `experimental-features` of `s`, as names.
+/// The named fields of Determinate's build result
+/// (`research/upstream/determinate-nix.md` §2.1, §2.4), sent with
+/// `STDERR_RESULT_STRINGLY` on a build's `actBuild` as it ends:
+/// `nix.build.result`, a JSON object with upstream's `BuildResult` JSON
+/// keys `success` and `status` (`nix:src/libstore/build-result.cc`,
+/// `to_json`), and on failure `error.type`, the failure status (the
+/// OpenTelemetry attribute Determinate uses).
+pub(crate) fn build_result_metadata(
+    status: &Result<ekabuild_core::BuildSuccessStatus, BuildFailureStatus>,
+) -> Vec<(String, Field)> {
+    let (success, name) = match status {
+        Ok(s) => (true, format!("{s:?}")),
+        Err(f) => (false, format!("{f:?}")),
+    };
+    let mut out = vec![(
+        "nix.build.result".to_owned(),
+        Field::Json(serde_json::json!({ "status": name, "success": success }).to_string()),
+    )];
+    if !success {
+        out.push(("error.type".to_owned(), Field::String(name)));
+    }
+    out
+}
+
 pub(crate) fn xp_names(s: &DaemonSettings) -> BTreeSet<String> {
     s.other
         .get("experimental-features")
@@ -1543,6 +1567,14 @@ impl<'a> Activities<'a> {
             b.parser.finish(&mut lines);
         }
         self.lines(drv, lines).await;
+        if let Some(b) = self.builds.get(drv)
+            && b.id != 0
+        {
+            // Determinate's `nix.build.result` (stringly-results only).
+            self.logger
+                .named_result(b.id, build_result_metadata(&status))
+                .await;
+        }
         if let Some(b) = self.builds.remove(drv) {
             for (_, c) in b.children {
                 self.logger.stop_activity(c).await;

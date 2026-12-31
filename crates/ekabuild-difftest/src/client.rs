@@ -107,7 +107,9 @@ impl Client {
                 StderrMessage::Write(_)
                 | StderrMessage::StartActivity { .. }
                 | StderrMessage::StopActivity(_)
-                | StderrMessage::Result { .. } => {}
+                | StderrMessage::Result { .. }
+                | StderrMessage::StartActivityStringly { .. }
+                | StderrMessage::ResultStringly { .. } => {}
             }
         }
     }

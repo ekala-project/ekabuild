@@ -33,7 +33,7 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufWriter};
 use crate::aio;
 use crate::error::{Result, WireError};
 use crate::primitives::{write_bytes, write_string, write_u64};
-use crate::version::WorkerVersion;
+use crate::version::{FEATURE_NAMED_ACTIVITIES, FEATURE_STRINGLY_RESULTS, WorkerVersion};
 use crate::worker::StderrCode;
 
 /// The write half of a connection.
@@ -153,6 +153,10 @@ impl ResultType {
 pub enum Field {
     Int(u64),
     String(String),
+    /// Determinate Nix: a JSON value, sent as tag 2 + its text with the
+    /// `stringly-results` feature and as a tag-1 string otherwise
+    /// (`det:src/libstore/daemon.cc:49-75`).
+    Json(String),
 }
 
 impl From<u64> for Field {
@@ -173,19 +177,48 @@ impl From<String> for Field {
     }
 }
 
-fn write_fields(out: &mut Vec<u8>, fields: &[Field]) -> Result<()> {
+fn write_field(out: &mut Vec<u8>, version: &WorkerVersion, f: &Field) -> Result<()> {
+    match f {
+        Field::Int(n) => {
+            write_u64(out, 0)?;
+            write_u64(out, *n)?;
+        }
+        Field::String(s) => {
+            write_u64(out, 1)?;
+            write_string(out, s)?;
+        }
+        Field::Json(s) => {
+            let tag = if version.has_feature(FEATURE_STRINGLY_RESULTS) {
+                2
+            } else {
+                1
+            };
+            write_u64(out, tag)?;
+            write_string(out, s)?;
+        }
+    }
+    Ok(())
+}
+
+fn write_fields(out: &mut Vec<u8>, version: &WorkerVersion, fields: &[Field]) -> Result<()> {
     write_u64(out, fields.len() as u64)?;
     for f in fields {
-        match f {
-            Field::Int(n) => {
-                write_u64(out, 0)?;
-                write_u64(out, *n)?;
-            }
-            Field::String(s) => {
-                write_u64(out, 1)?;
-                write_string(out, s)?;
-            }
-        }
+        write_field(out, version, f)?;
+    }
+    Ok(())
+}
+
+/// Named fields (`metadata` of Determinate's stringly messages): a count,
+/// then per field its key and the field.
+fn write_metadata(
+    out: &mut Vec<u8>,
+    version: &WorkerVersion,
+    metadata: &[(String, Field)],
+) -> Result<()> {
+    write_u64(out, metadata.len() as u64)?;
+    for (k, f) in metadata {
+        write_string(out, k)?;
+        write_field(out, version, f)?;
     }
     Ok(())
 }
@@ -355,22 +388,56 @@ pub enum StderrMessage {
         ty: ResultType,
         fields: Vec<Field>,
     },
+    /// Determinate Nix's `STDERR_START_ACTIVITY_STRINGLY`: an activity
+    /// named by a string instead of an [`ActivityType`], with named fields.
+    StartActivityStringly {
+        id: ActivityId,
+        level: Verbosity,
+        name: String,
+        text: String,
+        metadata: Vec<(String, Field)>,
+        parent: ActivityId,
+    },
+    /// Determinate Nix's `STDERR_RESULT_STRINGLY`: a result with named
+    /// fields instead of a [`ResultType`].
+    ResultStringly {
+        id: ActivityId,
+        metadata: Vec<(String, Field)>,
+    },
+}
+
+async fn read_field<R: AsyncRead + Unpin + ?Sized>(r: &mut R, max: u64) -> Result<Field> {
+    Ok(match aio::read_u32(r).await? {
+        0 => Field::Int(aio::read_u64(r).await?),
+        1 => Field::String(aio::read_text(r, max).await?),
+        2 => Field::Json(aio::read_text(r, max).await?),
+        t => {
+            return Err(WireError::InvalidTag {
+                what: "field type",
+                value: t.into(),
+            });
+        }
+    })
 }
 
 async fn read_fields<R: AsyncRead + Unpin + ?Sized>(r: &mut R, max: u64) -> Result<Vec<Field>> {
     let n = aio::read_u32(r).await?;
     let mut out = Vec::new();
     for _ in 0..n {
-        match aio::read_u32(r).await? {
-            0 => out.push(Field::Int(aio::read_u64(r).await?)),
-            1 => out.push(Field::String(aio::read_text(r, max).await?)),
-            t => {
-                return Err(WireError::InvalidTag {
-                    what: "field type",
-                    value: t.into(),
-                });
-            }
-        }
+        out.push(read_field(r, max).await?);
+    }
+    Ok(out)
+}
+
+async fn read_metadata<R: AsyncRead + Unpin + ?Sized>(
+    r: &mut R,
+    max: u64,
+) -> Result<Vec<(String, Field)>> {
+    let n = aio::read_u32(r).await?;
+    let mut out = Vec::new();
+    for _ in 0..n {
+        let k = aio::read_text(r, max).await?;
+        out.push((k, read_field(r, max).await?));
     }
     Ok(out)
 }
@@ -409,7 +476,7 @@ impl StderrMessage {
                 write_u64(out, *level as u64)?;
                 write_u64(out, ty.0)?;
                 write_string(out, text)?;
-                write_fields(out, fields)?;
+                write_fields(out, version, fields)?;
                 write_u64(out, *parent)?;
             }
             Self::StopActivity(id) => {
@@ -420,7 +487,28 @@ impl StderrMessage {
                 write_u64(out, StderrCode::Result as u64)?;
                 write_u64(out, *id)?;
                 write_u64(out, ty.0)?;
-                write_fields(out, fields)?;
+                write_fields(out, version, fields)?;
+            }
+            Self::StartActivityStringly {
+                id,
+                level,
+                name,
+                text,
+                metadata,
+                parent,
+            } => {
+                write_u64(out, StderrCode::StartActivityStringly as u64)?;
+                write_u64(out, *id)?;
+                write_u64(out, *level as u64)?;
+                write_string(out, name)?;
+                write_string(out, text)?;
+                write_metadata(out, version, metadata)?;
+                write_u64(out, *parent)?;
+            }
+            Self::ResultStringly { id, metadata } => {
+                write_u64(out, StderrCode::ResultStringly as u64)?;
+                write_u64(out, *id)?;
+                write_metadata(out, version, metadata)?;
             }
         }
         Ok(())
@@ -457,6 +545,18 @@ impl StderrMessage {
                 id: aio::read_u64(r).await?,
                 ty: ResultType(aio::read_u32(r).await?.into()),
                 fields: read_fields(r, max_string).await?,
+            },
+            StderrCode::StartActivityStringly => Self::StartActivityStringly {
+                id: aio::read_u64(r).await?,
+                level: Verbosity::from_u64_clamped(aio::read_u32(r).await?.into()),
+                name: aio::read_text(r, max_string).await?,
+                text: aio::read_text(r, max_string).await?,
+                metadata: read_metadata(r, max_string).await?,
+                parent: aio::read_u64(r).await?,
+            },
+            StderrCode::ResultStringly => Self::ResultStringly {
+                id: aio::read_u64(r).await?,
+                metadata: read_metadata(r, max_string).await?,
             },
         })
     }
@@ -707,6 +807,60 @@ impl Logger {
         }
     }
 
+    /// Whether named activities reach the client (Determinate's
+    /// `named-activities`).
+    pub fn named_activities(&self) -> bool {
+        self.chan.version.has_feature(FEATURE_NAMED_ACTIVITIES)
+    }
+
+    /// Whether named results reach the client (Determinate's
+    /// `stringly-results`).
+    pub fn stringly_results(&self) -> bool {
+        self.chan.version.has_feature(FEATURE_STRINGLY_RESULTS)
+    }
+
+    /// A named activity (Determinate Nix, `det:src/libstore/daemon.cc:203-220`):
+    /// `STDERR_START_ACTIVITY_STRINGLY` with the `named-activities` feature.
+    /// Without it nothing is sent and `None` is returned: Determinate's
+    /// daemon would send an `actStringly` (10113) activity instead, which
+    /// broke clients that do not know the type (nix-output-monitor, Hydra;
+    /// `research/upstream/determinate-nix.md` §4.6), so ekabuild never sends
+    /// an activity type a stock client does not know.
+    pub async fn start_named_activity(
+        &self,
+        level: Verbosity,
+        name: &str,
+        text: &str,
+        metadata: Vec<(String, Field)>,
+        parent: ActivityId,
+    ) -> Option<ActivityId> {
+        if !self.named_activities() {
+            return None;
+        }
+        let id = next_activity_id();
+        self.send(StderrMessage::StartActivityStringly {
+            id,
+            level,
+            name: name.to_owned(),
+            text: text.to_owned(),
+            metadata,
+            parent,
+        })
+        .await;
+        Some(id)
+    }
+
+    /// A result with named fields (Determinate Nix,
+    /// `det:src/libstore/daemon.cc:241-258`): `STDERR_RESULT_STRINGLY` with
+    /// the `stringly-results` feature; nothing without it (Determinate's
+    /// daemon would send result type 10114, unknown to stock clients).
+    pub async fn named_result(&self, id: ActivityId, metadata: Vec<(String, Field)>) {
+        if self.stringly_results() {
+            self.send(StderrMessage::ResultStringly { id, metadata })
+                .await;
+        }
+    }
+
     /// `startWork()` (`daemon.cc:124-137`): open the stderr phase and send
     /// the queued messages.
     pub(crate) async fn start_work(&self) -> io::Result<()> {
@@ -826,6 +980,110 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Determinate's stringly messages and JSON fields
+    /// (`research/upstream/determinate-nix.md` §2.1).
+    #[tokio::test]
+    async fn stringly_messages_round_trip() {
+        let both = WorkerVersion::new(1, 38).with_features([
+            crate::version::FEATURE_NAMED_ACTIVITIES,
+            crate::version::FEATURE_STRINGLY_RESULTS,
+        ]);
+        let msgs = [
+            StderrMessage::StartActivityStringly {
+                id: 9,
+                level: Verbosity::Notice,
+                name: "nix.gc".into(),
+                text: "collecting garbage".into(),
+                metadata: vec![
+                    (
+                        "nix.store.path".into(),
+                        Field::String("/nix/store/x".into()),
+                    ),
+                    ("n".into(), Field::Int(3)),
+                    ("j".into(), Field::Json("{}".into())),
+                ],
+                parent: 4,
+            },
+            StderrMessage::ResultStringly {
+                id: 9,
+                metadata: vec![("nix.gc.freed_bytes".into(), Field::Int(1 << 40))],
+            },
+            StderrMessage::Result {
+                id: 9,
+                ty: ResultType(10114),
+                fields: vec![Field::Json("[1]".into())],
+            },
+        ];
+        for m in &msgs {
+            let mut buf = Vec::new();
+            m.encode(&both, &mut buf).unwrap();
+            let got = StderrMessage::read(&mut buf.as_slice(), &both, 1 << 20)
+                .await
+                .unwrap();
+            assert_eq!(&got, m);
+        }
+        // Layout: code, act, lvl, name, text, metadata, parent.
+        let mut buf = Vec::new();
+        msgs[0].encode(&both, &mut buf).unwrap();
+        let mut want = Vec::new();
+        write_u64(&mut want, 0x5354_524e).unwrap();
+        write_u64(&mut want, 9).unwrap();
+        write_u64(&mut want, 2).unwrap();
+        write_string(&mut want, "nix.gc").unwrap();
+        write_string(&mut want, "collecting garbage").unwrap();
+        write_u64(&mut want, 3).unwrap();
+        write_string(&mut want, "nix.store.path").unwrap();
+        write_u64(&mut want, 1).unwrap();
+        write_string(&mut want, "/nix/store/x").unwrap();
+        write_string(&mut want, "n").unwrap();
+        write_u64(&mut want, 0).unwrap();
+        write_u64(&mut want, 3).unwrap();
+        write_string(&mut want, "j").unwrap();
+        write_u64(&mut want, 2).unwrap();
+        write_string(&mut want, "{}").unwrap();
+        write_u64(&mut want, 4).unwrap();
+        assert_eq!(buf, want);
+        // Without `stringly-results` a JSON field is a string (tag 1).
+        let plain = WorkerVersion::new(1, 38);
+        let mut buf = Vec::new();
+        msgs[2].encode(&plain, &mut buf).unwrap();
+        let got = StderrMessage::read(&mut buf.as_slice(), &plain, 1 << 20)
+            .await
+            .unwrap();
+        assert_eq!(
+            got,
+            StderrMessage::Result {
+                id: 9,
+                ty: ResultType(10114),
+                fields: vec![Field::String("[1]".into())],
+            }
+        );
+    }
+
+    /// Without the features the named calls send nothing.
+    #[tokio::test]
+    async fn named_calls_are_gated() {
+        let (client, server) = tokio::io::duplex(1 << 16);
+        let w: ConnWriter = BufWriter::new(Box::new(server));
+        let logger = Logger::new(w, WorkerVersion::new(1, 38), Verbosity::Info);
+        logger.start_work().await.unwrap();
+        let id = logger
+            .start_named_activity(Verbosity::Info, "nix.gc", "x", Vec::new(), 0)
+            .await;
+        assert_eq!(id, None);
+        logger
+            .named_result(1, vec![("k".into(), Field::Int(1))])
+            .await;
+        logger.log(Verbosity::Info, "end").await;
+        drop(logger);
+        let mut r = client;
+        let v = WorkerVersion::new(1, 38);
+        assert_eq!(
+            StderrMessage::read(&mut r, &v, 1 << 20).await.unwrap(),
+            StderrMessage::Next("end\n".into())
+        );
     }
 
     #[tokio::test]

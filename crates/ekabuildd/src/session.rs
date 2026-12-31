@@ -943,6 +943,18 @@ impl OpHandler for Session {
         // The GC's lines (`finding garbage collector roots...`, `deleting
         // '…'`, …) and warnings reach the client as it runs, as upstream's
         // `printInfo` in the daemon's worker (concern 76).
+        // Determinate's named GC activity and its `nix.gc.*` result
+        // (`named-activities`/`stringly-results` only; nothing otherwise).
+        let gc_act = cx
+            .logger
+            .start_named_activity(
+                Verbosity::Info,
+                "nix.gc",
+                "collecting garbage",
+                Vec::new(),
+                0,
+            )
+            .await;
         let cap = Captured::default();
         let live = log::LiveForward::start(&cap, &cx.logger);
         let cap2 = Arc::clone(&cap);
@@ -959,6 +971,12 @@ impl OpHandler for Session {
         live.finish().await;
         for line in log::drain(&cap) {
             log::send_line(&cx.logger, &line).await;
+        }
+        if let Some(act) = gc_act {
+            if let Ok(res) = &r {
+                cx.logger.named_result(act, gc_result_metadata(res)).await;
+            }
+            cx.logger.stop_activity(act).await;
         }
         r
     }
@@ -1420,6 +1438,21 @@ impl OpHandler for Session {
         })
         .await
     }
+}
+
+/// Determinate's GC result fields (`nix.gc.deleted_paths`,
+/// `nix.gc.freed_bytes`; `research/upstream/determinate-nix.md` §2.6).
+/// Determinate also streams `nix.gc.alive_paths` and `nix.gc.dead_paths`
+/// while it runs; ekabuildd reports the totals once, at the end.
+fn gc_result_metadata(res: &GcResults) -> Vec<(String, ekabuild_wire::daemon::Field)> {
+    use ekabuild_wire::daemon::Field;
+    vec![
+        (
+            "nix.gc.deleted_paths".to_owned(),
+            Field::Int(res.paths.len() as u64),
+        ),
+        ("nix.gc.freed_bytes".to_owned(), Field::Int(res.bytes_freed)),
+    ]
 }
 
 /// The wire form of what a substituter knows about a path.
