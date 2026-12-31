@@ -237,6 +237,13 @@ snix uses proptest for its `nix-compat` wire types (`snix/nix-compat/Cargo.toml:
 - Replies depend on store state (paths, `registrationTime`, sigs), the store dir, activity IDs (`pid<<32|n`, H14), timestamps and the daemon version string. A raw byte diff is therefore useless without normalisation.
 - `Op::from_u64` covers the classic ops (`ops.rs:59-89`). Confirm coverage of 47–50 before relying on it.
 
+**Implemented (2026-12-31), our own recorder (Decision 42 (a)):** `ekabuild-difftest record` and
+`replay` (`crates/ekabuild-wire/src/recording.rs`: format `EKAWREC` v1, cut per operation with
+our codecs, not nix-wire's raw chunks; `crates/ekabuild-difftest/src/replay.rs`: field-level
+comparison with normalisation, the registry `conformance/difftest/divergences.toml`), samples
+from `conformance/difftest/replay/record.sh`, checks `replay-control`/`replay-ekabuild`
+(concerns 390, 391).
+
 **Use.**
 - (a) Depend on `nix-wire` and `nix-wire-recording` as crates, or reuse the format.
 - (b) Record corpora from real C++ sessions: `nix build` of hello, `nix develop`, `nix copy` over ssh-ng, `nixos-rebuild build`, `nix-collect-garbage`, `nix flake check`. Do this per client version, *in the reference sandbox of §2.4*, so the store state is reproducible.

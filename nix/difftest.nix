@@ -12,6 +12,14 @@
 #   `cpp`/`cpp` is the harness self-check (flake check `difftest-control`);
 #   `cpp`/`ekabuild` passes while ekabuildd reports every probe as
 #   unsupported, and becomes the M3 gate once builds land.
+# - `replayWrapper`: `ekabuild-difftest replay` with the pinned C++ daemon,
+#   ekabuildd and the divergence registry filled in; without recordings
+#   on the command line it replays the checked-in samples
+#   (conformance/difftest/replay/recordings). The flake app `difftest-replay`.
+# - `replay { backend }`: replays the samples on a fresh `backend` daemon in
+#   the build sandbox and gates on the registry (Decision 42 (a)). `cpp` is
+#   the harness self-check (`replay-control`), `ekabuild` the comparison
+#   (`replay-ekabuild`). The recordings' store dir is /tmp/ekb-replay/store.
 {
   lib,
   runCommand,
@@ -40,6 +48,49 @@ let
     "--util-linux"
     "${lib.getBin util-linux}"
   ];
+
+  replayArgs = [
+    "--nix-bin"
+    nixBin
+    "--divergences"
+    "${corpus}/divergences.toml"
+  ];
+
+  replayWrapper = writeShellApplication {
+    name = "ekabuild-difftest-replay";
+    text = ''
+      files=0
+      for a in "$@"; do
+        case $a in *.ekwrec) files=1 ;; esac
+      done
+      defaults=()
+      if [ "$files" = 0 ]; then defaults=(${corpus}/replay/recordings/*.ekwrec); fi
+      exec ${lib.getExe' ekabuild "ekabuild-difftest"} replay \
+        --ekabuildd "''${EKABUILDD:-${lib.getExe' ekabuild "ekabuildd"}}" \
+        ${lib.escapeShellArgs replayArgs} "$@" "''${defaults[@]}"
+    '';
+  };
+
+  replay =
+    {
+      backend ? "cpp",
+    }:
+    runCommand "ekabuild-replay-${backend}"
+      {
+        meta.description = "ekabuild protocol replay of the sample recordings on ${backend}";
+      }
+      ''
+        mkdir -p $out
+        export HOME=$TMPDIR
+        status=0
+        ${lib.getExe' ekabuild "ekabuild-difftest"} replay --backend ${backend} \
+          --ekabuildd ${lib.getExe' ekabuild "ekabuildd"} \
+          ${lib.escapeShellArgs replayArgs} \
+          --json $out/report.json \
+          ${corpus}/replay/recordings/*.ekwrec > $out/report.txt || status=$?
+        cat $out/report.txt
+        exit "$status"
+      '';
 
   wrapper = writeShellApplication {
     name = "ekabuild-difftest";
@@ -83,5 +134,10 @@ let
       '';
 in
 {
-  inherit wrapper check;
+  inherit
+    wrapper
+    check
+    replayWrapper
+    replay
+    ;
 }

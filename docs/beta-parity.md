@@ -123,6 +123,7 @@ blocks.
 | 273 (new) | `CollectGarbage` reports fewer paths: upstream leaves a failed add's (or a wrong-hash FOD's) path and `.lock` file in the store dir and later lists and deletes them; ekabuild cleans up at once. Accepted. |
 | 274 (new) | Open: operation errors (`STDERR_ERROR`) lack upstream's ANSI magenta around paths and hashes (text otherwise identical). |
 | 275 (new) | Open: `AddToStoreNar`/`AddMultipleToStore` with both a wrong NAR hash and an invalid reference report the reference, upstream the hash mismatch. |
+| 391 (new) | Found by protocol replay (concern 390, 2026-12-31). Open: `OptimiseStore`'s `actOptimiseStore` activity starts at level Info, upstream's at Error (one-line fix in `ekabuildd/src/optimise.rs`); registered in `conformance/difftest/divergences.toml` until fixed. |
 
 ## 4. D: deferred until after the beta
 

@@ -116,6 +116,31 @@ nix run .#difftest-ops -- --cases 300 --seed 7
 target/debug/ekabuild-difftest ops --nix-bin DIR --ekabuildd target/debug/ekabuildd --shell $(command -v bash)
 ```
 
+Protocol record/replay (Decision 42 (a); `crates/ekabuild-wire/src/recording.rs`,
+`crates/ekabuild-difftest/src/replay.rs`, concern 390): `ekabuild-difftest record` is a
+transparent proxy that writes every client connection, cut per worker op with our codecs,
+to a `.ekwrec` recording. `replay` replays recordings on a fresh daemon at the recording's
+store dir (ops of concurrent sessions in recorded order, client bytes unchanged) and
+compares every answer field by field (`end`, `error.msg`, `result.*`, `stderr.activities`,
+`stderr.log`, `trailing.*`, `nar.*`; the daemon version string, registration and build
+times, activity ids, progress results and PIDs in paths are normalised). A difference not
+accepted by `conformance/difftest/divergences.toml` (op, field, concern; optionally per
+backend, `strip-ansi`, or text the values must contain) is an unknown divergence: exit 1.
+The samples in `conformance/difftest/replay/recordings/` are stock `nix` sessions (add,
+build, copy, gc scenarios next to them) recorded against the pinned C++ daemon by
+`record.sh` on the store `/tmp/ekb-replay/store`; re-record after changing a scenario or
+the pin, and keep `--backend cpp` clean. Never point `--upstream` at the host's daemon.
+
+```sh
+nix run .#difftest-replay                      # the samples on ekabuildd
+nix run .#difftest-replay -- --backend cpp     # harness self-check: no difference at all
+nix build .#checks.x86_64-linux.replay-ekabuild --builders '' -L   # and replay-control
+DIFFTEST=target/debug/ekabuild-difftest NIX_BIN=DIR conformance/difftest/replay/record.sh [add …]
+target/debug/ekabuild-difftest record --listen DIR/rec.sock --upstream DIR/socket \
+  --store-dir DIR/store --out s.ekwrec      # standalone proxy, until SIGINT or --sessions N
+target/debug/ekabuild-difftest replay s.ekwrec --backend ekabuild --nix-bin DIR --ekabuildd target/debug/ekabuildd
+```
+
 The full nixpkgs, FOD and stdenv runs, and how to read them, are in `docs/difftest-runbook.md`
 (run on a large machine). Real nixpkgs (network; both daemons in turn on fresh relocated stores with logical
 `/nix/store`, `sandbox = true` without fallback): `nix run .#difftest-nixpkgs`
