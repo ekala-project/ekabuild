@@ -628,6 +628,14 @@ impl DrfQueue {
         self.entries.get(&id).map(|e| e.orch.as_str())
     }
 
+    /// The state of `t` for display (`QueryActiveBuilds`, concern 228):
+    /// unlike [`DrfQueue::status`] it neither ticks the table nor moves a
+    /// queued reservation's deadline.
+    pub fn peek(&self, t: Token) -> Result<State, Refusal> {
+        let id = self.entry_id(t)?;
+        self.state_of(id).ok_or(Refusal::Expired)
+    }
+
     /// Reservations granted or bound.
     pub fn held(&self) -> Demand {
         let mut d = Demand {

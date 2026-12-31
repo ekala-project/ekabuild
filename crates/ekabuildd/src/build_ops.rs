@@ -2001,6 +2001,22 @@ pub(crate) fn path_targets(paths: &[DerivedPath]) -> Vec<Target> {
     paths.iter().cloned().map(Target::Path).collect()
 }
 
+/// The derivations a build request names directly (its targets' own
+/// derivations; dynamic-derivation outputs and opaque paths have none).
+pub(crate) fn target_drvs(targets: &[Target]) -> Vec<StorePath> {
+    targets
+        .iter()
+        .filter_map(|t| match t {
+            Target::Derivation { drv_path, .. } => Some(drv_path.clone()),
+            Target::Path(DerivedPath::Built {
+                drv_path: ekabuild_core::SingleDerivedPath::Opaque(p),
+                ..
+            }) => Some(p.clone()),
+            Target::Path(_) => None,
+        })
+        .collect()
+}
+
 /// A wire `BasicDerivation` as a core one (`derivation::read`).
 pub(crate) fn basic_derivation(
     d: &Daemon,
@@ -2049,7 +2065,17 @@ pub(crate) fn basic_derivation(
 pub(crate) fn active_builds_json(d: &Arc<Daemon>) -> String {
     let b = d.builds();
     let uid = rustix::process::geteuid().as_raw();
+    let reserved = crate::reserve::active_reservations(d);
     let remote = b.remotes.active_builds().into_iter().map(|a| {
+        // ekabuild (concern 228): a build placed with a builder's grant
+        // (late binding) carries it to that builder, whose own entry shows
+        // the reservation's state there.
+        let reservation = a.reservation.map(|t| {
+            serde_json::json!({
+                "token": format!("{:x}-{}", t.epoch, t.id),
+                "state": "granted",
+            })
+        });
         serde_json::json!({
             "type": "build",
             "nixPid": std::process::id(),
@@ -2062,6 +2088,7 @@ pub(crate) fn active_builds_json(d: &Arc<Daemon>) -> String {
             "startTime": a.start_time,
             "derivation": a.drv_path.to_string(),
             "machine": a.machine,
+            "reservation": reservation,
             "utime": serde_json::Value::Null,
             "stime": serde_json::Value::Null,
             "rss": serde_json::Value::Null,
@@ -2096,6 +2123,10 @@ pub(crate) fn active_builds_json(d: &Arc<Daemon>) -> String {
                 // ekabuild: how the build is isolated (namespaces, disabled
                 // or fallback), and the host's verdict.
                 "sandbox": a.sandbox.map(|s| s.as_str()),
+                // ekabuild (concern 228): on a builder with
+                // `peer-reservations = on`, the reservation this build runs
+                // under and its orchestrator's share; `null` otherwise.
+                "reservation": reserved.get(&a.drv_path),
                 "utime": serde_json::Value::Null,
                 "stime": serde_json::Value::Null,
                 "rss": serde_json::Value::Null,

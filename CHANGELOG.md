@@ -136,6 +136,9 @@ C++ daemon give identical outputs apart from upstream's own non-determinism.
 - **`speculative-critical-slowdown`** (default 1.5): with `speculative = critical-path`, the head
   of the running frontier is hedged only when the second run is expected within this multiple of
   its remaining time; 1.0 hedges only where it is expected to finish first (concern 231).
+- **Reservations in `QueryActiveBuilds`:** with `peer-reservations = on`, a builder's active-build
+  entries carry a `reservation` key (orchestrator, state, and that orchestrator's weight and
+  share); an orchestrator's remote builds placed with a grant carry its token (concern 228).
 
 ### Remote builds and orchestration
 
