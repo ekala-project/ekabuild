@@ -107,6 +107,8 @@ struct FakeRemote {
     self_substituted: Mutex<Vec<StorePath>>,
     /// Paths asked about with `QueryMissing`.
     missing_asked: AtomicUsize,
+    /// What its `Ping` reports.
+    load: Mutex<Option<ekabuild_sched::RemoteLoad>>,
 }
 
 impl FakeRemote {
@@ -171,6 +173,7 @@ impl FakeRemote {
             cache: Mutex::new(BTreeSet::new()),
             self_substituted: Mutex::new(Vec::new()),
             missing_asked: AtomicUsize::new(0),
+            load: Mutex::new(None),
         })
     }
 
@@ -429,6 +432,10 @@ impl RemoteExecutor for FakeRemote {
 
     fn substitutes(&self) -> bool {
         self.subst.load(Ordering::SeqCst)
+    }
+
+    fn load(&self) -> Option<ekabuild_sched::RemoteLoad> {
+        *self.load.lock()
     }
 
     fn query_missing(
@@ -1414,6 +1421,57 @@ async fn small_closures_are_not_queried() {
     assert_eq!(r1.missing_asked.load(Ordering::SeqCst), 0);
     assert!(r1.self_substituted.lock().is_empty());
     assert_eq!(r1.staged_bytes.load(Ordering::SeqCst), 1_000_000);
+}
+
+/// Concern 169 (b): a machine whose own report (`Ping`) says its slots are
+/// taken (by its other clients) waits; one short of disk is avoided; with
+/// both idle, the job goes to the one with the input, as before.
+#[tokio::test(start_paused = true)]
+async fn ping_load_feeds_the_wait() {
+    let idle = ekabuild_sched::RemoteLoad {
+        slots_free: 1,
+        slots_total: 1,
+        free_store: 100 << 30,
+        free_build: 100 << 30,
+        ..Default::default()
+    };
+    for (r2_load, want) in [
+        (idle, "r2"),
+        (
+            ekabuild_sched::RemoteLoad {
+                slots_free: 0,
+                running: 1,
+                queued: 4,
+                ..idle
+            },
+            "r1",
+        ),
+        (
+            ekabuild_sched::RemoteLoad {
+                free_store: 1 << 20,
+                ..idle
+            },
+            "r1",
+        ),
+    ] {
+        let store = Arc::new(FakeStore::default());
+        let src = source(&store, "src", 50_000_000);
+        let r1 = FakeRemote::new("r1", 1, 1.0);
+        let r2 = FakeRemote::new("r2", 1, 1.0);
+        *r1.load.lock() = Some(idle);
+        *r2.load.lock() = Some(r2_load);
+        // r2 holds the input: without its load report it wins.
+        r2.valid.lock().insert(src.clone());
+        let f = Fleet::new(1, vec![r1, r2], store);
+        let x = f.store.drv("x", &[], &[&src]);
+        assert_eq!(f.build(&[&x], no_local()).await, vec![BUILT]);
+        let d = f.sched.executors().decisions();
+        let line = d.last().unwrap().to_string();
+        assert!(
+            line.contains(&format!(" -> {want} ")),
+            "{r2_load:?}: {line}"
+        );
+    }
 }
 
 fn history_cfg() -> PlaceConfig {

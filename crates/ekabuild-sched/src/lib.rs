@@ -87,8 +87,8 @@ use tokio::sync::{Semaphore, mpsc};
 
 pub use executor::{
     BuildEvent, BuildJob, BuiltOutputs, CasImport, EventSink, Executor, ExecutorId, FetchError,
-    ImportSink, JobContext, JobShape, LogJson, Lost, LostAt, Rejection, RemoteExecutor,
-    RemoteOutput, RemoteOutputs, RunFailure, RunOutcome, TrustClass,
+    ImportSink, JobContext, JobShape, LogJson, Lost, LostAt, Rejection, RemoteExecutor, RemoteLoad,
+    RemoteMissing, RemoteOutput, RemoteOutputs, RunFailure, RunOutcome, TrustClass,
 };
 pub use locks::{PathLockGuard, PathLocks};
 pub use place::{ExecutorSet, MachineSpec, PlaceConfig, Remotes, StagingPlan};

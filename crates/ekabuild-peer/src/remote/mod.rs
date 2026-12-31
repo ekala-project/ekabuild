@@ -444,6 +444,33 @@ struct Core {
     /// Whether the remote trusts us, from the last worker handshake
     /// (`None`: not known yet; `Some(None)`: not reported, before 1.35).
     remote_trust: Mutex<Option<Option<TrustedFlag>>>,
+    /// The last `Ping` answer, for placement's `W` (concern 169 (b)), and
+    /// when one was last asked for.
+    load: Mutex<Option<(Instant, ekabuild_sched::executor::RemoteLoad)>>,
+    load_asked: Mutex<Option<Instant>>,
+}
+
+/// How long a `Ping` answer counts for placement.
+const LOAD_FRESH: Duration = Duration::from_secs(10);
+/// At most one `Ping` per machine this often.
+const LOAD_EVERY: Duration = Duration::from_secs(2);
+/// How long placement waits for a `Ping`.
+const LOAD_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// A `Ping` answer as placement reads it.
+fn remote_load(l: &ekabuild_wire::peer::PeerLoad) -> ekabuild_sched::executor::RemoteLoad {
+    let frac = |hundredths: u64| (hundredths as f64 / 10_000.0).clamp(0.0, 1.0);
+    ekabuild_sched::executor::RemoteLoad {
+        slots_free: l.slots_free,
+        slots_total: l.slots_total,
+        running: l.running,
+        queued: l.queued,
+        psi_cpu: frac(l.psi_cpu),
+        psi_mem: frac(l.psi_mem),
+        psi_io: frac(l.psi_io),
+        free_store: l.free_store,
+        free_build: l.free_build,
+    }
 }
 
 /// A handle on a remote machine: what WP6 and the tests need besides the
@@ -506,6 +533,8 @@ impl RemoteMachine {
                 transfer,
                 pins,
                 remote_trust: Mutex::new(None),
+                load: Mutex::new(None),
+                load_asked: Mutex::new(None),
                 calib: Mutex::new(Calibration::new(endpoint.protocol)),
                 counters: Counters::default(),
                 inflight: stage::Inflight::default(),
@@ -632,6 +661,16 @@ impl RemoteMachine {
         Arc::clone(&self.0).query_missing(paths).await
     }
 
+    /// The load placement uses for this machine (its last fresh `Ping`).
+    pub fn load(&self) -> Option<ekabuild_sched::executor::RemoteLoad> {
+        self.0.load()
+    }
+
+    /// The last `Ping` answer and its age, fresh or not (the status).
+    pub fn last_load(&self) -> Option<(Duration, ekabuild_sched::executor::RemoteLoad)> {
+        self.0.load.lock().map(|(at, l)| (at.elapsed(), l))
+    }
+
     /// `Ping` (`ekabuild-peer-1`): the remote's load; `None` if it does
     /// not have the feature.
     pub async fn ping(&self) -> Result<Option<ekabuild_wire::peer::PeerLoad>, Lost> {
@@ -647,6 +686,7 @@ impl RemoteMachine {
             }
             Some(Ok(l)) => {
                 conn.release();
+                *self.0.load.lock() = Some((Instant::now(), remote_load(&l)));
                 Ok(Some(l))
             }
             Some(Err(e)) => Err(self.0.lost(LostAt::Connect, Some(&conn), "pinging", e)),
@@ -844,6 +884,34 @@ impl Core {
             Ok(Err(e)) => Err(self.lost(LostAt::Connect, Some(&conn), "querying", e)),
             Err(_) => Err(self.lost(LostAt::Connect, Some(&conn), "querying", "timed out")),
         }
+    }
+
+    /// The last `Ping` answer, if fresh.
+    fn load(&self) -> Option<ekabuild_sched::executor::RemoteLoad> {
+        self.load
+            .lock()
+            .filter(|(at, _)| at.elapsed() <= LOAD_FRESH)
+            .map(|(_, l)| l)
+    }
+
+    /// `Ping` an ekabuildd peer (an `ekabuild://` machine, or one that
+    /// answered `PeerHello`) unless one was asked for in the last
+    /// [`LOAD_EVERY`]; failures leave the last answer to go stale.
+    async fn refresh_load(self: Arc<Self>) {
+        let iroh = matches!(self.endpoint.transport, Transport::Iroh { .. });
+        if !iroh && self.peer.info().is_none() {
+            return;
+        }
+        {
+            let mut asked = self.load_asked.lock();
+            if asked.is_some_and(|t| t.elapsed() < LOAD_EVERY) {
+                return;
+            }
+            *asked = Some(Instant::now());
+        }
+        let m = RemoteMachine(Arc::clone(&self));
+        // `ping` keeps the answer.
+        let _ = tokio::time::timeout(LOAD_TIMEOUT, m.ping()).await;
     }
 
     /// `QueryMissing` on the control connection
@@ -1343,6 +1411,14 @@ macro_rules! remote_executor_impl {
 
             fn substitutes(&self) -> bool {
                 self.machine.0.settings.use_substitutes
+            }
+
+            fn load(&self) -> Option<ekabuild_sched::executor::RemoteLoad> {
+                self.machine.0.load()
+            }
+
+            fn refresh_load(&self) -> futures::future::BoxFuture<'static, ()> {
+                Box::pin(std::sync::Arc::clone(&self.machine.0).refresh_load())
             }
 
             fn query_missing(

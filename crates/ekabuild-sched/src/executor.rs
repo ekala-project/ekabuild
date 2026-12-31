@@ -579,6 +579,19 @@ pub trait RemoteExecutor: Send + Sync {
         Box::pin(async { Ok(None) })
     }
 
+    /// The remote's load from its last `Ping` (`ekabuild-peer-1`,
+    /// concern 169 (b)), if it answered one recently; `None` (the default)
+    /// otherwise. Placement adds it to `W`.
+    fn load(&self) -> Option<RemoteLoad> {
+        None
+    }
+
+    /// `Ping` the remote if its last answer is stale (at most once every
+    /// few seconds; failures are ignored). Ready at once by default.
+    fn refresh_load(&self) -> BoxFuture<'static, ()> {
+        Box::pin(async {})
+    }
+
     /// Whether the remote substitutes [`StageSource::SelfSubstitute`]
     /// paths itself (`builders-use-substitutes`): only then may a job's
     /// inputs be left unsubstituted at home for it
@@ -635,6 +648,23 @@ pub trait RemoteExecutor: Send + Sync {
     fn cancel_reservation(&self, token: ReservationToken) {
         let _ = token;
     }
+}
+
+/// A remote's load as its `Ping` reports it (`docs/m6-design.md` §2.3).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct RemoteLoad {
+    pub slots_free: u64,
+    pub slots_total: u64,
+    pub running: u64,
+    /// Builds waiting for a slot there.
+    pub queued: u64,
+    /// PSI `some avg10`, as fractions (0–1).
+    pub psi_cpu: f64,
+    pub psi_mem: f64,
+    pub psi_io: f64,
+    /// Free bytes on its store's and build directory's file systems.
+    pub free_store: u64,
+    pub free_build: u64,
 }
 
 /// What a remote's `QueryMissing` says about a job's inputs
