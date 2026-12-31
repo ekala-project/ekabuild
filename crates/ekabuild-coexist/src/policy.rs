@@ -286,18 +286,22 @@ pub fn decide(d: &Detection, cfg: &PolicyConfig) -> Decision {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::FileId;
     use crate::detect::{
         LockFileReport, LockHolder, SocketListener, SocketReport, TempRootsReport,
     };
     use crate::procfs::LockKind;
     use crate::systemd::{SystemdStatus, UnitState};
+    use crate::{FileId, LocalFileId};
     use std::path::PathBuf;
 
-    const ID: FileId = FileId {
+    const STAT: FileId = FileId {
         major: 1,
         minor: 2,
         ino: 3,
+    };
+    const ID: LocalFileId = LocalFileId {
+        stat: STAT,
+        locks: Some(STAT),
     };
 
     fn lock(path: &str) -> LockFileReport {

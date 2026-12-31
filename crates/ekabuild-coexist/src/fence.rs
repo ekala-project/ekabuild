@@ -37,7 +37,8 @@ use std::time::{Duration, Instant};
 
 use rustix::fs::FlockOperation;
 
-use crate::{Error, FileId, NixStateDir, Result};
+use crate::mounts::Resolver;
+use crate::{Error, LocalFileId, NixStateDir, Result};
 
 /// An exclusive `flock` on `db/big-lock`, released when dropped (unless the
 /// fd has been duplicated or handed over).
@@ -45,7 +46,7 @@ use crate::{Error, FileId, NixStateDir, Result};
 pub struct Fence {
     fd: OwnedFd,
     path: PathBuf,
-    file: FileId,
+    file: LocalFileId,
 }
 
 impl Fence {
@@ -98,11 +99,11 @@ impl Fence {
         let path = state.big_lock();
         let found = file_id_of_fd(&fd, &path)?;
         let expected = file_id_of_path(&path)?;
-        if found != expected {
+        if found.stat != expected.stat {
             return Err(Error::InodeMismatch {
                 path,
-                expected,
-                found,
+                expected: expected.stat,
+                found: found.stat,
             });
         }
         try_lock_exclusive(&fd, &path)?;
@@ -117,13 +118,13 @@ impl Fence {
     /// or removed it: a new inode would not be fenced).
     pub fn verify(&self) -> Result<()> {
         let expected = file_id_of_path(&self.path)?;
-        if expected == self.file {
+        if expected.stat == self.file.stat {
             Ok(())
         } else {
             Err(Error::InodeMismatch {
                 path: self.path.clone(),
-                expected,
-                found: self.file,
+                expected: expected.stat,
+                found: self.file.stat,
             })
         }
     }
@@ -133,8 +134,9 @@ impl Fence {
         &self.path
     }
 
-    /// Identity of the locked file (matches `/proc/locks`).
-    pub fn file_id(&self) -> FileId {
+    /// Identity of the locked file ([`LocalFileId::matches`] its
+    /// `/proc/locks` entries).
+    pub fn file_id(&self) -> LocalFileId {
         self.file
     }
 
@@ -169,19 +171,23 @@ fn open_lock_file(path: &Path) -> Result<OwnedFd> {
     Ok(OwnedFd::from(f))
 }
 
-fn file_id_of_fd(fd: &OwnedFd, path: &Path) -> Result<FileId> {
-    let st = rustix::fs::fstat(fd).map_err(|e| Error::io("fstat", path, e.into()))?;
-    if rustix::fs::FileType::from_raw_mode(st.st_mode) != rustix::fs::FileType::RegularFile {
+fn file_id_of_fd(fd: &OwnedFd, path: &Path) -> Result<LocalFileId> {
+    let info = Resolver::new()
+        .fd(fd.as_fd())
+        .map_err(|e| Error::io("fstat", path, e.into()))?;
+    if info.file_type != rustix::fs::FileType::RegularFile {
         return Err(Error::NotRegularFile {
             path: path.to_owned(),
         });
     }
-    Ok(FileId::from_stat(&st))
+    Ok(info.id)
 }
 
-fn file_id_of_path(path: &Path) -> Result<FileId> {
-    let m = std::fs::metadata(path).map_err(|e| Error::io("stat", path, e))?;
-    Ok(FileId::from_metadata(&m))
+fn file_id_of_path(path: &Path) -> Result<LocalFileId> {
+    let info = Resolver::new()
+        .path(path, true)
+        .map_err(|e| Error::io("stat", path, e.into()))?;
+    Ok(info.id)
 }
 
 fn try_lock_exclusive(fd: &OwnedFd, path: &Path) -> Result<()> {
@@ -237,7 +243,7 @@ mod tests {
 
         // The fence is visible in /proc/locks as an exclusive FLOCK by us.
         let locks = read_proc_locks().unwrap();
-        assert!(locks.iter().any(|l| l.file == fence.file_id()
+        assert!(locks.iter().any(|l| fence.file_id().matches(&l.file)
             && l.exclusive
             && !l.blocked
             && l.pid == Some(std::process::id())));
@@ -268,7 +274,7 @@ mod tests {
         while !read_proc_locks()
             .unwrap()
             .iter()
-            .any(|l| l.file == fence.file_id() && l.blocked && !l.exclusive)
+            .any(|l| fence.file_id().matches(&l.file) && l.blocked && !l.exclusive)
         {
             assert!(t0.elapsed() < Duration::from_secs(60), "no blocked waiter");
             std::thread::sleep(Duration::from_millis(10));

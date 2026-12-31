@@ -120,8 +120,10 @@ impl NixStateDir {
     }
 }
 
-/// Identity of a file as `/proc/locks` prints it: device major and minor, and
-/// inode number.
+/// A device major and minor and an inode number: a file as `/proc/locks`
+/// prints it (superblock device), or as `stat` reports it (`st_dev`, which
+/// differs on btrfs subvolumes; match local files with
+/// [`LocalFileId`](crate::LocalFileId)).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct FileId {
     /// Device major number.

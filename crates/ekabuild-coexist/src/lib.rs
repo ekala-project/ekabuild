@@ -37,7 +37,8 @@
 //! # Detection ([`detect`])
 //!
 //! Detection is passive: `/proc/locks` for `flock` holders on `big-lock`,
-//! `gc.lock` and `temproots/*`; `/proc/net/unix` for a listener on the daemon
+//! `gc.lock` and `temproots/*` (matched by superblock device and inode, see
+//! [`mounts`]); `/proc/net/unix` for a listener on the daemon
 //! socket (never `connect()`, which would socket-activate nix-daemon);
 //! `systemctl show` for unit state; `/proc/*/{comm,exe}` for Nix processes.
 //!
@@ -51,6 +52,7 @@
 pub mod detect;
 mod error;
 pub mod fence;
+pub mod mounts;
 mod paths;
 pub mod policy;
 pub mod procfs;
@@ -60,6 +62,7 @@ pub mod temproots;
 pub use detect::{DetectOptions, Detection, LockHolder, detect};
 pub use error::{Error, Result};
 pub use fence::Fence;
+pub use mounts::{LocalFileId, MountTable};
 pub use paths::{DEFAULT_STATE_DIR, FileId, NixStateDir};
 pub use policy::{Decision, Finding, Mode, PolicyConfig, Requested, decide};
 pub use temproots::{
