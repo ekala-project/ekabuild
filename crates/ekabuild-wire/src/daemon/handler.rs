@@ -39,6 +39,10 @@ pub struct OpContext {
     pub trusted: bool,
     /// The operation being served.
     pub op: Op,
+    /// The client's trace context for this operation (Determinate's
+    /// `open-telemetry`): the one sent after the opcode, else the
+    /// session's; `None` without the feature.
+    pub trace_parent: Option<crate::trace::TraceParent>,
 }
 
 impl OpContext {
