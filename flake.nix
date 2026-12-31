@@ -658,6 +658,17 @@
             );
             meta.description = "Random operation sequences: the C++ daemon vs ekabuildd";
           };
+          # nix run .#fuzz -- TARGET [-- LIBFUZZER_ARGS] | list | build |
+          #   gen-corpus | replay TARGET FILE… | all SECONDS
+          # Coverage-guided fuzzing of the decoders (cargo-fuzz, the `fuzz/`
+          # workspace; Decision 42 (a), docs/fuzzing.md). Runs in the
+          # checkout it is started from; needs the network the first time
+          # (libfuzzer-sys, arbitrary).
+          fuzz = {
+            type = "app";
+            program = pkgs.lib.getExe (pkgs.callPackage ./nix/fuzz.nix { });
+            meta.description = "Coverage-guided fuzzing of the decoders (cargo-fuzz)";
+          };
           # nix run .#difftest-nixpkgs -- [--attr NAME]… [--check-mismatches]
           #   [--cache-hashes] [--keep] [--work DIR] [--json FILE]
           # The nixpkgs differential sample (M3b exit; needs the network for

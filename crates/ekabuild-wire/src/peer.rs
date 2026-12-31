@@ -715,7 +715,11 @@ impl PeerFetchReport {
             results.push((
                 p,
                 match tag {
-                    0 => FetchStatus::Done,
+                    // `Done` is written with an empty message; one with text
+                    // would be dropped here and re-encode differently
+                    // (concern 380).
+                    0 if m.is_empty() => FetchStatus::Done,
+                    0 => return Err(bad("fetch status: message on success")),
                     1 => FetchStatus::Unreachable(m),
                     2 => FetchStatus::Rejected(m),
                     _ => return Err(bad("fetch status")),
@@ -1275,6 +1279,12 @@ mod tests {
         let mut long = rep.encode();
         long.push(0);
         assert!(PeerFetchReport::decode(&long).is_err());
+        // `Done` with a message is refused, not decoded lossily (concern 380,
+        // found by the `private_ops` fuzz target).
+        let mut w = Writer::new();
+        w.u64(1).path(&p("x")).u64(0).bytes(b"timeout");
+        w.u64(0).u64(0).u64(0);
+        assert!(PeerFetchReport::decode(&w.finish()).is_err());
     }
 
     #[test]

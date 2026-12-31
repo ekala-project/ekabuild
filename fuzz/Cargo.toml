@@ -1,0 +1,219 @@
+# Coverage-guided fuzzing with cargo-fuzz (Decision 42 (a), docs/fuzzing.md).
+#
+# A separate workspace: `scripts/check.sh` and the main workspace's offline
+# `cargo test` never build it, and its dependencies (`libfuzzer-sys`,
+# `arbitrary`) stay out of the main `Cargo.lock`. Run with
+# `nix run .#fuzz -- <target>` or `cd fuzz && cargo fuzz run <target>`.
+[package]
+name = "ekabuild-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+members = ["."]
+
+[dependencies]
+libfuzzer-sys = "0.4.13"
+arbitrary = { version = "1.5", features = ["derive"] }
+
+ekabuild-core = { path = "../crates/ekabuild-core" }
+ekabuild-nar = { path = "../crates/ekabuild-nar" }
+ekabuild-build = { path = "../crates/ekabuild-build" }
+ekabuild-store = { path = "../crates/ekabuild-store" }
+ekabuild-subst = { path = "../crates/ekabuild-subst" }
+ekabuild-wire = { path = "../crates/ekabuild-wire" }
+ekacas = { path = "../crates/ekacas" }
+blake3 = "1.8"
+sha2 = "0.11"
+tokio = { version = "1.54", features = ["full"] }
+
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+unwrap_used = "allow"
+
+[profile.release]
+debug = 1
+
+# One binary per target (`cargo fuzz list`); `test`/`doc`/`bench` off as
+# cargo-fuzz generates them.
+[[bin]]
+name = "gen-corpus"
+path = "src/bin/gen_corpus.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "nar_parse"
+path = "fuzz_targets/nar_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "nar_restore"
+path = "fuzz_targets/nar_restore.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "nar_ingest"
+path = "fuzz_targets/nar_ingest.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "derivation"
+path = "fuzz_targets/derivation.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "narinfo"
+path = "fuzz_targets/narinfo.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "worker_request"
+path = "fuzz_targets/worker_request.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "worker_session"
+path = "fuzz_targets/worker_session.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "private_ops"
+path = "fuzz_targets/private_ops.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cas_record_stream"
+path = "fuzz_targets/cas_record_stream.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sync_request"
+path = "fuzz_targets/sync_request.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sync_stream"
+path = "fuzz_targets/sync_stream.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "stage_results"
+path = "fuzz_targets/stage_results.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sync_roundtrip"
+path = "fuzz_targets/sync_roundtrip.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ekacas_directory"
+path = "fuzz_targets/ekacas_directory.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ekacas_blob_index"
+path = "fuzz_targets/ekacas_blob_index.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ekacas_record"
+path = "fuzz_targets/ekacas_record.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ekacas_pack"
+path = "fuzz_targets/ekacas_pack.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ekacas_delta"
+path = "fuzz_targets/ekacas_delta.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ekacas_manifest_v1"
+path = "fuzz_targets/ekacas_manifest_v1.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ekacas_manifest_v2"
+path = "fuzz_targets/ekacas_manifest_v2.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ekacas_listing"
+path = "fuzz_targets/ekacas_listing.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ekacas_files"
+path = "fuzz_targets/ekacas_files.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ekacas_cas_root"
+path = "fuzz_targets/ekacas_cas_root.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ekacas_cas_sig"
+path = "fuzz_targets/ekacas_cas_sig.rs"
+test = false
+doc = false
+bench = false
