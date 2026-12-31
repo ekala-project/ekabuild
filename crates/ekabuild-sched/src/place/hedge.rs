@@ -17,9 +17,12 @@
 //! - `critical-path`: additionally, a run whose expected remaining time is
 //!   within 3% of the longest one running (the head of what everything
 //!   else now waits for), when a second executor is idle and expected to
-//!   finish within `1.5 ×` that remaining time. The scheduler knows no
-//!   downstream work per job, so "critical path" is the running frontier's
-//!   longest expected remainder (concern in `docs/concerns.md`).
+//!   finish within `speculative-critical-slowdown ×` (default 1.5) that
+//!   remaining time. The scheduler knows no downstream work per job, so
+//!   "critical path" is the running frontier's longest expected remainder
+//!   (concern 231). It is a mode of `speculative`, not a placement weight:
+//!   it decides which runs get a duplicate on idle capacity and never
+//!   changes where a first run is placed; its factor is a setting.
 //! - `verified` agreement (Decision 7, concern 162): a run on a `verified`
 //!   executor needs a second run on another machine anyway; with any
 //!   policy but `off` that run starts at once on idle capacity instead of
@@ -89,7 +92,8 @@ pub struct HedgeConfig {
     /// Critical path: within this fraction of the longest remainder.
     pub critical_window: f64,
     /// Critical path: the hedge is expected within this multiple of the
-    /// run's remaining time.
+    /// run's remaining time (`speculative-critical-slowdown`, concern 231;
+    /// 1.0 hedges only where the second run is expected to finish first).
     pub critical_slowdown: f64,
     /// `remote-reconnect-cost`: cancelling a run on a stock `ssh-ng`
     /// builder closes its session, so such a race is started only when
@@ -592,6 +596,38 @@ mod tests {
         let mut v = run(10.0, 100.0);
         v.is_fod = true;
         assert_eq!(decide(&c, &v, &fleet(50.0, 90.0)), None);
+    }
+
+    /// Concern 231: `speculative-critical-slowdown` sets how much slower
+    /// than the head's remainder a critical-path hedge may be expected to
+    /// be; 1.0 hedges only where the second run is expected to finish
+    /// first, and the default stays 1.5.
+    #[test]
+    fn critical_path_slowdown_is_configurable() {
+        let default = cfg(Speculative::CriticalPath);
+        assert!((default.critical_slowdown - 1.5).abs() < 1e-9);
+        // 90 s left; the idle candidate is expected in 120 s.
+        assert_eq!(
+            decide(&default, &run(10.0, 100.0), &fleet(120.0, 90.0)),
+            Some(HedgeWhy::CriticalPath)
+        );
+        let strict = HedgeConfig {
+            critical_slowdown: 1.0,
+            ..default.clone()
+        };
+        assert_eq!(
+            decide(&strict, &run(10.0, 100.0), &fleet(120.0, 90.0)),
+            None
+        );
+        assert_eq!(
+            decide(&strict, &run(10.0, 100.0), &fleet(80.0, 90.0)),
+            Some(HedgeWhy::CriticalPath)
+        );
+        // Stragglers are not affected by it.
+        assert_eq!(
+            decide(&strict, &run(50.0, 10.0), &fleet(10.0, 0.0)),
+            Some(HedgeWhy::Straggler)
+        );
     }
 
     #[test]

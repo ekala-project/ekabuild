@@ -133,6 +133,9 @@ C++ daemon give identical outputs apart from upstream's own non-determinism.
   file, which replaces the build's log only when its result is the build's (a losing run's log is
   never served by `nix log`), and has its own `max-silent-time`, `timeout` and
   `max-build-log-size` (concern 232).
+- **`speculative-critical-slowdown`** (default 1.5): with `speculative = critical-path`, the head
+  of the running frontier is hedged only when the second run is expected within this multiple of
+  its remaining time; 1.0 hedges only where it is expected to finish first (concern 231).
 
 ### Remote builds and orchestration
 
