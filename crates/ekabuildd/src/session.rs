@@ -604,14 +604,18 @@ impl OpHandler for Session {
         _: &OpContext,
         path: StorePath,
     ) -> OpResult<BTreeSet<StorePath>> {
+        // `nix:src/libstore/daemon.cc` (`QueryReferrers`) calls
+        // `LocalStore::queryReferrers` (`nix:src/libstore/local-store.cc`), a
+        // single SQL query with no validity check: a path that is not valid
+        // has no referrers, so the reply is the empty set, not `InvalidPath`.
+        // A malformed path already failed while reading the request
+        // (`parseStorePath`).
         blocking(&self.daemon, move |d| {
-            let r: Vec<StorePath> = d
-                .store
-                .db()
-                .referrers(&path)
-                .map_err(op_err)?
-                .into_iter()
-                .collect();
+            let r: Vec<StorePath> = match d.store.db().referrers(&path) {
+                Ok(r) => r.into_iter().collect(),
+                Err(ekabuild_db::DbError::InvalidPath(_)) => return Ok(BTreeSet::new()),
+                Err(e) => return Err(op_err(e)),
+            };
             d.valid_subset(&r)
         })
         .await
