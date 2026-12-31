@@ -28,14 +28,16 @@
 
 use ekabuild_core::StorePath;
 use tokio::io::AsyncWriteExt;
+use tracing::Instrument as _;
 
 use crate::aio;
 use crate::codec::WireContext;
 use crate::error::WireError;
-use crate::version::FEATURE_DELETE_DEAD_SPECIFIC_REFERRERS;
+use crate::trace::TraceParent;
+use crate::version::{FEATURE_DELETE_DEAD_SPECIFIC_REFERRERS, FEATURE_OPEN_TELEMETRY};
 use crate::worker::{BuildMode, GcAction, Op};
 
-use super::conn::{Recursion, ServeError, ServerConnection};
+use super::conn::{MAX_TRACE_PARENT_LEN, Recursion, ServeError, ServerConnection};
 use super::handler::{OpContext, OpHandler, OpResult};
 use super::logger::{ConnReader, Logger, OpError, StderrMessage, magenta};
 use super::ops::{GcPaths, Request, RequestError, Response, invalid_op, op_info};
@@ -74,8 +76,17 @@ pub async fn serve_connection<H: OpHandler>(
         config,
         version,
         hangup,
+        trace_parent,
         ..
     } = conn;
+    let open_telemetry = version.has_feature(FEATURE_OPEN_TELEMETRY);
+    if let Some(t) = &trace_parent {
+        tracing::debug!(
+            trace_id = %t.trace_id_hex(),
+            parent_span_id = %t.parent_id_hex(),
+            "worker session joined the client's trace"
+        );
+    }
     let mut wire = WireContext::worker(version.clone()).with_store_dir(config.store_dir.clone());
     wire.max_string_len = config.limits.max_string;
 
@@ -100,6 +111,18 @@ pub async fn serve_connection<H: OpHandler>(
             let _ = logger.stop_work(Err(&e)).await;
             return Err(ServeError::Fatal(e));
         }
+        // Determinate's `open-telemetry`: the trace context of this
+        // operation follows its opcode, before anything is checked
+        // (`det:src/libstore/daemon.cc:1356`).
+        let op_trace = if open_telemetry {
+            match aio::read_string(&mut reader, MAX_TRACE_PARENT_LEN).await {
+                Ok(s) => TraceParent::parse(&s),
+                Err(WireError::Truncated) => return Ok(()),
+                Err(e) => return Err(e.into()),
+            }
+        } else {
+            None
+        };
         if let Some(msg) = recursion_refusal(config.recursion, n) {
             return Err(fatal(&logger, OpError::new(msg)).await);
         }
@@ -122,9 +145,21 @@ pub async fn serve_connection<H: OpHandler>(
             wire: wire.clone(),
             trusted: config.trusted,
             op,
+            trace_parent: op_trace.or(trace_parent),
         };
         let started = std::time::Instant::now();
-        let next = perform_op(&cx, &config, &mut reader, handler, hangup.as_ref()).await?;
+        let span = match &cx.trace_parent {
+            Some(t) => tracing::debug_span!(
+                "op",
+                ?op,
+                trace_id = %t.trace_id_hex(),
+                parent_span_id = %t.parent_id_hex()
+            ),
+            None => tracing::Span::none(),
+        };
+        let next = perform_op(&cx, &config, &mut reader, handler, hangup.as_ref())
+            .instrument(span)
+            .await?;
         // Per-operation timings for profiling (`EKABUILD_LOG=debug`).
         tracing::debug!(
             "op {op:?} took {:.1} ms",

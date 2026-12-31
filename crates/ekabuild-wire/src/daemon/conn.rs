@@ -29,8 +29,10 @@ use crate::aio::{self, ReadLimits, shapes};
 use crate::codec::{WireContext, WireEncode};
 use crate::error::WireError;
 use crate::primitives::{DEFAULT_MAX_STRING_LEN, write_strings, write_u64};
+use crate::trace::TraceParent;
 use crate::version::{
-    FEATURE_EKABUILD_FORCE_UNTRUSTED, FEATURES_SINCE, VersionNumber, WorkerVersion,
+    FEATURE_EKABUILD_FORCE_UNTRUSTED, FEATURE_OPEN_TELEMETRY, FEATURES_SINCE, VersionNumber,
+    WorkerVersion,
 };
 use crate::worker::{
     ClientHandshakeInfo, MINIMUM_PROTOCOL_VERSION, TrustedFlag, WORKER_MAGIC_1, WORKER_MAGIC_2,
@@ -202,6 +204,8 @@ pub struct ServerConnection {
     pub(crate) client_features: BTreeSet<String>,
     /// Watches the transport for a hang-up ([`ServerConnection::with_hangup`]).
     pub(crate) hangup: Option<HangupWatch>,
+    /// The session's trace context, with Determinate's `open-telemetry`.
+    pub(crate) trace_parent: Option<TraceParent>,
 }
 
 /// Upstream's `MonitorFdHup` (`nix:src/libutil/unix/include/nix/util/monitor-fd.hh`,
@@ -293,6 +297,10 @@ impl std::fmt::Debug for ServerConnection {
     }
 }
 
+/// Max length of a `traceparent` (55 bytes in version `00`; later versions
+/// may append fields).
+pub(crate) const MAX_TRACE_PARENT_LEN: u64 = 1024;
+
 /// Max length of a feature name read during the handshake.
 const MAX_FEATURE_LEN: u64 = 1024;
 /// Max size of the client's feature list.
@@ -352,6 +360,15 @@ impl ServerConnection {
             config.remote_trusts_us = Some(TrustedFlag::NotTrusted);
         }
 
+        // Determinate's `open-telemetry`: the client's trace context of the
+        // session, before the post-handshake fields
+        // (`det:src/libstore/remote-store.cc:119-125`, `daemon.cc:1306`).
+        let trace_parent = if version.has_feature(FEATURE_OPEN_TELEMETRY) {
+            TraceParent::parse(&aio::read_string(&mut r, MAX_TRACE_PARENT_LEN).await?)
+        } else {
+            None
+        };
+
         // Post-handshake (`worker-protocol-connection.cc:213-223`).
         if version.at_least(1, 14) && aio::read_u32(&mut r).await? != 0 {
             aio::read_u32(&mut r).await?; // obsolete CPU affinity
@@ -378,6 +395,7 @@ impl ServerConnection {
             client_version,
             client_features,
             hangup: None,
+            trace_parent,
         })
     }
 
@@ -402,6 +420,13 @@ impl ServerConnection {
     /// The features the client announced (empty below 1.38).
     pub fn client_features(&self) -> &BTreeSet<String> {
         &self.client_features
+    }
+
+    /// The trace context the client sent after the handshake (Determinate's
+    /// `open-telemetry`; `None` without it, or if it sent none or an
+    /// invalid one).
+    pub fn trace_parent(&self) -> Option<&TraceParent> {
+        self.trace_parent.as_ref()
     }
 
     /// Whether the client is trusted.

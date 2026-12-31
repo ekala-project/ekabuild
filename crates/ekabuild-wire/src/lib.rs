@@ -20,6 +20,7 @@
 //! - [`trees`]: `ekabuild-trees-1`, experimental tree uploads (M7f).
 //! - [`recording`]: worker-protocol record/replay: the recording format,
 //!   the recording proxy, typed views of recorded answers (Decision 42 (a)).
+//! - [`trace`]: W3C `traceparent`, for Determinate's `open-telemetry`.
 //! - [`daemon`]: the async server side of the worker protocol: handshake,
 //!   operation loop, stderr logger, error framing, typed requests and
 //!   responses.
@@ -39,6 +40,7 @@ pub mod peer;
 pub mod primitives;
 pub mod recording;
 pub mod serve;
+pub mod trace;
 pub mod trees;
 pub mod types;
 pub mod version;
