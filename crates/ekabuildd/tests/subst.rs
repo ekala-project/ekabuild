@@ -766,3 +766,54 @@ async fn more_substitutions_than_blocking_threads() {
     };
     assert_eq!(valid.len(), N);
 }
+
+/// Determinate Nix's provenance (Decision 42 (i)): a narinfo's
+/// `Provenance` is recorded wrapped in `copied{from: <cache>}`, with
+/// `experimental-features = provenance` only.
+#[tokio::test(flavor = "multi_thread")]
+async fn substitutions_record_copied_provenance() {
+    use ekabuild_wire::version::FEATURE_PROVENANCE;
+    let cache = Cache::new();
+    let d = Daemon::start(&["--force-trusted"], "experimental-features = provenance\n");
+    let sd = d.store_dir.clone();
+    cache.init(&sd);
+    let (a, b) = (path("prov-a", 11), path("prov-b", 12));
+    let (na, nb) = (file_nar(b"a", false), file_nar(b"b", false));
+    let upstream = serde_json::json!({"type": "build", "drv": "x.drv", "next": null});
+    let mut ia = info(&a, &na, &[]);
+    ia.info.provenance = Some(upstream.to_string());
+    let ni = cache.publish(&sd, ia, &na, true, Compression::None);
+    assert_eq!(
+        ni.provenance.as_deref(),
+        Some(upstream.to_string().as_str())
+    );
+    let text =
+        std::fs::read_to_string(cache.path().join(format!("{}.narinfo", a.hash_part()))).unwrap();
+    assert!(
+        text.ends_with(&format!("Provenance: {upstream}\n")),
+        "{text}"
+    );
+    cache.publish(&sd, info(&b, &nb, &[]), &nb, true, Compression::None);
+
+    let v = ekabuild_wire::WorkerVersion::latest().with_features([FEATURE_PROVENANCE]);
+    let mut c = d.connect_with(&v).await;
+    assert!(c.version.has_feature(FEATURE_PROVENANCE));
+    c.call(&use_cache(&cache, &[])).await.unwrap();
+    for p in [&a, &b] {
+        c.call(&Request::EnsurePath(p.clone())).await.unwrap();
+    }
+    async fn prov(c: &mut Client, p: StorePath) -> serde_json::Value {
+        let Response::PathInfo(Some(i)) = c.call(&Request::QueryPathInfo(p)).await.unwrap() else {
+            panic!()
+        };
+        serde_json::from_str(&i.provenance.unwrap()).unwrap()
+    }
+    assert_eq!(
+        prov(&mut c, a.clone()).await,
+        serde_json::json!({"type": "copied", "from": cache.uri(), "next": upstream})
+    );
+    assert_eq!(
+        prov(&mut c, b.clone()).await,
+        serde_json::json!({"type": "copied", "from": cache.uri(), "next": null})
+    );
+}

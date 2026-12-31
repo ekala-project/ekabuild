@@ -66,6 +66,34 @@ pub const FEATURE_QUERY_PATH_INFOS: &str = "queryPathInfos";
 /// Op 48 `QueryActiveBuilds` may be used (Determinate Nix,
 /// `det:src/libstore/daemon.cc:1185-1192`; not in upstream 2.37).
 pub const FEATURE_QUERY_ACTIVE_BUILDS: &str = "queryActiveBuilds";
+/// Determinate Nix (`det:src/libstore/worker-protocol.cc:443,460`,
+/// `daemon.cc:526,1086`; `research/upstream/determinate-nix.md` §2.1):
+/// one more string, a provenance JSON or `""`, at the end of every
+/// `UnkeyedValidPathInfo`, after the arguments of `AddToStore` (≥ 1.25) and
+/// after `ca` in `AddToStoreNar`. Provenance is unsigned metadata
+/// (`ekabuild_core::provenance`). ekabuildd offers it only with
+/// `experimental-features = provenance`, as Determinate's daemon.
+pub const FEATURE_PROVENANCE: &str = "provenance";
+/// Determinate Nix (`det:src/libstore/daemon.cc:623`): the `ValidPathInfo`s
+/// inside the framed stream of `AddMultipleToStore` are encoded at the
+/// negotiated version and features (so with provenance when that is
+/// negotiated) instead of the fixed 1.16.
+pub const FEATURE_VERSIONED_ADD_TO_STORE_MULTIPLE: &str = "versionedAddToStoreMultiple";
+/// Determinate Nix (`det:src/libstore/remote-store.cc:119-125`,
+/// `worker-protocol-connection.cc:274-281`, `daemon.cc:1306,1356`): the
+/// client sends a W3C `traceparent` string (possibly empty) once after the
+/// feature exchange, before the post-handshake fields, and once after every
+/// opcode, before the operation's arguments.
+pub const FEATURE_OPEN_TELEMETRY: &str = "open-telemetry";
+/// Determinate Nix (`det:src/libstore/daemon.cc:203-220`): the daemon may
+/// send named activities as `STDERR_START_ACTIVITY_STRINGLY`
+/// ([`crate::worker::StderrCode::StartActivityStringly`]).
+pub const FEATURE_NAMED_ACTIVITIES: &str = "named-activities";
+/// Determinate Nix (`det:src/libstore/daemon.cc:49-75,241-258`): the daemon
+/// may send `STDERR_RESULT_STRINGLY`, and fields may carry tag 2 (a JSON
+/// string).
+pub const FEATURE_STRINGLY_RESULTS: &str = "stringly-results";
+
 /// ekabuild extension, client side only: "treat this connection as
 /// untrusted". Lowering one's own privilege is always safe, so the server
 /// honours it from any peer. `ekabuildd --stdio --force-untrusted` sends it

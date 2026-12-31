@@ -97,18 +97,59 @@ impl Daemon {
         // No network: no substituters unless the test configures some.
         std::fs::write(root.join("etc/nix.conf"), format!("substituters =\n{conf}")).unwrap();
         let socket = root.join("socket");
+        let child = Self::spawn(&root, &socket, flags, env);
+        let store_dir = StoreDir::new(root.join("store").to_str().unwrap());
+        Self {
+            child,
+            dir,
+            socket,
+            store_dir,
+        }
+    }
+
+    /// Stops the daemon (`SIGTERM`) and starts it again on the same
+    /// directories and configuration, with `flags`.
+    pub fn restart(&mut self, flags: &[&str]) {
+        self.stop();
+        let _ = std::fs::remove_file(&self.socket);
+        self.child = Self::spawn(&self.root(), &self.socket, flags, &[]);
+    }
+
+    fn stop(&mut self) {
+        let pid = rustix::process::Pid::from_raw(i32::try_from(self.child.id()).unwrap()).unwrap();
+        let _ = rustix::process::kill_process(pid, rustix::process::Signal::TERM);
+        let t0 = Instant::now();
+        loop {
+            if self.child.try_wait().unwrap().is_some() {
+                break;
+            }
+            if t0.elapsed() > Duration::from_secs(10) {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+                panic!("daemon did not exit on SIGTERM");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn spawn(
+        root: &Path,
+        socket: &Path,
+        flags: &[&str],
+        env: &[(&str, &std::ffi::OsStr)],
+    ) -> Child {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_ekabuildd"));
         cmd.args(["--coexistence", "isolated"])
             .args(flags)
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
-            .env("HOME", &root)
+            .env("HOME", root)
             .env("NIX_STORE_DIR", root.join("store"))
             .env("NIX_STATE_DIR", root.join("var/nix"))
             .env("NIX_LOG_DIR", root.join("var/log/nix"))
             .env("NIX_CONF_DIR", root.join("etc"))
             .env("NIX_USER_CONF_FILES", "")
-            .env("NIX_DAEMON_SOCKET_PATH", &socket)
+            .env("NIX_DAEMON_SOCKET_PATH", socket)
             .envs(env.iter().copied())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -122,13 +163,7 @@ impl Daemon {
             assert!(t0.elapsed() < Duration::from_secs(30), "no socket");
             std::thread::sleep(Duration::from_millis(20));
         }
-        let store_dir = StoreDir::new(root.join("store").to_str().unwrap());
-        Self {
-            child,
-            dir,
-            socket,
-            store_dir,
-        }
+        child
     }
 
     pub fn root(&self) -> PathBuf {
@@ -146,20 +181,7 @@ impl Daemon {
 
 impl Drop for Daemon {
     fn drop(&mut self) {
-        let pid = rustix::process::Pid::from_raw(i32::try_from(self.child.id()).unwrap()).unwrap();
-        let _ = rustix::process::kill_process(pid, rustix::process::Signal::TERM);
-        let t0 = Instant::now();
-        loop {
-            if self.child.try_wait().unwrap().is_some() {
-                break;
-            }
-            if t0.elapsed() > Duration::from_secs(10) {
-                let _ = self.child.kill();
-                let _ = self.child.wait();
-                panic!("daemon did not exit on SIGTERM");
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        self.stop();
     }
 }
 

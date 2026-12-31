@@ -24,6 +24,7 @@ pub mod hash;
 pub mod json;
 pub mod nix32;
 pub mod path_info;
+pub mod provenance;
 pub mod realisation;
 pub mod signature;
 pub mod store_path;

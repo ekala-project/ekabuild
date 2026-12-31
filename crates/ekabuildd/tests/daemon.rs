@@ -40,6 +40,7 @@ async fn add_query_and_nar_round_trip() {
         references: BTreeSet::new(),
         repair: false,
         dump: DumpFormat::Flat,
+        provenance: None,
     });
     let Response::ValidPathInfo(info) = c.call_framed(&req, b"hello world").await.unwrap() else {
         panic!()
@@ -221,6 +222,7 @@ async fn errors_are_framed_like_upstream() {
         references: BTreeSet::new(),
         repair: false,
         dump: DumpFormat::Nar,
+        provenance: None,
     });
     let Response::ValidPathInfo(info) = c.call_framed(&req, &dir_nar()).await.unwrap() else {
         panic!()
@@ -683,6 +685,7 @@ async fn repair_on_adds_rewrites_valid_paths() {
                 references: BTreeSet::new(),
                 repair,
                 dump,
+                provenance: None,
             })
         };
         let Response::ValidPathInfo(added) = c.call_framed(&req(false), &data).await.unwrap()
@@ -738,6 +741,7 @@ async fn experimental_feature_gates_and_error_texts() {
         references: BTreeSet::new(),
         repair: false,
         dump: DumpFormat::Nar,
+        provenance: None,
     });
 
     let d = Daemon::start(&["--force-trusted"], "require-sigs = false\n");
@@ -817,6 +821,7 @@ async fn read_only_store_refuses_writes() {
             references: BTreeSet::new(),
             repair: false,
             dump: DumpFormat::Flat,
+            provenance: None,
         });
         let e = c.call_framed(&req, b"hello world").await.unwrap_err();
         assert!(e.msg.contains("the store is read-only"), "{e:?}");

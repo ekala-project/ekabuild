@@ -26,6 +26,7 @@ use ekabuild_wire::daemon::{
     MissingInfo, NarSink, OpContext, OpError, OpHandler, OpResult, Payload, QueryValidPathsRequest,
     Roots, SubstitutablePathInfo, Verbosity, VerifyStoreRequest,
 };
+use ekabuild_wire::version::FEATURE_PROVENANCE;
 use tokio::io::AsyncWriteExt;
 
 use crate::add::{self, Dump};
@@ -331,6 +332,29 @@ impl Session {
             .map_err(op_err)
     }
 
+    /// Records the provenance an add came with (`provenance` negotiated)
+    /// and, when the client negotiated the feature, returns `info` with
+    /// the path's recorded provenance.
+    async fn with_provenance(
+        &self,
+        cx: &OpContext,
+        mut info: ValidPathInfo,
+        sent: Option<String>,
+    ) -> OpResult<ValidPathInfo> {
+        if !cx.version.has_feature(FEATURE_PROVENANCE) {
+            return Ok(info);
+        }
+        let path = info.path.clone();
+        blocking(&self.daemon, move |d| {
+            if let Some(p) = sent {
+                crate::provenance::record(d, vec![(path.clone(), p)]);
+            }
+            crate::provenance::fill(d, &path, &mut info.info);
+            Ok(info)
+        })
+        .await
+    }
+
     /// [`OpHandler::add_to_store_nar`] (its client lines aside).
     async fn add_to_store_nar_inner(
         &mut self,
@@ -338,6 +362,7 @@ impl Session {
         payload: &mut Payload<'_>,
     ) -> OpResult<()> {
         let path = req.info.path.clone();
+        let sent = req.info.info.provenance.clone();
         if let Some(l) = self.peer.as_ref().and_then(|p| p.lent()) {
             l.try_charge(req.info.info.nar_size).map_err(OpError::new)?;
         }
@@ -354,6 +379,14 @@ impl Session {
             self.add_one_nar(req.info, !req.dont_check_sigs, payload)
                 .await?;
         }
+        if let Some(p) = sent {
+            let path = path.clone();
+            let _ = blocking(&self.daemon, move |d| {
+                crate::provenance::record(d, vec![(path, p)]);
+                Ok(())
+            })
+            .await;
+        }
         self.lease_record(vec![path], false).await;
         Ok(())
     }
@@ -369,11 +402,19 @@ impl Session {
             max_string: cx.wire.max_string_len,
             max_total: 256 << 20,
         };
-        let mut reader = AddMultipleToStoreReader::new(payload, cx.store_dir().clone(), limits);
+        // Determinate's `versionedAddToStoreMultiple`: the infos are at the
+        // negotiated version (with provenance if negotiated too).
+        let mut reader = AddMultipleToStoreReader::for_version(
+            payload,
+            cx.store_dir().clone(),
+            limits,
+            &cx.version,
+        );
         let opt = crate::optimise::auto_optimise(&self.settings);
         let mut batch = Some(add::AddBatch::new(opt));
         let mut failed = None;
         let mut added = Vec::new();
+        let mut provenance = Vec::new();
         loop {
             let info = match reader.next().await.map_err(op_err) {
                 Ok(Some(i)) => i,
@@ -383,6 +424,9 @@ impl Session {
                     break;
                 }
             };
+            if let Some(p) = &info.info.provenance {
+                provenance.push((info.path.clone(), p.clone()));
+            }
             if let Err(e) = self.check_sigs(&info, !req.dont_check_sigs) {
                 failed = Some(e);
                 break;
@@ -444,6 +488,14 @@ impl Session {
         };
         if committed.is_ok() {
             self.lease_record(added, false).await;
+        }
+        if !provenance.is_empty() {
+            // Only paths that were added (are now registered) get a row.
+            let _ = blocking(&self.daemon, move |d| {
+                crate::provenance::record(d, provenance);
+                Ok(())
+            })
+            .await;
         }
         match failed {
             Some(e) => Err(e),
@@ -637,7 +689,7 @@ impl OpHandler for Session {
 
     async fn add_to_store(
         &mut self,
-        _: &OpContext,
+        cx: &OpContext,
         req: AddToStoreRequest,
         payload: &mut Payload<'_>,
     ) -> OpResult<ValidPathInfo> {
@@ -651,6 +703,7 @@ impl OpHandler for Session {
             references,
             dump,
             repair,
+            provenance,
         } = req;
         self.check_ca_method(Some(method))?;
         let flat = matches!(
@@ -730,6 +783,10 @@ impl OpHandler for Session {
                     "NAR"
                 }
             ))),
+        };
+        let r = match r {
+            Ok(i) => self.with_provenance(cx, i, provenance).await,
+            Err(e) => Err(e),
         };
         if let Ok(i) = &r {
             self.lease_record(vec![i.path.clone()], true).await;
@@ -978,11 +1035,18 @@ impl OpHandler for Session {
 
     async fn query_path_info(
         &mut self,
-        _: &OpContext,
+        cx: &OpContext,
         path: StorePath,
     ) -> OpResult<Option<UnkeyedValidPathInfo>> {
+        let prov = cx.version.has_feature(FEATURE_PROVENANCE);
         blocking(&self.daemon, move |d| {
-            Ok(d.valid_record(&path)?.map(|r| r.info.info))
+            Ok(d.valid_record(&path)?.map(|r| {
+                let mut info = r.info.info;
+                if prov {
+                    crate::provenance::fill(d, &path, &mut info);
+                }
+                info
+            }))
         })
         .await
     }
@@ -1338,13 +1402,17 @@ impl OpHandler for Session {
 
     async fn query_path_infos(
         &mut self,
-        _: &OpContext,
+        cx: &OpContext,
         paths: BTreeSet<StorePath>,
     ) -> OpResult<Vec<ValidPathInfo>> {
+        let prov = cx.version.has_feature(FEATURE_PROVENANCE);
         blocking(&self.daemon, move |d| {
             let mut out = Vec::new();
             for p in paths {
-                if let Some(r) = d.valid_record(&p)? {
+                if let Some(mut r) = d.valid_record(&p)? {
+                    if prov {
+                        crate::provenance::fill(d, &p, &mut r.info.info);
+                    }
                     out.push(r.info);
                 }
             }

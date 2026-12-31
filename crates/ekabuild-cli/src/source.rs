@@ -317,7 +317,15 @@ impl Source {
                 .path_info(path)
                 .map_err(|e| Error::new(e.to_string()))?
                 .filter(|r| r.state == PathState::Materialised)
-                .map(|r| r.info.info)),
+                .map(|r| {
+                    let mut info = r.info.info;
+                    // Determinate's provenance, if recorded (best effort:
+                    // an older DB has no table for it).
+                    info.provenance = ekabuild_store::provenance::path_provenance_in(db, path)
+                        .ok()
+                        .flatten();
+                    info
+                })),
             Backend::Nix(db) => Ok(db
                 .paths_by_name(std::slice::from_ref(path))
                 .map_err(|e| Error::new(e.to_string()))?

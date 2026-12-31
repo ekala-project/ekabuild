@@ -972,6 +972,17 @@ impl Substituter {
                 }
             }
 
+            // Determinate's provenance of a copy: the cache's own wrapped
+            // in `copied{from}` (`det:src/libstore/store-api.cc`). A store
+            // substituter's info is kept as it is (Determinate wraps it
+            // too, except for local stores; ours carry none).
+            if !cache.is_store() {
+                info.info.provenance = Some(ekabuild_core::provenance::copied(
+                    cache.uri(),
+                    info.info.provenance.as_deref(),
+                ));
+            }
+
             // Bail out before downloading if the signature is missing.
             if !cache.is_trusted() && inner.policy.is_untrusted(&inner.store_dir, &info) {
                 warn!(
@@ -1470,7 +1481,13 @@ impl Substituter {
                 cache: cache.uri().to_owned(),
             });
         };
-        let ni_info = ni.to_path_info();
+        let mut ni_info = ni.to_path_info();
+        if !cache.is_store() {
+            ni_info.info.provenance = Some(ekabuild_core::provenance::copied(
+                cache.uri(),
+                ni_info.info.provenance.as_deref(),
+            ));
+        }
         // The references being substituted are the manifest's: the
         // narinfo must describe the same object.
         if ni_info.info.nar_hash != info.info.nar_hash

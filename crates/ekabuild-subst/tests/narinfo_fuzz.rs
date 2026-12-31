@@ -117,6 +117,7 @@ fn narinfo() -> impl Strategy<Value = NarInfo> {
                 deriver,
                 sigs,
                 ca,
+                provenance: None,
                 extra: Vec::new(),
             },
         )

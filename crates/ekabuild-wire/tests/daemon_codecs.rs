@@ -21,8 +21,10 @@ use ekabuild_wire::daemon::{
     SubstitutablePathInfo, Verbosity, VerifyStoreRequest,
 };
 use ekabuild_wire::version::{
-    FEATURE_DELETE_DEAD_SPECIFIC_REFERRERS, FEATURE_QUERY_ACTIVE_BUILDS, FEATURE_QUERY_PATH_INFOS,
-    FEATURE_REALISATION_WITH_PATH,
+    FEATURE_DELETE_DEAD_SPECIFIC_REFERRERS, FEATURE_NAMED_ACTIVITIES, FEATURE_OPEN_TELEMETRY,
+    FEATURE_PROVENANCE, FEATURE_QUERY_ACTIVE_BUILDS, FEATURE_QUERY_PATH_INFOS,
+    FEATURE_REALISATION_WITH_PATH, FEATURE_STRINGLY_RESULTS,
+    FEATURE_VERSIONED_ADD_TO_STORE_MULTIPLE,
 };
 use ekabuild_wire::worker::{BuildMode, GcAction, Op};
 use ekabuild_wire::{WireContext, WorkerVersion};
@@ -82,7 +84,34 @@ fn versions() -> Vec<WorkerVersion> {
         WorkerVersion::latest()
             .with_features([FEATURE_QUERY_PATH_INFOS, FEATURE_QUERY_ACTIVE_BUILDS]),
     );
+    // Determinate's negotiated features (Decision 42 (i)).
+    v.push(WorkerVersion::latest().with_features([
+        FEATURE_PROVENANCE,
+        FEATURE_VERSIONED_ADD_TO_STORE_MULTIPLE,
+        FEATURE_OPEN_TELEMETRY,
+        FEATURE_NAMED_ACTIVITIES,
+        FEATURE_STRINGLY_RESULTS,
+    ]));
     v
+}
+
+/// A provenance where `v` carries one (`provenance`), else none.
+fn prov_at(v: &WorkerVersion) -> Option<String> {
+    v.has_feature(FEATURE_PROVENANCE)
+        .then(|| r#"{"type":"build","next":null}"#.to_owned())
+}
+
+fn unkeyed_at(v: &WorkerVersion) -> UnkeyedValidPathInfo {
+    let mut i = unkeyed();
+    i.provenance = prov_at(v);
+    i
+}
+
+fn info_at(v: &WorkerVersion) -> ValidPathInfo {
+    ValidPathInfo {
+        path: sp("info"),
+        info: unkeyed_at(v),
+    }
 }
 
 fn derived_paths() -> Vec<DerivedPath> {
@@ -210,7 +239,7 @@ fn requests(v: &WorkerVersion) -> Vec<Request> {
         }),
         Request::NarFromPath(sp("a")),
         Request::AddToStoreNar(AddToStoreNarRequest {
-            info: info(),
+            info: info_at(v),
             repair: true,
             dont_check_sigs: true,
         }),
@@ -245,6 +274,7 @@ fn requests(v: &WorkerVersion) -> Vec<Request> {
                 references: paths(),
                 repair: true,
                 dump,
+                provenance: prov_at(v),
             }));
         }
     } else {
@@ -260,6 +290,7 @@ fn requests(v: &WorkerVersion) -> Vec<Request> {
                 references: BTreeSet::new(),
                 repair: false,
                 dump: DumpFormat::Nar,
+                provenance: None,
             }));
         }
     }
@@ -528,10 +559,10 @@ fn responses(v: &WorkerVersion) -> Vec<(Op, Response)> {
         (Op::AddPermRoot, Response::String("/root".into())),
         (Op::QueryActiveBuilds, Response::String("[]".into())),
         (Op::QueryPathInfo, Response::PathInfo(None)),
-        (Op::QueryPathInfo, Response::PathInfo(Some(unkeyed()))),
+        (Op::QueryPathInfo, Response::PathInfo(Some(unkeyed_at(v)))),
         (
             Op::QueryPathInfos,
-            Response::PathInfos(vec![info(), info()]),
+            Response::PathInfos(vec![info_at(v), info()]),
         ),
         (
             Op::QueryDerivationOutputMap,
@@ -607,7 +638,7 @@ fn responses(v: &WorkerVersion) -> Vec<(Op, Response)> {
         ),
     ];
     if v.at_least(1, 25) {
-        out.push((Op::AddToStore, Response::ValidPathInfo(info())));
+        out.push((Op::AddToStore, Response::ValidPathInfo(info_at(v))));
     } else {
         out.push((Op::AddToStore, Response::Path(sp("a"))));
     }

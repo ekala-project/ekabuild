@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 
 use ekabuild_core::hash::HashAlgo;
+use ekabuild_core::provenance;
 use ekabuild_core::{
     BuildFailure, BuildFailureStatus, BuildOutcome, BuildResult, BuildStatus, BuildSuccess,
     BuildSuccessStatus, BuildTimings, ContentAddress, DerivedPath, DrvOutput, Hash,
@@ -22,7 +23,7 @@ use crate::primitives::{
     read_bool, read_bytes, read_i64, read_num_max, read_u8, read_u64, write_bool, write_i64,
     write_string, write_u64,
 };
-use crate::version::{FEATURE_REALISATION_WITH_PATH, VersionNumber};
+use crate::version::{FEATURE_PROVENANCE, FEATURE_REALISATION_WITH_PATH, VersionNumber};
 
 // ---------------------------------------------------------------------------
 // Common protocol (`nix:src/libstore/common-protocol.cc`)
@@ -605,6 +606,9 @@ impl WireEncode for UnkeyedValidPathInfo {
                     self.sigs.encode(ctx, w)?;
                     self.ca.encode(ctx, w)?;
                 }
+                if v.has_feature(FEATURE_PROVENANCE) {
+                    write_string(w, provenance::to_wire(self.provenance.as_deref()))?;
+                }
                 Ok(())
             }
             Protocol::Serve(v) => {
@@ -640,6 +644,9 @@ impl WireDecode for UnkeyedValidPathInfo {
                     info.sigs = BTreeSet::decode(ctx, r)?;
                     info.ca = Option::<ContentAddress>::decode(ctx, r)?;
                 }
+                if v.has_feature(FEATURE_PROVENANCE) {
+                    info.provenance = read_provenance(ctx, r)?;
+                }
                 Ok(info)
             }
             Protocol::Serve(v) => {
@@ -661,6 +668,16 @@ impl WireDecode for UnkeyedValidPathInfo {
             Protocol::Common => Err(ctx.unsupported("UnkeyedValidPathInfo")),
         }
     }
+}
+
+/// The provenance string of a path info (with the `provenance` feature):
+/// `""` is none, anything else must be JSON.
+pub(crate) fn read_provenance<R: Read + ?Sized>(
+    ctx: &WireContext,
+    r: &mut R,
+) -> Result<Option<String>> {
+    let s = ctx.read_string(r)?;
+    provenance::parse_wire(&s).map_err(|e| WireError::invalid("provenance", e.to_string()))
 }
 
 /// `WorkerProto::Serialise<ValidPathInfo>`: path then

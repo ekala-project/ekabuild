@@ -304,7 +304,8 @@ fn migrates_a_v7_db() {
         })
         .unwrap();
     assert_eq!(v as usize, STORE_MIGRATIONS.len());
-    assert_eq!(v, 8);
+    // v8 (root hashes) and v9 (provenance).
+    assert!(v >= 8);
     let root = add(&store, &a, &bytes);
     assert_eq!(rows(&store), 1);
     // The triggers are in place.

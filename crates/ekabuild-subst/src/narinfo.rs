@@ -14,6 +14,10 @@
 //! - a missing or empty `Compression` means `bzip2`;
 //! - `Deriver: unknown-deriver` means no deriver;
 //! - `StorePath`, `NarHash`, `URL` and a non-zero `NarSize` are required.
+//!
+//! Determinate Nix adds a `Provenance: <json>` line (`det:src/libstore/nar-info.cc:94,143`;
+//! [`NarInfo::provenance`]): parsed and written here, never part of the
+//! signed fingerprint. Upstream ignores it as an unknown field.
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
@@ -51,6 +55,10 @@ pub struct NarInfo {
     pub deriver: Option<StorePath>,
     pub sigs: BTreeSet<Signature>,
     pub ca: Option<ContentAddress>,
+    /// Determinate Nix's `Provenance` (unsigned JSON,
+    /// `ekabuild_core::provenance`); written after `CA`. A value that is
+    /// not JSON is ignored, as metadata never makes a narinfo unusable.
+    pub provenance: Option<String>,
     /// Fields upstream ignores, in file order. Not serialised.
     pub extra: Vec<(String, String)>,
 }
@@ -117,6 +125,7 @@ impl NarInfo {
         let mut deriver = None;
         let mut sigs = BTreeSet::new();
         let mut ca: Option<ContentAddress> = None;
+        let mut provenance = None;
         let mut extra = Vec::new();
 
         let bytes = s.as_bytes();
@@ -198,6 +207,9 @@ impl NarInfo {
                         }
                     })?;
                 }
+                "Provenance" => {
+                    provenance = ekabuild_core::provenance::parse_wire(value).ok().flatten();
+                }
                 _ => extra.push((name.to_owned(), value.to_owned())),
             }
 
@@ -234,6 +246,7 @@ impl NarInfo {
             deriver,
             sigs,
             ca,
+            provenance,
             extra,
         })
     }
@@ -269,6 +282,11 @@ impl NarInfo {
         if let Some(ca) = &self.ca {
             let _ = writeln!(res, "CA: {ca}");
         }
+        // A provenance with a newline would end the line early; JSON
+        // written by `serde_json` (or `nlohmann::json::dump`) has none.
+        if let Some(p) = self.provenance.as_deref().filter(|p| !p.contains('\n')) {
+            let _ = writeln!(res, "Provenance: {p}");
+        }
         res
     }
 
@@ -281,6 +299,7 @@ impl NarInfo {
         info.deriver = self.deriver.clone();
         info.sigs = self.sigs.clone();
         info.ca = self.ca.clone();
+        info.provenance = self.provenance.clone();
         ValidPathInfo {
             path: self.path.clone(),
             info,
@@ -301,6 +320,7 @@ impl NarInfo {
             deriver: info.info.deriver.clone(),
             sigs: info.info.sigs.clone(),
             ca: info.info.ca.clone(),
+            provenance: info.info.provenance.clone(),
             extra: Vec::new(),
         }
     }
@@ -353,6 +373,22 @@ CA: fixed:r:sha256:1lr187v6dck1rjh2j6svpikcfz53wyl3qrlcbb405zlh13x0khhh
         assert_eq!(ni.sigs.len(), 2);
         assert!(ni.ca.is_some());
         assert_eq!(ni.to_string(&dir()), EXAMPLE);
+    }
+
+    /// Determinate's `Provenance` line: parsed, written after `CA`, not
+    /// JSON is ignored, and it is not one of the `extra` fields.
+    #[test]
+    fn provenance_line() {
+        let p = r#"{"from":"https://c","next":null,"type":"copied"}"#;
+        let s = format!("{EXAMPLE}Provenance: {p}\n");
+        let ni = parse(&s).unwrap();
+        assert_eq!(ni.provenance.as_deref(), Some(p));
+        assert!(ni.extra.is_empty());
+        assert_eq!(ni.to_string(&dir()), s);
+        assert_eq!(ni.to_path_info().info.provenance.as_deref(), Some(p));
+        let bad = parse(&format!("{EXAMPLE}Provenance: {{nope\n")).unwrap();
+        assert_eq!(bad.provenance, None);
+        assert_eq!(bad.to_string(&dir()), EXAMPLE);
     }
 
     #[test]

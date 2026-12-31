@@ -252,6 +252,11 @@ pub static KNOWN_SETTINGS: &[SettingInfo] = &[
     o("cas-serve-secret-key-file", &[], false),
     o("cas-serve-push-token-file", &[], false),
     o("cas-serve-delta-max-size", &[], false),
+    // Determinate Nix (Decision 42 (i)): what a `build` provenance record
+    // says (`det:src/libstore/include/nix/store/worker-settings.hh:386-400`;
+    // `host-name` defaults to the machine's host name). Daemon-wide.
+    o("host-name", &[], false),
+    o("build-provenance-tags", &[], true),
     // ekabuild's own: the nix-grpc-store `NixRemote` front-end (M7f WP16,
     // docs/m7-design.md §7 item 4). Daemon-wide.
     o("grpc-listen", &[], false),

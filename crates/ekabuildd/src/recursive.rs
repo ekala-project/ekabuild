@@ -740,6 +740,7 @@ impl OpHandler for RestrictedSession {
                     references,
                     repair: false,
                     dump: req.dump,
+                    provenance: None,
                 },
                 &mut spooled,
             )

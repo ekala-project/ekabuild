@@ -30,10 +30,17 @@ fn error(e: ClientError) -> Error {
 impl Client {
     /// Connects to `socket` and runs the handshake.
     pub(crate) async fn connect(socket: &Path, store_dir: &StoreDir) -> Result<Self> {
-        let config = WorkerClientConfig {
+        let mut config = WorkerClientConfig {
             max_string: MAX_STRING,
             ..WorkerClientConfig::new(store_dir.clone())
         };
+        // Determinate's provenance, so `push` publishes the `Provenance`
+        // the daemon recorded (an ekabuildd with `experimental-features =
+        // provenance`; others don't offer it).
+        config
+            .version
+            .features
+            .insert(ekabuild_wire::version::FEATURE_PROVENANCE.to_owned());
         Ok(Self(
             WorkerClient::connect_unix(socket, config)
                 .await
