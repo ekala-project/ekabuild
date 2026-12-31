@@ -917,7 +917,7 @@ impl ExecutorSet {
         // reserves on it and another machine anyway (`docs/m7-design.md`
         // §5.2).
         let reserving = self.config.late_binding && m.exec.remote().is_some_and(|r| r.reserves());
-        let (load_wait, full) = match m.exec.remote().and_then(|r| r.load()) {
+        let reported = match m.exec.remote().and_then(|r| r.load()) {
             Some(l) => super::cost::load_wait(
                 &l,
                 free_slot && !reserving,
@@ -925,8 +925,9 @@ impl ExecutorSet {
                 est / h.speed.get().max(1e-3),
                 &self.config,
             ),
-            None => (0.0, false),
+            None => super::cost::LoadCost::default(),
         };
+        let full = reported.full;
         let free_slot = free_slot && !full;
         let crowding = if m.exec.remote().is_none() && cpus > 0 {
             (f64::from(used_cpus) / f64::from(cpus)).max(1.0)
@@ -949,7 +950,8 @@ impl ExecutorSet {
             missing_bytes: 0.0,
             peer_secs: 0.0,
             subst_bytes: 0.0,
-            load_wait,
+            load_wait: reported.wait,
+            load_stall: reported.stall,
             missing_cas_bytes: None,
             stats: ExecStats::default(),
             est,
