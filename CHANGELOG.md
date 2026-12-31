@@ -56,6 +56,11 @@ C++ daemon give identical outputs apart from upstream's own non-determinism.
   replies, and unlinks the trash in parallel in the background. `bytesFreed`, the
   `.links` cleanup and every output line are upstream's; leftovers of a crash are unlinked at
   start; an auto-GC waits for its trash before it measures free space.
+- **In-memory whole-store GC mark** (`gc-mark = auto|walk|memory`, default `auto`; Decision
+  42 (j), concerns 13, 431): a whole-store GC snapshots the DB's path graph (CSR) under
+  `gc.lock` and marks liveness in one pass from the roots, walking only dead candidates, with
+  the same answers as upstream's per-candidate walk (`ReturnLive`, `ReturnDead`, deletion
+  order, `maxFreed`). `auto` uses it from 64 store-dir entries; `walk` keeps the old walk.
 - **`QueryReferrers` of a path that is not valid** returns an empty set, as the C++ daemon
   (`LocalStore::queryReferrers` does no validity check), instead of failing with "path '…'
   is not valid" (concern 280).

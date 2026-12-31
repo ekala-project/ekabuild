@@ -23,7 +23,7 @@ use ekabuild_core::{StoreDir, StorePath};
 use ekabuild_db::{DbError, Durability, PathState};
 use ekabuild_gc::{
     BoxError, DeleteError, GarbageCollector, GcAction, GcError, GcOptions, GcPathInfo, GcPaths,
-    GcResults, GcSettings, GcStore, PathValidity, Roots, fsutil,
+    GcResults, GcSettings, GcSnapshot, GcStore, MarkStrategy, PathValidity, Roots, fsutil,
 };
 use ekabuild_store::CompactOptions;
 use ekabuild_wire::daemon::{self as wire, OpError};
@@ -216,6 +216,19 @@ impl GcStore for GcView<'_> {
             .map_err(|e| DeleteError::Other(e.into()))
     }
 
+    /// One scan of `paths` and `refs` (`Store::gc_graph`) for the
+    /// in-memory mark; validity is the materialised state, as
+    /// [`Self::is_valid_path`].
+    fn graph_snapshot(&self) -> Result<Option<GcSnapshot>, BoxError> {
+        let g = self.0.store.gc_graph().map_err(boxed)?;
+        Ok(Some(GcSnapshot {
+            paths: g.paths,
+            valid: g.valid,
+            deriver: g.deriver,
+            refs: g.refs,
+        }))
+    }
+
     fn gc_started(&self, deleting: bool) -> Result<(), BoxError> {
         // The previous run's trash is unlinked first, so that this run's
         // byte and `.links` accounting starts from real link counts.
@@ -250,11 +263,17 @@ fn scheduler_roots(d: &Daemon) -> Option<ekabuild_gc::TempRootSession> {
 /// The GC settings of a session.
 fn gc_settings(d: &Daemon, s: &ekabuild_config::DaemonSettings) -> Option<GcSettings> {
     let interop = d.gc_interop()?;
+    let mark = match s.gc_mark.as_str() {
+        "walk" => MarkStrategy::Walk,
+        "memory" => MarkStrategy::InMemory,
+        _ => MarkStrategy::default(),
+    };
     Some(GcSettings {
         keep_derivations: s.keep_derivations,
         keep_outputs: s.keep_outputs,
         ignore_delete_failure: d.ignore_gc_delete_failure,
         interop,
+        mark,
     })
 }
 

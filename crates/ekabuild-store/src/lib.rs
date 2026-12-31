@@ -45,6 +45,7 @@ pub mod compact;
 pub mod dialin;
 mod error;
 mod fsutil;
+mod gc_graph;
 pub mod history;
 mod import;
 mod index_db;
@@ -81,6 +82,7 @@ pub use compact::{
 };
 pub use error::{NarDigest, StoreError};
 pub use fsutil::{make_tree_writable, open_dir_beneath, remove_tree};
+pub use gc_graph::GcGraphRows;
 pub use import::{ImportFailure, ImportOptions, ImportProgress, ImportReport};
 pub use index_db::{IngestFailureRecord, STORE_DOMAIN, STORE_MIGRATIONS, SqliteIndex};
 pub use ingest::{AddNar, AddOutcome, CasTree, IngestedNar, OutputCommit, Registration};

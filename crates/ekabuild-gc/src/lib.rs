@@ -21,6 +21,9 @@
 //! - [`GcSocketServer`]: `<state>/gc-socket/socket` for C++ store users.
 //! - [`GarbageCollector`]: `FindRoots` and `CollectGarbage` over any store
 //!   implementing [`GcStore`].
+//! - [`mark`]: the in-memory whole-store mark (`gc-mark`, Decision 42
+//!   (j)): a CSR snapshot of the graph and liveness seeded in one pass,
+//!   with the walk's answers.
 //! - [`fsutil`]: `gc.lock`, upstream's `deletePath` byte accounting, the
 //!   `tmp-*` lock rule and `.links` cleanup, for store backends to reuse.
 //! - [`Trash`]: dead paths renamed out of the store dir and unlinked in
@@ -108,6 +111,7 @@ pub mod clientlog;
 pub mod collect;
 pub mod error;
 pub mod fsutil;
+pub mod mark;
 pub mod paths;
 pub mod registry;
 pub mod roots;
@@ -117,7 +121,8 @@ pub mod trash;
 
 pub use collect::{
     AliveReason, CppInterop, GarbageCollector, GcAction, GcObserver, GcOptions, GcPathInfo,
-    GcPaths, GcProgress, GcResults, GcSettings, GcStage, GcStore, NoObserver,
+    GcPaths, GcProgress, GcResults, GcSettings, GcSnapshot, GcStage, GcStore, MarkStrategy,
+    NoObserver,
 };
 pub use error::{BoxError, DeleteError, GcError};
 pub use registry::{CppTempRoots, GcEpoch, TempRootHold, TempRootRegistry, TempRootSession};

@@ -80,6 +80,7 @@ cannot override it). With the defaults, every answer a client sees (`nix-store -
 
 | Setting | Default | Meaning |
 |---|---|---|
+| `gc-mark` | `auto` | How a whole-store GC computes liveness: `walk` (upstream's per-candidate walk), `memory` (a DB snapshot and a one-pass mark, the same answers), `auto` (`memory` from 64 store-dir entries) (concerns 13, 431, `ekabuild_gc::mark`). |
 | `gc-trash` | `true` | A deleting GC renames dead paths into `<ekabuild state>/gc-trash` and unlinks them in the background once `gc.lock` is released (concern 430, `ekabuild_gc::trash`). |
 
 **Trash.** The store first deletes the path's row (as before), then one `rename(2)` moves the
@@ -92,4 +93,12 @@ lines are upstream's. The next deleting run (and an auto-GC, before it measures 
 waits until the trash is empty. A crash leaves at most entries in the trash, unlinked at the
 next start, also in guest mode. In guest mode ekabuildd runs no GC; the trash lives in its own
 state dir, which a C++ GC never reads.
+
+**Mark.** A whole-store run reads the whole graph once (`Store::gc_graph`: rows and
+references) and walks it in memory, in store-path order like the per-path walk. Before the
+walk, liveness is seeded in one pass: the closure of the roots that are store-dir entries,
+which is exactly what the walk would end with whenever each edge `mark_alive` follows is the
+reverse of an edge the walk's BFS follows. The seed checks that while marking and is dropped
+otherwise (the walk then runs on the snapshot, unseeded). `ekabuild-gc/tests/mark.rs` compares
+both on random stores.
 

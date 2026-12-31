@@ -44,7 +44,9 @@ pub trait GcStore: PathValidity + Sync {
     /// `queryPathInfo` reduced to references and deriver; `None` if invalid.
     fn query_path_info(&self, path: &StorePath) -> Result<Option<GcPathInfo>, BoxError>;
 
-    /// Valid referrers (`queryGCReferrers`); may include `path` itself.
+    /// Valid referrers (`queryGCReferrers`); may include `path` itself. In
+    /// store-path order (the walk's BFS order, which the in-memory mark
+    /// reproduces).
     fn query_referrers(&self, path: &StorePath) -> Result<Vec<StorePath>, BoxError>;
 
     /// `queryPartialDerivationOutputMap(drv)` values (`None` = unknown output
@@ -82,6 +84,28 @@ pub trait GcStore: PathValidity + Sync {
     fn deletion_finished(&self) -> Result<(), BoxError> {
         Ok(())
     }
+
+    /// The whole graph in one read, for the in-memory mark
+    /// ([`MarkStrategy::InMemory`]): every registered path with its
+    /// validity, deriver and references, consistent with the per-path
+    /// answers above. `None` (the default) builds it from those answers.
+    fn graph_snapshot(&self) -> Result<Option<GcSnapshot>, BoxError> {
+        Ok(None)
+    }
+}
+
+/// [`GcStore::graph_snapshot`]: parallel vectors, one entry per path.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GcSnapshot {
+    /// Every registered path (any order).
+    pub paths: Vec<StorePath>,
+    /// Whether each is valid.
+    pub valid: Vec<bool>,
+    /// Each one's deriver, if recorded.
+    pub deriver: Vec<Option<StorePath>>,
+    /// `(referrer, reference)` indices into `paths`, self-references
+    /// included, of every path (valid or not).
+    pub refs: Vec<(u32, u32)>,
 }
 
 /// `GCOptions::GCAction` (wire u64 0..=3).
@@ -188,6 +212,8 @@ pub struct GcSettings {
     pub ignore_delete_failure: bool,
     /// C++ interop mechanisms.
     pub interop: CppInterop,
+    /// How a whole-store run computes liveness (`gc-mark`).
+    pub mark: MarkStrategy,
 }
 
 impl Default for GcSettings {
@@ -197,6 +223,29 @@ impl Default for GcSettings {
             keep_outputs: false,
             ignore_delete_failure: false,
             interop: CppInterop::default(),
+            mark: MarkStrategy::default(),
+        }
+    }
+}
+
+/// How a whole-store run reads the graph (`gc-mark`, Decision 42 (j)).
+/// Both give the same answers (see [`crate::mark`]); `SpecificPaths` runs
+/// always walk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarkStrategy {
+    /// Upstream's per-candidate walk, one store query per question.
+    Walk,
+    /// A snapshot of the whole store, liveness seeded in one pass.
+    InMemory,
+    /// [`Self::InMemory`] once the store dir has at least `threshold`
+    /// entries, else [`Self::Walk`].
+    Auto { threshold: usize },
+}
+
+impl Default for MarkStrategy {
+    fn default() -> Self {
+        Self::Auto {
+            threshold: crate::mark::DEFAULT_THRESHOLD,
         }
     }
 }
@@ -304,7 +353,7 @@ impl<S: GcStore + ?Sized> fmt::Debug for GarbageCollector<'_, S> {
     }
 }
 
-enum Stop {
+pub(crate) enum Stop {
     Limit,
     Err(GcError),
 }
@@ -315,7 +364,7 @@ impl From<GcError> for Stop {
     }
 }
 
-fn store_err(e: BoxError) -> Stop {
+pub(crate) fn store_err(e: BoxError) -> Stop {
     Stop::Err(GcError::Store(e))
 }
 
@@ -456,19 +505,16 @@ impl<'a, S: GcStore + ?Sized> GarbageCollector<'a, S> {
             root_map.entry(p).or_default().insert(CENSORED.to_owned());
         }
 
-        let mut run = Run {
-            gc: self,
-            epoch,
-            options,
-            deleting,
-            whole_store: matches!(options.paths_to_delete, GcPaths::WholeStore),
-            roots: root_map,
-            alive: HashSet::new(),
-            dead: HashSet::new(),
-            referrers_cache: HashMap::new(),
-            reasons: HashMap::new(),
-            results: GcResults::default(),
-            deleted: 0,
+        let whole_store = matches!(options.paths_to_delete, GcPaths::WholeStore);
+        // The store dir is listed once, before the walk; a failure is
+        // reported where the walk lists it (after its first line).
+        let names: Result<Vec<String>, BoxError> = if whole_store
+            && options.max_freed != 0
+            && options.action != GcAction::DeleteSpecific
+        {
+            self.store.list_store_dir()
+        } else {
+            Ok(Vec::new())
         };
 
         self.observer.stage(if deleting {
@@ -476,26 +522,120 @@ impl<'a, S: GcStore + ?Sized> GarbageCollector<'a, S> {
         } else {
             GcStage::FindGarbage
         });
-        match run.walk() {
-            Ok(()) | Err(Stop::Limit) => {}
-            Err(Stop::Err(e)) => return Err(e),
+        let in_memory = whole_store
+            && names.as_ref().is_ok_and(|n| match self.settings.mark {
+                MarkStrategy::Walk => false,
+                MarkStrategy::InMemory => true,
+                MarkStrategy::Auto { threshold } => n.len() >= threshold,
+            });
+        if in_memory && let Ok(n) = &names {
+            let graph = crate::mark::MemGraph::build(self.store, n, &root_map, &self.settings)
+                .map_err(GcError::Store)?;
+            let mut run = Run::new(self, graph, epoch, options, deleting, &root_map);
+            if options.max_freed != 0 {
+                run.seed(n).map_err(GcError::Store)?;
+            }
+            run.finish(names)
+        } else {
+            let graph = DbGraph {
+                store: self.store,
+                referrers_cache: HashMap::new(),
+            };
+            Run::new(self, graph, epoch, options, deleting, &root_map).finish(names)
         }
-        run.report();
+    }
+}
 
-        let store_dir = self.store.store_dir();
-        match options.action {
-            GcAction::ReturnLive => {
-                run.results.paths = run.alive.iter().map(|p| store_dir.display(p)).collect();
-            }
-            GcAction::ReturnDead => {
-                run.results.paths = run.dead.iter().map(|p| store_dir.display(p)).collect();
-            }
-            GcAction::DeleteDead | GcAction::DeleteSpecific => {
-                self.observer.stage(GcStage::DeleteUnusedLinks);
-                self.store.deletion_finished().map_err(GcError::Store)?;
-            }
+/// How the walk reads the store's graph: [`DbGraph`] asks the store per
+/// path (the original walk), [`crate::mark::MemGraph`] answers from a
+/// snapshot of the whole store taken at the start of the run. The walk
+/// ([`Run`]) is the same code over both, so both give the same answers
+/// for the same graph; the snapshot's speed comes from answering without
+/// queries and from seeding the live set in one pass ([`Run::seed`]).
+pub(crate) trait Graph {
+    /// A node: the store path itself, or an index into the snapshot
+    /// (numbered in store-path order, so that `Ord` agrees).
+    type Id: Clone + Eq + std::hash::Hash + Ord + fmt::Debug;
+
+    /// The node of `path`, if the graph knows it.
+    fn id(&self, path: &StorePath) -> Option<Self::Id>;
+    /// The path of a node.
+    fn path<'x>(&'x self, id: &'x Self::Id) -> &'x StorePath;
+    /// `isValidPath`.
+    fn valid(&mut self, id: &Self::Id) -> Result<bool, BoxError>;
+    /// References and deriver of a valid node (`queryPathInfo`); `None` if
+    /// invalid. A deriver the graph does not know is `None` too (it is not
+    /// valid).
+    fn info(&mut self, id: &Self::Id) -> Result<Option<NodeInfo<Self::Id>>, BoxError>;
+    /// Valid referrers, in store-path order (`queryGCReferrers`).
+    fn referrers(&mut self, id: &Self::Id) -> Result<Vec<Self::Id>, BoxError>;
+    /// Known outputs of a derivation (`queryPartialDerivationOutputMap`
+    /// values that are set).
+    fn outputs(&mut self, id: &Self::Id) -> Result<Vec<Self::Id>, BoxError>;
+    /// `queryValidDerivers`.
+    fn valid_derivers(&mut self, id: &Self::Id) -> Result<Vec<Self::Id>, BoxError>;
+    /// The node was deleted.
+    fn deleted(&mut self, id: &Self::Id);
+}
+
+/// [`Graph::info`].
+pub(crate) struct NodeInfo<I> {
+    pub(crate) references: Vec<I>,
+    pub(crate) deriver: Option<I>,
+}
+
+/// The store as a [`Graph`], one query per question: the original walk.
+pub(crate) struct DbGraph<'s, S: GcStore + ?Sized> {
+    store: &'s S,
+    referrers_cache: HashMap<StorePath, Vec<StorePath>>,
+}
+
+impl<S: GcStore + ?Sized> Graph for DbGraph<'_, S> {
+    type Id = StorePath;
+
+    fn id(&self, path: &StorePath) -> Option<StorePath> {
+        Some(path.clone())
+    }
+
+    fn path<'x>(&'x self, id: &'x StorePath) -> &'x StorePath {
+        id
+    }
+
+    fn valid(&mut self, id: &StorePath) -> Result<bool, BoxError> {
+        self.store.is_valid_path(id)
+    }
+
+    fn info(&mut self, id: &StorePath) -> Result<Option<NodeInfo<StorePath>>, BoxError> {
+        Ok(self.store.query_path_info(id)?.map(|i| NodeInfo {
+            references: i.references,
+            deriver: i.deriver,
+        }))
+    }
+
+    fn referrers(&mut self, id: &StorePath) -> Result<Vec<StorePath>, BoxError> {
+        if let Some(r) = self.referrers_cache.get(id) {
+            return Ok(r.clone());
         }
-        Ok(run.results)
+        let r = self.store.query_referrers(id)?;
+        self.referrers_cache.insert(id.clone(), r.clone());
+        Ok(r)
+    }
+
+    fn outputs(&mut self, id: &StorePath) -> Result<Vec<StorePath>, BoxError> {
+        Ok(self
+            .store
+            .query_derivation_outputs(id)?
+            .into_iter()
+            .flatten()
+            .collect())
+    }
+
+    fn valid_derivers(&mut self, id: &StorePath) -> Result<Vec<StorePath>, BoxError> {
+        self.store.query_valid_derivers(id)
+    }
+
+    fn deleted(&mut self, id: &StorePath) {
+        self.referrers_cache.remove(id);
     }
 }
 
@@ -509,36 +649,105 @@ impl Drop for PendingGuard<'_> {
     }
 }
 
-struct Run<'r, 'a, S: GcStore + ?Sized> {
+pub(crate) struct Run<'r, 'a, S: GcStore + ?Sized, G: Graph> {
     gc: &'r GarbageCollector<'a, S>,
+    pub(crate) graph: G,
     epoch: &'r GcEpoch,
     options: &'r GcOptions,
     deleting: bool,
     whole_store: bool,
-    roots: Roots,
-    alive: HashSet<StorePath>,
-    dead: HashSet<StorePath>,
-    referrers_cache: HashMap<StorePath, Vec<StorePath>>,
-    reasons: HashMap<StorePath, AliveReason>,
+    roots: HashMap<G::Id, BTreeSet<String>>,
+    pub(crate) alive: HashSet<G::Id>,
+    dead: HashSet<G::Id>,
+    reasons: HashMap<G::Id, AliveReason>,
     results: GcResults,
     deleted: u64,
 }
 
-impl<S: GcStore + ?Sized> Run<'_, '_, S> {
-    fn store(&self) -> &S {
+impl<'r, 'a, S: GcStore + ?Sized, G: Graph> Run<'r, 'a, S, G> {
+    fn new(
+        gc: &'r GarbageCollector<'a, S>,
+        graph: G,
+        epoch: &'r GcEpoch,
+        options: &'r GcOptions,
+        deleting: bool,
+        root_map: &Roots,
+    ) -> Self {
+        let roots = root_map
+            .iter()
+            .filter_map(|(p, l)| Some((graph.id(p)?, l.clone())))
+            .collect();
+        Self {
+            gc,
+            graph,
+            epoch,
+            options,
+            deleting,
+            whole_store: matches!(options.paths_to_delete, GcPaths::WholeStore),
+            roots,
+            alive: HashSet::new(),
+            dead: HashSet::new(),
+            reasons: HashMap::new(),
+            results: GcResults::default(),
+            deleted: 0,
+        }
+    }
+
+    /// Walk, then fill in the answer for the action.
+    fn finish(mut self, names: Result<Vec<String>, BoxError>) -> Result<GcResults, GcError> {
+        match self.walk(names) {
+            Ok(()) | Err(Stop::Limit) => {}
+            Err(Stop::Err(e)) => return Err(e),
+        }
+        self.report();
+
+        let store_dir = self.store().store_dir().clone();
+        match self.options.action {
+            GcAction::ReturnLive => {
+                self.results.paths = self
+                    .alive
+                    .iter()
+                    .map(|p| store_dir.display(self.graph.path(p)))
+                    .collect();
+            }
+            GcAction::ReturnDead => {
+                self.results.paths = self
+                    .dead
+                    .iter()
+                    .map(|p| store_dir.display(self.graph.path(p)))
+                    .collect();
+            }
+            GcAction::DeleteDead | GcAction::DeleteSpecific => {
+                self.gc.observer.stage(GcStage::DeleteUnusedLinks);
+                self.store().deletion_finished().map_err(GcError::Store)?;
+            }
+        }
+        Ok(self.results)
+    }
+
+    pub(crate) fn store(&self) -> &'a S {
         self.gc.store
+    }
+
+    /// The roots' nodes.
+    pub(crate) fn root_ids(&self) -> impl Iterator<Item = G::Id> + '_ {
+        self.roots.keys().cloned()
     }
 
     fn settings(&self) -> &GcSettings {
         &self.gc.settings
     }
 
-    fn full(&self, p: &StorePath) -> String {
-        self.store().store_dir().display(p)
+    fn full(&self, p: &G::Id) -> String {
+        self.store().store_dir().display(self.graph.path(p))
     }
 
-    fn valid(&self, p: &StorePath) -> Result<bool, Stop> {
-        self.store().is_valid_path(p).map_err(store_err)
+    fn valid(&mut self, p: &G::Id) -> Result<bool, Stop> {
+        self.graph.valid(p).map_err(store_err)
+    }
+
+    fn info(&mut self, p: &G::Id) -> Result<Option<NodeInfo<G::Id>>, Stop> {
+        self.graph.info(p).map_err(store_err)
     }
 
     fn report(&self) {
@@ -550,7 +759,7 @@ impl<S: GcStore + ?Sized> Run<'_, '_, S> {
         });
     }
 
-    fn walk(&mut self) -> Result<(), Stop> {
+    fn walk(&mut self, names: Result<Vec<String>, BoxError>) -> Result<(), Stop> {
         match &self.options.paths_to_delete {
             GcPaths::SpecificPaths { paths, .. } => {
                 match self.options.action {
@@ -561,20 +770,23 @@ impl<S: GcStore + ?Sized> Run<'_, '_, S> {
                     _ => crate::print_info!("determining live/dead paths..."),
                 }
                 for p in paths {
-                    self.maybe_delete_referrers_closure(p)?;
+                    let Some(id) = self.graph.id(p) else {
+                        continue;
+                    };
+                    self.maybe_delete_referrers_closure(&id)?;
                     self.report();
-                    if !self.dead.contains(p) {
+                    if !self.dead.contains(&id) {
                         if self.options.action == GcAction::DeleteSpecific {
                             return Err(Stop::Err(GcError::StillAlive {
-                                path: self.full(p),
-                                reason: self.reasons.get(p).cloned(),
+                                path: self.full(&id),
+                                reason: self.reasons.get(&id).cloned(),
                             }));
                         }
                         crate::client_log!(
                             DEBUG,
                             crate::clientlog::LVL_DEBUG,
                             "cannot delete '{}' because it's still alive",
-                            self.full(p)
+                            self.full(&id)
                         );
                     }
                 }
@@ -588,18 +800,20 @@ impl<S: GcStore + ?Sized> Run<'_, '_, S> {
                     GcAction::DeleteSpecific => return Err(GcError::DeleteEntireStore.into()),
                     _ => crate::print_info!("determining live/dead paths..."),
                 }
-                let names = self.store().list_store_dir().map_err(store_err)?;
+                let names = names.map_err(store_err)?;
                 let store_dir = self.store().store_dir().clone();
-                for name in names {
+                for name in &names {
                     if name == "." || name == ".." || name == ".links" {
                         continue;
                     }
                     let full = format!("{}/{name}", store_dir.as_str());
                     if let Some(p) = maybe_parse_store_path(&store_dir, &full) {
-                        self.maybe_delete_referrers_closure(&p)?;
-                        self.report();
+                        if let Some(id) = self.graph.id(&p) {
+                            self.maybe_delete_referrers_closure(&id)?;
+                            self.report();
+                        }
                     } else if self.deleting {
-                        self.delete_entry(&name, full)?;
+                        self.delete_entry(name, full)?;
                     }
                 }
             }
@@ -661,26 +875,31 @@ impl<S: GcStore + ?Sized> Run<'_, '_, S> {
         }
     }
 
-    /// Mark `p` and its closure alive. With `keep-outputs`/`keep-derivations`
-    /// (whole-store only) the closure includes outputs of derivations and
-    /// derivers. Stops at paths already alive (Determinate #805); `alive` is
-    /// kept closed under this relation, so that is exact.
-    fn mark_alive(&mut self, p: &StorePath) -> Result<(), Stop> {
-        let (outputs, derivers) = if self.whole_store {
+    /// Whether `keep-outputs`/`keep-derivations` apply (whole-store only).
+    pub(crate) fn keep_flags(&self) -> (bool, bool) {
+        if self.whole_store {
             (
                 self.settings().keep_outputs,
                 self.settings().keep_derivations,
             )
         } else {
             (false, false)
-        };
+        }
+    }
+
+    /// Mark `p` and its closure alive. With `keep-outputs`/`keep-derivations`
+    /// (whole-store only) the closure includes outputs of derivations and
+    /// derivers. Stops at paths already alive (Determinate #805); `alive` is
+    /// kept closed under this relation, so that is exact.
+    pub(crate) fn mark_alive(&mut self, p: &G::Id) -> Result<(), Stop> {
+        let (outputs, derivers) = self.keep_flags();
         let mut stack = vec![p.clone()];
         while let Some(x) = stack.pop() {
             if self.alive.contains(&x) {
                 continue;
             }
             self.alive.insert(x.clone());
-            let Some(info) = self.store().query_path_info(&x).map_err(store_err)? else {
+            let Some(info) = self.info(&x)? else {
                 continue;
             };
             stack.extend(
@@ -688,14 +907,8 @@ impl<S: GcStore + ?Sized> Run<'_, '_, S> {
                     .into_iter()
                     .filter(|r| *r != x && !self.alive.contains(r)),
             );
-            if outputs && x.is_derivation() {
-                for o in self
-                    .store()
-                    .query_derivation_outputs(&x)
-                    .map_err(store_err)?
-                    .into_iter()
-                    .flatten()
-                {
+            if outputs && self.graph.path(&x).is_derivation() {
+                for o in self.graph.outputs(&x).map_err(store_err)? {
                     if !self.alive.contains(&o) && self.valid(&o)? {
                         stack.push(o);
                     }
@@ -712,9 +925,10 @@ impl<S: GcStore + ?Sized> Run<'_, '_, S> {
         Ok(())
     }
 
-    fn keep(&mut self, start: &StorePath, reason: AliveReason) -> Result<(), Stop> {
-        if let AliveReason::Root { root, .. } | AliveReason::TempRoot { root } = &reason {
-            let root = root.clone();
+    fn keep(&mut self, start: &G::Id, reason: AliveReason) -> Result<(), Stop> {
+        if let AliveReason::Root { root, .. } | AliveReason::TempRoot { root } = &reason
+            && let Some(root) = self.graph.id(root)
+        {
             self.mark_alive(&root)?;
         }
         self.mark_alive(start)?;
@@ -724,20 +938,11 @@ impl<S: GcStore + ?Sized> Run<'_, '_, S> {
         Ok(())
     }
 
-    fn referrers(&mut self, p: &StorePath) -> Result<Vec<StorePath>, Stop> {
-        if let Some(r) = self.referrers_cache.get(p) {
-            return Ok(r.clone());
-        }
-        let r = self.store().query_referrers(p).map_err(store_err)?;
-        self.referrers_cache.insert(p.clone(), r.clone());
-        Ok(r)
-    }
-
     /// Upstream `maybeDeleteReferrersClosure`: BFS over referrers (plus
     /// derivation-output / deriver edges for whole-store GC) from `start`.
     /// If nothing reached is alive, everything visited is garbage and is
     /// deleted referrers-first.
-    fn maybe_delete_referrers_closure(&mut self, start: &StorePath) -> Result<(), Stop> {
+    fn maybe_delete_referrers_closure(&mut self, start: &G::Id) -> Result<(), Stop> {
         let epoch = self.epoch;
         let _release = PendingGuard(epoch);
         let mut visited = BTreeSet::new();
@@ -752,21 +957,27 @@ impl<S: GcStore + ?Sized> Run<'_, '_, S> {
                     self.full(start),
                     self.full(&path)
                 );
-                return self.keep(start, AliveReason::ReferencedBy { path });
+                let reason = AliveReason::ReferencedBy {
+                    path: self.graph.path(&path).clone(),
+                };
+                return self.keep(start, reason);
             }
             if self.dead.contains(&path) {
                 continue;
             }
             if let Some(links) = self.roots.get(&path) {
                 debug!("cannot delete '{}' because it's a root", self.full(&path));
-                let links = links.clone();
-                return self.keep(start, AliveReason::Root { root: path, links });
+                let reason = AliveReason::Root {
+                    root: self.graph.path(&path).clone(),
+                    links: links.clone(),
+                };
+                return self.keep(start, reason);
             }
             if let GcPaths::SpecificPaths {
                 paths,
                 delete_referrers: false,
             } = &self.options.paths_to_delete
-                && !paths.contains(&path)
+                && !paths.contains(self.graph.path(&path))
             {
                 debug!(
                     "cannot delete '{}' because '{}' is not in the specified paths to delete",
@@ -774,23 +985,28 @@ impl<S: GcStore + ?Sized> Run<'_, '_, S> {
                     self.full(&path)
                 );
                 if !self.whole_store {
-                    self.reasons
-                        .insert(start.clone(), AliveReason::NotRequested { path });
+                    let reason = AliveReason::NotRequested {
+                        path: self.graph.path(&path).clone(),
+                    };
+                    self.reasons.insert(start.clone(), reason);
                 }
                 return Ok(());
             }
             // Only the membership check + `pending` are serialised against
             // registrations; marking happens outside (Determinate #769).
-            if epoch.check_temp_root_or_pend(&path) {
+            if epoch.check_temp_root_or_pend(self.graph.path(&path)) {
                 debug!(
                     "cannot delete '{}' because it's a temporary root",
                     self.full(&path)
                 );
-                return self.keep(start, AliveReason::TempRoot { root: path });
+                let reason = AliveReason::TempRoot {
+                    root: self.graph.path(&path).clone(),
+                };
+                return self.keep(start, reason);
             }
 
             if self.valid(&path)? {
-                for r in self.referrers(&path)? {
+                for r in self.graph.referrers(&path).map_err(store_err)? {
                     if visited.insert(r.clone()) {
                         todo.push_back(r);
                     }
@@ -798,19 +1014,11 @@ impl<S: GcStore + ?Sized> Run<'_, '_, S> {
                 if self.whole_store {
                     let mut extra = Vec::new();
                     // keep-derivations: delete a .drv only with its outputs.
-                    if self.settings().keep_derivations && path.is_derivation() {
-                        for o in self
-                            .store()
-                            .query_derivation_outputs(&path)
-                            .map_err(store_err)?
-                            .into_iter()
-                            .flatten()
-                        {
+                    if self.settings().keep_derivations && self.graph.path(&path).is_derivation() {
+                        for o in self.graph.outputs(&path).map_err(store_err)? {
                             if self.valid(&o)?
                                 && self
-                                    .store()
-                                    .query_path_info(&o)
-                                    .map_err(store_err)?
+                                    .info(&o)?
                                     .is_some_and(|i| i.deriver.as_ref() == Some(&path))
                             {
                                 extra.push(o);
@@ -819,11 +1027,7 @@ impl<S: GcStore + ?Sized> Run<'_, '_, S> {
                     }
                     // keep-outputs: delete an output only with its derivers.
                     if self.settings().keep_outputs {
-                        extra.extend(
-                            self.store()
-                                .query_valid_derivers(&path)
-                                .map_err(store_err)?,
-                        );
+                        extra.extend(self.graph.valid_derivers(&path).map_err(store_err)?);
                     }
                     for e in extra {
                         if visited.insert(e.clone()) {
@@ -843,26 +1047,29 @@ impl<S: GcStore + ?Sized> Run<'_, '_, S> {
             }
             // Re-check: a temp root may have arrived since the BFS visited
             // this path. Determinate also takes it out of `dead` (#9).
-            if epoch.check_temp_root_or_pend(&path) {
+            if epoch.check_temp_root_or_pend(self.graph.path(&path)) {
                 debug!(
                     "not deleting '{}' because it became a temporary root after initial scan",
                     self.full(&path)
                 );
                 self.dead.remove(&path);
-                self.keep(&path, AliveReason::TempRoot { root: path.clone() })?;
+                let reason = AliveReason::TempRoot {
+                    root: self.graph.path(&path).clone(),
+                };
+                self.keep(&path, reason)?;
                 continue;
             }
             let full = self.full(&path);
             // `deleteFromStore`: printed before the deletion.
             crate::print_info!("deleting '{full}'");
-            let r = self.store().delete_path(&path);
+            let r = self.store().delete_path(self.graph.path(&path));
             epoch.clear_pending();
             match r {
                 Ok(bytes) => {
                     self.results.paths.insert(full);
                     self.results.bytes_freed += bytes;
                     self.deleted += 1;
-                    self.referrers_cache.remove(&path);
+                    self.graph.deleted(&path);
                     self.check_limit()?;
                 }
                 // Upstream only logs "BUG: …" (issue 11923); Determinate
@@ -879,23 +1086,21 @@ impl<S: GcStore + ?Sized> Run<'_, '_, S> {
     }
 
     /// Upstream `topoSortPaths`: referrers before references, among `items`.
-    fn topo_sort(&self, items: &BTreeSet<StorePath>) -> Result<Vec<StorePath>, Stop> {
-        struct Frame {
-            node: StorePath,
-            children: Vec<StorePath>,
+    fn topo_sort(&mut self, items: &BTreeSet<G::Id>) -> Result<Vec<G::Id>, Stop> {
+        struct Frame<I> {
+            node: I,
+            children: Vec<I>,
             idx: usize,
         }
-        let children = |p: &StorePath| -> Result<Vec<StorePath>, Stop> {
-            let mut refs = self
-                .store()
-                .query_path_info(p)
-                .map_err(store_err)?
-                .map(|i| i.references)
-                .unwrap_or_default();
+        fn children<S: GcStore + ?Sized, G: Graph>(
+            run: &mut Run<'_, '_, S, G>,
+            p: &G::Id,
+        ) -> Result<Vec<G::Id>, Stop> {
+            let mut refs = run.info(p)?.map(|i| i.references).unwrap_or_default();
             refs.sort();
             refs.dedup();
             Ok(refs)
-        };
+        }
         let mut sorted = Vec::with_capacity(items.len());
         let mut visited = HashSet::new();
         let mut parents = HashSet::new();
@@ -906,7 +1111,7 @@ impl<S: GcStore + ?Sized> Run<'_, '_, S> {
             parents.insert(i.clone());
             let mut stack = vec![Frame {
                 node: i.clone(),
-                children: children(i)?,
+                children: children(self, i)?,
                 idx: 0,
             }];
             while let Some(top) = stack.last_mut() {
@@ -917,16 +1122,14 @@ impl<S: GcStore + ?Sized> Run<'_, '_, S> {
                         continue;
                     }
                     if parents.contains(&c) {
-                        return Err(Stop::Err(GcError::Cycle {
-                            path: self.full(&c),
-                            parent: self.full(&top.node),
-                        }));
+                        let (path, parent) = (self.full(&c), self.full(&top.node));
+                        return Err(Stop::Err(GcError::Cycle { path, parent }));
                     }
                     if !visited.insert(c.clone()) {
                         continue;
                     }
                     parents.insert(c.clone());
-                    let kids = children(&c)?;
+                    let kids = children(self, &c)?;
                     stack.push(Frame {
                         node: c,
                         children: kids,
