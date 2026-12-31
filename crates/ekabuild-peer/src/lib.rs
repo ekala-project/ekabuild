@@ -16,6 +16,7 @@
 // the remote executor's boxed futures `Send`; stable 1.98 does not.
 #![recursion_limit = "256"]
 
+pub mod bandwidth;
 pub mod iroh;
 pub mod lease;
 pub mod remote;

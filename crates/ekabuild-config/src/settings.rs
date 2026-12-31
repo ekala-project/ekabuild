@@ -300,6 +300,7 @@ pub static KNOWN_SETTINGS: &[SettingInfo] = &[
     o("peer-allow", &[], true),
     o("peer-max-streams", &[], false),
     o("peer-pending-quota", &[], false),
+    o("peer-bandwidth", &[], false),
     o("peer-max-ops", &[], false),
     o("peer-handshake-rate", &[], false),
     o("peer-handshake-burst", &[], false),
@@ -761,6 +762,10 @@ pub struct PeerSettings {
     /// peer may have pushed here that no adopted path refers to yet
     /// (`docs/m6-design.md` §8.3).
     pub pending_quota: u64,
+    /// `peer-bandwidth` (default 0: unlimited), bytes/s: a token bucket per
+    /// peer node for each direction of its sessions here, shared by all of
+    /// them (`docs/m6-design.md` §8.3).
+    pub bandwidth: u64,
     /// `peer-max-ops` (default 60000; `0`: unlimited): operations a peer
     /// may start per minute, over all its sessions.
     pub max_ops_per_minute: u64,
@@ -801,6 +806,7 @@ impl Default for PeerSettings {
             allow: Vec::new(),
             max_streams: 64,
             pending_quota: 8 << 30,
+            bandwidth: 0,
             max_ops_per_minute: 60_000,
             handshake_rate: 60,
             handshake_burst: 30,
@@ -1559,6 +1565,7 @@ impl DaemonSettings {
                     .ok_or_else(|| ValueError::Int(n.to_owned(), value.to_owned()))?;
             }
             "peer-pending-quota" => self.peer.pending_quota = parse_int(n, value)?,
+            "peer-bandwidth" => self.peer.bandwidth = parse_int(n, value)?,
             "peer-max-ops" => self.peer.max_ops_per_minute = parse_int(n, value)?,
             "peer-handshake-rate" => self.peer.handshake_rate = parse_int(n, value)?,
             "peer-handshake-burst" => {
@@ -2036,6 +2043,9 @@ mod tests {
         assert_eq!(d.peer.max_ops_per_minute, 60_000);
         d.set("peer-pending-quota", "512M").unwrap();
         assert_eq!(d.peer.pending_quota, 512 << 20);
+        assert_eq!(d.peer.bandwidth, 0);
+        d.set("peer-bandwidth", "10M").unwrap();
+        assert_eq!(d.peer.bandwidth, 10 << 20);
         d.set("peer-max-ops", "0").unwrap();
         assert_eq!(d.peer.max_ops_per_minute, 0);
         assert!(d.set("peer-max-ops", "many").is_err());
@@ -2073,6 +2083,7 @@ mod tests {
             "peer-allow",
             "peer-max-streams",
             "peer-pending-quota",
+            "peer-bandwidth",
             "peer-max-ops",
             "peer-handshake-rate",
             "peer-handshake-burst",

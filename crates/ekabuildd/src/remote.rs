@@ -277,6 +277,8 @@ pub(crate) fn remote_settings(r: &RemoteBuildSettings, use_substitutes: bool) ->
         transfer_connections: usize::try_from(r.transfer_connections).unwrap_or(usize::MAX),
         pin_rotate: secs(r.pin_rotate),
         inventory_ttl: secs(r.inventory_ttl),
+        // One bucket for every machine: home's uplink.
+        upload_bucket: ekabuild_peer::bandwidth::SharedBucket::new(r.upload_bandwidth),
         ..RemoteSettings::default()
     }
 }

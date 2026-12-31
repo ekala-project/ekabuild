@@ -179,6 +179,18 @@ impl Env {
         home: Arc<dyn PathSource>,
         relays: Relays,
     ) -> (Arc<dyn Executor>, RemoteMachine) {
+        self.machine_with(line, opts, home, relays, RemoteSettings::default())
+    }
+
+    /// [`Env::machine`] with `settings` (its connect timeout replaced).
+    fn machine_with(
+        &self,
+        line: &str,
+        opts: &EndpointOptions,
+        home: Arc<dyn PathSource>,
+        relays: Relays,
+        settings: RemoteSettings,
+    ) -> (Arc<dyn Executor>, RemoteMachine) {
         let systems = BTreeSet::from(["x86_64-linux".to_owned()]);
         let m = parse_config(&systems, line).unwrap().remove(0);
         let cfg = MachineConfig::from_machine(
@@ -188,7 +200,7 @@ impl Env {
             StoreDir::default(),
             RemoteSettings {
                 connect_timeout: Duration::from_secs(20),
-                ..RemoteSettings::default()
+                ..settings
             },
         )
         .unwrap();
@@ -661,6 +673,56 @@ async fn query_missing_on_an_ekabuildd_machine() {
         .unwrap();
     let q = r.query_missing(vec![a.clone()]).await.unwrap().unwrap();
     assert!(q.will_substitute.is_empty());
+}
+
+/// `remote-upload-bandwidth` (`docs/m5-design.md` §3.4): staging 1 MiB
+/// through a 256 KiB/s bucket takes about 3 s (the first 256 KiB are the
+/// burst).
+#[tokio::test(flavor = "multi_thread")]
+async fn upload_bandwidth_paces_staging() {
+    if !have_nix() {
+        return;
+    }
+    let Some(daemon) = ekabuildd() else {
+        return;
+    };
+    let env = Env::new();
+    let home = env.path("home");
+    let big = env
+        .eval_path(
+            &home,
+            r#"builtins.toFile "big" (builtins.concatStringsSep "" (builtins.genList (_: "0123456789abcdef") 65536))"#,
+        )
+        .await;
+    let r6 = env.path("r6");
+    let mut opts = env.options();
+    opts.ekabuildd = daemon;
+    opts.env
+        .push(("NIX_CONF_DIR".into(), env.path("ekabuild-conf").into()));
+    let line = format!("{} x86_64-linux - 1", r6.display());
+    let settings = RemoteSettings {
+        upload_bucket: ekabuild_peer::bandwidth::SharedBucket::new(256 << 10),
+        ..RemoteSettings::default()
+    };
+    let (exec, _m) = env.machine_with(
+        &line,
+        &opts,
+        env.home_source(&home),
+        Relays::default(),
+        settings,
+    );
+    let r = exec.remote().unwrap();
+    let t0 = std::time::Instant::now();
+    r.stage(plan(std::slice::from_ref(&big)), EventSink::channel().0)
+        .await
+        .unwrap();
+    let took = t0.elapsed();
+    assert!(took >= Duration::from_millis(2500), "{took:?}");
+    assert!(took < Duration::from_secs(20), "{took:?}");
+    assert_eq!(
+        r.probe(vec![big.clone()]).await.unwrap(),
+        BTreeSet::from([big])
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

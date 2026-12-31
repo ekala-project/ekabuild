@@ -643,6 +643,45 @@ async fn peer_roles_authorise_operations_and_quotas_hold() {
 }
 
 /// Open an `InventoryWatch` from `(epoch, seq)` on a peer session.
+/// `peer-bandwidth` (§8.3): a peer's reads are paced at the rate, over all
+/// its sessions; another peer has its own bucket.
+#[tokio::test(flavor = "multi_thread")]
+async fn peer_bandwidth_paces_each_peer() {
+    let dir = tempfile::tempdir().unwrap();
+    let (p1, p2) = (SecretKey::generate(), SecretKey::generate());
+    let (id1, id2) = (p1.public().to_string(), p2.public().to_string());
+    let mut b = Peer::new(&dir.path().join("b"));
+    let b_id = b.key("--peer-id");
+    let port = free_udp_port();
+    b.start(&format!(
+        "peer-listen = 127.0.0.1:{port}\npeer-allow = {id1}=build {id2}=build\n\
+         peer-bandwidth = 512K\n"
+    ));
+    let target = b_target(&b_id, port);
+    let mut local = b.connect().await;
+    // 2 MiB of text: the first 512 KiB are the burst, the rest take 3 s.
+    let text = "x".repeat(2 << 20);
+    let p = add_text(&mut local, "big", &text).await;
+    let read = |key: SecretKey| {
+        let (target, p) = (target.clone(), p.clone());
+        async move {
+            let c = IrohConnector::new(EndpointConfig::dial_only(key));
+            let (mut s, _conn) = peer_session(&c, &target).await.unwrap();
+            let t0 = Instant::now();
+            let nar = s.nar_from_path(&p).await;
+            (t0.elapsed(), nar.len())
+        }
+    };
+    let ((t1, n1), (t2, n2)) = tokio::join!(read(p1), read(p2));
+    for (t, n) in [(t1, n1), (t2, n2)] {
+        assert!(n > 2 << 20, "{n}");
+        // Each peer alone at 512 KiB/s: about 3 s, not 6 (separate
+        // buckets), and not at once.
+        assert!(t >= Duration::from_millis(2500), "{t:?}");
+        assert!(t < Duration::from_secs(5), "{t:?}");
+    }
+}
+
 async fn start_watch(s: &mut PeerClient, epoch: u64, seq: u64) {
     start_watch_with(s, epoch, seq, false).await;
 }
