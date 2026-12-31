@@ -253,7 +253,9 @@ async fn connect(offered: &[&str], session_trace: &str) -> Raw {
     let seen = Arc::clone(&mock.seen);
     let mut cfg = ServerConfig::new(true);
     cfg.version = WorkerVersion::latest().with_features(DET_FEATURES);
-    let advertised = cfg.version.features.clone();
+    // As ekabuildd: advertised only to a client that offers them (concern
+    // 450).
+    cfg.on_request = DET_FEATURES.iter().map(|f| (*f).to_owned()).collect();
     let server = tokio::spawn(async move {
         let (r, w) = tokio::io::split(server);
         let conn = ServerConnection::handshake(r, w, cfg).await.unwrap();
@@ -276,6 +278,13 @@ async fn connect(offered: &[&str], session_trace: &str) -> Raw {
         .into_iter()
         .collect();
     client_features.extend(offered);
+    // The daemon's set: upstream's three, plus the Determinate features the
+    // client offered.
+    let advertised: BTreeSet<String> = WorkerVersion::latest()
+        .features
+        .into_iter()
+        .chain(offered.iter().map(|f| (*f).to_owned()))
+        .collect();
     let mut out = Vec::new();
     num(&mut out, client_features.len() as u64);
     for f in &client_features {

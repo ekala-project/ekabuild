@@ -823,22 +823,25 @@ where
         // and ekabuildd orchestrators over ssh.
         crate::cas_ops::FEATURE_EKABUILD_PEER,
     ]);
-    // Determinate Nix's negotiated features (Decision 42 (i)): stock
-    // clients never offer them, so their sessions are unchanged.
-    config.version = config.version.clone().with_features([
+    // Determinate Nix's negotiated features (Decision 42 (i)), advertised
+    // only to a client that offers them (concern 450): a stock client reads
+    // the daemon's feature set without them.
+    let mut det = vec![
+        ekabuild_wire::version::FEATURE_QUERY_ACTIVE_BUILDS,
         ekabuild_wire::version::FEATURE_VERSIONED_ADD_TO_STORE_MULTIPLE,
         ekabuild_wire::version::FEATURE_OPEN_TELEMETRY,
         ekabuild_wire::version::FEATURE_NAMED_ACTIVITIES,
         ekabuild_wire::version::FEATURE_STRINGLY_RESULTS,
-    ]);
+    ];
     // Provenance, only with `experimental-features = provenance`, as
     // Determinate's daemon (`det:src/libstore/daemon.cc:1297`).
     if crate::provenance::enabled(&daemon) {
-        config.version = config
-            .version
-            .clone()
-            .with_features([ekabuild_wire::version::FEATURE_PROVENANCE]);
+        det.push(ekabuild_wire::version::FEATURE_PROVENANCE);
     }
+    config.version = config.version.clone().with_features(det.iter().copied());
+    config
+        .on_request
+        .extend(det.iter().map(|f| (*f).to_owned()));
     // Single-round-trip sync (`research/cas/single-round-trip-sync.md`).
     if ekabuild_peer::remote::sync_offered() {
         config.version = config

@@ -117,6 +117,28 @@ async fn provenance_survives_add_copy_and_restart() {
     assert_eq!(provenance_of(&mut ca, &p3).await, None);
 }
 
+/// Determinate's features are advertised to a client that offers them
+/// (so `nix ps` reaches `QueryActiveBuilds`), and to no other (concern
+/// 450).
+#[tokio::test(flavor = "multi_thread")]
+async fn determinate_features_are_advertised_on_request() {
+    use ekabuild_wire::version::FEATURE_QUERY_ACTIVE_BUILDS;
+    let d = Daemon::start(&["--force-trusted"], CONF);
+    let v = WorkerVersion::latest().with_features([FEATURE_QUERY_ACTIVE_BUILDS]);
+    let mut c = d.connect_with(&v).await;
+    assert!(c.version.has_feature(FEATURE_QUERY_ACTIVE_BUILDS));
+    let Response::String(json) = c.call(&Request::QueryActiveBuilds).await.unwrap() else {
+        panic!()
+    };
+    assert!(
+        serde_json::from_str::<serde_json::Value>(&json)
+            .unwrap()
+            .is_array()
+    );
+    let stock = d.connect().await;
+    assert_eq!(stock.version, WorkerVersion::latest());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn without_the_experimental_feature_it_is_not_offered() {
     let d = Daemon::start(&["--force-trusted"], "");
