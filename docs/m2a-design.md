@@ -81,6 +81,9 @@ cannot override it). With the defaults, every answer a client sees (`nix-store -
 | Setting | Default | Meaning |
 |---|---|---|
 | `gc-mark` | `auto` | How a whole-store GC computes liveness: `walk` (upstream's per-candidate walk), `memory` (a DB snapshot and a one-pass mark, the same answers), `auto` (`memory` from 64 store-dir entries) (concerns 13, 431, `ekabuild_gc::mark`). |
+| `gc-retention-period` | `0` (off) | Keep dead paths last used (registered, or temp-rooted by a client) less than this ago (`s/m/h/d/w` suffixes) (concern 432, `ekabuild_gc::policy`). |
+| `gc-retention-max-size` | `0` (no cap) | Of the paths the period keeps (every dead path when it is `0`), at most this many NAR bytes, most recently used first (an LRU). |
+| `gc-retention-unsubstitutable` | `false` | Delete only dead paths a configured substituter or the cold tier can give back. |
 | `gc-trash` | `true` | A deleting GC renames dead paths into `<ekabuild state>/gc-trash` and unlinks them in the background once `gc.lock` is released (concern 430, `ekabuild_gc::trash`). |
 
 **Trash.** The store first deletes the path's row (as before), then one `rename(2)` moves the
@@ -101,4 +104,12 @@ which is exactly what the walk would end with whenever each edge `mark_alive` fo
 reverse of an edge the walk's BFS follows. The seed checks that while marking and is dropped
 otherwise (the walk then runs on the snapshot, unseeded). `ekabuild-gc/tests/mark.rs` compares
 both on random stores.
+
+**Retention.** The policies run on the snapshot before the walk of a whole-store run: from the
+dead paths (valid, outside the closure of the roots) they pick those to keep, and these become
+extra roots, so closures stay whole and `--print-dead` predicts `--gc`. A path's last use is
+the later of its registration and the last time a client temp-rooted it (the temp-root
+registry records it, `<ekabuild state>/gc-last-use` persists it). `nix-store --delete` and
+other runs on specific paths ignore the policies. An auto-GC is a whole-store run: the
+policies apply and win over its free-space target.
 

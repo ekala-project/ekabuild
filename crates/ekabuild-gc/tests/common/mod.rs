@@ -33,6 +33,8 @@ pub struct Node {
     pub deriver: Option<StorePath>,
     pub outputs: Vec<Option<StorePath>>,
     pub size: u64,
+    /// Registration time (unix seconds).
+    pub reg_time: u64,
 }
 
 #[derive(Default)]
@@ -45,6 +47,8 @@ pub struct MockState {
     pub in_use: BTreeSet<StorePath>,
     /// Valid paths missing from the store dir listing.
     pub hidden: BTreeSet<StorePath>,
+    /// Paths a substituter or the cold tier could give back.
+    pub restorable: BTreeSet<StorePath>,
 }
 
 type Hook = Box<dyn Fn(&StorePath) + Send + Sync>;
@@ -112,6 +116,8 @@ impl GcStore for MockStore {
         Ok(self.state.lock().valid.get(path).map(|n| GcPathInfo {
             references: n.refs.clone(),
             deriver: n.deriver.clone(),
+            nar_size: n.size,
+            registration_time: n.reg_time,
         }))
     }
 
@@ -217,11 +223,25 @@ impl GcStore for MockStore {
             snap.paths.push(p.clone());
             snap.valid.push(n.is_some());
             snap.deriver.push(n.and_then(|n| n.deriver.clone()));
+            snap.nar_size.push(n.map_or(0, |n| n.size));
+            snap.registration_time.push(n.map_or(0, |n| n.reg_time));
             for r in n.map(|n| n.refs.as_slice()).unwrap_or_default() {
                 snap.refs.push((pos[p], pos[r]));
             }
         }
         Ok(Some(snap))
+    }
+
+    fn restorable(
+        &self,
+        paths: &[StorePath],
+    ) -> Result<std::collections::HashSet<StorePath>, BoxError> {
+        let s = self.state.lock();
+        Ok(paths
+            .iter()
+            .filter(|p| s.restorable.contains(*p))
+            .cloned()
+            .collect())
     }
 
     fn delete_entry(&self, name: &str) -> Result<Option<u64>, DeleteError> {

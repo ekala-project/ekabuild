@@ -96,6 +96,13 @@ C++ daemon give identical outputs apart from upstream's own non-determinism.
 - **Write-behind ingest and a cold tier:** paths can live only in the CAS and are
   materialised on demand (M4, Decision 31, concern 203).
 - **Background compaction** after GC (M3c).
+- **GC retention policies** (Decision 42 (j), concern 432), all off by default:
+  `gc-retention-period` keeps dead paths registered or last used (temp-rooted by a client)
+  less than this long ago; `gc-retention-max-size` caps that at N NAR bytes, most recently
+  used first (alone: an LRU over every dead path); `gc-retention-unsubstitutable` deletes
+  only dead paths a configured substituter or the cold tier can give back. They apply to
+  whole-store GCs (`nix-store --gc`, `--print-dead`/`--print-live`, the auto-GC) as extra
+  roots, never to `nix-store --delete`.
 - **Bounded record decoding:** a pack record can no longer make a reader decompress up to
   4 GiB before its hash check. A directory record is capped at 64 MiB; a zstd blob-index
   record at 2× its stored size plus 4 KiB (real indexes compress by under 2 %; writers store an
