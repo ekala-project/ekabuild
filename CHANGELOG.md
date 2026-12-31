@@ -169,3 +169,9 @@ C++ daemon give identical outputs apart from upstream's own non-determinism.
   restore and ingest, ATerm, worker and private ops, narinfo, every ekacas format):
   arbitrary and mutated bytes never panic, accepted input re-encodes canonically.
   `PROPTEST_CASES=N` for longer runs (Decision 13; findings concerns 276, 277).
+- **Peer latency VM test:** `nix build .#vmTests.x86_64-linux.peer-latency` measures peer
+  fetches and staging (W1 and version bumps) under `tc netem` RTT of 0/20/80/150 ms at
+  20 Mbit/s and 1 Gbit/s, with `CasSync`/`CasStage` and without them. It records phase
+  timings, wire bytes and job wall clock in `latency.json` and `latency.md` (about 30 min).
+  `checks.*.vm-peer-latency` runs one point (80 ms, 20 Mbit/s) in both modes. Results and the
+  §8 verdict are in `research/cas/single-round-trip-sync.md` §12 (concerns 300–303).
