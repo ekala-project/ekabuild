@@ -6,7 +6,9 @@
 #
 # The daemon runs in socket mode on a fresh relocated store with
 # `experimental-features = nix-command ekabuild-trees`; the clients connect
-# as an untrusted user. Steps, in order, on one store per method and round:
+# as a trusted user (the feature is offered to trusted clients only, Decision
+# 42 (f); an untrusted `add-tree` falls back to `AddToStore`). Steps, in
+# order, on one store per method and round:
 #
 #   cold     tree A into an empty store
 #   same     tree A again (an unchanged re-eval)
@@ -72,6 +74,7 @@ experimental-features = nix-command ekabuild-trees
 substituters =
 require-sigs = false
 build-users-group =
+trusted-users = $(id -un)
 CONF
 sock=$work/socket
 export NIX_CONF_DIR=$work/etc NIX_USER_CONF_FILES= HOME=$work/home \

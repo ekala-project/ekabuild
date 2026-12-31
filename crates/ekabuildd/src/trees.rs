@@ -1,7 +1,8 @@
 //! The experimental `ekabuild-trees` feature (`docs/m7-design.md` §7 item
 //! 5, M7f WP17): `TreesMissing`, `TreesPush` and `TreesAdd`
 //! ([`ekabuild_wire::trees`]). Offered only when `experimental-features`
-//! contains `ekabuild-trees`; the adds themselves are
+//! contains `ekabuild-trees`, and to trusted clients only (Decision 42
+//! (f)); the adds themselves are
 //! [`crate::add::add_tree`].
 
 use std::sync::Arc;
@@ -21,6 +22,12 @@ pub(crate) const XP_TREES: &str = "ekabuild-trees";
 /// Whether the daemon offers `ekabuild-trees-1`.
 pub(crate) fn enabled(daemon: &Daemon) -> bool {
     crate::build_ops::xp_names(&daemon.settings).contains(XP_TREES)
+}
+
+/// Whether a session is offered `ekabuild-trees-1`: the feature is
+/// enabled and the client is trusted (Decision 42 (f), concerns 212, 216).
+pub(crate) fn offered(daemon: &Daemon, trusted: bool) -> bool {
+    trusted && enabled(daemon)
 }
 
 /// Whether `op` is one of the feature's operations.
@@ -45,6 +52,15 @@ pub(crate) async fn serve_op(
     if caller.peer.is_some() {
         return Err(OpError::new(format!(
             "peers may not use the ekabuild operation {}",
+            op.name()
+        )));
+    }
+    // The wire layer already refuses untrusted sessions
+    // (`TrustRequirement::TrustedRecoverable`); kept here so no other
+    // dispatch path can reach the store for one (Decision 42 (f)).
+    if !caller.trusted {
+        return Err(OpError::new(format!(
+            "you are not privileged to use the ekabuild operation {}",
             op.name()
         )));
     }
