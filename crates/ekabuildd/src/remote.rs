@@ -676,6 +676,20 @@ impl RemoteBuilders {
                         "peerBytes": c.peer_bytes,
                         "peerFallbacks": c.peer_fallbacks,
                     },
+                    // The machine's last `Ping` (placement's `W`,
+                    // concern 169 (b)).
+                    "load": e.machine.last_load().map(|(age, l)| serde_json::json!({
+                        "ageSecs": age.as_secs(),
+                        "slotsFree": l.slots_free,
+                        "slotsTotal": l.slots_total,
+                        "running": l.running,
+                        "queued": l.queued,
+                        "psiCpu": l.psi_cpu,
+                        "psiMem": l.psi_mem,
+                        "psiIo": l.psi_io,
+                        "freeStore": l.free_store,
+                        "freeBuild": l.free_build,
+                    })),
                     "pairBandwidth": e
                         .machine
                         .pair_bandwidths()

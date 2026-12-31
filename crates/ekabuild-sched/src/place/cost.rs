@@ -258,6 +258,10 @@ pub struct CostInput {
     /// (`downloadSize` share), at [`ExecStats::bw_in`] (no `bw(cache→e)`
     /// is learnt): not over home's link, and not in `missing_bytes`.
     pub subst_bytes: f64,
+    /// Seconds added to `W` from the remote's own report of its load
+    /// (`Ping`, concern 169 (b)): its slots taken by others, CPU, memory or
+    /// I/O pressure, too little free disk. 0 without a report.
+    pub load_wait: f64,
     /// M6c (`docs/m6-design.md` §5): the chunk-sample estimate of the CAS
     /// bytes (stored, so already compressed) that come over home's link
     /// for the missing inputs that have samples. When set, those inputs
@@ -304,7 +308,7 @@ pub fn cost(i: &CostInput, cfg: &PlaceConfig) -> Cost {
         0.0
     } else {
         i.earliest_end.max(0.0) + i.queued_work.max(0.0) / f64::from(i.slots.max(1))
-    };
+    } + i.load_wait.max(0.0);
     let cas = i.missing_cas_bytes.unwrap_or(0.0).max(0.0);
     let s = if i.missing_paths <= 0.0
         && i.missing_bytes <= 0.0
@@ -328,6 +332,45 @@ pub fn cost(i: &CostInput, cfg: &PlaceConfig) -> Cost {
     let p = i.p_success.clamp(0.01, 1.0);
     let pi = (1.0 / p - 1.0) * r + cfg.lambda * (i.share - (1.0 + cfg.epsilon) / n).max(0.0) * r;
     Cost { w, s, r, b, pi }
+}
+
+/// PSI pressure (`some avg10`) below this is noise and adds nothing to `W`.
+pub const PSI_FLOOR: f64 = 0.10;
+
+/// `W`'s share of a remote's own load report (`Ping`, concern 169 (b)),
+/// seconds, and whether the remote is full although this daemon's pool
+/// for it has a free slot (its other clients or orchestrators took them):
+/// - full: `(queued + 1) × est₀ / (2 × slots)`, the expected wait for one
+///   of its slots, each running build being half done on average (`est₀`:
+///   the expected duration of a job without history);
+/// - pressure `p = max(cpu, memory, io)` above [`PSI_FLOOR`]: `R × (p −
+///   floor)`, the share of the run spent stalled;
+/// - free space on its store (or build directory) below the bytes the job
+///   would add there (`ship_bytes` + the output prior): `remote-max-delay`,
+///   so the job goes elsewhere when anything else can take it. A free size
+///   of 0 is "unknown" (the remote could not stat it).
+pub fn load_wait(
+    l: &crate::executor::RemoteLoad,
+    free_here: bool,
+    ship_bytes: f64,
+    r: f64,
+    cfg: &PlaceConfig,
+) -> (f64, bool) {
+    let full = free_here && l.slots_total > 0 && l.slots_free == 0;
+    let mut w = 0.0;
+    if full {
+        w += (l.queued as f64 + 1.0) * cfg.default_est.as_secs_f64() / (2.0 * l.slots_total as f64);
+    }
+    let p = l.psi_cpu.max(l.psi_mem).max(l.psi_io).clamp(0.0, 1.0);
+    if p > PSI_FLOOR {
+        w += r.max(0.0) * (p - PSI_FLOOR);
+    }
+    let out = cfg.out_bytes_prior as f64;
+    let short = |free: u64, need: f64| free > 0 && (free as f64) < need;
+    if short(l.free_store, ship_bytes.max(0.0) + out) || short(l.free_build, out) {
+        w += cfg.max_delay.as_secs_f64();
+    }
+    (w, full)
 }
 
 /// One candidate of a selection.
@@ -517,6 +560,7 @@ mod tests {
             missing_bytes: 0.0,
             peer_secs: 0.0,
             subst_bytes: 0.0,
+            load_wait: 0.0,
             missing_cas_bytes: None,
             stats: ExecStats::default(),
             est: 60.0,
@@ -527,6 +571,51 @@ mod tests {
             share: 0.0,
             n_eligible: 2,
         }
+    }
+
+    #[test]
+    fn load_reports_add_to_the_wait() {
+        let cfg = PlaceConfig::default();
+        let idle = crate::executor::RemoteLoad {
+            slots_free: 2,
+            slots_total: 4,
+            free_store: 10 << 30,
+            free_build: 10 << 30,
+            ..Default::default()
+        };
+        assert_eq!(load_wait(&idle, true, 1e6, 60.0, &cfg), (0.0, false));
+        // Full although our pool has room: (queued + 1) × 60 / (2 × 4).
+        let full = crate::executor::RemoteLoad {
+            slots_free: 0,
+            queued: 3,
+            ..idle
+        };
+        assert_eq!(load_wait(&full, true, 0.0, 60.0, &cfg), (30.0, true));
+        // Full by our own jobs: the queue model already counts them.
+        assert_eq!(load_wait(&full, false, 0.0, 60.0, &cfg), (0.0, false));
+        // Pressure below the floor is noise; above it, R × (p − floor).
+        let quiet = crate::executor::RemoteLoad {
+            psi_cpu: 0.05,
+            ..idle
+        };
+        assert_eq!(load_wait(&quiet, true, 0.0, 60.0, &cfg).0, 0.0);
+        let busy = crate::executor::RemoteLoad {
+            psi_mem: 0.6,
+            ..idle
+        };
+        assert!((load_wait(&busy, true, 0.0, 60.0, &cfg).0 - 30.0).abs() < 1e-9);
+        // Short of disk: `remote-max-delay`; 0 is unknown.
+        let tight = crate::executor::RemoteLoad {
+            free_store: 1 << 20,
+            ..idle
+        };
+        assert_eq!(load_wait(&tight, true, 2e6, 60.0, &cfg).0, 600.0);
+        let unknown = crate::executor::RemoteLoad {
+            free_store: 0,
+            free_build: 0,
+            ..idle
+        };
+        assert_eq!(load_wait(&unknown, true, 1e12, 60.0, &cfg).0, 0.0);
     }
 
     fn scored(name: &str, i: &CostInput, free: u32) -> Scored {

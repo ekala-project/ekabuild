@@ -1303,6 +1303,11 @@ async fn intermediates_go_peer_to_peer() {
         "{st}"
     );
     assert_eq!(ma["transfer"]["peerFallbacks"], 0, "{st}");
+    // Placement pinged both peers for `W` (concern 169 (b)).
+    for x in [ma, mb] {
+        assert!(x["load"]["slotsTotal"].as_u64().unwrap() >= 1, "{st}");
+        assert!(x["load"]["freeStore"].as_u64().unwrap() > 0, "{st}");
+    }
     // Nothing was copied back from B; only stage 2's output from A.
     assert_eq!(mb["transfer"]["fetchedPaths"], 0, "{st}");
     assert_eq!(mb["transfer"]["fetchedBytes"], 0, "{st}");

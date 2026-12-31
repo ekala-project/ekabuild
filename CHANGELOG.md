@@ -127,6 +127,9 @@ C++ daemon give identical outputs apart from upstream's own non-determinism.
   machines with `builders-use-substitutes` are asked what they would substitute; that is
   costed at its download size and substituted by the machine instead of shipped from home
   (m5-design §3.1, concern 311).
+- **Builders' own load in placement:** ekabuildd peers are pinged (`Ping`) and a machine full
+  with other work, under CPU/memory/IO pressure or short of disk waits longer in the cost
+  model; machines' status shows the last report (concerns 169 (b), 312).
 
 ### Peers and leases
 

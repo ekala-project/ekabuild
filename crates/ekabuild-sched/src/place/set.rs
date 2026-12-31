@@ -653,6 +653,11 @@ impl ExecutorSet {
     /// `QueryValidPaths` per executor).
     pub(crate) async fn probe(&self, cands: &[usize], closure: &[StorePath]) {
         let now = Instant::now();
+        // Fresh load reports for `W` (rate-limited by each executor).
+        let loads: Vec<_> = cands
+            .iter()
+            .filter_map(|&i| self.m(i).exec.remote().map(|r| r.refresh_load()))
+            .collect();
         let mut probes = Vec::new();
         for &i in cands {
             let m = self.m(i);
@@ -667,7 +672,12 @@ impl ExecutorSet {
             let fut = r.probe(ask.clone());
             probes.push(async move { (i, ask, fut.await) });
         }
-        for (i, ask, res) in futures::future::join_all(probes).await {
+        let (_, done) = futures::future::join(
+            futures::future::join_all(loads),
+            futures::future::join_all(probes),
+        )
+        .await;
+        for (i, ask, res) in done {
             if let (Ok(valid), Some(r)) = (res, self.m(i).exec.remote()) {
                 r.inventory().record_probe(&ask, &valid, Instant::now());
             }
@@ -896,6 +906,28 @@ impl ExecutorSet {
             .cas
             .is_some()
             .then(|| self.remote_ship(job, i, now, false));
+        let est = job
+            .shape
+            .est
+            .unwrap_or(self.config.default_est)
+            .as_secs_f64();
+        // The remote's own report of its load (`Ping`). With late binding,
+        // a machine that takes reservations is not taken as full: its
+        // grant queue decides when the job runs there, and a near-tie
+        // reserves on it and another machine anyway (`docs/m7-design.md`
+        // §5.2).
+        let reserving = self.config.late_binding && m.exec.remote().is_some_and(|r| r.reserves());
+        let (load_wait, full) = match m.exec.remote().and_then(|r| r.load()) {
+            Some(l) => super::cost::load_wait(
+                &l,
+                free_slot && !reserving,
+                ship.bytes + ship.subst + ship.cas.unwrap_or(0.0),
+                est / h.speed.get().max(1e-3),
+                &self.config,
+            ),
+            None => (0.0, false),
+        };
+        let free_slot = free_slot && !full;
         let crowding = if m.exec.remote().is_none() && cpus > 0 {
             (f64::from(used_cpus) / f64::from(cpus)).max(1.0)
         } else {
@@ -917,13 +949,10 @@ impl ExecutorSet {
             missing_bytes: 0.0,
             peer_secs: 0.0,
             subst_bytes: 0.0,
+            load_wait,
             missing_cas_bytes: None,
             stats: ExecStats::default(),
-            est: job
-                .shape
-                .est
-                .unwrap_or(self.config.default_est)
-                .as_secs_f64(),
+            est,
             speed: h.speed.get(),
             crowding,
             // `B` needs to know whether the job's outputs are wanted at
@@ -941,7 +970,7 @@ impl ExecutorSet {
         let chunk_bytes = ship.chunk_bytes;
         (
             input.with_ship(&ship),
-            slots.saturating_sub(used),
+            if full { 0 } else { slots.saturating_sub(used) },
             path,
             chunk_bytes,
         )

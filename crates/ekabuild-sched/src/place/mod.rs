@@ -17,7 +17,8 @@ mod set;
 
 pub use cost::{
     CHUNK_SAVING, CHUNK_SAVING_ABS, Choice, Cost, CostInput, DELAY_FLOOR, Ewma, ExecStats,
-    KeepIntermediates, PlaceConfig, Scored, choose, choose_for, choose_guarded, cost,
+    KeepIntermediates, PSI_FLOOR, PlaceConfig, Scored, choose, choose_for, choose_guarded, cost,
+    load_wait,
 };
 pub use estimate::{
     BuildRecord, DRV_RUNS, Estimate, EstimateSource, Estimates, FAMILY_RUNS, HistoryBook,
