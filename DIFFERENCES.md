@@ -74,6 +74,10 @@ The largest difference is by design: ekabuildd is not root (Decision 23).
   - Paths a failed add or a wrong-hash fixed-output build leaves are removed at once, so a later
     `CollectGarbage` doesn't list them. Upstream leaves the path and its `.lock` file in the
     store directory for the next GC to list and delete (#273).
+- **GC trash** (`gc-trash`, default on; Decision 42 (j), #430): a deleting GC renames dead
+  paths into `<ekabuild state>/gc-trash` and unlinks them in the background after it replies.
+  Output, `bytesFreed` and the deleted set are upstream's; only the disk space comes back a
+  little after the reply (an auto-GC waits for it).
 - **Auto-GC** (#202, #76):
   - One daemon-wide state (upstream: one per connection process).
   - Adds use the daemon's settings; builds use the session's.

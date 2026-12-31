@@ -848,3 +848,224 @@ async fn guest_publishes_temp_roots_to_the_cpp_gc() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
+
+/// The GC trash dir (`gc-trash`) of a test daemon.
+fn trash_dir(d: &Daemon) -> std::path::PathBuf {
+    d.root().join("var/nix/ekabuild/gc-trash")
+}
+
+fn trash_entries(d: &Daemon) -> Vec<String> {
+    std::fs::read_dir(trash_dir(d)).map_or_else(
+        |_| Vec::new(),
+        |r| {
+            r.map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect()
+        },
+    )
+}
+
+/// Waits until the background unlink has emptied the trash.
+async fn until_trash_empty(d: &Daemon) {
+    let t0 = Instant::now();
+    while !trash_entries(d).is_empty() {
+        assert!(
+            t0.elapsed() < Duration::from_secs(30),
+            "trash left: {:?}",
+            trash_entries(d)
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// A GC with dead paths sharing hard links through `.links`
+/// (`OptimiseStore`): its lines (paths aside), `bytesFreed` and deleted
+/// set, on a daemon with `gc-trash` (the default) and on one without.
+async fn optimised_gc(conf: &str) -> (Daemon, Vec<String>, u64, usize) {
+    let d = Daemon::start(&["--force-trusted"], conf);
+    let mut c = d.connect().await;
+    let body = "same content, long enough to be worth linking ".repeat(40);
+    let shared = add_text(&mut c, "shared", &body, &[]).await;
+    let a = add_text(&mut c, "a", &body.replace("same", "SAME"), &[&shared]).await;
+    for i in 0..3 {
+        add_text(&mut c, &format!("twin{i}"), &body, &[]).await;
+    }
+    add_text(&mut c, "top", "top", &[&a]).await;
+    c.call(&Request::OptimiseStore).await.unwrap();
+    drop(c);
+    let mut c = d.connect().await;
+    until_unrooted(&mut c, &shared).await;
+    let (log, r) = c
+        .call_logged(&gc(GcAction::DeleteDead, None, u64::MAX))
+        .await;
+    let Response::Gc(r) = r.unwrap() else {
+        panic!()
+    };
+    let lines = log
+        .lines()
+        .filter(|l| !l.contains(d.store_dir.as_str()))
+        .map(str::to_owned)
+        .collect();
+    (d, lines, r.bytes_freed, r.paths.len())
+}
+
+/// Decision 42 (j): dead paths go to the trash, which empties in the
+/// background; the run's answer is the same as without it, hard links
+/// and `.links` cleanup included.
+#[tokio::test(flavor = "multi_thread")]
+async fn trash_changes_no_answer_and_empties() {
+    let (plain, plain_lines, plain_bytes, plain_n) = optimised_gc("gc-trash = false\n").await;
+    let (d, lines, bytes, n) = optimised_gc("").await;
+    assert_eq!((n, bytes), (plain_n, plain_bytes));
+    assert_eq!(n, 6);
+    assert!(bytes > 0);
+    assert_eq!(lines, plain_lines);
+    assert!(
+        lines.iter().any(|l| l.starts_with("note: hard linking")),
+        "{lines:?}"
+    );
+    until_trash_empty(&d).await;
+    assert!(trash_entries(&plain).is_empty() && !trash_dir(&plain).exists());
+    let links: Vec<_> = std::fs::read_dir(d.root().join("store/.links"))
+        .unwrap()
+        .collect();
+    assert!(links.is_empty(), "unused links left: {links:?}");
+}
+
+/// A crash while the trash holds paths (here: right after a GC replied,
+/// and a half-unlinked tree a crash left earlier): nothing in it is ever
+/// valid, and the restarted daemon unlinks it.
+#[tokio::test(flavor = "multi_thread")]
+async fn trash_left_by_a_crash_is_unlinked_at_start() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut d = Daemon::start(&["--force-trusted"], "");
+    let mut c = d.connect().await;
+    let live = add_text(&mut c, "live", "live", &[]).await;
+    let link = d.root().join("result");
+    c.call(&Request::AddPermRoot(AddPermRootRequest {
+        path: live.clone(),
+        gc_root: link.to_string_lossy().into_owned(),
+    }))
+    .await
+    .unwrap();
+    let mut dead = Vec::new();
+    for i in 0..20 {
+        dead.push(add_text(&mut c, &format!("dead{i}"), &"d".repeat(10_000 + i), &[]).await);
+    }
+    drop(c);
+    let mut c = d.connect().await;
+    until_unrooted(&mut c, &dead[0]).await;
+    // A leftover of an earlier crash: a read-only tree, partly unlinked.
+    let left = trash_dir(&d).join("1.leftover-tree");
+    std::fs::create_dir_all(left.join("sub")).unwrap();
+    std::fs::write(left.join("sub/f"), b"x").unwrap();
+    std::fs::set_permissions(left.join("sub"), std::fs::Permissions::from_mode(0o555)).unwrap();
+    std::fs::set_permissions(&left, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+    let r = collect(&mut c, &gc(GcAction::DeleteDead, None, u64::MAX)).await;
+    assert_eq!(r.paths.len(), dead.len(), "{r:?}");
+    drop(c);
+    d.crash_and_restart(&["--force-trusted"]);
+    let mut c = d.connect().await;
+    for p in &dead {
+        assert!(!c.is_valid(p).await, "{p} valid after the crash");
+        assert!(!on_disk(&d, p), "{p} back in the store dir");
+    }
+    assert!(c.is_valid(&live).await && on_disk(&d, &live));
+    until_trash_empty(&d).await;
+    // The store is consistent: nothing more is dead, nothing is missing.
+    let r = collect(&mut c, &gc(GcAction::ReturnDead, None, u64::MAX)).await;
+    assert!(r.paths.is_empty(), "{r:?}");
+}
+
+/// Decision 42 (j) with a C++ store user (coexistence): a client that
+/// temp-roots a dead path through `gc-socket` while the GC runs (the C++
+/// protocol: `gc.lock` is taken, so the root goes over the socket and is
+/// acknowledged) keeps it valid and in the store dir; the rest goes to the
+/// trash, and nothing in the trash is ever valid.
+#[tokio::test(flavor = "multi_thread")]
+async fn trash_with_a_cpp_client_rooting_during_the_gc() {
+    use ekabuild_gc::TempRootsClient;
+
+    let d = Arc::new(Daemon::start(
+        &["--force-trusted"],
+        "use-roots-daemon = true\n",
+    ));
+    let (armed, stalled) = stalling_roots_daemon(&d);
+    let mut c = d.connect().await;
+    let keep = add_text(&mut c, "keep", &"k".repeat(5000), &[]).await;
+    let gone = add_text(&mut c, "gone", &"g".repeat(5000), &[]).await;
+    drop(c);
+    let mut q = d.connect().await;
+    until_unrooted(&mut q, &keep).await;
+
+    armed.store(true, Ordering::SeqCst);
+    let collector = {
+        let d = Arc::clone(&d);
+        tokio::spawn(async move {
+            let mut g = d.connect().await;
+            collect(&mut g, &gc(GcAction::DeleteDead, None, u64::MAX)).await
+        })
+    };
+    let gc_conn =
+        tokio::task::spawn_blocking(move || stalled.recv_timeout(Duration::from_secs(30)).unwrap())
+            .await
+            .unwrap();
+    let state = d.root().join("var/nix");
+    let (store_dir, k) = (d.store_dir.clone(), keep.clone());
+    let client = tokio::task::spawn_blocking(move || {
+        let mut client = TempRootsClient::create(
+            store_dir,
+            &state.join("temproots"),
+            &state.join("gc.lock"),
+            &state.join("gc-socket/socket"),
+        )
+        .unwrap();
+        client.add(&[k]).unwrap();
+        client
+    })
+    .await
+    .unwrap();
+    drop(gc_conn);
+    let res = names(&d, &collector.await.unwrap());
+    assert!(res.contains(gone.base_name()), "{res:?}");
+    assert!(!res.contains(keep.base_name()), "{res:?}");
+    assert!(q.is_valid(&keep).await && on_disk(&d, &keep));
+    assert!(!q.is_valid(&gone).await && !on_disk(&d, &gone));
+    assert!(
+        trash_entries(&d)
+            .iter()
+            .all(|e| !e.ends_with(keep.base_name())),
+        "the rooted path is in the trash"
+    );
+    until_trash_empty(&d).await;
+    drop(client);
+}
+
+/// In coexistence `guest` the C++ daemon collects garbage, and ekabuildd
+/// never uses the trash; leftovers in its state dir (from an earlier owner
+/// run) are still unlinked at start.
+#[tokio::test(flavor = "multi_thread")]
+async fn guest_unlinks_trash_leftovers_and_refuses_gc() {
+    let base = ekabuild_store::testutil::TestDir::new().unwrap();
+    let rel = base.path().canonicalize().unwrap().join("rel");
+    std::fs::create_dir_all(rel.join("nix/store")).unwrap();
+    let trash = rel.join("nix/var/nix/ekabuild/gc-trash");
+    std::fs::create_dir_all(trash.join("1.left/sub")).unwrap();
+    std::fs::write(trash.join("1.left/sub/f"), b"x").unwrap();
+    let d = Daemon::start(
+        &["--coexistence", "guest", "--store", rel.to_str().unwrap()],
+        "",
+    );
+    let t0 = Instant::now();
+    while std::fs::read_dir(&trash).unwrap().next().is_some() {
+        assert!(t0.elapsed() < Duration::from_secs(30), "leftovers stay");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let mut c = d.connect().await;
+    let e = c
+        .call(&gc(GcAction::DeleteDead, None, u64::MAX))
+        .await
+        .unwrap_err();
+    assert!(e.msg.contains("coexistence mode 'guest'"), "{}", e.msg);
+}

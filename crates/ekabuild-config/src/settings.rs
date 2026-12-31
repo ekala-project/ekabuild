@@ -231,6 +231,8 @@ pub static KNOWN_SETTINGS: &[SettingInfo] = &[
     // client can override them.
     o("cas-retention-period", &[], false),
     o("cas-retention-max-size", &[], false),
+    // ekabuild's own: the GC (Decision 42 (j)). Daemon-wide.
+    o("gc-trash", &[], false),
     o("cas-compaction-dead-percent", &[], false),
     o("cas-compact-on-gc", &[], false),
     // ekabuild's own: chunk-level substitution and the cold tier
@@ -1170,6 +1172,12 @@ pub struct DaemonSettings {
     /// bytes of pack records are kept for deleted paths, newest deletions
     /// first. `K`/`M`/`G`/`T` suffixes as for `min-free`.
     pub cas_retention_max_size: u64,
+    /// `gc-trash` (ekabuild; default `true`, Decision 42 (j)): a deleting
+    /// GC renames dead paths into `<ekabuild state>/gc-trash` (same file
+    /// system as the store dir, else in place) and unlinks them in the
+    /// background after `gc.lock` is released. Output, `bytesFreed` and
+    /// the deleted set are unchanged. Daemon-wide.
+    pub gc_trash: bool,
     /// `cas-compaction-dead-percent` (ekabuild; default 50): a pack is
     /// rewritten once at least this percentage of it is reclaimable (1–100).
     pub cas_compaction_dead_percent: u8,
@@ -1319,6 +1327,7 @@ impl DaemonSettings {
             external_builders: Vec::new(),
             cas_retention_period: 14 * 24 * 3600,
             cas_retention_max_size: 4 << 30,
+            gc_trash: true,
             cas_compaction_dead_percent: 50,
             cas_compact_on_gc: true,
             cas_substitution: true,
@@ -1510,6 +1519,7 @@ impl DaemonSettings {
             }
             "cas-retention-period" => self.cas_retention_period = parse_duration(n, value)?,
             "cas-retention-max-size" => self.cas_retention_max_size = parse_int(n, value)?,
+            "gc-trash" => self.gc_trash = b(value)?,
             "cas-compaction-dead-percent" => {
                 self.cas_compaction_dead_percent = parse_int(n, value)
                     .ok()

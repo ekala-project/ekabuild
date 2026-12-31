@@ -34,18 +34,30 @@ use crate::state::Daemon;
 
 /// The daemon's store, as the garbage collector sees it, with the NAR
 /// bytes of the deleted paths that had CAS content (a cheap estimate of
-/// the CAS bytes the run made dead), and whether deleted valid paths go to
-/// the cold tier (`ekabuild_store::cold`: a GC by liveness only, D12).
-pub(crate) struct GcView<'a>(pub(crate) &'a Daemon, AtomicU64, bool);
+/// the CAS bytes the run made dead), whether deleted valid paths go to
+/// the cold tier (`ekabuild_store::cold`: a GC by liveness only, D12), and
+/// the trash deleted trees go to (`gc-trash`).
+pub(crate) struct GcView<'a>(
+    pub(crate) &'a Daemon,
+    AtomicU64,
+    bool,
+    Option<Arc<ekabuild_gc::Trash>>,
+);
 
 impl<'a> GcView<'a> {
     pub(crate) fn new(d: &'a Daemon) -> Self {
-        Self(d, AtomicU64::new(0), false)
+        Self(d, AtomicU64::new(0), false, None)
     }
 
     /// Deleted valid paths go to the cold tier.
     pub(crate) fn with_cold_tier(mut self, cold: bool) -> Self {
         self.2 = cold;
+        self
+    }
+
+    /// Deleted trees go to `trash` (see [`ekabuild_gc::trash`]).
+    pub(crate) fn with_trash(mut self, trash: Option<Arc<ekabuild_gc::Trash>>) -> Self {
+        self.3 = trash;
         self
     }
 }
@@ -184,6 +196,17 @@ impl GcStore for GcView<'_> {
             Err(e) => return Err(other(e.into())),
         }
         let real = d.store_dir_path.join(path.base_name());
+        // The row is gone: one rename takes the tree out of the store dir,
+        // and its bytes are counted as `deletePath` would (`gc-trash`).
+        if let Some(trash) = &self.3 {
+            match trash.move_in(&real) {
+                Ok(n) => return Ok(n),
+                Err(e) => tracing::debug!(
+                    "moving '{}' to the GC trash: {e}; deleting in place",
+                    real.display()
+                ),
+            }
+        }
         fsutil::delete_path(&real)
             .map_err(|e| other(format!("deleting '{}': {e}", real.display()).into()))
     }
@@ -193,10 +216,24 @@ impl GcStore for GcView<'_> {
             .map_err(|e| DeleteError::Other(e.into()))
     }
 
+    fn gc_started(&self, deleting: bool) -> Result<(), BoxError> {
+        // The previous run's trash is unlinked first, so that this run's
+        // byte and `.links` accounting starts from real link counts.
+        if deleting && let Some(trash) = &self.3 {
+            trash.begin_run();
+        }
+        Ok(())
+    }
+
     fn deletion_finished(&self) -> Result<(), BoxError> {
         // Upstream `removeUnusedLinks`: `.links` entries that `OptimiseStore`
         // or `auto-optimise-store` (or a C++ client) made and nothing uses.
-        fsutil::clean_links_dir(&self.0.store_dir_path.join(".links"))?;
+        // Links of trees in the trash count as unlinked already.
+        let links = self.0.store_dir_path.join(".links");
+        match &self.3 {
+            Some(trash) => fsutil::clean_links_dir_adjusted(&links, &trash.moved_links())?,
+            None => fsutil::clean_links_dir(&links)?,
+        };
         Ok(())
     }
 }
@@ -479,9 +516,12 @@ pub(crate) fn collect_garbage(
     let _builds = scheduler_roots(d);
     // D12: deleted valid paths go to the cold tier for deletions by
     // liveness only, unless the session turned `cas-cold-tier` off.
-    let view = GcView::new(d).with_cold_tier(action == GcAction::DeleteDead && s.cas_cold_tier);
-    let gc = GarbageCollector::new(&view, &d.gc_layout, &d.temp_roots, settings);
     let deleting = matches!(action, GcAction::DeleteDead | GcAction::DeleteSpecific);
+    let trash = d.gc_trash.clone().filter(|_| deleting);
+    let view = GcView::new(d)
+        .with_cold_tier(action == GcAction::DeleteDead && s.cas_cold_tier)
+        .with_trash(trash.clone());
+    let gc = GarbageCollector::new(&view, &d.gc_layout, &d.temp_roots, settings);
     // `collectGarbage` (`nix:src/libstore/gc.cc`): free the reserve before
     // anything else, so that the database can commit the deletions on a
     // full disk. Upstream's next `LocalStore` (the next connection) makes
@@ -495,6 +535,10 @@ pub(crate) fn collect_garbage(
         paths_to_delete,
         max_freed: opts.max_freed,
     });
+    // `gc.lock` is released: the trash is unlinked in the background.
+    if let Some(t) = &trash {
+        t.end_run();
+    }
     if deleting {
         reserve_space(d);
     }
