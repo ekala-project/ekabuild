@@ -1229,3 +1229,130 @@ async fn explicit_cores_stay_within_build_cpus() {
         assert_eq!(read_file(&d, &drvs.out(&x, "out")).trim(), want, "{name}");
     }
 }
+
+/// Determinate Nix's build provenance (Decision 42 (i)):
+/// with `experimental-features = provenance`, a local build's outputs get
+/// a `build` record whose `next` is the provenance the derivation was
+/// added with. A stock client does not see it.
+#[tokio::test(flavor = "multi_thread")]
+async fn builds_record_provenance() {
+    use ekabuild_wire::daemon::{AddToStoreRequest, DumpFormat};
+    use ekabuild_wire::version::FEATURE_PROVENANCE;
+    let d = Daemon::start(
+        &["--force-trusted"],
+        "sandbox = false\nexperimental-features = provenance\nhost-name = test-host\n\
+         build-provenance-tags = ci=1 team=core\n",
+    );
+    let det = ekabuild_wire::WorkerVersion::latest().with_features([FEATURE_PROVENANCE]);
+    let mut c = d.connect_with(&det).await;
+    assert!(c.version.has_feature(FEATURE_PROVENANCE));
+    let mut drvs = Drvs::new(d.store_dir.clone());
+    let drv = drvs.make("prov", &["out"], "echo hi > $out", &[]);
+    let text = String::from_utf8(drv.to_aterm(&d.store_dir).unwrap()).unwrap();
+    // As Determinate's evaluator adds a `.drv`: `AddToStore` (text) with
+    // its provenance.
+    let deriv = serde_json::json!({
+        "type": "derivation",
+        "meta": {"name": "prov"},
+        "next": {
+            "type": "flake",
+            "flakeOutput": "packages.x86_64-linux.default",
+            "pure": true,
+            "next": null
+        }
+    });
+    let req = Request::AddToStore(AddToStoreRequest {
+        name: "prov.drv".into(),
+        method: ContentAddressMethod::Text,
+        hash_algo: HashAlgo::Sha256,
+        references: drv.inputs.references(),
+        repair: false,
+        dump: DumpFormat::Flat,
+        provenance: Some(deriv.to_string()),
+    });
+    let Response::ValidPathInfo(added) = c.call_framed(&req, text.as_bytes()).await.unwrap() else {
+        panic!()
+    };
+    let drv_path = drv.store_path(&d.store_dir).unwrap();
+    assert_eq!(added.path, drv_path);
+    assert_eq!(added.info.provenance, Some(deriv.to_string()));
+    drvs.known.insert(drv_path.clone(), drv);
+
+    let req = Request::BuildPathsWithResults(BuildPathsRequest {
+        paths: vec![all(&drv_path)],
+        mode: BuildMode::Normal,
+    });
+    c.send(&req).await;
+    let (_, err) = c.messages().await;
+    assert!(err.is_none(), "{err:?}");
+    let Response::KeyedBuildResults(r) = Response::read(
+        req.op(),
+        &c.ctx,
+        &mut c.r,
+        ekabuild_wire::aio::ReadLimits::default(),
+    )
+    .await
+    .unwrap() else {
+        panic!()
+    };
+    assert!(matches!(r[0].result.outcome, BuildOutcome::Success(_)));
+
+    let out = drvs.out(&drv_path, "out");
+    let Response::PathInfo(Some(info)) =
+        c.call(&Request::QueryPathInfo(out.clone())).await.unwrap()
+    else {
+        panic!()
+    };
+    let p: serde_json::Value = serde_json::from_str(info.provenance.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        p,
+        serde_json::json!({
+            "type": "build",
+            "drv": drv_path.base_name(),
+            "output": "out",
+            "buildHost": "test-host",
+            "system": "x86_64-linux",
+            "tags": {"ci": "1", "team": "core"},
+            "next": deriv,
+        })
+    );
+
+    // A stock client: no provenance.
+    let mut stock = d.connect().await;
+    let Response::PathInfo(Some(info)) = stock
+        .call(&Request::QueryPathInfo(out.clone()))
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(info.provenance, None);
+    let drv2 = drvs.make("prov2", &["out"], "echo there > $out", &[]);
+    let drv2 = drvs.add(&mut stock, drv2).await;
+    let req = Request::BuildPathsWithResults(BuildPathsRequest {
+        paths: vec![all(&drv2)],
+        mode: BuildMode::Normal,
+    });
+    stock.send(&req).await;
+    let (_, err) = stock.messages().await;
+    assert!(err.is_none(), "{err:?}");
+    let _ = Response::read(
+        req.op(),
+        &stock.ctx,
+        &mut stock.r,
+        ekabuild_wire::aio::ReadLimits::default(),
+    )
+    .await
+    .unwrap();
+    // The output still gets its record (no `next`: added without one).
+    let Response::PathInfo(Some(info)) = c
+        .call(&Request::QueryPathInfo(drvs.out(&drv2, "out")))
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    let p: serde_json::Value = serde_json::from_str(info.provenance.as_deref().unwrap()).unwrap();
+    assert_eq!(p["type"], "build");
+    assert_eq!(p["next"], serde_json::Value::Null);
+}

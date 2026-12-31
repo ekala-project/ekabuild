@@ -867,6 +867,12 @@ impl NarIngest for DaemonIngest {
         let started = std::time::Instant::now();
         add::finish_add(d, &self.info, ing, self.optimise).map_err(sink_err)?;
         d.subst.note_substituted();
+        // The substituter wrapped the cache's provenance in `copied`.
+        if let Some(p) = self.info.info.provenance.clone()
+            && crate::provenance::enabled(d)
+        {
+            crate::provenance::record(d, vec![(self.info.path.clone(), p)]);
+        }
         tracing::debug!(
             "substituted '{}': commit took {:.1} ms",
             d.print(&self.info.path),

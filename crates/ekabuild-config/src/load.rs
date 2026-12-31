@@ -67,6 +67,8 @@ pub const EXPERIMENTAL_FEATURES: &[&str] = &[
     "blake3-hashes",
     // ekabuild (`ekabuildd/src/trees.rs`).
     "ekabuild-trees",
+    // Determinate Nix's (`ekabuildd/src/provenance.rs`, Decision 42 (i)).
+    "provenance",
 ];
 
 /// The warnings upstream prints while it parses an `experimental-features`

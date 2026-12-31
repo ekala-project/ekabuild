@@ -38,6 +38,7 @@ mod peer_auth;
 mod peer_delta;
 mod peer_fetch;
 mod peer_ops;
+mod provenance;
 mod recursive;
 mod remote;
 mod remote_import;

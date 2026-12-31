@@ -32,6 +32,8 @@
 //!   [`Store::path_samples`]).
 //! - M7d (`docs/m7-design.md` §5.1): [`history`], the build history and
 //!   learnt machine speeds behind placement estimates (migration v6).
+//! - Decision 42 (i): [`provenance`], Determinate Nix's unsigned provenance
+//!   JSON per path ([`Store::path_provenance`], migration v9).
 //!
 //! See `docs/m1-design.md`.
 
@@ -55,6 +57,7 @@ pub mod objects;
 pub mod optimise;
 mod pipeline;
 pub mod powerloss;
+pub mod provenance;
 mod read_only;
 pub mod recovery;
 mod render;

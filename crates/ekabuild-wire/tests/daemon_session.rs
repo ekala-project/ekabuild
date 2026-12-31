@@ -811,6 +811,7 @@ fn add_to_store(name: &str) -> Request {
         references: BTreeSet::new(),
         repair: false,
         dump: DumpFormat::Flat,
+        provenance: None,
     })
 }
 
@@ -873,6 +874,7 @@ async fn legacy_add_to_store_raw_nar() {
         references: BTreeSet::new(),
         repair: false,
         dump: DumpFormat::Nar,
+        provenance: None,
     });
     c.send(&req).await;
     c.send_raw(&sample_nar()).await;

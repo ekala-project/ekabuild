@@ -24,6 +24,10 @@ pub struct UnkeyedValidPathInfo {
     pub ultimate: bool,
     pub sigs: BTreeSet<Signature>,
     pub ca: Option<ContentAddress>,
+    /// Determinate Nix's provenance (`crate::provenance`): unsigned JSON,
+    /// carried on the wire only when the `provenance` feature is negotiated
+    /// and never part of the signature fingerprint. `None` when unknown.
+    pub provenance: Option<String>,
 }
 
 impl UnkeyedValidPathInfo {
@@ -38,6 +42,7 @@ impl UnkeyedValidPathInfo {
             ultimate: false,
             sigs: BTreeSet::new(),
             ca: None,
+            provenance: None,
         }
     }
 

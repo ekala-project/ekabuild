@@ -223,6 +223,12 @@ pub const STORE_MIGRATIONS: &[Migration] = &[
         name: "root-hashes",
         step: MigrationStep::Sql(crate::root_hash_db::ROOT_HASHES_SCHEMA),
     },
+    Migration {
+        domain: STORE_DOMAIN,
+        version: 9,
+        name: "provenance",
+        step: MigrationStep::Sql(crate::provenance::PROVENANCE_SCHEMA),
+    },
 ];
 
 /// Inserts object rows on `conn` (insert-or-ignore), e.g. inside a write

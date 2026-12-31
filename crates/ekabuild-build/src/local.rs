@@ -248,6 +248,21 @@ pub struct JobSettings {
     /// usage; `None` otherwise). Builds without a cgroup (`use-cgroups`
     /// off) report nothing, as upstream reports no CPU times then.
     pub cpu_usage: Option<CpuFn>,
+    /// Record Determinate Nix's `build` provenance for the outputs of a
+    /// successful build (`experimental-features = provenance`); `None`:
+    /// record nothing.
+    pub provenance: Option<BuildProvenance>,
+}
+
+/// What a `build` provenance record says besides the derivation
+/// (`ekabuild_core::provenance::build`; Determinate records it when it
+/// registers a build's outputs, `det:src/libstore/build/derivation-builder-impl.cc:644`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BuildProvenance {
+    /// `host-name` (Determinate's setting), else the machine's host name.
+    pub build_host: Option<String>,
+    /// `build-provenance-tags`.
+    pub tags: BTreeMap<String, String>,
 }
 
 /// The `fod-network` setting (Decision 27; `docs/m7-design.md` M7b WP6).
@@ -2471,6 +2486,22 @@ async fn run(inner: Arc<Inner>, job: BuildJob, grant: Grant, events: EventSink) 
         .map(|(n, r)| (n.clone(), r.value.clone()))
         .collect();
 
+    if job.mode != SchedMode::Check
+        && let Some(prov) = settings.provenance.clone()
+    {
+        let host = Arc::clone(&inner.host);
+        let drv_path = job.drv_path.clone();
+        let system = bytes_to_string(&job.drv.platform);
+        let outs: Vec<(String, StorePath)> = built
+            .iter()
+            .map(|(n, r)| (n.clone(), r.out_path.clone()))
+            .collect();
+        let _ = tokio::task::spawn_blocking(move || {
+            record_build_provenance(host.store(), &drv_path, &system, &outs, &prov);
+        })
+        .await;
+    }
+
     // Registered: free the slot before the post-build hook (Decision 38;
     // upstream holds it through the hook too).
     grant.release();
@@ -2504,6 +2535,40 @@ async fn run(inner: Arc<Inner>, job: BuildJob, grant: Grant, events: EventSink) 
     }
 
     RunOutcome::Registered(built, timings_cpu(start, cg_stats))
+}
+
+/// Records a `build` provenance record for each newly built output
+/// (`ekabuild_core::provenance::build`), whose `next` is the provenance
+/// the derivation was added with. Metadata only: a failure is logged,
+/// never fails the build (Determinate's lesson from issue #773).
+fn record_build_provenance(
+    store: &Store,
+    drv_path: &StorePath,
+    system: &str,
+    outputs: &[(String, StorePath)],
+    prov: &BuildProvenance,
+) {
+    let next = store.path_provenance(drv_path).unwrap_or_else(|e| {
+        tracing::warn!("reading the provenance of '{drv_path}': {e}");
+        None
+    });
+    let entries: Vec<(StorePath, String)> = outputs
+        .iter()
+        .map(|(name, out)| {
+            let rec = ekabuild_core::provenance::build(
+                drv_path,
+                name,
+                prov.build_host.as_deref(),
+                system,
+                &prov.tags,
+                next.as_deref(),
+            );
+            (out.clone(), rec)
+        })
+        .collect();
+    if let Err(e) = store.record_provenance(&entries) {
+        tracing::warn!("recording the provenance of the outputs of '{drv_path}': {e}");
+    }
 }
 
 /// Run `settings`' post-build hook (not empty) for `drv_shown` with

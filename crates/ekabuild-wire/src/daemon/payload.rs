@@ -11,10 +11,10 @@ use std::task::{Context, Poll};
 use ekabuild_core::{StoreDir, ValidPathInfo};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
-use crate::aio::{self, FramedSource, NarSource, ReadLimits, shapes};
+use crate::aio::{self, FramedSource, NarSource, ReadLimits, Shape, shapes};
 use crate::codec::WireContext;
 use crate::error::{Result, WireError};
-use crate::version::WorkerVersion;
+use crate::version::{FEATURE_PROVENANCE, FEATURE_VERSIONED_ADD_TO_STORE_MULTIPLE, WorkerVersion};
 
 use super::logger::{Channel, ConnReader, ConnWriter, StderrMessage};
 
@@ -286,20 +286,44 @@ impl AsyncRead for Payload<'_> {
 pub struct AddMultipleToStoreReader<'p, 'a> {
     payload: &'p mut Payload<'a>,
     ctx: WireContext,
+    shape: &'static Shape,
     limits: ReadLimits,
     remaining: Option<u64>,
     nar_left: u64,
 }
 
 impl<'p, 'a> AddMultipleToStoreReader<'p, 'a> {
+    /// Path infos at the fixed 1.16, as upstream.
     pub fn new(payload: &'p mut Payload<'a>, store_dir: StoreDir, limits: ReadLimits) -> Self {
         Self {
             payload,
             ctx: WireContext::worker(WorkerVersion::new(1, 16)).with_store_dir(store_dir),
+            shape: &shapes::VALID_PATH_INFO_1_16,
             limits,
             remaining: None,
             nar_left: 0,
         }
+    }
+
+    /// Path infos at the session's negotiated `version`: with Determinate's
+    /// `versionedAddToStoreMultiple` negotiated, they are encoded at it
+    /// (so with provenance when `provenance` is negotiated too;
+    /// `det:src/libstore/daemon.cc:623`); otherwise at 1.16, as
+    /// [`new`](Self::new).
+    pub fn for_version(
+        payload: &'p mut Payload<'a>,
+        store_dir: StoreDir,
+        limits: ReadLimits,
+        version: &WorkerVersion,
+    ) -> Self {
+        let mut r = Self::new(payload, store_dir, limits);
+        if version.has_feature(FEATURE_VERSIONED_ADD_TO_STORE_MULTIPLE) {
+            r.ctx = WireContext::worker(version.clone()).with_store_dir(r.ctx.store_dir.clone());
+            if version.has_feature(FEATURE_PROVENANCE) {
+                r.shape = &super::ops::VALID_PATH_INFO_PROV;
+            }
+        }
+        r
     }
 
     /// The number of paths still to come, once known.
@@ -330,13 +354,8 @@ impl<'p, 'a> AddMultipleToStoreReader<'p, 'a> {
             return Ok(None);
         }
         self.remaining = Some(remaining - 1);
-        let mut info: ValidPathInfo = aio::read_value(
-            self.payload,
-            &self.ctx,
-            &shapes::VALID_PATH_INFO_1_16,
-            self.limits,
-        )
-        .await?;
+        let mut info: ValidPathInfo =
+            aio::read_value(self.payload, &self.ctx, self.shape, self.limits).await?;
         info.info.ultimate = false;
         self.nar_left = info.info.nar_size;
         Ok(Some(info))

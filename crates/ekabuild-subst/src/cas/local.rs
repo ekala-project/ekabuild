@@ -487,6 +487,12 @@ impl LayoutSource {
             // No NAR to serve.
             return Ok(None);
         }
+        // Determinate's `Provenance` line, if one was recorded (best
+        // effort: a read-only store may predate the table).
+        info.info.provenance =
+            ekabuild_store::provenance::path_provenance_in(self.store.db(), &path)
+                .ok()
+                .flatten();
         for k in &self.keys {
             if !info.info.sigs.iter().any(|s| s.key_name == k.name) {
                 signing::sign(&self.store_dir, &mut info, k)

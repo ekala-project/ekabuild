@@ -727,9 +727,17 @@ where
             repair,
             dont_check_sigs,
         }))?;
-        // Path infos inside the stream are always encoded at 1.16.
-        let ctx16 = WireContext::worker(WorkerVersion::new(1, 16))
-            .with_store_dir(self.config.store_dir.clone());
+        // Path infos inside the stream are encoded at 1.16, or at the
+        // negotiated version with Determinate's `versionedAddToStoreMultiple`.
+        let inner = if self
+            .version
+            .has_feature(crate::version::FEATURE_VERSIONED_ADD_TO_STORE_MULTIPLE)
+        {
+            self.version.clone()
+        } else {
+            WorkerVersion::new(1, 16)
+        };
+        let ctx16 = WireContext::worker(inner).with_store_dir(self.config.store_dir.clone());
         let items = items.into_iter();
         let abort = AtomicBool::new(false);
         let (w, abort_ref) = (&mut self.w, &abort);
@@ -766,7 +774,9 @@ where
     /// `body` yields the bytes inside the framed stream (a count, then per
     /// path its `ValidPathInfo` at 1.16 and its NAR), as nix-grpc-store's
     /// `AddMultipleToStore` carries them. The daemon parses and checks
-    /// them as any `AddMultipleToStore`.
+    /// them as any `AddMultipleToStore`. Fails if the session negotiated
+    /// Determinate's `versionedAddToStoreMultiple`, under which the infos
+    /// would have to be at the negotiated version.
     pub async fn add_multiple_to_store_raw(
         &mut self,
         body: &mut (dyn crate::cas::BodySource + Send),
@@ -775,6 +785,15 @@ where
     ) -> ClientResult<()> {
         if !self.version.at_least(1, 32) {
             return Err(self.unsupported("AddMultipleToStore", "needs protocol 1.32"));
+        }
+        if self
+            .version
+            .has_feature(crate::version::FEATURE_VERSIONED_ADD_TO_STORE_MULTIPLE)
+        {
+            return Err(self.unsupported(
+                "AddMultipleToStore",
+                "raw path infos are at 1.16, but versionedAddToStoreMultiple was negotiated",
+            ));
         }
         self.ready()?;
         let head = self.encode(&Request::AddMultipleToStore(AddMultipleToStoreRequest {

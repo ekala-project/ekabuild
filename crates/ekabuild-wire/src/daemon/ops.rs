@@ -36,10 +36,11 @@ use crate::primitives::{
 use crate::version::{
     FEATURE_ADD_TO_STORE_SCANNING, FEATURE_DELETE_DEAD_SPECIFIC_REFERRERS, FEATURE_EKABUILD_CAS,
     FEATURE_EKABUILD_CAS_DELTA, FEATURE_EKABUILD_CAS_STREAM, FEATURE_EKABUILD_CAS_SYNC,
-    FEATURE_EKABUILD_PEER, FEATURE_EKABUILD_RESERVE, FEATURE_EKABUILD_TREES,
+    FEATURE_EKABUILD_PEER, FEATURE_EKABUILD_RESERVE, FEATURE_EKABUILD_TREES, FEATURE_PROVENANCE,
     FEATURE_QUERY_ACTIVE_BUILDS, FEATURE_QUERY_PATH_INFOS, VersionNumber, WorkerVersion,
 };
 use crate::worker::{BuildMode, GcAction, Op};
+use ekabuild_core::provenance;
 
 use super::logger::{OpError, Verbosity, magenta};
 
@@ -632,6 +633,9 @@ pub struct AddToStoreRequest {
     pub repair: bool,
     /// How the payload is serialised (always a NAR before 1.25).
     pub dump: DumpFormat,
+    /// Determinate's provenance of the new path, sent after `repair` when
+    /// `provenance` is negotiated (≥ 1.25; `det:src/libstore/daemon.cc:526`).
+    pub provenance: Option<String>,
 }
 
 /// `AddToStoreScanning` (op 1001, recursive daemons only,
@@ -726,6 +730,21 @@ const ADD_TO_STORE_NAR: Shape = Shape::Tuple(&[
     Shape::U64,
     Shape::U64,
 ]);
+/// [`ADD_TO_STORE_NAR`] with Determinate's provenance string after `ca`.
+const ADD_TO_STORE_NAR_PROV: Shape = Shape::Tuple(&[
+    Shape::Str,
+    Shape::Str,
+    Shape::Str,
+    shapes::STRS,
+    Shape::U64,
+    Shape::U64,
+    Shape::U64,
+    shapes::STRS,
+    Shape::Str,
+    Shape::Str,
+    Shape::U64,
+    Shape::U64,
+]);
 
 impl WireEncode for AddToStoreNarRequest {
     fn encode<W: Write + ?Sized>(&self, ctx: &WireContext, w: &mut W) -> Result<()> {
@@ -739,6 +758,9 @@ impl WireEncode for AddToStoreNarRequest {
         write_bool(w, i.ultimate)?;
         i.sigs.encode(ctx, w)?;
         i.ca.encode(ctx, w)?;
+        if has_provenance(ctx) {
+            write_string(w, provenance::to_wire(i.provenance.as_deref()))?;
+        }
         write_bool(w, self.repair)?;
         write_bool(w, self.dont_check_sigs)
     }
@@ -757,12 +779,20 @@ impl WireDecode for AddToStoreNarRequest {
         info.ultimate = read_bool(r)?;
         info.sigs = BTreeSet::decode(ctx, r)?;
         info.ca = Option::<ContentAddress>::decode(ctx, r)?;
+        if has_provenance(ctx) {
+            info.provenance = crate::types::read_provenance(ctx, r)?;
+        }
         Ok(Self {
             info: ValidPathInfo { path, info },
             repair: read_bool(r)?,
             dont_check_sigs: read_bool(r)?,
         })
     }
+}
+
+/// Whether `ctx` is a worker context with Determinate's `provenance`.
+fn has_provenance(ctx: &WireContext) -> bool {
+    matches!(&ctx.protocol, crate::codec::Protocol::Worker(v) if v.has_feature(FEATURE_PROVENANCE))
 }
 
 /// `AddMultipleToStore` (`daemon.cc:540-569`). The framed payload holds a
@@ -1019,7 +1049,11 @@ impl Request {
                     write_string(w, &req.name)?;
                     write_string(w, &req.method.render_with_algo(req.hash_algo))?;
                     req.references.encode(ctx, w)?;
-                    write_bool(w, req.repair)
+                    write_bool(w, req.repair)?;
+                    if v.has_feature(FEATURE_PROVENANCE) {
+                        write_string(w, provenance::to_wire(req.provenance.as_deref()))?;
+                    }
+                    Ok(())
                 } else {
                     let recursive = match req.method {
                         ContentAddressMethod::Flat => false,
@@ -1199,7 +1233,11 @@ impl Request {
                 path: a.path().await?,
                 sigs: a.val(&shapes::STRS).await?,
             }),
-            Op::AddToStoreNar => Self::AddToStoreNar(a.val(&ADD_TO_STORE_NAR).await?),
+            Op::AddToStoreNar => Self::AddToStoreNar(if v.has_feature(FEATURE_PROVENANCE) {
+                a.val(&ADD_TO_STORE_NAR_PROV).await?
+            } else {
+                a.val(&ADD_TO_STORE_NAR).await?
+            }),
             Op::QueryMissing => Self::QueryMissing(a.val(&shapes::STRS).await?),
             Op::RegisterDrvOutput => {
                 // Without the feature upstream's decoder throws before
@@ -1317,6 +1355,15 @@ async fn read_add_to_store<R: AsyncRead + Unpin + ?Sized>(
         let cam = a.string().await?;
         let references = a.paths().await?;
         let repair = a.bool().await?;
+        let provenance = if v.has_feature(FEATURE_PROVENANCE) {
+            let s = a.string().await?;
+            Some(provenance::parse_wire(&s).map_err(|e| RequestError {
+                error: OpError::new(e.to_string()),
+                after_start_work: true,
+            })?)
+        } else {
+            None
+        };
         let (method, hash_algo) =
             ContentAddressMethod::parse_with_algo(&cam).map_err(|e| RequestError {
                 error: OpError::new(e.to_string()),
@@ -1330,6 +1377,7 @@ async fn read_add_to_store<R: AsyncRead + Unpin + ?Sized>(
             references,
             repair,
             dump,
+            provenance: provenance.flatten(),
         })
     } else {
         let name = a.string().await?;
@@ -1362,6 +1410,7 @@ async fn read_add_to_store<R: AsyncRead + Unpin + ?Sized>(
             references: BTreeSet::new(),
             repair: false,
             dump: DumpFormat::Nar,
+            provenance: None,
         })
     }
 }
@@ -1618,8 +1667,22 @@ const UNKEYED_PATH_INFO: Shape = Shape::Tuple(&[
     shapes::STRS,
     Shape::Str,
 ]);
+/// [`UNKEYED_PATH_INFO`] with Determinate's provenance string.
+const UNKEYED_PATH_INFO_PROV: Shape = Shape::Tuple(&[UNKEYED_PATH_INFO, Shape::Str]);
+/// [`shapes::VALID_PATH_INFO_1_16`] with Determinate's provenance string.
+pub(crate) const VALID_PATH_INFO_PROV: Shape =
+    Shape::Tuple(&[shapes::VALID_PATH_INFO_1_16, Shape::Str]);
 const SUBSTITUTABLE_PATH_INFO: Shape =
     Shape::Tuple(&[Shape::Str, shapes::STRS, Shape::U64, Shape::U64]);
+
+/// The shape of an `UnkeyedValidPathInfo` at `v` (≥ 1.16).
+fn unkeyed_path_info(v: &WorkerVersion) -> &'static Shape {
+    if v.has_feature(FEATURE_PROVENANCE) {
+        &UNKEYED_PATH_INFO_PROV
+    } else {
+        &UNKEYED_PATH_INFO
+    }
+}
 
 /// `u64 tag` and, if the tag is 1, a value of `shape`.
 async fn read_tagged<R: AsyncRead + Unpin + ?Sized>(
@@ -1686,6 +1749,12 @@ async fn read_response_raw<R: AsyncRead + Unpin + ?Sized>(
         | Op::SubmitOutput
         | Op::IsValidPath
         | Op::VerifyStore => &Shape::U64,
+        Op::AddToStoreScanning | Op::AddToStore
+            if v.at_least(1, 25) && v.has_feature(FEATURE_PROVENANCE) =>
+        {
+            const S: Shape = Shape::Tuple(&[Shape::Str, UNKEYED_PATH_INFO_PROV]);
+            &S
+        }
         Op::AddToStoreScanning => {
             const S: Shape = Shape::Tuple(&[Shape::Str, UNKEYED_PATH_INFO]);
             &S
@@ -1707,7 +1776,11 @@ async fn read_response_raw<R: AsyncRead + Unpin + ?Sized>(
         | Op::QuerySubstitutablePaths
         | Op::QueryValidDerivers
         | Op::QueryDerivationOutputNames => &shapes::STRS,
-        Op::QueryPathInfo => return read_tagged(r, &UNKEYED_PATH_INFO, limits, out).await,
+        Op::QueryPathInfo => return read_tagged(r, unkeyed_path_info(v), limits, out).await,
+        Op::QueryPathInfos if v.has_feature(FEATURE_PROVENANCE) => {
+            const S: Shape = Shape::Seq(&VALID_PATH_INFO_PROV);
+            &S
+        }
         Op::QueryPathInfos => {
             const S: Shape = Shape::Seq(&shapes::VALID_PATH_INFO_1_16);
             &S

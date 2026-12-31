@@ -171,6 +171,7 @@ fn nar_add(name: &str, nar: &[u8]) -> (Request, Vec<u8>) {
             references: BTreeSet::new(),
             repair: false,
             dump: DumpFormat::Nar,
+            provenance: None,
         }),
         nar.to_vec(),
     )

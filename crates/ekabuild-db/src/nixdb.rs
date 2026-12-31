@@ -414,6 +414,7 @@ impl NixDb {
                     ultimate: ultimate.unwrap_or(0) != 0,
                     sigs: parse_sigs("ValidPaths", key, sigs.as_deref())?,
                     ca,
+                    provenance: None,
                 },
             },
             drv_outputs: BTreeMap::new(),

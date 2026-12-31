@@ -162,6 +162,7 @@ fn path_row(r: &Row<'_>) -> Result<PathRecord, DbError> {
                 ultimate: ultimate != 0,
                 sigs,
                 ca,
+                provenance: None,
             },
         },
         state,

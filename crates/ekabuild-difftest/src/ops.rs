@@ -728,6 +728,7 @@ pub fn plan(
                             references: refs,
                             repair: false,
                             dump,
+                            provenance: None,
                         }),
                         payload: Some(bytes),
                     },

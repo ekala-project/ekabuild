@@ -1290,6 +1290,7 @@ fn job_settings(cx: &RequestCx<'_>) -> JobSettings {
                 .unwrap_or_default()
         },
         peer_job: cx.peer,
+        provenance: crate::provenance::build_settings(cx.daemon),
         cpu_usage: cx.lease.as_ref().map(|l| {
             let l = Arc::clone(l);
             let d = Arc::downgrade(cx.daemon);

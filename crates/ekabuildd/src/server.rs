@@ -823,6 +823,19 @@ where
         // and ekabuildd orchestrators over ssh.
         crate::cas_ops::FEATURE_EKABUILD_PEER,
     ]);
+    // Determinate Nix's negotiated features (Decision 42 (i)): stock
+    // clients never offer them, so their sessions are unchanged.
+    config.version = config.version.clone().with_features([
+        ekabuild_wire::version::FEATURE_VERSIONED_ADD_TO_STORE_MULTIPLE,
+    ]);
+    // Provenance, only with `experimental-features = provenance`, as
+    // Determinate's daemon (`det:src/libstore/daemon.cc:1297`).
+    if crate::provenance::enabled(&daemon) {
+        config.version = config
+            .version
+            .clone()
+            .with_features([ekabuild_wire::version::FEATURE_PROVENANCE]);
+    }
     // Single-round-trip sync (`research/cas/single-round-trip-sync.md`).
     if ekabuild_peer::remote::sync_offered() {
         config.version = config
