@@ -963,6 +963,23 @@
             );
             meta.description = "M7b soak: ekabuildd under looping work, faults and invariant checks in VMs";
           };
+          # nix run .#bench-hedge -- [OUT_DIR] [-- placesim hedge flags]
+          # M7e's `bench-hedge` (docs/m7-design.md §6, concern 230): the
+          # placement-simulator part (offline, no VMs), speculative = off vs
+          # stragglers vs critical-path. Writes hedge.md and
+          # hedge-stage20.md to OUT_DIR (default ./bench-hedge-results).
+          bench-hedge = {
+            type = "app";
+            program = pkgs.lib.getExe (
+              pkgs.writeShellApplication {
+                name = "ekabuild-bench-hedge";
+                runtimeInputs = [ pkgs.coreutils ];
+                runtimeEnv.PLACESIM = pkgs.lib.getExe' (ekabuildFor pkgs.stdenv.hostPlatform.system) "ekabuild-placesim";
+                text = ''exec ${pkgs.bash}/bin/bash ${./conformance/bench/hedge/bench.sh} "$@"'';
+              }
+            );
+            meta.description = "M7e benchmark (simulator): speculative execution against speculative = off";
+          };
           # nix run .#placesim -- sweep|log …   (ekabuild-placesim, offline)
           placesim = {
             type = "app";

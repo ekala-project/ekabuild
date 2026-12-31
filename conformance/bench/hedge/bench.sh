@@ -14,19 +14,25 @@
 # slot-seconds spent (hedges included) and the extra CPU against `off`.
 #
 #   conformance/bench/hedge/bench.sh [OUT_DIR] [-- placesim hedge flags]
+#   nix run .#bench-hedge -- [OUT_DIR] [-- placesim hedge flags]
 #
-# PLACESIM: the `ekabuild-placesim` binary (default: built with cargo).
+# PLACESIM: the `ekabuild-placesim` binary (default: built with cargo from
+# this checkout; `nix run .#bench-hedge` passes the flake package's).
+# OUT_DIR is relative to the caller's directory (default
+# ./bench-hedge-results).
 set -euo pipefail
-cd "$(dirname "$0")/../../.."
 
 out=${1:-bench-hedge-results}
 [ $# -gt 0 ] && shift
 [ "${1:-}" = -- ] && shift
 mkdir -p "$out"
+out=$(cd "$out" && pwd)
 
 if [ -z "${PLACESIM:-}" ]; then
+  cd "$(dirname "$0")/../../.."
   cargo build --offline --release -p ekabuild-bench --bin ekabuild-placesim >&2
-  PLACESIM=target/release/ekabuild-placesim
+  PLACESIM=$PWD/${CARGO_TARGET_DIR:-target}/release/ekabuild-placesim
+  [ -x "$PLACESIM" ] || PLACESIM=${CARGO_TARGET_DIR:-target}/release/ekabuild-placesim
 fi
 
 "$PLACESIM" hedge "$@" | tee "$out/hedge.md"
