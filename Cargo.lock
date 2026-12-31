@@ -989,6 +989,7 @@ name = "ekabuild-build"
 version = "0.0.0"
 dependencies = [
  "bzip2",
+ "ekabuild-config",
  "ekabuild-core",
  "ekabuild-db",
  "ekabuild-nar",
@@ -1067,6 +1068,7 @@ version = "0.0.0"
 dependencies = [
  "ekabuild-core",
  "rustix",
+ "serde_json",
  "tempfile",
  "thiserror 2.0.21",
 ]

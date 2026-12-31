@@ -339,6 +339,13 @@ pub struct LocalConfig {
     pub configurable_impure_env: bool,
     /// The `recursive-nix` experimental feature is enabled.
     pub recursive_nix: bool,
+    /// `external-builders` ([`ekabuild_config::external`]): a derivation
+    /// whose `system` one of them lists is built by that program instead
+    /// of the sandbox ([`crate::external`]).
+    pub external_builders: Vec<ekabuild_config::ExternalBuilder>,
+    /// The `external-builders` experimental feature is enabled; without it
+    /// a build an external builder would run fails as upstream's.
+    pub external_builders_xp: bool,
     /// `ignored-acls`.
     pub ignored_acls: BTreeSet<String>,
     /// Extra environment of the post-build hook. The daemon sets
@@ -453,11 +460,16 @@ impl Executor for LocalExecutor {
         ekabuild_sched::TrustClass::Trusted
     }
 
-    /// `canBuildLocally` (`derivation-building-goal.cc:590-620`): the
+    /// `canBuildLocally` (`derivation-building-goal.cc:574-611`): an
+    /// `external-builders` entry lists the platform (then nothing else is
+    /// checked, `findExternalDerivationBuilderIfSupported`), or the
     /// platform is `system` or one of `extra-platforms` (any for
     /// builtins), and every required feature is in `system-features`.
     fn eligible(&self, job: &JobShape) -> Result<(), Rejection> {
         let c = &self.inner.config;
+        if ekabuild_config::find_external_builder(&c.external_builders, &job.system).is_some() {
+            return Ok(());
+        }
         let mut r = Rejection::default();
         if !job.is_builtin && job.system != c.system && !c.extra_platforms.contains(&job.system) {
             r.bad_platform = Some((job.system.clone(), c.system.clone()));
@@ -474,6 +486,19 @@ impl Executor for LocalExecutor {
 
     fn pool(&self) -> &TokenPool {
         &self.inner.pool
+    }
+
+    /// Upstream tries the build hook (remote machines) before an external
+    /// builder: the "semi-local build" is chosen only once no machine
+    /// would take the derivation (`derivation-building-goal.cc:581-591`).
+    /// A derivation the host builds natively is not affected.
+    fn after_remotes(&self, job: &JobShape) -> bool {
+        let c = &self.inner.config;
+        ekabuild_config::find_external_builder(&c.external_builders, &job.system).is_some()
+            && !((job.is_builtin
+                || job.system == c.system
+                || c.extra_platforms.contains(&job.system))
+                && job.required_features.is_subset(&c.system_features))
     }
 
     fn run(
@@ -687,6 +712,9 @@ struct Prepared {
     /// What upstream's child logs during setup, without the
     /// `sandbox setup: ` prefix.
     child_setup: Vec<String>,
+    /// Run by an `external-builders` program ([`crate::external`]): its
+    /// own `"\2\n"` ends the setup phase, after the helper's.
+    external: bool,
 }
 
 /// `pasta` for a fixed-output or impure build in the namespace sandbox,
@@ -790,6 +818,28 @@ fn prepare(
     let drv_type = drv.drv_type().map_err(|e| misc(e.to_string()))?;
     let pdrv = sd.display(&job.drv_path);
 
+    // `external-builders` (`makeExternalDerivationBuilder`): chosen before
+    // `makeDerivationBuilder`'s sandbox checks, which it bypasses.
+    let external = ekabuild_config::find_external_builder(
+        &c.external_builders,
+        &bytes_to_string(&drv.platform),
+    )
+    .cloned();
+    if external.is_some() {
+        if !c.external_builders_xp {
+            return Err(misc(crate::external::XP_DISABLED));
+        }
+        // Not upstream's: builds for peers and leases always run in the
+        // namespace sandbox (`docs/m6-design.md` §8.4).
+        if settings.peer_job {
+            return Err(misc(format!(
+                "derivation {} would be built by an external builder, but builds requested \
+                 by peers and leases always run in the sandbox",
+                magenta(format!("'{pdrv}'"))
+            )));
+        }
+    }
+
     // Sandboxing (`makeDerivationBuilder`, BE §3.1).
     let no_chroot = options.no_chroot;
     if settings.peer_job && no_chroot {
@@ -805,6 +855,7 @@ fn prepare(
         settings.sandbox
     };
     let mut use_chroot = match mode {
+        _ if external.is_some() => false,
         SandboxMode::Enabled => {
             if no_chroot {
                 return Err(misc(format!(
@@ -818,7 +869,7 @@ fn prepare(
         SandboxMode::Disabled => false,
     };
     let relocated = Path::new(sd.as_str()) != c.real_store_dir;
-    if relocated {
+    if relocated && external.is_none() {
         use_chroot = true;
     }
     let mut sandbox_status = if use_chroot {
@@ -869,7 +920,7 @@ fn prepare(
             magenta(format!("'{pdrv}'"))
         )));
     }
-    if !use_chroot && options.use_uid_range(drv_type) {
+    if !use_chroot && external.is_none() && options.use_uid_range(drv_type) {
         return Err(misc(
             "feature 'uid-range' is only supported in sandboxed builds",
         ));
@@ -974,6 +1025,13 @@ fn prepare(
             .create_dir(&l.tmp_dir)
             .map_err(|e| misc(e.to_string()))?;
         l
+    } else if external.is_some() {
+        // `setBuildTmpDir`: `<top>/build`, mode 0700.
+        let l = BuildDirLayout::external(build_dir.top().to_owned());
+        build_dir
+            .create_dir(&l.tmp_dir)
+            .map_err(|e| misc(e.to_string()))?;
+        l
     } else {
         BuildDirLayout::unsandboxed(build_dir.top().to_owned())
     };
@@ -999,6 +1057,13 @@ fn prepare(
     // Recursive Nix (`startBuilder`, `unix-derivation-builder.cc:342-353`).
     let recursive_mode =
         RecursiveMode::from_features(&options.get_required_system_features(drv_type));
+    if external.is_some()
+        && options
+            .get_required_system_features(drv_type)
+            .contains(crate::recursive::FEATURE_RECURSIVE_NIX)
+    {
+        return Err(misc(crate::external::RECURSIVE_NIX_UNSUPPORTED));
+    }
 
     let env_store = HostEnvStore {
         store,
@@ -1156,6 +1221,39 @@ fn prepare(
         }
     }
     let system = bytes_to_string(&drv.platform);
+    let mut cwd = layout.tmp_dir_in_sandbox.clone();
+    // `ExternalDerivationBuilder::startChild`: the description in
+    // `<topTmpDir>/build.json`, then `execv(program, [program, args…,
+    // build.json])` in `tmpDir` with the daemon's environment.
+    let (builder, args) = match &external {
+        None => (builder, args),
+        Some(ext) => {
+            let json = crate::external::build_json(&crate::external::BuildDescription {
+                drv,
+                env: &benv.env,
+                input_rewrites: &scratch.input_rewrites,
+                top_tmp_dir: &layout.top_tmp_dir,
+                tmp_dir: &layout.tmp_dir,
+                tmp_dir_in_sandbox: &layout.tmp_dir_in_sandbox,
+                store_dir: sd,
+                real_store_dir: &c.real_store_dir,
+                input_paths: &input_paths,
+                outputs: &scratch.scratch,
+            });
+            build_dir
+                .write_file(
+                    &layout.top_tmp_dir,
+                    crate::external::BUILD_JSON,
+                    json.as_bytes(),
+                )
+                .map_err(|e| misc(e.to_string()))?;
+            env = std::env::vars_os().collect();
+            cwd = layout.tmp_dir.clone();
+            let mut a: Vec<std::ffi::OsString> = ext.args.iter().map(Into::into).collect();
+            a.push(layout.top_tmp_dir.join(crate::external::BUILD_JSON).into());
+            (PathBuf::from(&ext.program), a)
+        }
+    };
 
     // Lines upstream's child writes before `"\2"` with `-vvv` (the parent
     // logs them as `sandbox setup: …` at debug level).
@@ -1349,14 +1447,17 @@ fn prepare(
     };
 
     // `setupLandlock` (`linux-derivation-builder.cc:230-271`), in every
-    // mode, as the helper applies the scope.
-    child_setup.push(match landlock_abi() {
-        None => "landlock is not available".to_owned(),
-        Some(v) if v < 6 => {
-            format!("landlock version {v} does not support LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET")
-        }
-        Some(_) => "applied landlock sandboxing".to_owned(),
-    });
+    // mode, as the helper applies the scope; not for an external builder,
+    // whose child only does `commonChildInit`.
+    if external.is_none() {
+        child_setup.push(match landlock_abi() {
+            None => "landlock is not available".to_owned(),
+            Some(v) if v < 6 => {
+                format!("landlock version {v} does not support LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET")
+            }
+            Some(_) => "applied landlock sandboxing".to_owned(),
+        });
+    }
     // `startBuilder` (`nix:src/libstore/unix/build/unix-derivation-builder.cc:356-359`).
     let mut builder_msgs = vec![
         (
@@ -1386,14 +1487,17 @@ fn prepare(
         ));
     }
 
-    let spec = SandboxSpec {
-        version: SPEC_VERSION,
-        builder,
-        args,
-        env,
-        cwd: layout.tmp_dir_in_sandbox.clone(),
-        isolation,
-        hardening: Hardening {
+    let hardening = if external.is_some() {
+        // Upstream's external child execs right after `setUser`.
+        Hardening {
+            no_new_privs: false,
+            filter_syscalls: false,
+            landlock: false,
+            landlock_filesystem: false,
+            personality: Personality::default(),
+        }
+    } else {
+        Hardening {
             no_new_privs: !settings.allow_new_privileges,
             filter_syscalls: settings.filter_syscalls
                 && ekabuild_sandbox::seccomp::Arch::native().is_some(),
@@ -1402,7 +1506,16 @@ fn prepare(
             landlock: true,
             landlock_filesystem: settings.landlock_filesystem,
             personality: Personality::for_system_on_this_host(&system),
-        },
+        }
+    };
+    let spec = SandboxSpec {
+        version: SPEC_VERSION,
+        builder,
+        args,
+        env,
+        cwd,
+        isolation,
+        hardening,
         timeout_secs: None,
         lifeline: true,
         control: control.is_some(),
@@ -1433,6 +1546,7 @@ fn prepare(
         control,
         builder_msgs,
         child_setup,
+        external: external.is_some(),
     })
 }
 
@@ -1544,9 +1658,18 @@ enum Chunk {
 
 /// Reads the helper's stderr (the PTY master): the setup protocol, then
 /// the log, which is also written to the log file. Ends at EOF/`EIO`.
-fn read_log(mut master: std::fs::File, mut log: LogFile, tx: mpsc::UnboundedSender<Chunk>) {
+/// The setup phase ends at the `markers`th `"\2"` line: 1, the helper's,
+/// or 2 for an external builder, whose program prints its own after the
+/// helper's ([`crate::external`]).
+fn read_log(
+    mut master: std::fs::File,
+    mut log: LogFile,
+    tx: mpsc::UnboundedSender<Chunk>,
+    markers: usize,
+) {
     let mut buf = vec![0u8; 16 * 1024];
     let mut started = false;
+    let mut markers_left = markers;
     let mut pending: Vec<u8> = Vec::new();
     loop {
         let n = match master.read(&mut buf) {
@@ -1564,6 +1687,10 @@ fn read_log(mut master: std::fs::File, mut log: LogFile, tx: mpsc::UnboundedSend
                 let line: Vec<u8> = pending.drain(..=i).collect();
                 let line = &line[..line.len() - 1];
                 if line.first() == Some(&2) {
+                    markers_left = markers_left.saturating_sub(1);
+                    if markers_left > 0 {
+                        continue;
+                    }
                     started = true;
                     let _ = tx.send(Chunk::Started);
                     data = std::mem::take(&mut pending);
@@ -1756,6 +1883,7 @@ async fn run(inner: Arc<Inner>, job: BuildJob, grant: Grant, events: EventSink) 
         control,
         builder_msgs,
         child_setup,
+        external,
     } = prep;
     if let Some(a) = inner.active.lock().get_mut(&active_id) {
         a.sandbox = Some(sandbox_status);
@@ -1956,12 +2084,14 @@ async fn run(inner: Arc<Inner>, job: BuildJob, grant: Grant, events: EventSink) 
     let (tx, mut rx) = mpsc::unbounded_channel();
     let reader = std::thread::Builder::new()
         .name("build-log".into())
-        .spawn(move || read_log(master, log, tx));
+        .spawn(move || read_log(master, log, tx, if external { 2 } else { 1 }));
     if let Err(e) = reader {
         return RunOutcome::Failed(misc(format!("spawning a thread: {e}")), timings(start));
     }
 
     let mut setup_error: Option<String> = None;
+    let mut started = false;
+    let mut setup_msgs: Vec<String> = Vec::new();
     let mut report_bytes = Vec::new();
     let mut builder_pid: Option<u32> = None;
     // The helper's stdout: control replies, then the report.
@@ -2007,12 +2137,20 @@ async fn run(inner: Arc<Inner>, job: BuildJob, grant: Grant, events: EventSink) 
     let pump = async {
         while let Some(c) = rx.recv().await {
             match c {
-                Chunk::Started => events.send(BuildEvent::Started {
-                    machine: String::new(),
-                }),
+                Chunk::Started => {
+                    started = true;
+                    events.send(BuildEvent::Started {
+                        machine: String::new(),
+                    });
+                }
                 Chunk::Data(d) => events.log(d),
                 Chunk::SetupError(m) => setup_error = Some(m),
-                Chunk::Setup(m) => send_msg(&events, LVL_DEBUG, &format!("sandbox setup: {m}")),
+                Chunk::Setup(m) => {
+                    send_msg(&events, LVL_DEBUG, &format!("sandbox setup: {m}"));
+                    if external {
+                        setup_msgs.push(m);
+                    }
+                }
             }
         }
     };
@@ -2120,6 +2258,22 @@ async fn run(inner: Arc<Inner>, job: BuildJob, grant: Grant, events: EventSink) 
             misc(format!("{m}\nwhile setting up the build environment")),
         )
         .await;
+    }
+    // An external builder that never printed `"\2\n"`: upstream's
+    // `processSandboxSetupMessages` reads to EOF. Its `execv` failing is
+    // the child's own error (sent as `"\1"` upstream).
+    if external && !started {
+        let m = match report.as_ref().and_then(|r| r.exec_error.clone()) {
+            Some(e) => e,
+            None => format!(
+                "unexpected EOF reading a line\nwhile waiting for the build environment for \
+                 '{}' to initialize ({}, previous messages: {})",
+                c.store_dir.display(&job.drv_path),
+                status.map_or_else(|| "no status".to_owned(), status_to_string),
+                setup_msgs.join("|")
+            ),
+        };
+        return failed(build_dir, misc(m)).await;
     }
     if let Some(e) = hand_back_error {
         return failed(

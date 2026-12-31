@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use ekabuild_core::derivation::{
@@ -483,6 +483,9 @@ pub struct FakeExecutor {
     /// Its runs: the derivation, its outputs, and whether they were all
     /// valid at home when it ran.
     pub hook_runs: Arc<Mutex<Vec<HookRun>>>,
+    /// [`Executor::after_remotes`] for every job (an `external-builders`
+    /// local executor).
+    pub after_remotes: AtomicBool,
 }
 
 impl FakeExecutor {
@@ -497,6 +500,7 @@ impl FakeExecutor {
             lost: Mutex::new(HashMap::new()),
             hook: Mutex::new(None),
             hook_runs: Arc::default(),
+            after_remotes: AtomicBool::new(false),
         })
     }
 
@@ -531,6 +535,10 @@ impl Executor for FakeExecutor {
 
     fn pool(&self) -> &TokenPool {
         &self.pool
+    }
+
+    fn after_remotes(&self, _job: &JobShape) -> bool {
+        self.after_remotes.load(Ordering::SeqCst)
     }
 
     fn run(

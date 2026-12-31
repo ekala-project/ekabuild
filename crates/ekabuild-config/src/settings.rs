@@ -536,6 +536,10 @@ pub enum ValueError {
     /// An ekabuild setting with a structured value.
     #[error("setting '{0}' has invalid value '{1}': {2}")]
     Invalid(String, String, String),
+    /// A JSON-valued setting (`BaseSetting<ExternalBuilders>::parse`,
+    /// `nix:src/libstore/globals.cc`).
+    #[error("parsing setting '{0}': {1}")]
+    Parse(String, String),
 }
 
 /// Upstream's `SANDBOX_SHELL`, the default `sandbox-paths` entry
@@ -1146,6 +1150,12 @@ pub struct DaemonSettings {
     pub max_build_log_size: u64,
     /// `log-lines` (default 25).
     pub log_lines: u64,
+    /// `external-builders` (default `[]`): the JSON list of helper
+    /// programs that build derivations of the systems they name
+    /// ([`crate::external`]). Used only with the `external-builders`
+    /// experimental feature. Daemon-wide (through the daemon, upstream's
+    /// clients do not pass it on either).
+    pub external_builders: Vec<crate::external::ExternalBuilder>,
     /// `cas-retention-period` (ekabuild; default 14 days): CAS objects of a
     /// path deleted less than this long ago are kept, so that the next
     /// update or transfer can reuse them. A number of seconds, or with an
@@ -1301,6 +1311,7 @@ impl DaemonSettings {
             compress_build_log: true,
             max_build_log_size: 0,
             log_lines: 25,
+            external_builders: Vec::new(),
             cas_retention_period: 14 * 24 * 3600,
             cas_retention_max_size: 4 << 30,
             cas_compaction_dead_percent: 50,
@@ -1399,6 +1410,10 @@ impl DaemonSettings {
             ("compress-build-log", b(self.compress_build_log)),
             ("max-build-log-size", self.max_build_log_size.to_string()),
             ("log-lines", self.log_lines.to_string()),
+            (
+                "external-builders",
+                crate::external::render_external_builders(&self.external_builders),
+            ),
         ] {
             m.insert(k, v);
         }
@@ -1484,6 +1499,10 @@ impl DaemonSettings {
             "compress-build-log" => self.compress_build_log = b(value)?,
             "max-build-log-size" => self.max_build_log_size = parse_int(n, value)?,
             "log-lines" => self.log_lines = parse_int(n, value)?,
+            "external-builders" => {
+                self.external_builders = crate::external::parse_external_builders(value)
+                    .map_err(|e| ValueError::Parse(n.to_owned(), e))?;
+            }
             "cas-retention-period" => self.cas_retention_period = parse_duration(n, value)?,
             "cas-retention-max-size" => self.cas_retention_max_size = parse_int(n, value)?,
             "cas-compaction-dead-percent" => {

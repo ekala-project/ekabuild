@@ -42,6 +42,14 @@ C++ daemon give identical outputs apart from upstream's own non-determinism.
   `--cores` from every client, as upstream (Decision 40 (c)).
 - **Daemon command line:** `nix-daemon`/`nix daemon` flags, socket activation, `--stdio`,
   `--force-trusted`/`--force-untrusted`, `--store` (M2a).
+- **`external-builders`** (Decision 42 (g), concern 410): with `experimental-features =
+  external-builders`, a derivation whose `system` an entry lists is handed to that program as
+  upstream 2.37 does: `external-builders = [{"systems": ["aarch64-linux"], "program":
+  "/path/to/helper", "args": []}]` runs `program args… <topTmpDir>/build.json` in the build
+  directory with the daemon's environment; the JSON (`version` 1) describes the builder, its
+  arguments and environment, the build directories, the store and the outputs; the program
+  prints `"\2\n"` once set up, then its output is the build log and its exit status the
+  builder's. Without the feature such a build fails with upstream's error.
 - **`QueryReferrers` of a path that is not valid** returns an empty set, as the C++ daemon
   (`LocalStore::queryReferrers` does no validity check), instead of failing with "path '…'
   is not valid" (concern 280).

@@ -480,6 +480,14 @@ pub trait Executor: Send + Sync + 'static {
     /// 22), or a remote machine's `maxJobs`.
     fn pool(&self) -> &TokenPool;
 
+    /// Whether this (eligible) executor takes `job` only when no remote
+    /// machine is eligible: the local executor for a derivation only an
+    /// `external-builders` entry can build, which upstream tries after the
+    /// build hook (`nix:src/libstore/build/derivation-building-goal.cc`).
+    fn after_remotes(&self, _job: &JobShape) -> bool {
+        false
+    }
+
     /// The remote side, `None` for the local executor.
     fn remote(&self) -> Option<&dyn RemoteExecutor> {
         None
