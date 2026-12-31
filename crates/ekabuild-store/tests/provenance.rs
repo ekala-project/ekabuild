@@ -67,7 +67,10 @@ fn migrates_a_v8_db_and_keeps_provenance() {
     }
     let store = Store::open(&state, StoreConfig::isolated()).unwrap();
     assert_eq!(store_version(store.db()) as usize, STORE_MIGRATIONS.len());
-    assert_eq!(STORE_MIGRATIONS.len(), 9);
+    // v9 is provenance (later migrations, e.g. v10's build-history
+    // memory, come after it).
+    assert_eq!(STORE_MIGRATIONS[8].version, 9);
+    assert_eq!(STORE_MIGRATIONS[8].name, "provenance");
     assert!(store.path_record(&a).unwrap().is_some());
     assert_eq!(store.path_provenance(&a).unwrap(), None);
 

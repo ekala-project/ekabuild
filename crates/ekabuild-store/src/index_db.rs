@@ -229,6 +229,12 @@ pub const STORE_MIGRATIONS: &[Migration] = &[
         name: "provenance",
         step: MigrationStep::Sql(crate::provenance::PROVENANCE_SCHEMA),
     },
+    Migration {
+        domain: STORE_DOMAIN,
+        version: 10,
+        name: "build-history-memory",
+        step: MigrationStep::Sql(crate::history::HISTORY_MEMORY_SCHEMA),
+    },
 ];
 
 /// Inserts object rows on `conn` (insert-or-ignore), e.g. inside a write

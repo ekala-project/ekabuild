@@ -2196,6 +2196,10 @@ async fn run(inner: Arc<Inner>, job: BuildJob, grant: Grant, events: EventSink) 
     if let (Some(f), Some(cg)) = (&settings.cpu_usage, cg_stats) {
         f(cg.cpu_user_usec.unwrap_or(0) + cg.cpu_system_usec.unwrap_or(0));
     }
+    // For the build history's peak memory (Decision 42 (e)).
+    if let Some(peak) = cg_stats.and_then(|c| c.memory_peak) {
+        events.send(BuildEvent::MemoryPeak(peak));
+    }
     // `stopDaemon`: the builder is gone, so are its connections.
     if let Some(h) = recursive_handle.take() {
         h.stop().await;

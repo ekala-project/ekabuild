@@ -130,6 +130,9 @@ The largest difference is by design: ekabuildd is not root (Decision 23).
 - **cgroups** (#97):
   - `use-cgroups` doesn't need the `cgroups` experimental feature.
   - The extra setting `build-memory-max` caps each build's memory.
+  - The extra settings `build-memory-admission` and `build-memory-headroom` (off by default)
+    hold a build back while its peak memory, learnt from its earlier runs' cgroups, doesn't fit
+    in free memory (Decision 42 (e), #461).
   - Without cgroup delegation, builds run without per-build cgroups, after one startup warning.
 - **`uid-range` builds** need `build-uid-broker = subuid`; the error names that setting rather than
   `auto-allocate-uids` (#193). The builder has no capabilities over its own mount, PID and

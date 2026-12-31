@@ -129,6 +129,7 @@ impl Learner {
                 input_bytes: p.input_bytes,
                 speed: s.get(),
                 speed_samples: s.samples(),
+                peak_mem: 0,
             });
         }
     }

@@ -432,6 +432,77 @@ fn probe_pasta(s: &DaemonSettings, sandbox: bool) -> Option<PathBuf> {
     pasta
 }
 
+/// Memory admission's view of the host (Decision 42 (e)): `MemAvailable`
+/// from `/proc/meminfo`, and what the builds use from the builds root's
+/// `memory.current` (with per-build cgroups).
+#[derive(Debug)]
+struct HostMemory {
+    builds_root: Option<PathBuf>,
+}
+
+impl ekabuild_sched::MemoryProbe for HostMemory {
+    fn available(&self) -> Option<u64> {
+        let t = std::fs::read_to_string("/proc/meminfo").ok()?;
+        meminfo_bytes(&t, "MemAvailable")
+    }
+
+    fn builds_using(&self) -> Option<u64> {
+        let root = self.builds_root.as_ref()?;
+        std::fs::read_to_string(root.join("memory.current"))
+            .ok()?
+            .trim()
+            .parse()
+            .ok()
+    }
+}
+
+/// A `/proc/meminfo` field (`<key>: <n> kB`) in bytes.
+fn meminfo_bytes(text: &str, key: &str) -> Option<u64> {
+    text.lines().find_map(|l| {
+        let v = l.strip_prefix(key)?.strip_prefix(':')?;
+        let kb: u64 = v.trim().trim_end_matches("kB").trim().parse().ok()?;
+        kb.checked_mul(1024)
+    })
+}
+
+/// `build-memory-admission` and `build-memory-headroom` (Decision 42 (e),
+/// `ekabuild_sched::pool` docs): the local pool's memory gate, or `None`
+/// (the default: admission as before).
+fn memory_gate(
+    s: &DaemonSettings,
+    cgroups: Option<&ekabuild_build::cgroup::CgroupRoot>,
+) -> Option<ekabuild_sched::MemoryGate> {
+    if !other_bool(s, "build-memory-admission", false) {
+        return None;
+    }
+    let headroom =
+        match other(s, "build-memory-headroom").map(ekabuild_build::cgroup::parse_memory_max) {
+            None | Some(Ok(None)) => 0,
+            Some(Ok(Some(n))) => n,
+            Some(Err(_)) => {
+                eprintln!(
+                    "warning: invalid 'build-memory-headroom' '{}'; using 0",
+                    other(s, "build-memory-headroom").unwrap_or_default()
+                );
+                0
+            }
+        };
+    if cgroups.is_none() {
+        eprintln!(
+            "warning: 'build-memory-admission' learns each build's peak memory from its cgroup, \
+             but builds run without cgroups ('use-cgroups'): builds without a recorded peak are \
+             admitted as without it"
+        );
+    }
+    Some(ekabuild_sched::MemoryGate {
+        probe: Arc::new(HostMemory {
+            builds_root: cgroups.map(|c| c.dir().to_owned()),
+        }),
+        headroom,
+        recheck: ekabuild_sched::DEFAULT_MEMORY_RECHECK,
+    })
+}
+
 /// Per-build cgroups (`use-cgroups`, design §4.4): the builds root, or
 /// `None` (with one warning when they were asked for but are impossible
 /// here, e.g. without systemd's `Delegate=yes`).
@@ -646,6 +717,7 @@ pub(crate) fn init(daemon: &Arc<Daemon>) -> Builds {
     // order (e.g. the first of several targets with `-j1`).
     let pool =
         TokenPool::new(s.max_jobs, build_cpus(s)).with_settle(std::time::Duration::from_millis(50));
+    pool.set_memory_gate(memory_gate(s, config.cgroups.as_deref()));
     let signer = KeySigner::load(s, daemon.store_dir().clone());
     signer.warn_unusable();
     let host = Arc::new(Host {
@@ -938,9 +1010,9 @@ impl StoreView for View {
                 .store
                 .build_history(&key.drv, &key.family, &key.pname, &key.system)
                 .map_err(|e| e.to_string())?;
-            let runs = |v: Vec<(f64, String)>| {
+            let runs = |v: Vec<(f64, String, u64)>| {
                 v.into_iter()
-                    .map(|(n, m)| ekabuild_sched::place::PastRun::new(n, m))
+                    .map(|(n, m, peak)| ekabuild_sched::place::PastRun::new(n, m).with_peak(peak))
                     .collect()
             };
             Ok(ekabuild_sched::place::HistoryRows {
@@ -969,6 +1041,7 @@ impl StoreView for View {
                     input_bytes: r.input_bytes,
                     speed: r.speed,
                     speed_samples: r.speed_samples,
+                    peak_mem: r.peak_mem,
                 })
                 .map_err(|e| e.to_string())
         })
@@ -1772,6 +1845,8 @@ impl<'a> Activities<'a> {
                     let _ = self.json(&drv, &v, true).await;
                 }
             }
+            // Kept by the scheduler; never reaches a request.
+            BuildEvent::MemoryPeak(_) => {}
         }
     }
 
@@ -2316,6 +2391,29 @@ mod tests {
         assert_eq!(download_attempts(&s), 2);
         s.set("filetransfer-retry-attempts", "0").unwrap();
         assert_eq!(download_attempts(&s), 0);
+    }
+
+    /// Decision 42 (e): `build-memory-admission` is off by default; on, it
+    /// takes the headroom; `MemAvailable` is read in bytes.
+    #[test]
+    fn memory_admission_settings() {
+        let mut s = DaemonSettings::default();
+        assert!(memory_gate(&s, None).is_none());
+        s.set("build-memory-admission", "true").unwrap();
+        let g = memory_gate(&s, None).unwrap();
+        assert_eq!(g.headroom, 0);
+        s.set("build-memory-headroom", "512M").unwrap();
+        assert_eq!(memory_gate(&s, None).unwrap().headroom, 512 << 20);
+        s.set("build-memory-headroom", "lots").unwrap();
+        assert_eq!(memory_gate(&s, None).unwrap().headroom, 0);
+        s.set("build-memory-admission", "false").unwrap();
+        assert!(memory_gate(&s, None).is_none());
+        let t =
+            "MemTotal:       32768000 kB\nMemFree:         1000 kB\nMemAvailable:   16384000 kB\n";
+        assert_eq!(meminfo_bytes(t, "MemAvailable"), Some(16_384_000 * 1024));
+        assert_eq!(meminfo_bytes(t, "MemTotal"), Some(32_768_000 * 1024));
+        assert_eq!(meminfo_bytes(t, "Mem"), None);
+        assert_eq!(meminfo_bytes("", "MemAvailable"), None);
     }
 
     /// Decision 42 (d): only a lone derivation build after evaluation-style

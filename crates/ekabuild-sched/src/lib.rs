@@ -92,7 +92,10 @@ pub use executor::{
 };
 pub use locks::{PathLockGuard, PathLocks};
 pub use place::{ExecutorSet, MachineSpec, PlaceConfig, Remotes, StagingPlan};
-pub use pool::{Grant, Priority, Share, SlotLatch, Ticket, TokenPool};
+pub use pool::{
+    DEFAULT_MEMORY_RECHECK, Grant, MemoryGate, MemoryProbe, Priority, Share, SlotLatch, Ticket,
+    TokenPool,
+};
 pub use store::{
     Clock, RootHold, StoreResult, StoreView, SubstFailure, SubstOutcome, Substitute, SystemClock,
 };

@@ -175,6 +175,13 @@ C++ daemon give identical outputs apart from upstream's own non-determinism.
   `Priority::Evaluation`. `nix build` (`BuildPathsWithResults`) and builds of several derivations
   are never prioritised; aging still promotes waiting interactive builds after a minute
   (concern 460).
+- **Memory admission** (`build-memory-admission`, off by default; `build-memory-headroom`, bytes
+  kept free) (Decision 42 (e)): the build history records each local build's peak memory (its
+  cgroup's `memory.peak`, with `use-cgroups`), and a build whose estimated peak does not fit in
+  free memory, minus the headroom and the unused part of the running builds' estimates, waits.
+  Builds without an estimate are admitted as before, and a build always runs when nothing else
+  does. Orchestrators also state the estimate in their slot reservations on remote builders
+  (concerns 227, 461).
 
 ### Remote builds and orchestration
 

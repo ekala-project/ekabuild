@@ -67,7 +67,8 @@ fn request(job: &BuildJob, ttl: Duration) -> ReserveRequest {
             .cloned()
             .collect(),
         cpus: 0,
-        memory: 0,
+        // The build history's peak, if known (concern 227).
+        memory: job.peak_mem.unwrap_or(0),
         est_ms: 0,
         // Over iroh the builder knows who we are; over ssh the builder
         // treats us as one of its local orchestrators.
@@ -222,7 +223,7 @@ async fn reserve_task(
         system: shape.system.clone(),
         features: shape.required_features.iter().cloned().collect(),
         cpus: 0,
-        memory: 0,
+        memory: shape.peak_mem.unwrap_or(0),
         est_ms: shape
             .est
             .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),

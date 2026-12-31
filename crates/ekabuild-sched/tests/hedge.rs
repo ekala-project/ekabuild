@@ -398,6 +398,7 @@ impl Fleet {
             input_bytes: 0,
             speed: 1.0,
             speed_samples: 0,
+            peak_mem: 0,
         });
         self.store.drv(name, deps, &[])
     }

@@ -11,6 +11,10 @@
 //!   [`PNAME_RUNS`] per `(system, pname)` and [`MAX_RUNS`] overall.
 //! - **`build_machines`**: each executor's learnt speed (est/actual, an
 //!   EWMA kept by the scheduler) and sample count, so a restart keeps it.
+//! - **`peak_mem`** (**store migration v10**, `build-history-memory`,
+//!   Decision 42 (e), concern 227): the build cgroup's `memory.peak` in
+//!   bytes, 0 when unknown (a remote run, no cgroup, or a row from before
+//!   v10). Memory admission estimates a build's peak from it.
 //!
 //! The estimator itself (fallbacks, medians, the size prior) is
 //! `ekabuild_sched::place::estimate`; this module stores rows and reads
@@ -58,6 +62,11 @@ create table build_machines (
 ) without rowid;
 "#;
 
+/// Store migration v10: the peak memory of each run (module docs).
+pub(crate) const HISTORY_MEMORY_SCHEMA: &str = r#"
+alter table build_history add column peak_mem integer not null default 0 check (peak_mem >= 0);
+"#;
+
 /// A finished build (`ekabuild_sched::place::BuildRecord`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct BuildRun {
@@ -72,15 +81,17 @@ pub struct BuildRun {
     /// The machine's learnt speed after the run, and its samples.
     pub speed: f64,
     pub speed_samples: u32,
+    /// The run's peak memory, bytes (0: unknown).
+    pub peak_mem: u64,
 }
 
 /// The newest runs matching a key, newest first: `(normalised seconds,
-/// machine)` (`ekabuild_sched::place::HistoryRows`).
+/// machine, peak memory bytes or 0)` (`ekabuild_sched::place::HistoryRows`).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct HistoryRuns {
-    pub drv: Vec<(f64, String)>,
-    pub family: Vec<(f64, String)>,
-    pub pname: Vec<(f64, String)>,
+    pub drv: Vec<(f64, String, u64)>,
+    pub family: Vec<(f64, String, u64)>,
+    pub pname: Vec<(f64, String, u64)>,
     /// `(normalised seconds, input bytes)` of recent runs of any job.
     pub sized: Vec<(f64, u64)>,
 }
@@ -114,8 +125,8 @@ impl Store {
                 let c = t.conn();
                 c.prepare_cached(
                     "insert into build_history \
-                     (drv, pname, family, system, machine, secs, norm, input_bytes, at) \
-                     values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                     (drv, pname, family, system, machine, secs, norm, input_bytes, at, peak_mem) \
+                     values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                 )?
                 .execute(params![
                     run.drv,
@@ -127,6 +138,7 @@ impl Store {
                     finite(run.norm),
                     i64::try_from(run.input_bytes).unwrap_or(i64::MAX),
                     now,
+                    i64::try_from(run.peak_mem).unwrap_or(i64::MAX),
                 ])?;
                 let id = c.last_insert_rowid();
                 // The newest `PNAME_RUNS` of this (system, pname).
@@ -173,24 +185,30 @@ impl Store {
         let lim = |n: usize| i64::try_from(n).unwrap_or(i64::MAX);
         Ok(self.db().read(|r| {
             let c = r.conn();
-            let norms = |sql: &str, p: &[&dyn rusqlite::ToSql]| -> Result<Vec<(f64, String)>, _> {
+            type Runs = Vec<(f64, String, u64)>;
+            let norms = |sql: &str, p: &[&dyn rusqlite::ToSql]| -> Result<Runs, _> {
                 let mut stmt = c.prepare_cached(sql)?;
-                let rows =
-                    stmt.query_map(p, |r| Ok((r.get::<_, f64>(0)?, r.get::<_, String>(1)?)))?;
+                let rows = stmt.query_map(p, |r| {
+                    Ok((
+                        r.get::<_, f64>(0)?,
+                        r.get::<_, String>(1)?,
+                        u64::try_from(r.get::<_, i64>(2)?).unwrap_or(0),
+                    ))
+                })?;
                 rows.collect::<Result<Vec<_>, _>>()
             };
             let drv = norms(
-                "select norm, machine from build_history where drv = ?1 and system = ?2 \
+                "select norm, machine, peak_mem from build_history where drv = ?1 and system = ?2 \
                  order by id desc limit ?3",
                 &[&drv, &system, &lim(DRV_RUNS)],
             )?;
             let family = norms(
-                "select norm, machine from build_history where system = ?1 and family = ?2 \
+                "select norm, machine, peak_mem from build_history where system = ?1 and family = ?2 \
                  order by id desc limit ?3",
                 &[&system, &family, &lim(FAMILY_RUNS)],
             )?;
             let pname = norms(
-                "select norm, machine from build_history where system = ?1 and pname = ?2 \
+                "select norm, machine, peak_mem from build_history where system = ?1 and pname = ?2 \
                  order by id desc limit ?3",
                 &[&system, &pname, &lim(PNAME_RUNS)],
             )?;

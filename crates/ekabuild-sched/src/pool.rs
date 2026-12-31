@@ -45,6 +45,25 @@
 //! first, so free slots go to waiting requests in proportion to their N:
 //! weighted fair share), then rank, then FIFO. With one request, or
 //! without shares, this is the order above.
+//!
+//! **Memory admission (Decision 42 (e), off by default).** With a
+//! [`MemoryGate`] set, a waiter may carry an estimate of its build's peak
+//! memory (from the build history, `memory.peak` of past runs). It is
+//! admitted only while that estimate fits in
+//! `available - headroom - reserved`, where `available` is the probe's
+//! free memory (`MemAvailable`), `headroom` the gate's
+//! (`build-memory-headroom`), and `reserved` the part of the running
+//! builds' estimates they do not use yet: their sum minus what the builds
+//! use now (the builds' cgroup `memory.current`), or the whole sum when
+//! that is unknown. A waiter that does not fit is passed over, and the
+//! next one in admission order may take the slot. A waiter without an
+//! estimate is admitted as without a gate, and a build is always admitted
+//! when nothing else runs in the pool, however large its estimate, so a
+//! build too big for the machine still runs (alone) and nothing
+//! deadlocks. A waiter passed over for memory for one aging interval
+//! stops the waiters with estimates behind it from overtaking it, so
+//! memory drains for it. Memory is not a pool event, so waiters with an
+//! estimate re-check every [`MemoryGate::recheck`].
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -100,6 +119,33 @@ impl Priority {
 /// Default aging interval: a waiter moves up one class per minute.
 pub const DEFAULT_AGING: Duration = Duration::from_secs(60);
 
+/// What memory admission reads (module docs, Decision 42 (e)). ekabuildd
+/// implements it over `/proc/meminfo` and the builds' cgroup; it is called
+/// with the pool locked, only while a waiter with an estimate is
+/// considered, so it must be cheap (a few small reads).
+pub trait MemoryProbe: Send + Sync + std::fmt::Debug + 'static {
+    /// Memory free for new work now, in bytes (`MemAvailable`); `None`
+    /// when unknown, which admits as without a gate.
+    fn available(&self) -> Option<u64>;
+    /// What the running builds use now, in bytes (the builds root's
+    /// `memory.current`); `None` when unknown.
+    fn builds_using(&self) -> Option<u64>;
+}
+
+/// Memory admission for a pool (module docs).
+#[derive(Debug, Clone)]
+pub struct MemoryGate {
+    pub probe: Arc<dyn MemoryProbe>,
+    /// Bytes kept free: a build is admitted only if its estimate fits
+    /// below `available - headroom - reserved`.
+    pub headroom: u64,
+    /// How often a waiter with an estimate re-checks while it waits.
+    pub recheck: Duration,
+}
+
+/// Default [`MemoryGate::recheck`].
+pub const DEFAULT_MEMORY_RECHECK: Duration = Duration::from_secs(1);
+
 /// A client request's share of a pool (module docs, Decision 40 (c)).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Share {
@@ -135,6 +181,10 @@ struct Waiter {
     cores: u32,
     /// Sorted by account; empty = not limited per request.
     shares: Vec<Share>,
+    /// Estimated peak memory, bytes (memory admission).
+    mem: Option<u64>,
+    /// When memory admission first passed this waiter over.
+    mem_blocked: Option<Instant>,
     tx: oneshot::Sender<Grant>,
 }
 
@@ -153,6 +203,11 @@ struct PoolState {
     listeners: Vec<Arc<watch::Sender<u64>>>,
     /// Builds attributed to each request share (only non-zero entries).
     accounts: std::collections::HashMap<u64, u32>,
+    /// Memory admission, if on.
+    memory: Option<MemoryGate>,
+    /// Estimated peak memory of the running builds that had one, by grant.
+    reserved: std::collections::HashMap<u64, u64>,
+    next_grant: u64,
 }
 
 impl PoolState {
@@ -210,6 +265,39 @@ impl PoolState {
             l.send_modify(|n| *n = n.wrapping_add(1));
         }
     }
+
+    /// The part of the running builds' estimates they do not use yet,
+    /// given what they use now (module docs).
+    fn mem_reserved(&self, using: Option<u64>) -> u64 {
+        let sum: u64 = self.reserved.values().fold(0, |a, b| a.saturating_add(*b));
+        sum.saturating_sub(using.unwrap_or(0))
+    }
+
+    fn release_mem(&mut self, id: Option<u64>) {
+        if let Some(id) = id {
+            self.reserved.remove(&id);
+        }
+    }
+}
+
+/// What the probe said, read at most once per dispatch.
+#[derive(Default)]
+struct MemView(Option<(Option<u64>, Option<u64>)>);
+
+impl MemView {
+    /// Whether a build estimated at `est` bytes fits now.
+    fn fits(&mut self, st: &PoolState, gate: &MemoryGate, est: u64) -> bool {
+        let (available, using) = *self
+            .0
+            .get_or_insert_with(|| (gate.probe.available(), gate.probe.builds_using()));
+        let Some(available) = available else {
+            return true;
+        };
+        let free = available
+            .saturating_sub(gate.headroom)
+            .saturating_sub(st.mem_reserved(using));
+        est <= free
+    }
 }
 
 /// A pool of build slots and CPU tokens. Cloning shares the pool.
@@ -261,6 +349,8 @@ pub struct Grant {
     cores: u32,
     /// The request share this build is charged to (module docs).
     account: Option<u64>,
+    /// Its entry in the pool's reserved memory (memory admission).
+    mem: Option<u64>,
     live: bool,
     latch: Option<Arc<Mutex<LatchState>>>,
 }
@@ -298,6 +388,7 @@ impl Grant {
             pool: Arc::clone(pool),
             cores,
             account,
+            mem: None,
             live: true,
             latch: None,
         }
@@ -333,7 +424,9 @@ impl Drop for Grant {
         if let Some(latch) = self.latch.take() {
             let mut st = latch.lock();
             if !st.open {
-                st.parked = Some(Grant::new(&self.pool, self.cores, self.account));
+                let mut parked = Grant::new(&self.pool, self.cores, self.account);
+                parked.mem = self.mem;
+                st.parked = Some(parked);
                 self.live = false;
                 return;
             }
@@ -344,33 +437,68 @@ impl Drop for Grant {
         st.used_slots -= 1;
         st.used_cpus -= self.cores;
         st.uncharge_account(self.account);
+        st.release_mem(self.mem);
         dispatch(&pool, &mut st);
         st.notify();
     }
 }
 
 /// Serve the queue while a slot is free and some waiter's request has
-/// room under its share (module docs).
+/// room under its share, and (memory admission) its estimate fits
+/// (module docs).
 fn dispatch(pool: &Arc<Mutex<PoolState>>, st: &mut PoolState) {
+    let mut mem = MemView::default();
     while st.used_slots < st.slots && !st.queue.is_empty() {
         let now = Instant::now();
-        let Some((best, account)) = st
+        let mut cands: Vec<(usize, Option<u64>, Norm)> = st
             .queue
             .iter()
             .enumerate()
-            .filter_map(|(i, w)| st.charge(&w.shares).map(|(a, n)| (i, w, a, n)))
-            .min_by(|(_, a, _, an), (_, b, _, bn)| {
-                let key = |w: &Waiter| {
-                    let rank = st.ranks.get(&w.seq).map_or(&[u64::MAX][..], Vec::as_slice);
-                    order_key(w.class, w.since, rank, w.seq, now, st.aging)
-                };
-                let (ka, kb) = (key(a), key(b));
-                ka.0.cmp(&kb.0)
-                    .then(an.cmp(*bn))
-                    .then((ka.1, ka.2).cmp(&(kb.1, kb.2)))
-            })
-            .map(|(i, _, a, _)| (i, a))
-        else {
+            .filter_map(|(i, w)| st.charge(&w.shares).map(|(a, n)| (i, a, n)))
+            .collect();
+        cands.sort_by(|(a, _, an), (b, _, bn)| {
+            let key = |w: &Waiter| {
+                let rank = st.ranks.get(&w.seq).map_or(&[u64::MAX][..], Vec::as_slice);
+                order_key(w.class, w.since, rank, w.seq, now, st.aging)
+            };
+            let (ka, kb) = (key(&st.queue[*a]), key(&st.queue[*b]));
+            ka.0.cmp(&kb.0)
+                .then(an.cmp(*bn))
+                .then((ka.1, ka.2).cmp(&(kb.1, kb.2)))
+        });
+        // The first in order that may run now: one without an estimate,
+        // or whose estimate fits, or any when the pool is empty.
+        let mut pick = None;
+        let mut passed_over = Vec::new();
+        let mut barrier = false;
+        for (i, account, _) in cands {
+            let w = &st.queue[i];
+            let gated = match (&st.memory, w.mem) {
+                (Some(g), Some(est)) if st.used_slots > 0 => Some((g, est)),
+                _ => None,
+            };
+            let Some((gate, est)) = gated else {
+                pick = Some((i, account));
+                break;
+            };
+            if barrier {
+                continue;
+            }
+            if mem.fits(st, gate, est) {
+                pick = Some((i, account));
+                break;
+            }
+            passed_over.push(i);
+            if w.mem_blocked
+                .is_some_and(|t| now.saturating_duration_since(t) >= st.aging)
+            {
+                barrier = true;
+            }
+        }
+        for i in passed_over {
+            st.queue[i].mem_blocked.get_or_insert(now);
+        }
+        let Some((best, account)) = pick else {
             return;
         };
         let w = st.queue.remove(best);
@@ -383,13 +511,23 @@ fn dispatch(pool: &Arc<Mutex<PoolState>>, st: &mut PoolState) {
         st.used_slots += 1;
         st.used_cpus += cores;
         st.charge_account(account);
-        let grant = Grant::new(pool, cores, account);
+        let mem_id = match (&st.memory, w.mem) {
+            (Some(_), Some(est)) => {
+                st.next_grant += 1;
+                st.reserved.insert(st.next_grant, est);
+                Some(st.next_grant)
+            }
+            _ => None,
+        };
+        let mut grant = Grant::new(pool, cores, account);
+        grant.mem = mem_id;
         if let Err(mut g) = w.tx.send(grant) {
             // The waiter went away; undo without re-entering the lock.
             g.live = false;
             st.used_slots -= 1;
             st.used_cpus -= cores;
             st.uncharge_account(account);
+            st.release_mem(mem_id);
         }
     }
 }
@@ -424,6 +562,9 @@ impl TokenPool {
                 settle: Duration::ZERO,
                 listeners: Vec::new(),
                 accounts: std::collections::HashMap::new(),
+                memory: None,
+                reserved: std::collections::HashMap::new(),
+                next_grant: 0,
             })),
         }
     }
@@ -462,6 +603,27 @@ impl TokenPool {
         st.cpus = cpus.max(slots);
         dispatch(&self.state, &mut st);
         st.notify();
+    }
+
+    /// Turn memory admission on (`Some`) or off (module docs, Decision 42
+    /// (e)). Running builds keep their grants; turning it on counts only
+    /// builds admitted from now on as reserved.
+    pub fn set_memory_gate(&self, gate: Option<MemoryGate>) {
+        let mut st = self.state.lock();
+        st.memory = gate;
+        dispatch(&self.state, &mut st);
+        st.notify();
+    }
+
+    /// Whether memory admission is on.
+    pub fn memory_gated(&self) -> bool {
+        self.state.lock().memory.is_some()
+    }
+
+    /// Estimated peak memory of the running builds admitted with one.
+    pub fn memory_reserved(&self) -> u64 {
+        let st = self.state.lock();
+        st.reserved.values().fold(0, |a, b| a.saturating_add(*b))
     }
 
     /// `(slots, cpus)`.
@@ -512,9 +674,21 @@ impl TokenPool {
     /// [`Share`]s: a build whose requests are all at their `max-jobs` also
     /// waits for a free build slot (theirs).
     pub fn wait_reason_for(&self, shares: &[Share]) -> Option<&'static str> {
+        self.wait_reason_with(shares, None)
+    }
+
+    /// [`TokenPool::wait_reason_for`] for a build with this estimated peak
+    /// memory: under memory admission, one that does not fit waits for
+    /// free memory.
+    pub fn wait_reason_with(&self, shares: &[Share], mem: Option<u64>) -> Option<&'static str> {
         let st = self.state.lock();
         if st.used_slots >= st.slots || st.charge(shares).is_none() {
             Some("waiting for a free build slot")
+        } else if let (Some(gate), Some(est)) = (&st.memory, mem)
+            && st.used_slots > 0
+            && !MemView::default().fits(&st, gate, est)
+        {
+            Some("waiting for free memory")
         } else if !st.queue.is_empty() {
             Some("waiting for earlier builds to be admitted")
         } else {
@@ -570,10 +744,24 @@ impl TokenPool {
         cores: u32,
         shares: &[Share],
     ) -> Grant {
+        self.acquire_with(ticket, class, cores, shares, None).await
+    }
+
+    /// [`TokenPool::acquire_shared`] for a build with an estimated peak
+    /// memory of `mem` bytes: under memory admission it also waits until
+    /// that fits (module docs). Without a gate, `mem` is ignored.
+    pub async fn acquire_with(
+        &self,
+        ticket: Ticket,
+        class: Priority,
+        cores: u32,
+        shares: &[Share],
+        mem: Option<u64>,
+    ) -> Grant {
         let mut shares = shares.to_vec();
         shares.sort_unstable();
         shares.dedup_by_key(|s| s.account);
-        let (rx, settle) = {
+        let (rx, settle, recheck) = {
             let mut st = self.state.lock();
             let (tx, rx) = oneshot::channel();
             st.queue.push(Waiter {
@@ -582,13 +770,20 @@ impl TokenPool {
                 since: ticket.since,
                 cores,
                 shares,
+                mem,
+                mem_blocked: None,
                 tx,
             });
             let settle = st.settle;
             if settle.is_zero() {
                 dispatch(&self.state, &mut st);
             }
-            (rx, settle)
+            let recheck = st
+                .memory
+                .as_ref()
+                .filter(|_| mem.is_some())
+                .map(|g| g.recheck.max(Duration::from_millis(10)));
+            (rx, settle, recheck)
         };
         let _guard = WaitGuard {
             pool: self,
@@ -601,6 +796,21 @@ impl TokenPool {
                 () = tokio::time::sleep(settle) => {
                     let mut st = self.state.lock();
                     dispatch(&self.state, &mut st);
+                }
+            }
+        }
+        if let Some(every) = recheck {
+            // Free memory changes without pool events.
+            loop {
+                tokio::select! {
+                    g = &mut rx => match g {
+                        Ok(g) => return g,
+                        Err(_) => futures::future::pending::<()>().await,
+                    },
+                    () = tokio::time::sleep(every) => {
+                        let mut st = self.state.lock();
+                        dispatch(&self.state, &mut st);
+                    }
                 }
             }
         }

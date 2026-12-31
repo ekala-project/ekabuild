@@ -1608,6 +1608,7 @@ fn past_run(store: &FakeStore, name: &str, norm: f64) {
         input_bytes: 0,
         speed: 1.0,
         speed_samples: 0,
+        peak_mem: 0,
     });
 }
 

@@ -21,6 +21,7 @@ fn run(drv: &str, pname: &str, family: &str, machine: &str, norm: f64, bytes: u6
         input_bytes: bytes,
         speed: 1.0,
         speed_samples: 0,
+        peak_mem: 0,
     }
 }
 
@@ -94,7 +95,7 @@ fn records_and_reads_by_key() {
     let h = store
         .build_history("d1", "gcc-13", "gcc", "x86_64-linux")
         .unwrap();
-    let norms = |v: &[(f64, String)]| v.iter().map(|(n, _)| *n).collect::<Vec<_>>();
+    let norms = |v: &[(f64, String, u64)]| v.iter().map(|(n, _, _)| *n).collect::<Vec<_>>();
     assert_eq!(norms(&h.drv), vec![120.0, 100.0]);
     assert_eq!(h.drv[0].1, "b1");
     assert_eq!(h.drv[1].1, "local");
@@ -140,4 +141,46 @@ fn history_is_bounded_and_speeds_persist() {
     assert_eq!(speeds[0].samples as usize, PNAME_RUNS + 4);
     assert_eq!(speeds[1].machine, "local");
     assert!(MAX_RUNS > PNAME_RUNS as i64);
+}
+
+/// Store migration v10 (Decision 42 (e)): every run's peak memory, 0 for
+/// rows from before it.
+#[test]
+fn peak_memory_is_stored_and_migrated() {
+    let tmp = ekabuild_store::testutil::TestDir::new().unwrap();
+    let state = tmp.path().join("state");
+    fs::create_dir_all(state.join("db")).unwrap();
+    {
+        let db = Db::open(
+            state.join("db/ekabuild.sqlite"),
+            DbOptions {
+                migrations: vec![&STORE_MIGRATIONS[..8]],
+                ..DbOptions::default()
+            },
+        )
+        .unwrap();
+        db.write(ekabuild_db::Durability::Relaxed, |t| {
+            t.conn().execute(
+                "insert into build_history (drv, pname, family, system, machine, secs, norm, at) \
+                 values ('old', 'hello', 'hello-2', 'x86_64-linux', 'local', 1, 1, 0)",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        db.checkpoint().unwrap();
+    }
+    let store = Store::open(&state, StoreConfig::isolated()).unwrap();
+    assert_eq!(STORE_MIGRATIONS[9].version, 10);
+    assert_eq!(STORE_MIGRATIONS[9].name, "build-history-memory");
+    assert_eq!(version(&store), STORE_MIGRATIONS.last().unwrap().version);
+    let mut r = run("new", "hello", "hello-2", "local", 2.0, 0);
+    r.peak_mem = 3 << 30;
+    store.record_build(&r).unwrap();
+    let h = store
+        .build_history("new", "hello-2", "hello", "x86_64-linux")
+        .unwrap();
+    assert_eq!(h.drv, vec![(2.0, "local".to_owned(), 3 << 30)]);
+    let peaks: Vec<u64> = h.pname.iter().map(|r| r.2).collect();
+    assert_eq!(peaks, vec![3 << 30, 0]);
 }
