@@ -100,7 +100,7 @@ blocks.
 | # | Known difference |
 |---|---|
 | 8 | Error framing: an untrusted `AddBuildLog` or a bad `AddToStore` method consumes its payload, so the stream is recoverable where upstream's is desynchronised. Untrusted `repair` combined with a bad method is recoverable (upstream: fatal). |
-| 10 | `QueryActiveBuilds` (op 48, a Determinate extension, never advertised) from an untrusted client is a recoverable error. |
+| 10 | `QueryActiveBuilds` (op 48, a Determinate extension, advertised only to clients that offer it, concern 450) from an untrusted client is a recoverable error. |
 | 16 | `--stdio --process-ops` is accepted but forwards. `--force-untrusted` to a daemon store needs client protocol ≥ 1.38 (older clients are refused, never trusted). |
 | 29 | A reference cycle served by a *signed* cache could deadlock two substitutions (malicious metadata only). |
 | 53 | (c) Admission is priority, then FIFO (then, between requests, weighted fair share by `-jN`). (a), (b), (d) (Decision 40 (c)) and (e) are fixed. |

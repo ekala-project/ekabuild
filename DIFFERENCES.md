@@ -226,7 +226,7 @@ The largest difference is by design: ekabuildd is not root (Decision 23).
 - **Errors on the wire** (#8, #10):
   - An untrusted `AddBuildLog`, or an `AddToStore` with a bad method, consumes its payload. The
     connection stays usable, where upstream's falls out of sync.
-  - `QueryActiveBuilds` (Determinate's op 48, which ekabuild never advertises) from an untrusted
+  - `QueryActiveBuilds` (Determinate's op 48, advertised only to a client that offers it) from an untrusted
     client is a recoverable error. Its entries carry extra keys (`sandbox`, `cgroup`, CPU and
     memory figures) (#89, #97).
   - Operation errors (`STDERR_ERROR`) have upstream's text without its ANSI magenta around
