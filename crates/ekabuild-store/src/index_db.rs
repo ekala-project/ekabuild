@@ -217,6 +217,12 @@ pub const STORE_MIGRATIONS: &[Migration] = &[
         name: "write-behind",
         step: MigrationStep::Sql(crate::writebehind::WRITE_BEHIND_SCHEMA),
     },
+    Migration {
+        domain: STORE_DOMAIN,
+        version: 8,
+        name: "root-hashes",
+        step: MigrationStep::Sql(crate::root_hash_db::ROOT_HASHES_SCHEMA),
+    },
 ];
 
 /// Inserts object rows on `conn` (insert-or-ignore), e.g. inside a write

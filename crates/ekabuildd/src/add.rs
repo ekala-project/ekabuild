@@ -1111,7 +1111,9 @@ pub(crate) enum TreeAdded {
 ///
 /// An unchanged tree under a known name costs a cache lookup and a DB
 /// read: the path is computed from the cached hash and found valid
-/// before any object is touched. Blocking.
+/// before any object is touched (also after a restart: the cache's
+/// persistent tier, concern 204). A new tree is staged while it is hashed
+/// (concern 213). Blocking.
 pub(crate) fn add_tree(
     daemon: &Daemon,
     roots: &TempRootSession,
@@ -1166,7 +1168,32 @@ pub(crate) fn add_tree(
         Err(missing) => return Ok(TreeAdded::Missing(missing)),
     };
     let checked = t.elapsed();
-    let nar = store.root_nar_digest(root).map_err(op_err)?;
+    // A tree no registered path has (a new tree, the common case after a
+    // `TreesPush`) whose narHash is not cached is staged while it is hashed,
+    // under a temporary name, then published under the path computed from
+    // that hash: one render instead of two (concern 213). A tree the store
+    // already has is likely valid under this name: it is hashed first, so
+    // nothing is written for a re-add.
+    let mut prestaged = None;
+    let nar = match store.cached_root_nar(root) {
+        Some(nar) => nar,
+        None if write_behind(daemon) && !store.root_is_registered(root) => {
+            crate::autogc::auto_gc_sync(daemon);
+            match store.stage_tree_hashing(root, &daemon.store_dir_path) {
+                Ok((stage, nar)) => {
+                    prestaged = Some(stage);
+                    nar
+                }
+                // Staging failed (e.g. the store dir is unusable): hash it
+                // alone, and the usual add reports the problem.
+                Err(e) => {
+                    tracing::debug!("add_tree '{name}': staging while hashing failed: {e}");
+                    store.root_nar_digest(root).map_err(op_err)?
+                }
+            }
+        }
+        None => store.root_nar_digest(root).map_err(op_err)?,
+    };
     let hash = content_hash(store, root, &nar.hash, method, algo, name)?;
     let hashed = t.elapsed();
     let mut info = ca_info(daemon, name, method, hash, req.references.clone())?;
@@ -1179,13 +1206,29 @@ pub(crate) fn add_tree(
     if let Some(v) = valid(&info)? {
         return Ok(TreeAdded::Valid(v));
     }
-    crate::autogc::auto_gc_sync(daemon);
+    if prestaged.is_none() {
+        crate::autogc::auto_gc_sync(daemon);
+    }
     check_references(daemon, &info)?;
     info.info.nar_hash = nar.hash.clone();
     info.info.nar_size = nar.size;
     // The same registration as an ingested add (write-behind unless
-    // `fsync-store-paths`): staging reads every object again.
-    let added = finish_add(daemon, &info, tree.into_ingested(nar), optimise)?;
+    // `fsync-store-paths`), from the tree staged above if there is one;
+    // otherwise staging reads every object again.
+    let prestaged = match prestaged {
+        Some(stage) => stage
+            .name(&info.path)
+            .map_err(|e| store_err(daemon, &info.path, e))?,
+        None => None,
+    };
+    let added = finish_add_staged(
+        daemon,
+        &info,
+        tree.into_ingested(nar),
+        optimise,
+        None,
+        prestaged,
+    )?;
     tracing::debug!(
         "add_tree '{name}': objects checked {:.0} ms, hashed {:.0} ms, added {:.0} ms",
         checked.as_secs_f64() * 1e3,
@@ -1329,7 +1372,7 @@ pub(crate) fn finish_add(
     ing: IngestedNar,
     optimise: bool,
 ) -> Result<ValidPathInfo, OpError> {
-    finish_add_text(daemon, info, ing, optimise, None)
+    finish_add_staged(daemon, info, ing, optimise, None, None)
 }
 
 /// [`finish_add`], with the text of a `.drv` if the caller kept it.
@@ -1339,6 +1382,21 @@ fn finish_add_text(
     ing: IngestedNar,
     optimise: bool,
     drv_text: Option<Vec<u8>>,
+) -> Result<ValidPathInfo, OpError> {
+    finish_add_staged(daemon, info, ing, optimise, drv_text, None)
+}
+
+/// [`finish_add_text`], with the tree already staged for `info.path` if the
+/// caller staged it while hashing ([`add_tree`], concern 213). A stage is
+/// only used by a write-behind add; otherwise it is dropped (removed) and
+/// the path is staged again.
+fn finish_add_staged(
+    daemon: &Daemon,
+    info: &ValidPathInfo,
+    ing: IngestedNar,
+    optimise: bool,
+    drv_text: Option<Vec<u8>>,
+    prestaged: Option<ekabuild_store::DeferredStage>,
 ) -> Result<ValidPathInfo, OpError> {
     let path = &info.path;
     let p = daemon.print(path);
@@ -1363,7 +1421,11 @@ fn finish_add_text(
     // Write-behind (`ekabuild_store::writebehind`): the add is
     // crash-consistent when it returns and durable after the flusher's
     // next window; `fsync-store-paths` makes it durable first.
-    let staged = if wb { stage()? } else { None };
+    let staged = match prestaged {
+        Some(st) if wb => Some(st),
+        _ if wb => stage()?,
+        _ => None,
+    };
     let ticket = if wb {
         // One step when nothing is in the way (the common case).
         let ing = match staged {

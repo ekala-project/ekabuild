@@ -110,5 +110,10 @@ The CAS is a **second copy** of the store's content, kept so closures and paths 
   - `realisations`
   - `schema_migrations`
   - The object-index tables are added by ekabuild-store in phase 2 as a migration.
+  - ekabuild-store's later migrations (`STORE_MIGRATIONS`) add, among others, v8 `root_hashes`:
+    the persistent `(root → hash)` cache (concern 204). Key `(root_digest, root_kind, root_size,
+    root_executable, method nar/git, algo)`; `hash`, `nar_size` (nar only), a BLAKE3 row
+    `checksum`. A partial index `paths_root` on `paths(root_digest)`, and triggers that delete a
+    root's rows when the last `paths` row with that root is deleted or changes its root.
 - **Concurrency:** one writer thread with group commit (a batch per transaction; durability set per batch), WAL, `temp_store=memory`, and a reader connection pool. WAL checkpoints run on their own connection and thread (`PASSIVE`, requested every 16 commits), not inside the writer's `COMMIT` as `wal_autocheckpoint` would (a few ms every ~60 small commits that every queued write waited for; concern 203). With the power-loss hook (`sync_log`) the writer still checkpoints itself, noting the WAL first.
 - **`nixdb` (read-only).** Opens Nix's `db.sqlite` with `mode=ro` and the same VFS Nix uses (never `immutable=1`), using short read transactions. It iterates `ValidPaths`/`Refs`/`DerivationOutputs`/`Realisations`. Import copies metadata only; content is ingested from the filesystem by ekabuild-store.

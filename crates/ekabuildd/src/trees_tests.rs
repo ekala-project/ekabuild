@@ -344,6 +344,72 @@ async fn daemon_trusts_nothing_but_the_root() {
     assert!(matches!(&res, TreeAddResult::Failed(m) if m.contains("not a regular file")));
 }
 
+/// Concern 204: after a restart an unchanged tree's re-add is answered
+/// from the persistent `(root → narHash)` tier, with no render; concern
+/// 213: a new tree is staged while it is hashed and lands as `AddToStore`'s
+/// path, leaving no staging directory behind.
+#[test]
+fn restart_keeps_the_root_hash_and_new_trees_stage_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, root, nar) = materialise(&source(0));
+    let name = "source";
+    let r = req(
+        name,
+        ContentAddressMethod::NixArchive,
+        HashAlgo::Sha256,
+        &root,
+    );
+    let want = {
+        let d = daemon(dir.path(), "ekabuild-trees");
+        let want = via_add_to_store(&d, &nar, name, r.method, r.algo);
+        d.store.flush_write_behind().unwrap();
+        want
+    };
+    let d = daemon(dir.path(), "ekabuild-trees");
+    let roots: crate::add::Roots = Arc::new(d.temp_roots.session("t"));
+    assert_eq!(d.store.root_hash_stats().entries, 0);
+    let crate::add::TreeAdded::Valid(info) = crate::add::add_tree(&d, &roots, &r, false).unwrap()
+    else {
+        panic!("not valid")
+    };
+    assert_eq!(info.path, want.path);
+    let st = d.store.root_hash_stats();
+    assert_eq!(st.db_hits, 1, "{st:?}");
+
+    // A new tree whose objects are in the CAS but that no path has: staged
+    // while hashed, then published under the computed path.
+    let (_, root2, nar2) = materialise(&source(7));
+    let ing = d.store.ingest_nar(&nar2[..], None).unwrap();
+    assert_eq!(ing.root(), &root2);
+    assert!(!d.store.root_is_registered(&root2));
+    let r2 = req(
+        "bumped",
+        ContentAddressMethod::NixArchive,
+        HashAlgo::Sha256,
+        &root2,
+    );
+    let added = crate::add::add_tree(&d, &roots, &r2, false).unwrap();
+    drop(ing);
+    let crate::add::TreeAdded::Valid(info2) = added else {
+        panic!("objects missing")
+    };
+    let want2 = via_add_to_store(&d, &nar2, "bumped", r2.method, r2.algo);
+    assert_eq!(info2.path, want2.path);
+    assert_eq!(info2.info.nar_hash, Hash::compute(HashAlgo::Sha256, &nar2));
+    let on_disk = d.store_dir_path.join(info2.path.base_name());
+    assert_eq!(
+        std::fs::read(on_disk.join("src/lib/b.nix")).unwrap(),
+        pseudo(700, 2 + 7000)
+    );
+    let leftovers: Vec<_> = std::fs::read_dir(&d.store_dir_path)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().starts_with("tmp-"))
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+    assert!(d.store.root_is_registered(&root2));
+}
+
 #[tokio::test]
 async fn feature_is_off_by_default() {
     let dir = tempfile::tempdir().unwrap();

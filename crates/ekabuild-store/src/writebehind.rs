@@ -167,6 +167,75 @@ pub struct DeferredStage {
     root_is_dir: Vec<bool>,
 }
 
+/// A tree staged while its NAR was hashed, before its store path is known
+/// ([`Store::stage_tree_hashing`], concern 213); dropping it removes it.
+/// [`name`](Self::name) turns it into a [`DeferredStage`] for the path
+/// computed from that hash.
+#[derive(Debug)]
+pub struct UnnamedStage {
+    tmp: crate::tmpdir::StoreTmpDir,
+    store_dir: PathBuf,
+    root: ekacas::Node,
+}
+
+/// The name of an [`UnnamedStage`]'s tree in its private staging directory.
+const UNNAMED: &str = "tree";
+
+impl UnnamedStage {
+    /// Gives the staged tree the name of `path` (a rename inside the
+    /// private staging directory), for
+    /// [`Store::commit_deferred`]. `None` if `path` is already in the store
+    /// dir (the staged tree is removed; use the two-step path then).
+    pub fn name(self, path: &StorePath) -> Result<Option<DeferredStage>, StoreError> {
+        match rustix::fs::statat(
+            self.tmp.store_fd(),
+            path.base_name(),
+            rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
+        ) {
+            Err(rustix::io::Errno::NOENT) => {}
+            _ => return Ok(None),
+        }
+        rustix::fs::renameat(self.tmp.fd(), UNNAMED, self.tmp.fd(), path.base_name())
+            .map_err(|e| StoreError::io("rename", "staged tree")(e.into()))?;
+        let root_is_dir = matches!(self.root, ekacas::Node::Directory { .. });
+        Ok(Some(DeferredStage {
+            tmp: self.tmp,
+            store_dir: self.store_dir,
+            todo: vec![(path.clone(), self.root)],
+            root_is_dir: vec![root_is_dir],
+        }))
+    }
+}
+
+impl Store {
+    /// Stages the tree `root` from the CAS in a private staging directory
+    /// of `store_dir` **while** rendering its NAR into SHA-256, from the
+    /// same verified reads: one pass where computing the narHash and then
+    /// staging took two (concern 213, a tree upload by root). The narHash
+    /// is also noted in the `(root → narHash)` cache. Nothing is synced (a
+    /// deferred add leaves that to the write-behind flusher).
+    pub fn stage_tree_hashing(
+        &self,
+        root: &ekacas::Node,
+        store_dir: &Path,
+    ) -> Result<(UnnamedStage, NarDigest), StoreError> {
+        self.check_writable_store_dir(store_dir)?;
+        self.sweep_staging_once(store_dir);
+        let tmp = crate::tmpdir::StoreTmpDir::new(store_dir)
+            .map_err(StoreError::io("create a staging directory in", store_dir))?;
+        let (_, nar) = self.stage_render_path(UNNAMED.as_bytes(), root, tmp.fd())?;
+        self.note_root_nar(root, &nar);
+        Ok((
+            UnnamedStage {
+                tmp,
+                store_dir: store_dir.to_path_buf(),
+                root: root.clone(),
+            },
+            nar,
+        ))
+    }
+}
+
 /// One completed deferred add waiting for the flusher.
 #[derive(Debug, Clone)]
 struct Ready {
