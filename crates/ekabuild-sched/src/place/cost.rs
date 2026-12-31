@@ -70,6 +70,13 @@ pub struct PlaceConfig {
     /// [`RemoteExecutor::substitutes`]: crate::executor::RemoteExecutor::substitutes
     /// [`StageSource::SelfSubstitute`]: super::StageSource::SelfSubstitute
     pub defer_substitution: bool,
+    /// `remote-query-missing-threshold` (`docs/m5-design.md` §3.1): for
+    /// input closures larger than this many NAR bytes, machines that
+    /// substitute (`builders-use-substitutes`) are asked `QueryMissing`;
+    /// what they would substitute is fetched by them
+    /// ([`StageSource::SelfSubstitute`](super::StageSource::SelfSubstitute))
+    /// and costed at its download size ([`CostInput::subst_bytes`]).
+    pub query_missing_threshold: u64,
 }
 
 /// `keep-intermediates` (`docs/m5-design.md` §4.2).
@@ -148,6 +155,7 @@ impl Default for PlaceConfig {
             hedge: super::hedge::HedgeConfig::default(),
             late_binding: false,
             defer_substitution: false,
+            query_missing_threshold: 256 << 20,
         }
     }
 }
@@ -245,6 +253,11 @@ pub struct CostInput {
     /// each at its own pair's throughput `bw(e'→e)` (`docs/m6-design.md`
     /// §4.1): home's uplink does not bound them.
     pub peer_secs: f64,
+    /// Bytes the executor downloads from its own substituters for the
+    /// missing inputs its `QueryMissing` said it would substitute
+    /// (`downloadSize` share), at [`ExecStats::bw_in`] (no `bw(cache→e)`
+    /// is learnt): not over home's link, and not in `missing_bytes`.
+    pub subst_bytes: f64,
     /// M6c (`docs/m6-design.md` §5): the chunk-sample estimate of the CAS
     /// bytes (stored, so already compressed) that come over home's link
     /// for the missing inputs that have samples. When set, those inputs
@@ -293,7 +306,11 @@ pub fn cost(i: &CostInput, cfg: &PlaceConfig) -> Cost {
         i.earliest_end.max(0.0) + i.queued_work.max(0.0) / f64::from(i.slots.max(1))
     };
     let cas = i.missing_cas_bytes.unwrap_or(0.0).max(0.0);
-    let s = if i.missing_paths <= 0.0 && i.missing_bytes <= 0.0 && i.peer_secs <= 0.0 && cas <= 0.0
+    let s = if i.missing_paths <= 0.0
+        && i.missing_bytes <= 0.0
+        && i.peer_secs <= 0.0
+        && cas <= 0.0
+        && i.subst_bytes <= 0.0
     {
         0.0
     } else {
@@ -302,7 +319,7 @@ pub fn cost(i: &CostInput, cfg: &PlaceConfig) -> Cost {
             + cas;
         i.stats.c_fixed
             + i.missing_paths.max(0.0) * i.stats.c_path
-            + bytes / i.stats.bw_in.max(1.0)
+            + (bytes + i.subst_bytes.max(0.0)) / i.stats.bw_in.max(1.0)
             + i.peer_secs.max(0.0)
     };
     let r = i.est.max(0.0) / i.speed.max(1e-3) * i.crowding.max(1.0);
@@ -499,6 +516,7 @@ mod tests {
             missing_paths: 0.0,
             missing_bytes: 0.0,
             peer_secs: 0.0,
+            subst_bytes: 0.0,
             missing_cas_bytes: None,
             stats: ExecStats::default(),
             est: 60.0,

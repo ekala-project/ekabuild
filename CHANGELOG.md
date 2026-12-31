@@ -123,6 +123,10 @@ C++ daemon give identical outputs apart from upstream's own non-determinism.
   #13475): an input only a remote job needs is substituted by the machine itself
   (`builders-use-substitutes`), not first at home; home falls back to substituting it when the
   job runs elsewhere or the machine cannot get it (m5-design WP10, concern 310).
+- **`QueryMissing` for large closures** (`remote-query-missing-threshold`, default 256 MiB):
+  machines with `builders-use-substitutes` are asked what they would substitute; that is
+  costed at its download size and substituted by the machine instead of shipped from home
+  (m5-design §3.1, concern 311).
 
 ### Peers and leases
 

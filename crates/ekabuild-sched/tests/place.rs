@@ -105,6 +105,8 @@ struct FakeRemote {
     cache: Mutex<BTreeSet<StorePath>>,
     /// What it substituted itself.
     self_substituted: Mutex<Vec<StorePath>>,
+    /// Paths asked about with `QueryMissing`.
+    missing_asked: AtomicUsize,
 }
 
 impl FakeRemote {
@@ -168,6 +170,7 @@ impl FakeRemote {
             subst: std::sync::atomic::AtomicBool::new(false),
             cache: Mutex::new(BTreeSet::new()),
             self_substituted: Mutex::new(Vec::new()),
+            missing_asked: AtomicUsize::new(0),
         })
     }
 
@@ -426,6 +429,22 @@ impl RemoteExecutor for FakeRemote {
 
     fn substitutes(&self) -> bool {
         self.subst.load(Ordering::SeqCst)
+    }
+
+    fn query_missing(
+        &self,
+        paths: Vec<StorePath>,
+    ) -> BoxFuture<'static, Result<Option<ekabuild_sched::executor::RemoteMissing>, Lost>> {
+        self.missing_asked.fetch_add(paths.len(), Ordering::SeqCst);
+        let cache = self.cache.lock();
+        let will: BTreeSet<StorePath> = paths.into_iter().filter(|p| cache.contains(p)).collect();
+        let nar = 1_000_000_000 * will.len() as u64;
+        futures::future::ready(Ok(Some(ekabuild_sched::executor::RemoteMissing {
+            will_substitute: will,
+            download_size: nar / 4,
+            nar_size: nar,
+        })))
+        .boxed()
     }
 }
 
@@ -1347,6 +1366,54 @@ async fn deferred_inputs_of_a_local_job_are_substituted_at_home() {
     assert_eq!(inputs_substituted(&subst), vec![src.clone()]);
     assert_eq!(f.remotes[0].built("x"), 0);
     assert!(f.remotes[0].self_substituted.lock().is_empty());
+}
+
+/// `remote-query-missing-threshold` (`docs/m5-design.md` §3.1): a 1 GB
+/// input closure (over the 256 MiB threshold) that one machine can
+/// substitute itself (a quarter of the bytes to download) goes there, and
+/// that machine substitutes it instead of home shipping it.
+#[tokio::test(start_paused = true)]
+async fn query_missing_feeds_the_ship_cost() {
+    let store = Arc::new(FakeStore::default());
+    let big = source(&store, "big", 1_000_000_000);
+    let r1 = FakeRemote::new("r1", 1, 1.0);
+    let r2 = FakeRemote::new("r2", 1, 1.0);
+    r2.subst.store(true, Ordering::SeqCst);
+    r2.cache.lock().insert(big.clone());
+    let f = Fleet::new(1, vec![r1, r2], store);
+    let x = f.store.drv("x", &[], &[&big]);
+    assert_eq!(f.build(&[&x], no_local()).await, vec![BUILT]);
+    let (r1, r2) = (&f.remotes[0], &f.remotes[1]);
+    assert_eq!(r2.built("x"), 1);
+    assert_eq!(
+        r1.missing_asked.load(Ordering::SeqCst),
+        0,
+        "r1 does not substitute"
+    );
+    assert_eq!(r2.missing_asked.load(Ordering::SeqCst), 1);
+    assert_eq!(*r2.self_substituted.lock(), vec![big.clone()]);
+    assert_eq!(r2.staged_bytes.load(Ordering::SeqCst), 0);
+    let d = f.sched.executors().decisions();
+    let line = d.last().unwrap().to_string();
+    assert!(line.contains(" -> r2 "), "{line}");
+}
+
+/// Below the threshold, `QueryMissing` is not asked and home ships the
+/// inputs (M5's behaviour).
+#[tokio::test(start_paused = true)]
+async fn small_closures_are_not_queried() {
+    let store = Arc::new(FakeStore::default());
+    let small = source(&store, "small", 1_000_000);
+    let r1 = FakeRemote::new("r1", 1, 1.0);
+    r1.subst.store(true, Ordering::SeqCst);
+    r1.cache.lock().insert(small.clone());
+    let f = Fleet::new(1, vec![r1], store);
+    let x = f.store.drv("x", &[], &[&small]);
+    assert_eq!(f.build(&[&x], no_local()).await, vec![BUILT]);
+    let r1 = &f.remotes[0];
+    assert_eq!(r1.missing_asked.load(Ordering::SeqCst), 0);
+    assert!(r1.self_substituted.lock().is_empty());
+    assert_eq!(r1.staged_bytes.load(Ordering::SeqCst), 1_000_000);
 }
 
 fn history_cfg() -> PlaceConfig {

@@ -567,6 +567,18 @@ pub trait RemoteExecutor: Send + Sync {
     /// The transfer calibration for the cost model.
     fn stats(&self) -> ExecStats;
 
+    /// `QueryMissing` of `paths` on the remote
+    /// (`remote-query-missing-threshold`, `docs/m5-design.md` §3.1): what
+    /// it would substitute and the download size. `None` (the default)
+    /// when the remote cannot say (no `QueryMissing`: `ssh://`).
+    fn query_missing(
+        &self,
+        paths: Vec<StorePath>,
+    ) -> BoxFuture<'static, Result<Option<RemoteMissing>, Lost>> {
+        let _ = paths;
+        Box::pin(async { Ok(None) })
+    }
+
     /// Whether the remote substitutes [`StageSource::SelfSubstitute`]
     /// paths itself (`builders-use-substitutes`): only then may a job's
     /// inputs be left unsubstituted at home for it
@@ -623,6 +635,17 @@ pub trait RemoteExecutor: Send + Sync {
     fn cancel_reservation(&self, token: ReservationToken) {
         let _ = token;
     }
+}
+
+/// What a remote's `QueryMissing` says about a job's inputs
+/// (`nix:src/libstore/misc.cc` `Store::queryMissing`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RemoteMissing {
+    /// `willSubstitute`: what its substituters have.
+    pub will_substitute: BTreeSet<StorePath>,
+    /// `downloadSize` and `narSize` of those.
+    pub download_size: u64,
+    pub nar_size: u64,
 }
 
 /// A slot reservation granted by a remote (`ekabuild-reserve-1`).

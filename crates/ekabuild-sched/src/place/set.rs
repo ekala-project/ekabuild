@@ -108,6 +108,7 @@ struct Ship {
     paths: f64,
     bytes: f64,
     peer_secs: f64,
+    subst: f64,
     cas: Option<f64>,
     stats: ExecStats,
     chunk_bytes: Option<f64>,
@@ -119,6 +120,7 @@ impl CostInput {
             missing_paths: s.paths,
             missing_bytes: s.bytes,
             peer_secs: s.peer_secs,
+            subst_bytes: s.subst,
             missing_cas_bytes: s.cas,
             stats: s.stats,
             ..self
@@ -553,6 +555,100 @@ impl ExecutorSet {
         }
     }
 
+    /// Whether remote `i` substitutes `p` itself: it substitutes, and its
+    /// last `QueryMissing` (within the inventory TTL) said it would
+    /// (`remote-query-missing-threshold`).
+    fn self_substitutes(&self, i: usize, p: &StorePath, now: Instant) -> bool {
+        if !self.substitutes(i) {
+            return false;
+        }
+        let m = self.m(i);
+        let ttl = inventory_ttl_for(&m.exec.id(), self.config.inventory_ttl);
+        m.exec
+            .remote()
+            .is_some_and(|r| r.inventory().substitutable(p, ttl, now))
+    }
+
+    /// `QueryMissing` on each remote candidate that substitutes itself,
+    /// for a job whose input closure is larger than
+    /// `remote-query-missing-threshold` (`docs/m5-design.md` §3.1): its
+    /// `willSubstitute` and `downloadSize` feed `S`, and the staging plan
+    /// lets the machine substitute those paths. Paths asked within the
+    /// inventory TTL are not asked again; paths known present are not
+    /// asked.
+    pub(crate) async fn query_missing(&self, job: &PlaceJob<'_>, cands: &[usize]) {
+        let total: u64 = job
+            .shape
+            .input_closure
+            .iter()
+            .map(|p| self.size_of(job, p))
+            .sum();
+        if total <= self.config.query_missing_threshold {
+            return;
+        }
+        let now = Instant::now();
+        let mut asks = Vec::new();
+        for &i in cands {
+            if !self.substitutes(i) {
+                continue;
+            }
+            let m = self.m(i);
+            let Some(r) = m.exec.remote() else {
+                continue;
+            };
+            let ttl = inventory_ttl_for(&m.exec.id(), self.config.inventory_ttl);
+            let absent: Vec<&StorePath> = job
+                .shape
+                .input_closure
+                .iter()
+                .filter(|p| self.present_on(i, p, now) != Presence::Present)
+                .collect();
+            let ask = r.inventory().missing_to_ask(absent, ttl, now);
+            if ask.is_empty() {
+                continue;
+            }
+            let fut = r.query_missing(ask.clone());
+            asks.push(async move { (i, ask, fut.await) });
+        }
+        for (i, ask, res) in futures::future::join_all(asks).await {
+            let r = self.m(i);
+            let Some(rem) = r.exec.remote() else {
+                continue;
+            };
+            match res {
+                Ok(Some(q)) => {
+                    tracing::debug!(
+                        target: "ekabuild::place",
+                        "query-missing {} on {}: {} of {} substitutable, {} bytes to download",
+                        job.drv,
+                        r.exec.id().0,
+                        q.will_substitute.len(),
+                        ask.len(),
+                        q.download_size
+                    );
+                    rem.inventory().record_missing(
+                        &ask,
+                        &q.will_substitute,
+                        q.download_size,
+                        q.nar_size,
+                        Instant::now(),
+                    );
+                }
+                // Cannot say: asked anyway, so not every tick.
+                Ok(None) => {
+                    rem.inventory()
+                        .record_missing(&ask, &BTreeSet::new(), 0, 0, Instant::now())
+                }
+                Err(l) => tracing::debug!(
+                    target: "ekabuild::place",
+                    "query-missing on {}: {}",
+                    r.exec.id().0,
+                    l.reason
+                ),
+            }
+        }
+    }
+
     /// Probe the unknown closure paths on each remote candidate (one
     /// `QueryValidPaths` per executor).
     pub(crate) async fn probe(&self, cands: &[usize], closure: &[StorePath]) {
@@ -611,6 +707,12 @@ impl ExecutorSet {
         let m = &self.m(i);
         let stats = m.exec.remote().map(|r| r.stats()).unwrap_or_default();
         let mut n = 0.0;
+        // Download bytes of what the machine substitutes itself.
+        let mut subst = 0.0;
+        let ratio = m
+            .exec
+            .remote()
+            .map_or(1.0, |r| r.inventory().download_ratio());
         // (path, weight, NAR bytes, direct source)
         let mut missing: Vec<(&StorePath, f64, f64, Option<usize>)> = Vec::new();
         for p in job.shape.input_closure.iter() {
@@ -623,6 +725,10 @@ impl ExecutorSet {
                 continue;
             }
             n += w;
+            if self.self_substitutes(i, p, now) {
+                subst += w * self.size_of(job, p) as f64 * ratio;
+                continue;
+            }
             let src = match self.source_for(job, i, p) {
                 StageSource::Peer(e) => self.index_of(&e),
                 _ => None,
@@ -717,6 +823,7 @@ impl ExecutorSet {
             paths: n,
             bytes,
             peer_secs,
+            subst,
             cas: use_samples.then_some(cas),
             stats,
             chunk_bytes,
@@ -775,6 +882,7 @@ impl ExecutorSet {
                 paths: (job.home_missing.len() + job.deferred.len()) as f64,
                 bytes: bytes as f64,
                 peer_secs: 0.0,
+                subst: 0.0,
                 cas: None,
                 stats: ExecStats::default(),
                 chunk_bytes: (job.home_missing.is_empty() && job.deferred.is_empty())
@@ -808,6 +916,7 @@ impl ExecutorSet {
             missing_paths: 0.0,
             missing_bytes: 0.0,
             peer_secs: 0.0,
+            subst_bytes: 0.0,
             missing_cas_bytes: None,
             stats: ExecStats::default(),
             est: job
@@ -1100,7 +1209,7 @@ impl ExecutorSet {
     /// ekabuildd peers ([`StageSource::Peer`], preferring a usable holder
     /// that is a peer), relayed through home otherwise.
     fn source_for(&self, job: &PlaceJob<'_>, i: usize, p: &StorePath) -> StageSource {
-        if job.deferred.contains(p) {
+        if job.deferred.contains(p) || self.self_substitutes(i, p, Instant::now()) {
             return StageSource::SelfSubstitute;
         }
         if !job.home_missing.contains(p) {

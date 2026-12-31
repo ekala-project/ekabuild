@@ -623,6 +623,15 @@ impl RemoteMachine {
         self.0.peer.info().map(|i| (*i).clone())
     }
 
+    /// `QueryMissing` of `paths` on the remote (what it would substitute);
+    /// `None` if it cannot say (serve protocol).
+    pub async fn query_missing(
+        &self,
+        paths: Vec<StorePath>,
+    ) -> Result<Option<ekabuild_sched::executor::RemoteMissing>, Lost> {
+        Arc::clone(&self.0).query_missing(paths).await
+    }
+
     /// `Ping` (`ekabuild-peer-1`): the remote's load; `None` if it does
     /// not have the feature.
     pub async fn ping(&self) -> Result<Option<ekabuild_wire::peer::PeerLoad>, Lost> {
@@ -834,6 +843,47 @@ impl Core {
             }
             Ok(Err(e)) => Err(self.lost(LostAt::Connect, Some(&conn), "querying", e)),
             Err(_) => Err(self.lost(LostAt::Connect, Some(&conn), "querying", "timed out")),
+        }
+    }
+
+    /// `QueryMissing` on the control connection
+    /// (`remote-query-missing-threshold`, `docs/m5-design.md` §3.1):
+    /// what the remote would substitute of `paths`. `None` over the serve
+    /// protocol (it has no `QueryMissing`) and from daemons older than 1.19.
+    async fn query_missing(
+        self: Arc<Self>,
+        paths: Vec<StorePath>,
+    ) -> Result<Option<ekabuild_sched::executor::RemoteMissing>, Lost> {
+        if paths.is_empty() {
+            return Ok(None);
+        }
+        let mut conn = self.control.get().await?;
+        let r = match &mut conn.client {
+            Client::Worker(c) if c.version().at_least(1, 19) => {
+                let want: Vec<ekabuild_core::DerivedPath> = paths
+                    .iter()
+                    .cloned()
+                    .map(ekabuild_core::DerivedPath::Opaque)
+                    .collect();
+                Some(tokio::time::timeout(self.settings.op_timeout, c.query_missing(&want)).await)
+            }
+            _ => None,
+        };
+        match r {
+            None => {
+                conn.release();
+                Ok(None)
+            }
+            Some(Ok(Ok(m))) => {
+                conn.release();
+                Ok(Some(ekabuild_sched::executor::RemoteMissing {
+                    will_substitute: m.will_substitute,
+                    download_size: m.download_size,
+                    nar_size: m.nar_size,
+                }))
+            }
+            Some(Ok(Err(e))) => Err(self.lost(LostAt::Connect, Some(&conn), "querying", e)),
+            Some(Err(_)) => Err(self.lost(LostAt::Connect, Some(&conn), "querying", "timed out")),
         }
     }
 
@@ -1293,6 +1343,19 @@ macro_rules! remote_executor_impl {
 
             fn substitutes(&self) -> bool {
                 self.machine.0.settings.use_substitutes
+            }
+
+            fn query_missing(
+                &self,
+                paths: Vec<ekabuild_core::StorePath>,
+            ) -> futures::future::BoxFuture<
+                'static,
+                Result<
+                    Option<ekabuild_sched::executor::RemoteMissing>,
+                    ekabuild_sched::executor::Lost,
+                >,
+            > {
+                Box::pin(std::sync::Arc::clone(&self.machine.0).query_missing(paths))
             }
 
             fn bw_from(&self, source: &ekabuild_sched::executor::ExecutorId) -> Option<f64> {

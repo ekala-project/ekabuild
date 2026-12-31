@@ -242,6 +242,14 @@ struct InvState {
     /// Entries observed before this instant are unknown (invalidation
     /// without purging).
     valid_since: Option<Instant>,
+    /// Paths the remote's `QueryMissing` said it would substitute, and
+    /// when (`remote-query-missing-threshold`).
+    substitutable: HashMap<[u8; 20], Instant>,
+    /// When each path was last asked about with `QueryMissing`.
+    missing_asked: HashMap<[u8; 20], Instant>,
+    /// `downloadSize / narSize` of its last `QueryMissing` that would
+    /// substitute something.
+    download_ratio: Option<f64>,
 }
 
 /// One executor's inventory. Nothing here is trusted for correctness:
@@ -323,6 +331,66 @@ impl PathInventory {
     /// becomes unknown, without purging it.
     pub fn invalidate(&self, now: Instant) {
         self.state.write().valid_since = Some(now);
+    }
+
+    /// The answer of a `QueryMissing` of `asked`: the remote would
+    /// substitute `will` (`download` bytes to fetch for `nar` NAR bytes).
+    pub fn record_missing(
+        &self,
+        asked: &[StorePath],
+        will: &BTreeSet<StorePath>,
+        download: u64,
+        nar: u64,
+        now: Instant,
+    ) {
+        let mut st = self.state.write();
+        for p in asked {
+            let k = p.hash_bytes();
+            st.missing_asked.insert(k, now);
+            if will.contains(p) {
+                st.substitutable.insert(k, now);
+            } else {
+                st.substitutable.remove(&k);
+            }
+        }
+        if nar > 0 && !will.is_empty() {
+            st.download_ratio = Some((download as f64 / nar as f64).clamp(0.0, 1.0));
+        }
+    }
+
+    /// Whether the remote's last `QueryMissing` (within `ttl`, after the
+    /// last invalidation) said it would substitute `path`.
+    pub fn substitutable(&self, path: &StorePath, ttl: Duration, now: Instant) -> bool {
+        let st = self.state.read();
+        st.substitutable.get(&path.hash_bytes()).is_some_and(|at| {
+            st.valid_since.is_none_or(|v| *at >= v) && now.saturating_duration_since(*at) <= ttl
+        })
+    }
+
+    /// Paths of `paths` not asked about with `QueryMissing` within `ttl`.
+    pub fn missing_to_ask<'a>(
+        &self,
+        paths: impl IntoIterator<Item = &'a StorePath>,
+        ttl: Duration,
+        now: Instant,
+    ) -> Vec<StorePath> {
+        let st = self.state.read();
+        paths
+            .into_iter()
+            .filter(|p| {
+                st.missing_asked.get(&p.hash_bytes()).is_none_or(|at| {
+                    st.valid_since.is_some_and(|v| *at < v)
+                        || now.saturating_duration_since(*at) > ttl
+                })
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Download bytes per NAR byte of what the remote substitutes (from
+    /// its last `QueryMissing`; 1 before any).
+    pub fn download_ratio(&self) -> f64 {
+        self.state.read().download_ratio.unwrap_or(1.0)
     }
 
     /// Paths of `paths` that are unknown or stale and should be probed.

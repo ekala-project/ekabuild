@@ -2238,9 +2238,6 @@ async fn build_node(
                 }
                 break 'admit (0, local_pool.acquire_nested(p.cores));
             }
-            if multi {
-                set.probe(&cands, &shape.input_closure).await;
-            }
             let pj = PlaceJob {
                 drv: &shown,
                 shape: &shape,
@@ -2250,6 +2247,10 @@ async fn build_node(
                 seq: ticket.seq(),
                 waiting_in: None,
             };
+            if multi {
+                set.probe(&cands, &shape.input_closure).await;
+                set.query_missing(&pj, &cands).await;
+            }
             let mut idx = set.decide(&pj, &cands, true);
             // Late binding (`peer-reservations`, M7d): reserve on the best
             // two near-tied machines and run where the first grant comes
