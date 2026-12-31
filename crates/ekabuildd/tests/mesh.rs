@@ -946,6 +946,10 @@ fn wait_log(p: &Peer, needles: &[&str], what: &str) {
 /// `InventoryWatch`; when an input appears on C, the pushed delta reaches
 /// A, and the build that needs it is placed on C, which holds it, not on
 /// B. Staging and copy-back go by CAS although A is not trusted there.
+///
+/// The warm-up build needs a feature only B is listed with, so C's store
+/// stays empty until the input appears and C's first delta is the input's
+/// (concern 370: a warm-up on C made the wait match C's older deltas).
 #[tokio::test(flavor = "multi_thread")]
 async fn build_placed_on_the_peer_holding_its_input() {
     if std::env::var_os("EKABUILD_SANDBOX_SHELL").is_none_or(|v| v.is_empty()) {
@@ -963,21 +967,26 @@ async fn build_placed_on_the_peer_holding_its_input() {
     for (p, port) in [(&mut b, bp), (&mut c, cp)] {
         p.start(&format!(
             "peer-listen = 127.0.0.1:{port}\npeer-allow = {a_id}=build,serve\n\
-             max-jobs = 1\nbuilders =\n"
+             max-jobs = 1\nbuilders =\nsystem-features = warm\n"
         ));
     }
     let (mb, mc) = (format!("ekabuild://{b_id}"), format!("ekabuild://{c_id}"));
     a.start_logged(
         &format!(
-            "max-jobs = 0\nbuilders = {mb}?addr=127.0.0.1:{bp} x86_64-linux - 1 ; \
+            "max-jobs = 0\nbuilders = {mb}?addr=127.0.0.1:{bp} x86_64-linux - 1 1 warm - ; \
              {mc}?addr=127.0.0.1:{cp} x86_64-linux - 1\n\
              builder-trust = {mb}=trusted-unsigned {mc}=trusted-unsigned\n"
         ),
         Some("warn,ekabuild::place=debug,ekabuild_peer::remote=debug"),
     );
     let mut ca = a.connect().await;
-    // A first build loads A's machines, which start their watches.
-    build(&mut ca, &derivation("warm-up", "echo warm > $out")).await;
+    // A first build loads A's machines, which start their watches. Only B
+    // has `warm`: the warm-up never adds paths to C.
+    build(
+        &mut ca,
+        &pipeline_drv("warm-up", "echo warm > $out", "warm", &[]),
+    )
+    .await;
     for m in [&b_id, &c_id] {
         wait_log(&a, &[m.as_str(), "(watch)", "(full"], "inventory snapshot");
     }
@@ -987,9 +996,10 @@ async fn build_placed_on_the_peer_holding_its_input() {
     let mut cc = c.connect().await;
     let x = add_text(&mut cc, "big-input", &text).await;
     let shown = StoreDir::default().display(&x);
+    // The input is C's only path: its delta is the first with 1 path.
     wait_log(
         &a,
-        &[c_id.as_str(), "(watch)", "(delta"],
+        &[c_id.as_str(), "(watch): 1 paths (delta"],
         "pushed delta from C",
     );
     assert_eq!(add_text(&mut ca, "big-input", &text).await, x);

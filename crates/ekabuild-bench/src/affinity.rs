@@ -391,6 +391,7 @@ pub(crate) fn simulate(
                     peer_secs: 0.0,
                     subst_bytes: 0.0,
                     load_wait: 0.0,
+                    load_stall: 0.0,
                     missing_cas_bytes: cas,
                     stats: ExecStats {
                         dedup,
