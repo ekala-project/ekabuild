@@ -168,6 +168,13 @@ C++ daemon give identical outputs apart from upstream's own non-determinism.
 - **`nix run .#bench-hedge`**: the speculative-execution benchmark in the placement simulator
   (`conformance/bench/hedge/bench.sh`), `speculative = off` against `stragglers` and
   `critical-path` (concern 230).
+- **Evaluation priority** (Decision 42 (d)): a build that probably blocks an evaluation (import
+  from derivation) is admitted ahead of queued interactive work. There is no setting or protocol
+  flag: a `BuildPaths` or `BuildDerivation` of exactly one derivation, in normal mode, from a local
+  session that has added store paths or queried validity since its previous build request, gets
+  `Priority::Evaluation`. `nix build` (`BuildPathsWithResults`) and builds of several derivations
+  are never prioritised; aging still promotes waiting interactive builds after a minute
+  (concern 460).
 
 ### Remote builds and orchestration
 

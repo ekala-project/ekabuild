@@ -78,6 +78,11 @@ pub(crate) fn order_key(
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Priority {
     /// A build an evaluation is blocked on (import-from-derivation).
+    /// The protocol has no flag for it: ekabuildd assigns it by a
+    /// conservative heuristic (Decision 42 (d), `request_priority` in
+    /// `ekabuildd/src/build_ops.rs`). It comes before the fair share
+    /// between requests, and aging bounds how long it can hold back the
+    /// other classes (module docs).
     Evaluation = 0,
     /// A build a user is waiting for.
     #[default]

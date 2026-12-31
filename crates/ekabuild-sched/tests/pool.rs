@@ -105,6 +105,69 @@ async fn aging_promotes_waiters() {
     drop(ifd.await.unwrap());
 }
 
+/// Decision 42 (d): evaluation builds jump ahead of queued interactive
+/// work, but a steady stream of them (each request below its share) does
+/// not starve it: the interactive waiter is promoted after one aging
+/// interval and then wins on FIFO.
+#[tokio::test(start_paused = true)]
+async fn evaluation_builds_do_not_starve_interactive_ones() {
+    let aging = Duration::from_secs(10);
+    let pool = TokenPool::new(1, 1).with_aging(aging);
+    let t0 = tokio::time::Instant::now();
+    let mut first = Some(pool.acquire(pool.ticket(), Priority::Batch, 1).await);
+    let order = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let p = pool.clone();
+    let o = Arc::clone(&order);
+    let interactive = tokio::spawn(async move {
+        let shares = [Share {
+            account: 1,
+            jobs: 4,
+        }];
+        let g = p
+            .acquire_shared(p.ticket(), Priority::Interactive, 1, &shares)
+            .await;
+        o.lock().push("interactive".to_owned());
+        let at = t0.elapsed();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        drop(g);
+        at
+    });
+    tokio::task::yield_now().await;
+    // A new evaluation build every second, each holding the slot for 2 s.
+    let mut evals = Vec::new();
+    for i in 0..30u64 {
+        let p = pool.clone();
+        let o = Arc::clone(&order);
+        evals.push(tokio::spawn(async move {
+            let shares = [Share {
+                account: 100 + i,
+                jobs: 4,
+            }];
+            let g = p
+                .acquire_shared(p.ticket(), Priority::Evaluation, 1, &shares)
+                .await;
+            o.lock().push(format!("eval{i}"));
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            drop(g);
+        }));
+        if i == 0 {
+            tokio::task::yield_now().await;
+            drop(first.take());
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    let at = interactive.await.unwrap();
+    for e in evals {
+        e.await.unwrap();
+    }
+    let order = order.lock();
+    let pos = order.iter().position(|n| n == "interactive").unwrap();
+    // Evaluation builds went first while it was young…
+    assert!(pos >= 3, "{order:?}");
+    // …but it ran within an aging interval plus one build.
+    assert!(at <= aging + Duration::from_secs(3), "{at:?} {order:?}");
+}
+
 #[tokio::test(start_paused = true)]
 async fn cores_share() {
     let pool = TokenPool::new(4, 8);

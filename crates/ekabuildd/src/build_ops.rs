@@ -1177,6 +1177,80 @@ pub(crate) struct RequestCx<'a> {
     pub(crate) peer: bool,
     /// The session's lease, if it serves one (CPU usage, M6b).
     pub(crate) lease: Option<Arc<crate::lease::Lent>>,
+    /// The request's admission class ([`request_priority`]).
+    pub(crate) priority: Priority,
+}
+
+/// The build operations [`request_priority`] tells apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BuildOp {
+    /// `BuildPaths` (9): what the evaluator's `realiseContext` sends for
+    /// import-from-derivation (`nix:src/libexpr/primops.cc`, `buildPaths(…,
+    /// bmNormal)`), and legacy `nix-build`.
+    Paths,
+    /// `BuildDerivation` (36).
+    Derivation,
+    /// `BuildPathsWithResults` (46): `nix build`, `nix flake check`
+    /// (`nix:src/libcmd/installables.cc`); never evaluation-blocking here.
+    PathsWithResults,
+}
+
+/// The admission class of a client build request: `Priority::Evaluation`
+/// for one that is probably blocking an evaluation (import from
+/// derivation), else `Priority::Interactive` (Decision 42 (d);
+/// `research/eval-store-load.md` recommendation 10, `docs/m3-design.md`
+/// §3.2). The worker protocol has no flag for it, so this is a heuristic,
+/// and a conservative one. All of these must hold:
+///
+/// - the operation is `BuildPaths` or `BuildDerivation`. `nix build` sends
+///   `BuildPathsWithResults` (protocol ≥ 1.34) and is left alone, so only
+///   old clients, legacy `nix-build` and `nix develop` can be mistaken
+///   for an evaluator;
+/// - it names exactly one target, a derivation (`drv^outputs` or an
+///   in-memory derivation): an evaluator blocks on one IFD site at a time,
+///   and its context rarely holds more; a plain `nix-build` of several
+///   attributes is not prioritised;
+/// - the mode is `Normal` (`realiseContext` uses `bmNormal`; `--check`
+///   and `--repair` are user actions);
+/// - the session has done evaluation-style traffic **since its previous
+///   build request** (or since it connected): an add (`AddToStore`,
+///   `AddTextToStore`, `AddToStoreNar`: instantiating derivations) or a
+///   validity query (`IsValidPath`, `QueryPathInfo`: `writeDerivation`'s
+///   check of an existing `.drv` and `realiseContext`'s context check).
+///   Requiring it again after every build keeps a session that did one
+///   add from having every later build prioritised;
+/// - the session is not a peer's or lease's (Decision 6: local clients
+///   come first), and the request is not nested (recursive Nix is
+///   admitted at once anyway).
+///
+/// The class applies to the request's whole closure (the IFD's inputs
+/// block the evaluation too). It only orders the admission queue
+/// (`ekabuild_sched::TokenPool`): classes come before the fair share
+/// between requests, but a waiter is promoted one class per `aging`
+/// interval (a minute), so queued interactive work waits at most that
+/// long behind a stream of evaluation builds, and a request's `max-jobs`
+/// cap still holds.
+pub(crate) fn request_priority(
+    op: BuildOp,
+    targets: &[Target],
+    mode: BuildMode,
+    eval_traffic: bool,
+    peer: bool,
+) -> Priority {
+    let one_drv = matches!(
+        targets,
+        [Target::Path(DerivedPath::Built { .. }) | Target::Derivation { .. }]
+    );
+    if op != BuildOp::PathsWithResults
+        && one_drv
+        && mode == BuildMode::Normal
+        && eval_traffic
+        && !peer
+    {
+        Priority::Evaluation
+    } else {
+        Priority::Interactive
+    }
 }
 
 /// The remote executors of a request (`docs/m5-design.md` §1.1, D3): the
@@ -1353,7 +1427,11 @@ fn request(
         build_timeout: u64::try_from(s.timeout).unwrap_or(0),
         max_log_size: s.max_build_log_size,
         log_lines: usize::try_from(s.log_lines).unwrap_or(usize::MAX),
-        priority: Priority::Interactive,
+        priority: if cx.nested {
+            Priority::Interactive
+        } else {
+            cx.priority
+        },
         remotes,
         context: Some(JobContext::new(Arc::new(job_settings(cx)))),
         nested: cx.nested,
@@ -2238,5 +2316,58 @@ mod tests {
         assert_eq!(download_attempts(&s), 2);
         s.set("filetransfer-retry-attempts", "0").unwrap();
         assert_eq!(download_attempts(&s), 0);
+    }
+
+    /// Decision 42 (d): only a lone derivation build after evaluation-style
+    /// traffic, by `BuildPaths`/`BuildDerivation`, in normal mode, from a
+    /// local client.
+    #[test]
+    fn evaluation_priority_heuristic() {
+        let p = |s: &str| StorePath::from_base_name(s).unwrap();
+        let drv = p("g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-ifd.drv");
+        let built = |d: &StorePath| {
+            Target::Path(DerivedPath::built(
+                d.clone(),
+                ekabuild_core::OutputsSpec::All,
+            ))
+        };
+        let one = vec![built(&drv)];
+        let two = vec![
+            built(&drv),
+            built(&p("ffffffffffffffffffffffffffffffff-b.drv")),
+        ];
+        let opaque = vec![Target::Path(DerivedPath::Opaque(p(
+            "ffffffffffffffffffffffffffffffff-src",
+        )))];
+        let n = BuildMode::Normal;
+        use BuildOp::*;
+        use Priority::{Evaluation as E, Interactive as I};
+        let cases = [
+            (Paths, &one, n, true, false, E),
+            (Derivation, &one, n, true, false, E),
+            // No evaluation-style traffic since the last build.
+            (Paths, &one, n, false, false, I),
+            // `nix build`.
+            (PathsWithResults, &one, n, true, false, I),
+            // A plain build of many.
+            (Paths, &two, n, true, false, I),
+            // Not a derivation.
+            (Paths, &opaque, n, true, false, I),
+            (Paths, &one, BuildMode::Check, true, false, I),
+            (Paths, &one, BuildMode::Repair, true, false, I),
+            // A peer's or lease's session.
+            (Paths, &one, n, true, true, I),
+        ];
+        for (i, (op, targets, mode, traffic, peer, want)) in cases.into_iter().enumerate() {
+            assert_eq!(
+                request_priority(op, targets, mode, traffic, peer),
+                want,
+                "case {i}"
+            );
+        }
+        assert_eq!(
+            request_priority(Paths, &[], n, true, false),
+            Priority::Interactive
+        );
     }
 }

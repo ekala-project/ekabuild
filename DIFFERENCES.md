@@ -168,7 +168,10 @@ The largest difference is by design: ekabuildd is not root (Decision 23).
   would each retry it under their own settings. Later requests see the build's log and `Built`
   instead of `waiting for lock on …` and `AlreadyValid`.
 - **Admission order.** Priority first, then first in, first out, with weighted fair sharing
-  between requests (#53).
+  between requests (#53). A single-derivation `BuildPaths`/`BuildDerivation` from a session that
+  has just added or queried paths (an evaluator blocked on import from derivation, as far as the
+  daemon can tell) gets the evaluation class and is admitted before queued interactive builds;
+  waiting builds are promoted after a minute, so none starve (Decision 42 (d), #460).
 - **Post-build hook.** The build slot is released before the hook runs, so a hook that builds
   through the daemon can't deadlock (Decision 38). Upstream holds the slot through the hook.
 - **`--stdio` store servers** whose sessions differ in a daemon-wide setting (`system-features`,
