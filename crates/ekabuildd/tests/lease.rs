@@ -460,6 +460,30 @@ async fn issue_accept_build_drain_revoke() {
         "{st:#}"
     );
 
+    // The borrower watches the lease set's inventory (concern 179 (c)):
+    // pushed by the lender, filtered to what was built or uploaded under
+    // the lease, so it holds the output without probing for it.
+    let lease_id = format!("lease:{id}");
+    let st = p.a.status(|v| {
+        v["machines"].as_array().is_some_and(|ms| {
+            ms.iter().any(|m| {
+                m["id"] == lease_id
+                    && m["inventoryWatch"]["live"] == true
+                    && m["inventory"].as_u64() >= Some(1)
+            })
+        })
+    });
+    let m = st["machines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == lease_id)
+        .unwrap();
+    assert!(
+        m["inventoryWatch"]["entries"].as_u64().unwrap() >= 1,
+        "{st:#}"
+    );
+
     // Both sides list it, with B's counters.
     let lb =
         p.b.list_until("lender usage", |v| {
@@ -484,10 +508,18 @@ async fn issue_accept_build_drain_revoke() {
             .await
             .unwrap();
     assert_eq!(d["state"], "draining");
+    // Pushed (the borrower's long-polled `LeaseStatus`), not polled every
+    // 3 s.
+    let t0 = std::time::Instant::now();
     p.a.list_until("borrower sees the drain", |v| {
         lease(v, "borrowed", &id)["state"] == "draining"
     })
     .await;
+    assert!(
+        t0.elapsed() < Duration::from_millis(2500),
+        "the drain took {:?} to reach the borrower",
+        t0.elapsed()
+    );
     let e = build(&mut c, &derivation("after-drain", "echo no > $out"))
         .await
         .unwrap_err();
@@ -762,7 +794,10 @@ async fn scoped_reads_quota_and_redemption() {
     .await
     .unwrap();
     let hello = ekabuild_wire::peer::NodeInfo::decode(&hello).unwrap();
-    assert_eq!(hello.roles, ["build"]);
+    // `build`, plus the lease-filtered inventory (concern 179 (c)); no
+    // chunk samples for a lease.
+    assert_eq!(hello.roles, ["build", "lease-inventory"]);
+    assert_eq!(hello.sample_divisor, 0);
     let short = &me.key.public().to_string()[..10];
     let e = s.call(&Request::QueryAllValidPaths).await.unwrap_err();
     assert_eq!(
@@ -810,6 +845,37 @@ async fn scoped_reads_quota_and_redemption() {
         .await
         .unwrap();
     assert!(!m.is_empty());
+    // The lease-filtered inventory (concern 179 (c)): the snapshot holds
+    // the borrower's path, not the lender's private one.
+    {
+        let (mut w, _c) = me.session().await.unwrap();
+        let req = ekabuild_wire::peer::WatchRequest {
+            epoch: 0,
+            seq: 0,
+            samples: false,
+            roots: false,
+        };
+        w.send(&Request::Private(Op::InventoryWatch)).await;
+        ekabuild_wire::aio::write_framed(&mut w.w, &req.encode(), 4096)
+            .await
+            .unwrap();
+        let (_, e) = w.messages().await;
+        assert!(e.is_none(), "{e:?}");
+        let mut src = ekabuild_wire::aio::FramedSource::new(&mut w.r, 64 << 20);
+        let first = tokio::time::timeout(Duration::from_secs(10), async {
+            match ekabuild_wire::cas::read_item(&mut src).await.unwrap() {
+                Some(ekabuild_wire::cas::StreamItem::Record(b)) => {
+                    ekabuild_wire::cas::InventoryDelta::decode(&b).unwrap()
+                }
+                other => panic!("{other:?}"),
+            }
+        })
+        .await
+        .unwrap();
+        assert!(first.full);
+        assert!(first.added.contains(&mine), "{first:?}");
+        assert!(!first.added.contains(&private_path), "{first:?}");
+    }
     // Objects outside the set's manifests are refused.
     let other = ekabuild_wire::cas::Writer::new()
         .keys(&[[7u8; 33]])

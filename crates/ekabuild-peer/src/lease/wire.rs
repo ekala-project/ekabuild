@@ -137,6 +137,30 @@ pub struct StatusReply {
     /// Unix seconds.
     pub expiry: u64,
     pub usage: Usage,
+    /// `LeaseEnding` (`docs/m6-design.md` §3.2): the lease is in its last
+    /// [`ENDING_WINDOW`](super::ENDING_WINDOW), or used up its CPU time:
+    /// the borrower places nothing new on it. Absent from older lenders.
+    #[serde(default)]
+    pub ending: bool,
+}
+
+/// A `LeaseStatus` request body (empty: answer at once). With `wait_ms`,
+/// the lender answers when the lease's state or `ending` differs from
+/// what the borrower knows (`state`, `ending`), or after `wait_ms`: the
+/// borrower's long poll, so a revocation, drain or `LeaseEnding` reaches
+/// it at once (pushed) rather than at its next poll. Older lenders ignore
+/// it and answer at once.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatusRequest {
+    /// End the lease (the borrower revokes it).
+    #[serde(default)]
+    pub release: bool,
+    #[serde(default)]
+    pub wait_ms: u64,
+    #[serde(default)]
+    pub state: Option<LeaseState>,
+    #[serde(default)]
+    pub ending: bool,
 }
 
 /// `LeaseAdmin` request (`ekabuild lease …`).
@@ -169,6 +193,9 @@ pub enum AdminRequest {
         max_silent_time: u64,
         #[serde(default)]
         max_log_size: u64,
+        /// CPU seconds the lease's builds may use (0: none).
+        #[serde(default)]
+        cpu: u64,
     },
     /// Borrow: redeem a ticket and add the lease executor.
     Accept {
@@ -213,13 +240,30 @@ mod tests {
             timeout: 0,
             max_silent_time: 0,
             max_log_size: 0,
+            cpu: 0,
         };
         let j = serde_json::to_string(&r).unwrap();
         assert!(j.starts_with(r#"{"action":"issue","duration":3600"#), "{j}");
         assert_eq!(serde_json::from_str::<AdminRequest>(&j).unwrap(), r);
         let m: AdminRequest =
             serde_json::from_str(r#"{"action":"issue","duration":60,"jobs":1}"#).unwrap();
-        assert!(matches!(m, AdminRequest::Issue { cores: 0, .. }));
+        assert!(matches!(
+            m,
+            AdminRequest::Issue {
+                cores: 0,
+                cpu: 0,
+                ..
+            }
+        ));
+        // `LeaseStatus`: an empty or older body asks at once; older
+        // replies have no `ending`.
+        let q: StatusRequest = serde_json::from_str(r#"{"release":true}"#).unwrap();
+        assert!(q.release && q.wait_ms == 0 && q.state.is_none());
+        let old: StatusReply = serde_json::from_str(
+            r#"{"id":"x","state":"active","expiry":1,"usage":{"builds":0,"bytes_in":0,"bytes_out":0,"disk":0}}"#,
+        )
+        .unwrap();
+        assert!(!old.ending);
         assert_eq!(
             serde_json::to_string(&RedeemStatus::AlreadyRedeemed).unwrap(),
             r#""already-redeemed""#

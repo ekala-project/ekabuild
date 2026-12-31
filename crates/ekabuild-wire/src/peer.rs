@@ -81,6 +81,11 @@ use crate::error::{Result, WireError};
 /// a dead watcher is noticed by a failed write).
 pub const WATCH_HEARTBEAT: Duration = Duration::from_secs(10);
 
+/// A `PeerHello` role a lender gives a lease session: it may watch the
+/// inventory of its lease set (`InventoryWatch`, filtered), without the
+/// `serve` role (concern 179 (c)).
+pub const ROLE_LEASE_INVENTORY: &str = "lease-inventory";
+
 /// The chunk sample divisor `k` (`docs/m6-design.md` §5): fixed
 /// ([`ekacas::Digest::is_sampled`]).
 pub const SAMPLE_DIVISOR: u64 = ekacas::SAMPLE_DIVISOR;

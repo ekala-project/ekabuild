@@ -147,7 +147,15 @@ async fn run_watch(weak: Weak<Core>) {
             core.connect().await
         };
         let r = match conn {
-            Ok(conn) if !conn.may(READ) || conn.hello.is_none() => {
+            Ok(conn)
+                if !(conn.may(READ)
+                    || conn.hello.as_ref().is_some_and(|h| {
+                        h.roles
+                            .iter()
+                            .any(|r| r == ekabuild_wire::peer::ROLE_LEASE_INVENTORY)
+                    }))
+                    || conn.hello.is_none() =>
+            {
                 if let Some(core) = weak.upgrade() {
                     tracing::debug!(
                         "'{}' does not serve us its inventory (no 'serve' role or no \

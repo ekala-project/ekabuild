@@ -44,9 +44,11 @@
 //! lender's signing key (from the ticket or `--key`) as its `builder-keys`;
 //! `untrusted` takes fixed-output derivations only. A job is placed on a
 //! lease only while it is active and `1.5 × est(j) < remaining`, never in
-//! the last [`ENDING_WINDOW`] ([`placeable`]). A monitor polls the lender
-//! (`LeaseStatus`) and stops placing on a draining lease, and retires the
-//! executor when the lease ends.
+//! the last [`ENDING_WINDOW`] ([`placeable`]). A monitor long-polls the
+//! lender (`LeaseStatus`, answered at once on a drain, revocation or
+//! `LeaseEnding`) and stops placing on a draining or ending lease, and
+//! retires the executor when the lease ends. It watches the lease set's
+//! inventory ([`watch`]) instead of probing for it.
 //!
 //! **`ekalease1`** (§3.5): an ekapkgs ticket gives the same executor over
 //! ALPN `ekapkgs/lease/1`, redeemed on every connection; the lender is a
@@ -64,15 +66,17 @@ use ekabuild_config::machines::MachineTrust;
 use ekabuild_core::{BuildOutcome, BuildResult, StorePath};
 use ekabuild_peer::iroh::{AllowList, Endpoint, EndpointId, IrohConnector, PeerTarget};
 use ekabuild_peer::lease::wire::{
-    AdminRequest, LeaseState, RedeemReply, RedeemRequest, RedeemStatus, StatusReply, Usage,
+    AdminRequest, LeaseState, RedeemReply, RedeemRequest, RedeemStatus, StatusReply, StatusRequest,
+    Usage,
 };
 use ekabuild_peer::lease::{
     self as plib, AnyTicket, ENDING_WINDOW, LeaseId, Limits, Quota, Ticket, placeable, unix_now,
 };
 use ekabuild_sched::executor::JobShape;
 use ekabuild_store::lease::{BorrowedRow, LentRow};
-use ekabuild_wire::cas::{ObjectKey, Reader};
-use ekabuild_wire::daemon::OpError;
+use ekabuild_wire::cas::{InventoryDelta, ObjectKey, Reader, StreamWriter};
+use ekabuild_wire::daemon::{NarSink, OpError};
+use ekabuild_wire::peer::{SampleDelta, WATCH_HEARTBEAT, WatchEntry, WatchRequest};
 use ekabuild_wire::worker::Op;
 use iroh::endpoint::{Connection, VarInt};
 use parking_lot::Mutex;
@@ -164,6 +168,9 @@ pub(crate) struct Lent {
     scope: Mutex<Option<Arc<Scope>>>,
     /// The bound node's connections, closed when the lease ends.
     conns: Mutex<Vec<Connection>>,
+    /// Woken when the state changes or CPU time is used up (long-polled
+    /// `LeaseStatus`, the pushed `LeaseEnding`).
+    changed: tokio::sync::Notify,
 }
 
 impl Lent {
@@ -215,7 +222,35 @@ impl Lent {
                 self.id
             ));
         }
+        if builds(op) && self.cpu_used_up() {
+            return Err(format!(
+                "lease {} has used its {} s of CPU time: it takes no new builds",
+                self.id, self.limits.cpu_seconds
+            ));
+        }
         Ok(())
+    }
+
+    /// Whether the lease's builds used its CPU time (`--cpu`).
+    pub(crate) fn cpu_used_up(&self) -> bool {
+        let limit = self.limits.cpu_seconds;
+        limit > 0 && self.cpu_usec.load(Ordering::SeqCst) >= limit.saturating_mul(1_000_000)
+    }
+
+    /// `LeaseEnding` (§3.2): in its last [`ENDING_WINDOW`] or out of CPU
+    /// time, the borrower places nothing new.
+    fn ending(&self) -> bool {
+        plib::until(self.expiry) <= ENDING_WINDOW || self.cpu_used_up()
+    }
+
+    fn reply(&self) -> StatusReply {
+        StatusReply {
+            id: self.id.clone(),
+            state: self.state(),
+            expiry: self.expiry,
+            usage: self.usage(),
+            ending: self.ending(),
+        }
     }
 
     /// A borrower's settings, within the lender's limits (§3.3, §3.4).
@@ -254,7 +289,16 @@ impl Lent {
     /// Count `usec` microseconds of CPU time one of the lease's builds
     /// took (its cgroup's `cpu.stat`, `crate::build_ops`).
     pub(crate) fn add_cpu(&self, usec: u64) {
+        let was = self.cpu_used_up();
         self.cpu_usec.fetch_add(usec, Ordering::SeqCst);
+        if !was && self.cpu_used_up() {
+            tracing::info!(
+                "lease {} used its {} s of CPU time: no new builds",
+                self.id,
+                self.limits.cpu_seconds
+            );
+            self.changed.notify_waiters();
+        }
     }
 
     /// Count `n` bytes the borrower read.
@@ -307,6 +351,7 @@ impl Lent {
             generation: AtomicU64::new(0),
             scope: Mutex::new(None),
             conns: Mutex::new(Vec::new()),
+            changed: tokio::sync::Notify::new(),
             id: r.id,
             secret_hash: r.secret_hash,
             created: r.created,
@@ -486,6 +531,18 @@ fn arm_expiry(d: &Arc<Daemon>, l: &Arc<Lent>) {
     });
 }
 
+/// Persist `l`'s usage soon (its CPU time, when a build of it ends):
+/// on a blocking thread when called within the runtime.
+pub(crate) fn persist_usage(d: &Arc<Daemon>, l: &Arc<Lent>) {
+    let (d, l) = (Arc::clone(d), Arc::clone(l));
+    match tokio::runtime::Handle::try_current() {
+        Ok(h) => {
+            h.spawn_blocking(move || persist(&d, &l));
+        }
+        Err(_) => persist(&d, &l),
+    }
+}
+
 fn persist(d: &Daemon, l: &Lent) {
     let r = l.row();
     if let Err(e) = d.store.lease_update_lent(
@@ -510,6 +567,7 @@ fn end_lent(d: &Arc<Daemon>, l: &Arc<Lent>, state: LeaseState) {
         st.state = state;
     }
     l.jobs.close();
+    l.changed.notify_waiters();
     persist(d, l);
     for c in l.conns.lock().drain(..) {
         c.close(
@@ -544,6 +602,7 @@ async fn issue(d: &Arc<Daemon>, req: AdminRequest) -> Result<serde_json::Value, 
         timeout,
         max_silent_time,
         max_log_size,
+        cpu,
     } = req
     else {
         return Err("internal error: not an issue request".into());
@@ -581,6 +640,7 @@ async fn issue(d: &Arc<Daemon>, req: AdminRequest) -> Result<serde_json::Value, 
         max_silent_time,
         timeout,
         max_log_size,
+        cpu_seconds: cpu,
     };
     let signing_key = signing_keys(&d.settings).into_iter().next();
     let ticket = Ticket {
@@ -621,6 +681,7 @@ async fn issue(d: &Arc<Daemon>, req: AdminRequest) -> Result<serde_json::Value, 
         generation: AtomicU64::new(0),
         scope: Mutex::new(None),
         conns: Mutex::new(Vec::new()),
+        changed: tokio::sync::Notify::new(),
     });
     let row = l.row();
     let d2 = Arc::clone(d);
@@ -767,7 +828,7 @@ pub(crate) async fn redeem(
 
 /// `LeaseStatus` (§3.2): the state of the lease `peer`'s node redeemed.
 /// A body `{"release": true}` ends it (the borrower revoked it).
-pub(crate) fn status(
+pub(crate) async fn status(
     d: &Arc<Daemon>,
     peer: Option<&Arc<PeerSession>>,
     body: &[u8],
@@ -778,23 +839,48 @@ pub(crate) fn status(
         .leases
         .of_node(&p.peer.node)
         .ok_or_else(|| OpError::new("this node holds no lease here"))?;
-    let release = !body.is_empty()
-        && serde_json::from_slice::<serde_json::Value>(body)
-            .map_err(op_err)?
-            .get("release")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false);
-    if release && l.live() {
+    let req: StatusRequest = if body.is_empty() {
+        StatusRequest::default()
+    } else {
+        serde_json::from_slice(body).map_err(op_err)?
+    };
+    if req.release && l.live() {
         tracing::info!("lease {} released by its borrower", l.id);
-        end_lent(d, &l, LeaseState::Revoked);
+        let (d2, l2) = (Arc::clone(d), Arc::clone(&l));
+        tokio::task::spawn_blocking(move || end_lent(&d2, &l2, LeaseState::Revoked))
+            .await
+            .map_err(op_err)?;
     }
-    serde_json::to_vec(&StatusReply {
-        id: l.id.clone(),
-        state: l.state(),
-        expiry: l.expiry,
-        usage: l.usage(),
-    })
-    .map_err(op_err)
+    // The long poll: answer once something the borrower does not know
+    // happened (the pushed `LeaseEnding`, §3.2), or when the wait is over.
+    if req.wait_ms > 0
+        && let Some(known) = req.state
+    {
+        let until = tokio::time::Instant::now()
+            + Duration::from_millis(req.wait_ms).min(Duration::from_secs(25));
+        loop {
+            let notified = l.changed.notified();
+            if l.state() != known || l.ending() != req.ending {
+                break;
+            }
+            let now = tokio::time::Instant::now();
+            if now >= until {
+                break;
+            }
+            // Wake at the start of the ending window, or the expiry.
+            let edge = if l.ending() {
+                plib::until(l.expiry)
+            } else {
+                plib::until(l.expiry).saturating_sub(ENDING_WINDOW)
+            };
+            let wake = until.min(now + edge.max(Duration::from_millis(10)));
+            tokio::select! {
+                () = notified => {}
+                () = tokio::time::sleep_until(wake) => {}
+            }
+        }
+    }
+    serde_json::to_vec(&l.reply()).map_err(op_err)
 }
 
 /// Record `paths` in the lease set of `peer`'s lease (they were imported,
@@ -888,6 +974,120 @@ fn outside(p: &PeerSession, op: Op, what: &str) -> OpError {
     ))
 }
 
+/// `InventoryWatch` on a lease session (concern 179 (c); `docs/m6-design.md`
+/// §3.3): the borrower sees only its lease set (the closure of what it
+/// imported, adopted or built under the lease), as a full snapshot first
+/// and then the paths that joined or left it, whenever the lease set or
+/// the store changes; an empty entry every [`WATCH_HEARTBEAT`]. The epoch
+/// is new for every watch, so a reconnecting borrower always gets a
+/// snapshot. No chunk samples (the lender's hello offers none to a lease).
+/// Ends when the lease does.
+pub(crate) async fn watch(
+    d: &Arc<Daemon>,
+    l: &Arc<Lent>,
+    body: &[u8],
+    out: &mut StreamWriter<NarSink>,
+) -> Result<(), OpError> {
+    use std::hash::BuildHasher;
+    let req = WatchRequest::decode(body).map_err(op_err)?;
+    let epoch = std::collections::hash_map::RandomState::new().hash_one((
+        &l.id,
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |t| t.as_nanos()),
+    ));
+    let mut sent: BTreeSet<StorePath> = BTreeSet::new();
+    let mut seq = 0u64;
+    let mut seen: Option<(u64, u64)> = None;
+    let mut last_sent = tokio::time::Instant::now();
+    loop {
+        if seen.is_some() {
+            tokio::time::sleep(crate::peer_ops::WATCH_TICK).await;
+        }
+        if !l.live() {
+            return Ok(());
+        }
+        let now_gen = (
+            l.generation.load(Ordering::SeqCst),
+            d.store.inventory_generation(),
+        );
+        let first = seen.is_none();
+        let mut entry = None;
+        if seen != Some(now_gen) {
+            seen = Some(now_gen);
+            let (d2, l2) = (Arc::clone(d), Arc::clone(l));
+            let visible: BTreeSet<StorePath> = tokio::task::spawn_blocking(move || {
+                let scope = l2.scope(&d2, false)?;
+                Ok::<_, String>(
+                    scope
+                        .paths
+                        .iter()
+                        .filter(|p| d2.valid_record(p).is_ok_and(|r| r.is_some()))
+                        .cloned()
+                        .collect(),
+                )
+            })
+            .await
+            .map_err(op_err)?
+            .map_err(OpError::new)?;
+            let added: Vec<StorePath> = if first {
+                visible.iter().cloned().collect()
+            } else {
+                visible.difference(&sent).cloned().collect()
+            };
+            let removed: Vec<StorePath> = if first {
+                Vec::new()
+            } else {
+                sent.difference(&visible).cloned().collect()
+            };
+            if first || !added.is_empty() || !removed.is_empty() {
+                seq += 1;
+                let roots = if req.roots {
+                    let (d2, a) = (Arc::clone(d), added.clone());
+                    tokio::task::spawn_blocking(move || crate::cas_sync::roots_of(&d2, &a))
+                        .await
+                        .map_err(op_err)?
+                } else {
+                    Vec::new()
+                };
+                entry = Some(InventoryDelta {
+                    epoch,
+                    seq,
+                    full: first,
+                    added,
+                    removed,
+                    roots,
+                });
+            }
+            sent = visible;
+        }
+        let inventory = match entry {
+            Some(e) => e,
+            None if last_sent.elapsed() >= WATCH_HEARTBEAT => InventoryDelta {
+                epoch,
+                seq,
+                ..InventoryDelta::default()
+            },
+            None => continue,
+        };
+        if first {
+            tracing::debug!(
+                "lease {} inventory watch: {} paths",
+                l.id,
+                inventory.added.len()
+            );
+        }
+        let e = WatchEntry {
+            inventory,
+            samples: req.samples.then(SampleDelta::default),
+            roots: req.roots,
+        };
+        out.record(&e.encode()).await.map_err(op_err)?;
+        out.flush().await.map_err(op_err)?;
+        last_sent = tokio::time::Instant::now();
+    }
+}
+
 /// A lease session's CAS read (`CasManifests`, `CasFetch*`) stays within
 /// its lease set: paths in its closure, objects named by their manifests.
 pub(crate) async fn check_read(
@@ -938,6 +1138,8 @@ pub(crate) struct Borrowed {
     state: Mutex<LeaseState>,
     /// The lender's counters, from the last poll.
     usage: Mutex<Option<Usage>>,
+    /// The lender's `LeaseEnding` (§3.2): nothing new is placed here.
+    ending: std::sync::atomic::AtomicBool,
     target: PeerTarget,
     connector: IrohConnector,
 }
@@ -955,7 +1157,7 @@ impl Borrowed {
     /// The executor's gate: may `job` be placed here now (§3.2)?
     pub(crate) fn placeable(&self, job: &JobShape) -> bool {
         placeable(
-            self.state() == LeaseState::Active,
+            self.state() == LeaseState::Active && !self.ending.load(Ordering::SeqCst),
             plib::until(self.expiry),
             job.est,
         )
@@ -1157,6 +1359,7 @@ fn add_borrowed(
         expiry: r.expiry,
         state: Mutex::new(LeaseState::parse(&r.state).unwrap_or(LeaseState::Active)),
         usage: Mutex::new(None),
+        ending: std::sync::atomic::AtomicBool::new(false),
         target: target.clone(),
         connector: connector.clone(),
     });
@@ -1209,10 +1412,19 @@ fn set_borrowed(d: &Arc<Daemon>, b: &Borrowed, state: LeaseState) {
 }
 
 /// Follow a borrowed lease until it ends: expiry, and (ekalease2) the
-/// lender's state.
+/// lender's state, long-polled so that a revocation, drain or
+/// `LeaseEnding` is pushed (§3.2); an older lender, which answers at
+/// once, is asked every [`POLL`].
 async fn monitor(weak: Weak<Daemon>, b: Arc<Borrowed>) {
+    let mut known: Option<StatusReply> = None;
+    let mut first = true;
     loop {
-        tokio::time::sleep(POLL.min(plib::until(b.expiry).max(Duration::from_millis(100)))).await;
+        let t0 = tokio::time::Instant::now();
+        if b.kind != 2 || first {
+            first = false;
+            tokio::time::sleep(POLL.min(plib::until(b.expiry).max(Duration::from_millis(100))))
+                .await;
+        }
         let Some(d) = weak.upgrade() else {
             return;
         };
@@ -1227,9 +1439,25 @@ async fn monitor(weak: Weak<Daemon>, b: Arc<Borrowed>) {
         if b.kind != 2 {
             continue;
         }
-        match plib::lease_status(&b.connector, &b.target).await {
+        drop(d);
+        let wait = plib::until(b.expiry).max(Duration::from_millis(100));
+        let r = match &known {
+            Some(k) => plib::lease_status_wait(&b.connector, &b.target, k, wait).await,
+            None => plib::lease_status(&b.connector, &b.target).await,
+        };
+        let Some(d) = weak.upgrade() else {
+            return;
+        };
+        match r {
             Ok(r) => {
                 *b.usage.lock() = Some(r.usage);
+                if r.ending && !b.ending.swap(true, Ordering::SeqCst) {
+                    tracing::info!(
+                        "borrowed lease {} is ending: nothing new is placed on it",
+                        b.id
+                    );
+                }
+                known = Some(r.clone());
                 let next = match r.state {
                     LeaseState::Draining if s == LeaseState::Active => Some(r.state),
                     LeaseState::Revoked | LeaseState::Expired => Some(r.state),
@@ -1241,7 +1469,16 @@ async fn monitor(weak: Weak<Daemon>, b: Arc<Borrowed>) {
                     let _ = tokio::task::spawn_blocking(move || set_borrowed(&d2, &b2, n)).await;
                 }
             }
-            Err(e) => tracing::debug!("status of lease {}: {e}", b.id),
+            Err(e) => {
+                tracing::debug!("status of lease {}: {e}", b.id);
+                known = None;
+            }
+        }
+        // An older lender (or an error) answers at once: not faster than
+        // every `POLL`.
+        let spent = t0.elapsed();
+        if spent < POLL {
+            tokio::time::sleep(POLL - spent).await;
         }
     }
 }
@@ -1341,6 +1578,7 @@ async fn revoke(d: &Arc<Daemon>, id: &str, drain: bool) -> Result<serde_json::Va
                     st.state = LeaseState::Draining;
                 }
                 drop(st);
+                l2.changed.notify_waiters();
                 persist(&d2, &l2);
                 d2.mesh.leases.refresh_admission();
             } else {
@@ -1402,4 +1640,72 @@ async fn release(b: &Borrowed, body: &[u8]) -> Result<(), String> {
         .await
         .map(|_| ())
         .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    fn lent(cpu_seconds: u64, cpu_usec: u64, expiry: u64) -> Lent {
+        let limits = Limits {
+            jobs: 1,
+            cpu_seconds,
+            ..Limits::default()
+        };
+        let usage = Usage {
+            cpu_usec,
+            ..Usage::default()
+        };
+        Lent::from_row(
+            LentRow {
+                id: "l1".into(),
+                secret_hash: [0; 32],
+                created: 0,
+                expiry,
+                limits: serde_json::to_string(&limits).unwrap(),
+                systems: "[]".into(),
+                features: "[]".into(),
+                redeemed_by: Some("node".into()),
+                attempts: 0,
+                state: "active".into(),
+                usage: serde_json::to_string(&usage).unwrap(),
+            },
+            Vec::new(),
+        )
+    }
+
+    /// `--cpu`: once the lease's builds used its CPU time, no new build is
+    /// taken (reads go on) and the lease reports `LeaseEnding`.
+    #[test]
+    fn cpu_seconds_limit_new_builds() {
+        let later = unix_now() + 3600;
+        let fresh = lent(2, 1_500_000, later);
+        assert!(fresh.authorize(Op::BuildPathsWithResults).is_ok());
+        assert!(!fresh.reply().ending);
+        fresh.add_cpu(600_000);
+        let e = fresh.authorize(Op::BuildPathsWithResults).unwrap_err();
+        assert_eq!(
+            e,
+            "lease l1 has used its 2 s of CPU time: it takes no new builds"
+        );
+        assert!(fresh.authorize(Op::NarFromPath).is_ok());
+        assert!(fresh.reply().ending);
+        // No limit: counted only.
+        let free = lent(0, u64::MAX / 2, later);
+        assert!(free.authorize(Op::BuildDerivation).is_ok());
+        // Older rows have no `cpu_seconds`.
+        let old: Limits = serde_json::from_str(
+            r#"{"jobs":1,"cores":0,"disk":0,"max_silent_time":0,"timeout":0,"max_log_size":0}"#,
+        )
+        .unwrap();
+        assert_eq!(old.cpu_seconds, 0);
+    }
+
+    /// `LeaseEnding` in the last [`ENDING_WINDOW`].
+    #[test]
+    fn ending_window() {
+        assert!(!lent(0, 0, unix_now() + 3600).reply().ending);
+        assert!(lent(0, 0, unix_now() + 60).reply().ending);
+    }
 }

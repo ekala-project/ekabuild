@@ -1288,7 +1288,15 @@ fn job_settings(cx: &RequestCx<'_>) -> JobSettings {
         peer_job: cx.peer,
         cpu_usage: cx.lease.as_ref().map(|l| {
             let l = Arc::clone(l);
-            Arc::new(move |usec| l.add_cpu(usec)) as ekabuild_build::local::CpuFn
+            let d = Arc::downgrade(cx.daemon);
+            // Counted, and persisted at once (not only with the next
+            // lease-set change, concern 179).
+            Arc::new(move |usec| {
+                l.add_cpu(usec);
+                if let Some(d) = d.upgrade() {
+                    crate::lease::persist_usage(&d, &l);
+                }
+            }) as ekabuild_build::local::CpuFn
         }),
     }
 }

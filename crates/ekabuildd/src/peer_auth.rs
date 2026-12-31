@@ -369,7 +369,12 @@ impl PeerSession {
     /// [`Self::lease_scoped`]).
     pub(crate) fn may(&self, op: Op) -> Result<(), String> {
         self.peer.may(op).or_else(|e| {
-            if (granted_op(op) && self.grant().is_some()) || (lease_op(op) && self.lent().is_some())
+            // A lease session watches its lease set's inventory
+            // (`crate::lease::watch`, concern 179 (c)).
+            let lease_watch = op == Op::InventoryWatch && self.lent().is_some();
+            if (granted_op(op) && self.grant().is_some())
+                || (lease_op(op) && self.lent().is_some())
+                || lease_watch
             {
                 Ok(())
             } else {
