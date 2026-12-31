@@ -4,7 +4,7 @@
 //! version gates), `nix:src/libstore/worker-protocol-connection.cc`
 //! (handshake, `processStderr`, the shared client operations).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::future::Future;
 use std::path::Path;
@@ -413,6 +413,24 @@ where
             Ok(other) => Err(unexpected("QueryPathInfo", &other)),
             Err(ClientError::Remote(e)) if e.msg.contains("is not valid") => Ok(None),
             Err(e) => Err(e),
+        }
+    }
+
+    /// `QueryDerivationOutputMap` (from 1.22): every output of `drv` with
+    /// its path, if known (`remote-store.cc` `queryPartialDerivationOutputMap`).
+    pub async fn query_derivation_output_map(
+        &mut self,
+        drv: &StorePath,
+    ) -> ClientResult<BTreeMap<String, Option<StorePath>>> {
+        if !self.version.at_least(1, 22) {
+            return Err(self.unsupported("QueryDerivationOutputMap", "needs protocol 1.22"));
+        }
+        match self
+            .call(Request::QueryDerivationOutputMap(drv.clone()))
+            .await?
+        {
+            Response::OutputMap(m) => Ok(m),
+            other => Err(unexpected("QueryDerivationOutputMap", &other)),
         }
     }
 

@@ -91,7 +91,7 @@ impl DirTarget {
 }
 
 /// An HTTP cache with the push endpoints.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct HttpTarget {
     base: String,
     client: reqwest::Client,

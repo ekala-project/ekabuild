@@ -50,10 +50,10 @@ use ekacas::{
 };
 use sha2::{Digest as _, Sha256};
 
-use crate::client::Client;
 use crate::decompose::{CompressedNar, decompose};
 use crate::error::{Error, Result};
 use crate::journal::{self, Journal};
+use crate::source::{Source, Spec, follow_links, on_disk, parse_installable};
 use crate::target::{DirTarget, HttpTarget};
 
 /// Default size at which a pack is sealed and uploaded (§4.2: 16–64 MiB).
@@ -70,13 +70,12 @@ pub(crate) struct Options {
     pub(crate) keys: Vec<PathBuf>,
     pub(crate) nar: bool,
     pub(crate) listing: bool,
-    pub(crate) socket: PathBuf,
-    pub(crate) store_dir: StoreDir,
-    /// Where the store is on disk, as upstream's `local?root=`: path
-    /// contents are read from `<store_root>/nix/store/<name>`
-    /// (its `realStoreDir`, whatever the logical store dir). `None`
-    /// reads them at the logical store dir.
-    pub(crate) store_root: Option<PathBuf>,
+    /// The store to read paths from (`--store`, `--store-root`; see
+    /// [`crate::source`]).
+    pub(crate) store: Spec,
+    /// How many paths are decomposed, and packs uploaded to an HTTP
+    /// target, at once (`-j`).
+    pub(crate) jobs: usize,
     pub(crate) token_file: Option<PathBuf>,
     pub(crate) pack_size: u64,
     /// zstd level of published records and manifests ([`PUBLISH_ZSTD_LEVEL`]
@@ -90,6 +89,7 @@ pub(crate) struct Options {
     pub(crate) delta_margin: f64,
     /// `--manifest-version`: 1 writes `ekm.v1` only, 2 also `ekm.v2`.
     pub(crate) manifest_version: u8,
+    /// Installables: store paths, symlinks to them, `DRV^OUTPUTS`.
     pub(crate) paths: Vec<String>,
 }
 
@@ -147,34 +147,9 @@ fn parse_target(to: &str, token: Option<String>) -> Result<Target> {
     Ok(Target::Dir(DirTarget::new(PathBuf::from(to))?))
 }
 
-/// The store path `arg` names: a path in the store (or below one), or a
-/// symlink chain (e.g. `./result`) ending there.
-fn resolve(store_dir: &StoreDir, arg: &str) -> Result<StorePath> {
-    let mut cur = PathBuf::from(arg);
-    for _ in 0..40 {
-        if let Some(rest) = cur
-            .to_str()
-            .and_then(|s| s.strip_prefix(store_dir.as_str()))
-            .and_then(|r| r.strip_prefix('/'))
-        {
-            let base = rest.split('/').next().unwrap_or_default();
-            return Ok(StorePath::from_base_name(base)?);
-        }
-        match std::fs::read_link(&cur) {
-            Ok(t) if t.is_absolute() => cur = t,
-            Ok(t) => cur = cur.parent().unwrap_or(Path::new("/")).join(t),
-            Err(_) => break,
-        }
-    }
-    Err(Error::new(format!(
-        "'{arg}' is not in the Nix store '{}'",
-        store_dir.as_str()
-    )))
-}
-
 /// The closure of `roots` with each path's info.
 async fn closure(
-    client: &mut Client,
+    source: &mut Source,
     store_dir: &StoreDir,
     roots: &[StorePath],
 ) -> Result<BTreeMap<StorePath, UnkeyedValidPathInfo>> {
@@ -184,7 +159,7 @@ async fn closure(
         if infos.contains_key(&p) {
             continue;
         }
-        let info = client
+        let info = source
             .query_path_info(&p)
             .await?
             .ok_or_else(|| Error::new(format!("path '{}' is not valid", store_dir.display(&p))))?;
@@ -303,7 +278,7 @@ fn canonical_sig(sig: &ekabuild_core::Signature) -> Option<Signature> {
 fn prepare(
     objects: &ObjectStore,
     store_dir: &StoreDir,
-    store_root: Option<&Path>,
+    real_store_dir: Option<&Path>,
     path: &StorePath,
     info: &UnkeyedValidPathInfo,
     keys: &[SecretKey],
@@ -313,13 +288,9 @@ fn prepare(
     if info.nar_hash.algo() != HashAlgo::Sha256 {
         return Err(Error::new(format!("'{full}': narHash is not SHA-256")));
     }
-    let on_disk = match store_root {
-        // `realStoreDir` of `local?root=DIR`: `DIR/nix/store`, whatever
-        // the logical store dir (`nix:src/libstore/include/nix/store/local-fs-store.hh`).
-        Some(root) => root.join("nix/store").join(path.base_name()),
-        None => PathBuf::from(&full),
-    };
-    let d = decompose(objects, &on_disk, nar_dir)?;
+    // `realStoreDir` (`DIR/nix/store` for `local?root=DIR`, whatever the
+    // logical store dir; `nix:src/libstore/include/nix/store/local-fs-store.hh`).
+    let d = decompose(objects, &on_disk(store_dir, real_store_dir, path), nar_dir)?;
     if d.nar_hash != info.nar_hash.digest() || d.nar_size != info.nar_size {
         return Err(Error::new(format!(
             "'{full}' does not match its narHash/narSize (was it modified?)"
@@ -479,6 +450,15 @@ fn load_keys(files: &[PathBuf]) -> Result<Vec<SecretKey>> {
         .collect()
 }
 
+/// A thread pool of `jobs` threads for `-j`.
+fn pool(jobs: usize) -> Result<rayon::ThreadPool> {
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(jobs)
+        .thread_name(|i| format!("ekabuild-push-{i}"))
+        .build()
+        .map_err(|e| Error::new(format!("thread pool: {e}")))
+}
+
 fn pause_hook(packs: usize) {
     let Some(n) = std::env::var(PAUSE_AFTER_PACKS_ENV)
         .ok()
@@ -507,14 +487,16 @@ pub(crate) async fn push(opts: Options) -> Result<Report> {
         None => None,
     };
     let target = parse_target(&opts.to, token)?;
-    let store_dir = &opts.store_dir;
-    let roots: Vec<StorePath> = opts
+    let store_dir = &opts.store.store_dir;
+    let real_store_dir = opts.store.real_store_dir.as_deref();
+    let installables = opts
         .paths
         .iter()
-        .map(|a| resolve(store_dir, a))
-        .collect::<Result<_>>()?;
-    let mut client = Client::connect(&opts.socket, store_dir).await?;
-    let infos = closure(&mut client, store_dir, &roots).await?;
+        .map(|a| parse_installable(store_dir, a))
+        .collect::<Result<Vec<_>>>()?;
+    let mut source = opts.store.open().await?;
+    let roots = source.resolve(&installables).await?;
+    let infos = closure(&mut source, store_dir, &roots).await?;
     let bases = if opts.delta_bases.is_empty() {
         None
     } else {
@@ -522,15 +504,15 @@ pub(crate) async fn push(opts: Options) -> Result<Report> {
         for g in &opts.delta_bases {
             let base_roots: Vec<StorePath> = g
                 .iter()
-                .map(|a| resolve(store_dir, a))
+                .map(|a| follow_links(store_dir, a))
                 .collect::<Result<_>>()?;
-            let base_infos = closure(&mut client, store_dir, &base_roots).await?;
+            let base_infos = closure(&mut source, store_dir, &base_roots).await?;
             gens.push(base_infos.into_keys().collect());
         }
         Some(crate::deltas::Bases::new(gens))
     };
     let v2 = opts.manifest_version >= 2;
-    drop(client);
+    drop(source);
     let order = topo_order(&infos);
     let mut report = Report {
         closure: order.len(),
@@ -581,19 +563,33 @@ pub(crate) async fn push(opts: Options) -> Result<Report> {
         Target::Dir(_) if opts.nar => Some(scratch.path()),
         _ => None,
     };
-    let mut new_paths = Vec::with_capacity(todo.len());
-    for p in &todo {
-        let info = &infos[*p];
-        new_paths.push(prepare(
+    let jobs = opts.jobs.max(1);
+    let prep = |p: &StorePath| {
+        prepare(
             &objects,
             store_dir,
-            opts.store_root.as_deref(),
+            real_store_dir,
             p,
-            info,
+            &infos[p],
             &keys,
             nar_dir,
-        )?);
-    }
+        )
+    };
+    let new_paths: Vec<NewPath> = if jobs == 1 {
+        todo.iter().map(|p| prep(p)).collect::<Result<_>>()?
+    } else {
+        // Paths are independent: decompose them on `jobs` threads, one
+        // path per task (as `ekabuild_store::import`), into the shared
+        // scratch store. The result keeps `todo`'s order, so what is
+        // published is the same as with `-j 1`.
+        use rayon::prelude::*;
+        pool(jobs)?.install(|| {
+            todo.par_iter()
+                .with_max_len(1)
+                .map(|p| prep(p))
+                .collect::<Result<_>>()
+        })?
+    };
     let mut upload_order = Vec::new();
     let mut seen = HashSet::new();
     for np in &new_paths {
@@ -667,7 +663,7 @@ pub(crate) async fn push(opts: Options) -> Result<Report> {
                 let exists = |u: &str| t.exists(u);
                 let input = crate::deltas::Input {
                     store_dir,
-                    store_root: opts.store_root.as_deref(),
+                    real_store_dir,
                     paths: new_paths
                         .iter()
                         .map(|np| (&np.path, &np.tree, &np.statement.root))
@@ -738,13 +734,21 @@ pub(crate) async fn push(opts: Options) -> Result<Report> {
                 report.manifests_v2 += 1;
             }
             if opts.nar {
-                for np in &new_paths {
+                let copy = |np: &NewPath| -> Result<()> {
                     if let Some(nar) = &np.nar {
                         let rel = nar_url(nar);
                         if !t.exists(&rel) {
                             t.copy_from(&rel, nar.file.path())?;
                         }
                     }
+                    Ok(())
+                };
+                if jobs == 1 {
+                    new_paths.iter().try_for_each(copy)?;
+                } else {
+                    use rayon::prelude::*;
+                    pool(jobs)?
+                        .install(|| new_paths.par_iter().with_max_len(1).try_for_each(copy))?;
                 }
                 for np in &new_paths {
                     let text = narinfo_text(np, &keys, store_dir, &infos[&np.path], v2)?;
@@ -780,10 +784,11 @@ pub(crate) async fn push(opts: Options) -> Result<Report> {
             sealed.extend(packer.seal());
             let mut known: HashMap<ObjectKey, Location> = HashMap::new();
             let uploaded: Arc<str> = Arc::from("uploaded");
+            // Up to `jobs` pack uploads in flight; the manifests naming
+            // their objects follow once all are done.
+            let mut uploads = tokio::task::JoinSet::new();
+            let mut done = 0;
             for s in sealed {
-                report.packs += 1;
-                report.objects += s.rows.len();
-                report.pack_bytes += s.bytes.len() as u64;
                 for (k, offset, record_len) in &s.rows {
                     known.insert(
                         *k,
@@ -794,9 +799,18 @@ pub(crate) async fn push(opts: Options) -> Result<Report> {
                         },
                     );
                 }
-                t.put_pack(s.bytes).await?;
-                pause_hook(report.packs);
+                report.objects += s.rows.len();
+                report.pack_bytes += s.bytes.len() as u64;
+                if uploads.len() >= jobs {
+                    join_upload(&mut uploads, &mut done).await?;
+                }
+                let t = t.clone();
+                uploads.spawn(async move { t.put_pack(s.bytes).await });
             }
+            while !uploads.is_empty() {
+                join_upload(&mut uploads, &mut done).await?;
+            }
+            report.packs += done;
             // Deltas (M7c WP10): uploaded to `push/delta-pack`; the server
             // lists them in the manifests it serves. The chunks the server
             // already had cost what the scratch store's records do.
@@ -817,7 +831,7 @@ pub(crate) async fn push(opts: Options) -> Result<Report> {
                 let no_packs = |_: &str| false;
                 let input = crate::deltas::Input {
                     store_dir,
-                    store_root: opts.store_root.as_deref(),
+                    real_store_dir,
                     paths: new_paths
                         .iter()
                         .map(|np| (&np.path, &np.tree, &np.statement.root))
@@ -850,6 +864,16 @@ pub(crate) async fn push(opts: Options) -> Result<Report> {
         }
     }
     Ok(report)
+}
+
+/// Waits for one pack upload of `set` to finish.
+async fn join_upload(set: &mut tokio::task::JoinSet<Result<()>>, done: &mut usize) -> Result<()> {
+    if let Some(r) = set.join_next().await {
+        r.map_err(|e| Error::new(format!("internal error: {e}")))??;
+        *done += 1;
+        pause_hook(*done);
+    }
+    Ok(())
 }
 
 /// Every object location a present manifest names for its own tree.
