@@ -139,6 +139,9 @@ C++ daemon give identical outputs apart from upstream's own non-determinism.
 - **Reservations in `QueryActiveBuilds`:** with `peer-reservations = on`, a builder's active-build
   entries carry a `reservation` key (orchestrator, state, and that orchestrator's weight and
   share); an orchestrator's remote builds placed with a grant carry its token (concern 228).
+- **`nix run .#bench-hedge`**: the speculative-execution benchmark in the placement simulator
+  (`conformance/bench/hedge/bench.sh`), `speculative = off` against `stragglers` and
+  `critical-path` (concern 230).
 
 ### Remote builds and orchestration
 
