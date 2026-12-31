@@ -7,13 +7,13 @@
 //! GC skips hidden files and ignores a trailing partial entry.
 
 use std::fs;
-use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 
 use rustix::fs::FlockOperation;
 
+use crate::mounts::Resolver;
 use crate::procfs::LockEntry;
-use crate::{Error, FileId, NixStateDir, Result};
+use crate::{Error, LocalFileId, NixStateDir, Result};
 
 /// Whether a lock file is held, as far as we can tell.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,13 +30,13 @@ pub enum LockState {
 impl LockState {
     /// From `/proc/locks` entries (`None` when unavailable). Blocked waiters
     /// are not holders.
-    pub fn from_locks(file: FileId, locks: Option<&[LockEntry]>) -> Self {
+    pub fn from_locks(file: LocalFileId, locks: Option<&[LockEntry]>) -> Self {
         let Some(locks) = locks else {
             return Self::Unknown;
         };
         let pids: Vec<Option<u32>> = locks
             .iter()
-            .filter(|l| !l.blocked && l.file == file)
+            .filter(|l| !l.blocked && file.matches(&l.file))
             .map(|l| l.pid)
             .collect();
         if pids.is_empty() {
@@ -60,7 +60,7 @@ pub struct TempRootsFile {
     /// File name (a pid, or `pid | rand << 22` with Determinate Nix).
     pub name: String,
     /// Identity, for matching `/proc/locks`.
-    pub file: FileId,
+    pub file: LocalFileId,
     /// Size in bytes.
     pub size: u64,
     /// Lock state from `/proc/locks`.
@@ -80,6 +80,7 @@ pub fn list_temp_roots(
         Err(e) => return Err(Error::io("read_dir", dir, e)),
     };
     let mut out = Vec::new();
+    let mut resolver = Resolver::new();
     for entry in rd {
         let entry = entry.map_err(|e| Error::io("read_dir", &dir, e))?;
         let name = entry.file_name().to_string_lossy().into_owned();
@@ -88,20 +89,19 @@ pub fn list_temp_roots(
         }
         let path = entry.path();
         // Files can vanish (a GC unlinking a stale file) between readdir and stat.
-        let Ok(meta) = fs::symlink_metadata(&path) else {
+        let Ok(info) = resolver.path(&path, false) else {
             continue;
         };
-        let ft = meta.file_type();
-        if !ft.is_file() || ft.is_fifo() {
+        if info.file_type != rustix::fs::FileType::RegularFile {
             continue;
         }
-        let file = FileId::from_metadata(&meta);
+        let file = info.id;
         out.push(TempRootsFile {
             lock: LockState::from_locks(file, locks),
             path,
             name,
             file,
-            size: meta.len(),
+            size: info.size,
         });
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));
@@ -127,7 +127,7 @@ pub fn probe_temp_roots_lock(state: &NixStateDir, file: &TempRootsFile) -> Resul
         Err(e) => return Err(Error::io("open", &file.path, e)),
     };
     let st = rustix::fs::fstat(&f).map_err(|e| Error::io("fstat", &file.path, e.into()))?;
-    if FileId::from_stat(&st) != file.file {
+    if crate::FileId::from_stat(&st) != file.file.stat {
         return Ok(None);
     }
     match rustix::fs::flock(&f, FlockOperation::NonBlockingLockExclusive) {
@@ -264,10 +264,13 @@ mod tests {
         let fake = TempRootsFile {
             path: state.temproots().join("1"),
             name: "1".into(),
-            file: FileId {
-                major: 0,
-                minor: 0,
-                ino: 0,
+            file: LocalFileId {
+                stat: crate::FileId {
+                    major: 0,
+                    minor: 0,
+                    ino: 0,
+                },
+                locks: None,
             },
             size: 0,
             lock: LockState::Unknown,

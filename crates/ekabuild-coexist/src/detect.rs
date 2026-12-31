@@ -1,26 +1,25 @@
 //! Passive detection of running C++ Nix (coexistence.md §3.2).
 //!
 //! Nothing here takes a lock, connects to a socket, or changes systemd state:
-//! - lock holders come from `/proc/locks`, matched by device and inode;
+//! - lock holders come from `/proc/locks`, matched by the superblock device
+//!   of the file's mount and its inode (see [`mounts`](crate::mounts));
 //! - daemon-socket listeners from `/proc/net/unix` (never `connect()`: that
 //!   would socket-activate `nix-daemon.service`, or make a running daemon
 //!   fork a worker that takes `big-lock`);
 //! - unit state from `systemctl show`;
 //! - processes from `/proc/<pid>/{comm,exe}`.
-//!
-//! Limitation: `/proc/locks` prints the superblock's device, which differs
-//! from `st_dev` on btrfs subvolumes; such locks are then not attributed.
 
 use std::fmt;
 use std::path::PathBuf;
 
+use crate::mounts::Resolver;
 use crate::procfs::{
     LockEntry, LockKind, ProcessInfo, is_listener_on, read_proc_locks, read_proc_net_unix,
     scan_nix_processes, socket_owner_pids,
 };
 use crate::systemd::{self, SystemdStatus};
 use crate::temproots::{LockState, list_temp_roots};
-use crate::{FileId, NixStateDir};
+use crate::{LocalFileId, NixStateDir};
 
 /// What to probe.
 #[derive(Debug, Clone)]
@@ -69,7 +68,7 @@ pub struct LockFileReport {
     /// The lock file.
     pub path: PathBuf,
     /// Its identity, if it could be `stat`ed.
-    pub file: Option<FileId>,
+    pub file: Option<LocalFileId>,
     /// Why it could not (missing, permission).
     pub error: Option<String>,
     /// Holders and waiters (empty when `/proc/locks` is unavailable).
@@ -77,10 +76,10 @@ pub struct LockFileReport {
 }
 
 impl LockFileReport {
-    fn new(path: PathBuf, locks: Option<&[LockEntry]>) -> Self {
-        let (file, error) = match std::fs::metadata(&path) {
-            Ok(m) => (Some(FileId::from_metadata(&m)), None),
-            Err(e) => (None, Some(e.to_string())),
+    fn new(path: PathBuf, locks: Option<&[LockEntry]>, resolver: &mut Resolver) -> Self {
+        let (file, error) = match resolver.path(&path, true) {
+            Ok(i) => (Some(i.id), None),
+            Err(e) => (None, Some(std::io::Error::from(e).to_string())),
         };
         let holders = match (file, locks) {
             (Some(id), Some(locks)) => holders_of(id, locks),
@@ -105,11 +104,11 @@ impl LockFileReport {
     }
 }
 
-fn holders_of(id: FileId, locks: &[LockEntry]) -> Vec<LockHolder> {
+fn holders_of(id: LocalFileId, locks: &[LockEntry]) -> Vec<LockHolder> {
     let me = std::process::id();
     locks
         .iter()
-        .filter(|l| l.file == id)
+        .filter(|l| id.matches(&l.file))
         .map(|l| LockHolder {
             pid: l.pid,
             exclusive: l.exclusive,
@@ -200,6 +199,7 @@ pub fn detect(state: &NixStateDir, opts: &DetectOptions) -> Detection {
         Err(e) => (None, Some(e.to_string())),
     };
     let locks = locks.as_deref();
+    let mut resolver = Resolver::new();
 
     let mut temp_roots = TempRootsReport::default();
     match list_temp_roots(state, locks) {
@@ -260,8 +260,8 @@ pub fn detect(state: &NixStateDir, opts: &DetectOptions) -> Detection {
     Detection {
         state_dir: state.root().to_owned(),
         proc_locks_error,
-        big_lock: LockFileReport::new(state.big_lock(), locks),
-        gc_lock: LockFileReport::new(state.gc_lock(), locks),
+        big_lock: LockFileReport::new(state.big_lock(), locks, &mut resolver),
+        gc_lock: LockFileReport::new(state.gc_lock(), locks, &mut resolver),
         temp_roots,
         daemon_socket,
         systemd,

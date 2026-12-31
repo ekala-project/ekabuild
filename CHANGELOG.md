@@ -191,6 +191,11 @@ C++ daemon give identical outputs apart from upstream's own non-determinism.
 - **Guest mode publishes temp roots** to C++ Nix's GC (a per-session temp-roots file, and
   `gc-socket` while a GC runs), so a C++ GC sharing the store keeps paths ekabuildd's clients
   hold (concerns 38, 271).
+- **Fix: lock detection on btrfs.** Passive detection matched `/proc/locks` against `stat`'s
+  `st_dev`, which on a btrfs subvolume (a typical btrfs `/nix`) is an anonymous per-subvolume
+  device, while `/proc/locks` prints the superblock's; no `big-lock`, `gc.lock` or
+  `temproots/*` holder was ever seen there. Files are now matched by inode and their mount's
+  superblock device from `/proc/self/mountinfo` (concern 360).
 
 ### Evaluator co-design (internal)
 
