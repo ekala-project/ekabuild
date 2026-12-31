@@ -18,6 +18,7 @@
 
 pub mod auth;
 pub mod client;
+pub mod external;
 pub mod host;
 pub mod load;
 pub mod machines;
@@ -29,6 +30,7 @@ pub use auth::{NotAllowed, PeerIdentity, Trust};
 pub use client::{
     ClientOptions, IgnoreReason, IgnoredOverride, SessionSettings, apply_client_options,
 };
+pub use external::{ExternalBuilder, find_external_builder};
 pub use load::{
     ConfigError, ConfigLoader, ConfigWarning, EXPERIMENTAL_FEATURES, LoadOptions, LoadProfile,
     LoadedConfig, experimental_feature_warnings, load_daemon_config,

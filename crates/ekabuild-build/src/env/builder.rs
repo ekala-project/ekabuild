@@ -56,6 +56,19 @@ impl BuildDirLayout {
         }
     }
 
+    /// An `external-builders` program (`ExternalDerivationBuilder`,
+    /// `nix:src/libstore/unix/build/external-derivation-builder.cc`): files
+    /// live in `<top>/build` and the builder is told they are in `/build`,
+    /// but there is no private store view.
+    pub fn external(top_tmp_dir: PathBuf) -> Self {
+        Self {
+            tmp_dir: top_tmp_dir.join("build"),
+            tmp_dir_in_sandbox: PathBuf::from("/build"),
+            top_tmp_dir,
+            sandboxed: false,
+        }
+    }
+
     /// `needsHashRewrite`: without a private store view, present outputs
     /// must be built at another path.
     pub fn needs_hash_rewrite(&self) -> bool {

@@ -807,6 +807,41 @@ async fn lost_runs_move() {
     );
 }
 
+/// `external-builders` (Decision 42 (g)): a derivation that only an
+/// external builder can build here goes to an eligible machine first, as
+/// upstream tries the build hook before the external builder; with no
+/// machine it is built locally.
+#[tokio::test(start_paused = true)]
+async fn external_builds_go_to_machines_first() {
+    let store = Arc::new(FakeStore::default());
+    let f = Fleet::new(4, vec![FakeRemote::new("r", 1, 1.0)], store);
+    let plain = f.store.drv("plain", &[], &[]);
+    assert_eq!(
+        f.build(&[&plain], RequestOptions::default()).await,
+        vec![BUILT]
+    );
+    // Placement keeps an ordinary derivation home (no transfer).
+    assert_eq!(f.local.stats.completed.lock().get("plain"), Some(&1));
+    f.local.after_remotes.store(true, Ordering::SeqCst);
+    let ext = f.store.drv("ext", &[], &[]);
+    assert_eq!(
+        f.build(&[&ext], RequestOptions::default()).await,
+        vec![BUILT]
+    );
+    assert_eq!(f.remotes[0].built("ext"), 1);
+    assert_eq!(f.local.stats.completed.lock().get("ext"), None);
+
+    let store = Arc::new(FakeStore::default());
+    let f = Fleet::new(1, vec![], store);
+    f.local.after_remotes.store(true, Ordering::SeqCst);
+    let ext = f.store.drv("ext", &[], &[]);
+    assert_eq!(
+        f.build(&[&ext], RequestOptions::default()).await,
+        vec![BUILT]
+    );
+    assert_eq!(f.local.stats.completed.lock().get("ext"), Some(&1));
+}
+
 #[tokio::test(start_paused = true)]
 async fn machine_features() {
     let store = Arc::new(FakeStore::default());

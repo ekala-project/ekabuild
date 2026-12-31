@@ -1998,21 +1998,24 @@ async fn build_node(
     let id_of = |i: usize| set.get(i).map(|e| e.id());
     // `preferLocalBuild` with local capability never goes remote; a
     // request with `max-jobs = 0` removes only the local executor.
+    // `external-builders`: a derivation only an external builder can build
+    // here goes to a machine first, as upstream tries the hook first.
+    let local_last = local_elig.is_ok() && set.local().after_remotes(&shape);
     let base_cands = |p: &Policy| -> Vec<usize> {
         let local_ok = local_elig.is_ok() && p.local_builds && local_pool.limits().0 != 0;
-        if local_ok && shape.prefer_local_build {
+        if local_ok && shape.prefer_local_build && !local_last {
             return vec![0];
         }
         let mut c = Vec::new();
-        if local_ok {
-            c.push(0);
-        }
         if multi {
             c.extend(
                 set.live_remotes(p.remotes.daemon, &p.remotes.only)
                     .into_iter()
                     .filter(|&i| remote_ok(i)),
             );
+        }
+        if local_ok && !(local_last && !c.is_empty()) {
+            c.insert(0, 0);
         }
         c
     };

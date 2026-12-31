@@ -610,6 +610,10 @@ pub(crate) fn init(daemon: &Arc<Daemon>) -> Builds {
         xp,
         configurable_impure_env: xp_names.contains("configurable-impure-env"),
         recursive_nix,
+        // `external-builders` (Decision 42 (g)): daemon-wide, used only
+        // with its experimental feature (checked per build, as upstream).
+        external_builders: s.external_builders.clone(),
+        external_builders_xp: xp_names.contains("external-builders"),
         ignored_acls: other_list(s, "ignored-acls")
             .unwrap_or_else(ekabuild_build::register::default_ignored_acls),
         hook_env: hook_env(daemon),

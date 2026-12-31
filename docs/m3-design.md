@@ -32,7 +32,7 @@ The roadmap's exit criterion for M3 ("rebuild of a NixOS system closure matches 
 
 **Deferred out of M3 entirely.**
 - **The build hook and `builders`.** Remote builds become executors in M5 (Decision 6, OR §4.4). None of the 108 tests needs a daemon-side hook: `build-remote-*` drive the hook from the *client* on a local `--store`, and already pass.
-- `external-builders` (skipped through the daemon), `uid-range` (§4.6), Darwin/FreeBSD (Decision 4), and background `min-free` GC (`gc-auto` is skipped through the daemon).
+- `external-builders` (skipped through the daemon; implemented later, Decision 42 (g), concern 410), `uid-range` (§4.6), Darwin/FreeBSD (Decision 4), and background `min-free` GC (`gc-auto` is skipped through the daemon).
 
 **DECISION NEEDED (D6): `builders` in M3.**
 - Options: (a) ignore a daemon or trusted-client `builders` with a warning and build locally; (b) port the `nix __build-remote` hook protocol (BE §7.3) as a stopgap.

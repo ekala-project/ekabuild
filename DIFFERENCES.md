@@ -137,6 +137,16 @@ The largest difference is by design: ekabuildd is not root (Decision 23).
   - Nested builds are admitted beyond `max-jobs`, because their parent build holds a slot.
   - They use the daemon's settings, not the outer client's.
   - Their logs go to the builder's `nix`.
+- **`external-builders`** (behind the `external-builders` experimental feature, as upstream;
+  #410):
+  - The setting is daemon-wide; a trusted client's override is ignored (upstream's clients do
+    not pass it to a daemon either).
+  - The program's `argv[0]` is its basename, not its full path.
+  - A program that exits without printing `"\2\n"`, and the setting with the feature off, fail
+    the build (a `MiscFailure` result); upstream throws the error out of the build operation.
+    The messages are upstream's.
+  - With remote machines, placement sends such a derivation to an eligible machine first, as
+    upstream's hook comes first; builds requested by peers or leases are never handed to it.
 - **Derivation parsing** (#43):
   - Output names must be UTF-8.
   - Option strings such as `requiredSystemFeatures` are read as lossy UTF-8.
