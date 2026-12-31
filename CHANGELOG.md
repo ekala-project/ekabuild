@@ -42,6 +42,9 @@ C++ daemon give identical outputs apart from upstream's own non-determinism.
   `--cores` from every client, as upstream (Decision 40 (c)).
 - **Daemon command line:** `nix-daemon`/`nix daemon` flags, socket activation, `--stdio`,
   `--force-trusted`/`--force-untrusted`, `--store` (M2a).
+- **`QueryReferrers` of a path that is not valid** returns an empty set, as the C++ daemon
+  (`LocalStore::queryReferrers` does no validity check), instead of failing with "path '…'
+  is not valid" (concern 280).
 
 ### Privileges and isolation
 

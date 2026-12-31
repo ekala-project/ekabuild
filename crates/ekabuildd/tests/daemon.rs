@@ -92,6 +92,18 @@ async fn add_query_and_nar_round_trip() {
         panic!()
     };
     assert_eq!(referrers, [tp.clone()].into());
+    // A path that is not valid has no referrers: upstream's
+    // `LocalStore::queryReferrers` does no validity check (concern 280).
+    let Response::PathSet(none) = c
+        .call(&Request::QueryReferrers(input_addressed("never-added")))
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert!(none.is_empty());
+    // The session is still usable afterwards.
+    assert!(c.is_valid(&want).await);
 
     // A directory NAR with metadata.
     let nar = dir_nar();
