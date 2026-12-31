@@ -155,6 +155,11 @@ pub struct DrfConfig {
     pub default_weight: f64,
     /// Queued reservations per orchestrator.
     pub max_queued: usize,
+    /// `remote-orchestrator-max-slots` (Decision 6): the most slots one
+    /// orchestrator holds (granted or bound) at once; 0: no cap. A
+    /// reservation past it stays queued, even while slots are free, until
+    /// one of its orchestrator's slots comes back.
+    pub max_slots: u32,
 }
 
 impl Default for DrfConfig {
@@ -168,6 +173,7 @@ impl Default for DrfConfig {
             weights: HashMap::new(),
             default_weight: 1.0,
             max_queued: DEFAULT_MAX_QUEUED,
+            max_slots: 0,
         }
     }
 }
@@ -767,21 +773,26 @@ impl DrfQueue {
             let fits =
                 |d: &Demand| d.slots <= free.slots && (!mem_known || d.memory <= free.memory);
             // Per orchestrator: held resources and its oldest queued
-            // reservation that fits.
+            // reservation that fits (within its slot cap).
             let mut held: HashMap<&str, Demand> = HashMap::new();
-            let mut head: HashMap<&str, u64> = HashMap::new();
-            for (i, e) in &self.entries {
-                if e.phase.queued() {
-                    if fits(&e.demand) {
-                        head.entry(e.orch.as_str()).or_insert(*i);
-                    }
-                } else {
+            for e in self.entries.values() {
+                if !e.phase.queued() {
                     let h = held.entry(e.orch.as_str()).or_insert(Demand {
                         slots: 0,
                         memory: 0,
                     });
                     h.slots += e.demand.slots;
                     h.memory += e.demand.memory;
+                }
+            }
+            let cap = self.cfg.max_slots;
+            let under_cap = |o: &str, d: &Demand| {
+                cap == 0 || held.get(o).map_or(0, |h| h.slots) + d.slots <= cap
+            };
+            let mut head: HashMap<&str, u64> = HashMap::new();
+            for (i, e) in &self.entries {
+                if e.phase.queued() && fits(&e.demand) && under_cap(&e.orch, &e.demand) {
+                    head.entry(e.orch.as_str()).or_insert(*i);
                 }
             }
             let pick = head
@@ -977,6 +988,40 @@ mod tests {
         // Binding a queued reservation is refused.
         let (d, _) = t.reserve("o3", one(), S, ttl, 2 * S).unwrap();
         assert_eq!(t.bind(d, 2 * S), Err(Refusal::NotGranted));
+    }
+
+    /// `remote-orchestrator-max-slots` (Decision 6): an orchestrator holds
+    /// at most `max_slots`, even with slots free; the others still get
+    /// theirs.
+    #[test]
+    fn orchestrators_are_capped() {
+        let mut t = DrfQueue::new(
+            DrfConfig {
+                capacity: Capacity {
+                    slots: 4,
+                    memory: 0,
+                },
+                max_slots: 1,
+                ..DrfConfig::default()
+            },
+            7,
+        );
+        let ttl = DEFAULT_RESERVE_TTL;
+        let z = Duration::ZERO;
+        let (a1, s1) = t.reserve("o1", one(), S, ttl, z).unwrap();
+        let (a2, s2) = t.reserve("o1", one(), S, ttl, z).unwrap();
+        let (b1, s3) = t.reserve("o2", one(), S, ttl, z).unwrap();
+        assert!(matches!(s1, State::Granted { .. }));
+        assert!(matches!(s2, State::Queued { .. }), "{s2:?}");
+        assert!(matches!(s3, State::Granted { .. }));
+        assert_eq!(t.take_granted(), vec![a1, b1]);
+        // o1's slot comes back: its next one is granted.
+        t.bind(a1, S).unwrap();
+        assert!(t.release(a1, 2 * S));
+        assert!(matches!(
+            t.status(a2, 2 * S).unwrap(),
+            State::Granted { .. }
+        ));
     }
 
     #[test]

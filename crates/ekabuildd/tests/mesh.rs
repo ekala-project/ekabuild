@@ -682,6 +682,60 @@ async fn peer_bandwidth_paces_each_peer() {
     }
 }
 
+/// `remote-orchestrator-max-slots` (Decision 6) without reservations: one
+/// orchestrator's second build request waits for its first, although the
+/// builder has a free slot; another orchestrator is not held up by it.
+#[tokio::test(flavor = "multi_thread")]
+async fn orchestrator_slots_are_capped() {
+    if !sandbox_shell() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (o1, o2) = (SecretKey::generate(), SecretKey::generate());
+    let (id1, id2) = (o1.public().to_string(), o2.public().to_string());
+    let mut b = Peer::new(&dir.path().join("b"));
+    let b_id = b.key("--peer-id");
+    let port = free_udp_port();
+    b.start_logged(
+        &format!(
+            "peer-listen = 127.0.0.1:{port}\npeer-allow = {id1}=build {id2}=build\n\
+             max-jobs = 3\nbuilders =\nremote-orchestrator-max-slots = 1\n"
+        ),
+        Some("warn,ekabuildd=debug"),
+    );
+    let target = b_target(&b_id, port);
+    let spin = "i=0; while [ $i -lt 1500000 ]; do i=$((i+1)); done";
+    let run = |key: SecretKey, name: &'static str| {
+        let target = target.clone();
+        async move {
+            let c = IrohConnector::new(EndpointConfig::dial_only(key));
+            let (mut s, _conn) = peer_session(&c, &target).await.unwrap();
+            let d = derivation(name, &format!("{spin}; echo {name} > $out"));
+            let t0 = Instant::now();
+            build(&mut s, &d).await;
+            t0.elapsed()
+        }
+    };
+    let (a, b2, c) = tokio::join!(run(o1.clone(), "o1-a"), run(o1, "o1-b"), run(o2, "o2-a"));
+    let short1 = &id1[..10];
+    let log = b.log();
+    assert!(
+        log.lines().any(|l| l.contains(&format!(
+            "peer {short1} has 1 builds running here (remote-orchestrator-max-slots); waiting"
+        ))),
+        "{log}"
+    );
+    let short2 = &id2[..10];
+    assert!(
+        !log.lines()
+            .any(|l| l.contains(&format!("peer {short2} has")) && l.contains("waiting")),
+        "{log}"
+    );
+    // o1's two builds ran one after the other: the slower took about twice
+    // as long as o2's one.
+    assert!(a.max(b2) > c, "{a:?} {b2:?} {c:?}");
+}
+
 async fn start_watch(s: &mut PeerClient, epoch: u64, seq: u64) {
     start_watch_with(s, epoch, seq, false).await;
 }
@@ -832,7 +886,11 @@ fn derivation_with(name: &str, script: &str, srcs: &[StorePath]) -> Derivation {
 }
 
 /// Upload `drv` to `c` and build it; its output path.
-async fn build(c: &mut Client, drv: &Derivation) -> StorePath {
+async fn build<R, W>(c: &mut Client<R, W>, drv: &Derivation) -> StorePath
+where
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
     let text = String::from_utf8(drv.to_aterm(&StoreDir::default()).unwrap()).unwrap();
     let mut refs: BTreeSet<StorePath> = drv.inputs.srcs.clone();
     refs.extend(drv.inputs.drvs.keys().cloned());

@@ -226,12 +226,22 @@ impl Session {
         s
     }
 
-    /// A slot of the session's lease for one build request (M6b).
-    async fn lease_slot(&self) -> OpResult<Option<tokio::sync::OwnedSemaphorePermit>> {
-        match self.peer.as_ref().and_then(|p| p.lent()) {
-            Some(l) => l.build_slot().await.map(Some).map_err(OpError::new),
-            None => Ok(None),
+    /// The slots a peer's build request waits for: one of its
+    /// orchestrator's `remote-orchestrator-max-slots` (Decision 6;
+    /// `crate::mesh::Mesh::orchestrator_slot`), then one of its lease's
+    /// `jobs` (M6b). None for local clients.
+    async fn lease_slot(&self) -> OpResult<Vec<tokio::sync::OwnedSemaphorePermit>> {
+        let mut held = Vec::new();
+        let Some(p) = &self.peer else {
+            return Ok(held);
+        };
+        if let Some(permit) = self.daemon.mesh.orchestrator_slot(&self.daemon, p).await {
+            held.push(permit);
         }
+        if let Some(l) = p.lent() {
+            held.push(l.build_slot().await.map_err(OpError::new)?);
+        }
+        Ok(held)
     }
 
     /// The reservation one build request runs under (M7d,

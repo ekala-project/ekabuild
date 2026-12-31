@@ -85,6 +85,8 @@ impl Reservations {
                 memory: crate::peer_ops::mem_total(),
             },
             local_reserved: d.settings.peer.local_reserved_slots,
+            // Decision 6's per-orchestrator cap.
+            max_slots: d.settings.remote.orchestrator_max_slots,
             weights: d
                 .settings
                 .peer

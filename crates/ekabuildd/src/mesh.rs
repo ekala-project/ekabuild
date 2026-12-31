@@ -71,6 +71,9 @@ pub(crate) struct Mesh {
     pub(crate) leases: crate::lease::LeaseBook,
     /// `peer-bandwidth`: each node's token buckets (§8.3).
     bandwidth: ekabuild_peer::bandwidth::PeerBuckets,
+    /// `remote-orchestrator-max-slots` without reservations: each
+    /// orchestrator node's build slots here (Decision 6).
+    orchestrators: parking_lot::Mutex<HashMap<String, Arc<tokio::sync::Semaphore>>>,
 }
 
 /// A grant whose nonce was seen: its encoding and expiry.
@@ -91,7 +94,39 @@ impl Mesh {
             nonces: parking_lot::Mutex::new(HashMap::new()),
             leases: crate::lease::LeaseBook::default(),
             bandwidth: ekabuild_peer::bandwidth::PeerBuckets::new(settings.bandwidth),
+            orchestrators: parking_lot::Mutex::new(HashMap::new()),
         }
+    }
+
+    /// One of `peer`'s `remote-orchestrator-max-slots` (Decision 6): a
+    /// remote orchestrator runs at most that many build requests here at
+    /// once (an ekabuildd orchestrator sends one derivation per request);
+    /// the rest wait in arrival order. `None` without a cap, and with
+    /// `peer-reservations = on`, where the grant table applies the cap
+    /// (`crate::reserve`).
+    pub(crate) async fn orchestrator_slot(
+        &self,
+        daemon: &Daemon,
+        peer: &PeerSession,
+    ) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        let cap = daemon.settings.remote.orchestrator_max_slots;
+        if cap == 0 || crate::reserve::enabled(daemon) {
+            return None;
+        }
+        let sem = {
+            let mut m = self.orchestrators.lock();
+            Arc::clone(
+                m.entry(peer.peer.node.clone())
+                    .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(cap as usize))),
+            )
+        };
+        if sem.available_permits() == 0 {
+            tracing::debug!(
+                "peer {} has {cap} builds running here (remote-orchestrator-max-slots); waiting",
+                peer.peer.short()
+            );
+        }
+        sem.acquire_owned().await.ok()
     }
 
     /// The listening endpoint, once it is up.

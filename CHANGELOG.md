@@ -134,6 +134,10 @@ C++ daemon give identical outputs apart from upstream's own non-determinism.
   sends to its machines) and the new `peer-bandwidth` (bytes/s, a bucket per peer node and
   direction on the serving daemon); 0, the default, is unlimited (m5-design §3.4, m6-design
   §8.3, concern 313).
+- **Per-orchestrator cap on builders** (`remote-orchestrator-max-slots`, default 0 = none): a
+  remote orchestrator (peer node) runs at most that many builds at once on this daemon, in
+  the reservation grant table with `peer-reservations = on`, by a per-node semaphore
+  otherwise (Decision 6, concern 314).
 
 ### Peers and leases
 
