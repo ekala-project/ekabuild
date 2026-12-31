@@ -338,7 +338,7 @@ fn job(root: &Path, drv_path: &StorePath, inputs: &[StorePath]) -> BuildJob {
         context: None,
         path_locks: PathLocks::standalone(),
         staging: Some(plan(inputs)),
-        speculative: false,
+        speculative: None,
         reservation: None,
     }
 }

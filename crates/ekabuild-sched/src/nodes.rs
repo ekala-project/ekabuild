@@ -2451,7 +2451,7 @@ async fn build_node(
             context: policy.borrow().context.clone(),
             path_locks: crate::locks::PathLocks::new(Arc::clone(&inner.locks)),
             staging,
-            speculative: false,
+            speculative: None,
             reservation: held
                 .as_mut()
                 .filter(|h| set.index_of(&h.exec().id()) == Some(idx))
@@ -2505,6 +2505,10 @@ async fn build_node(
                 },
             )
             .await;
+            // The hedge's result counts: so does its `log-lines` tail.
+            if let Some(t) = raced.tail {
+                tail = t;
+            }
             let Some(winner) = set.get(raced.idx) else {
                 return Err("internal error: a hedge on no executor".to_owned());
             };
@@ -2891,15 +2895,42 @@ struct Raced {
     res: Monitored,
     started: tokio::time::Instant,
     second: Option<(usize, Monitored, tokio::time::Instant)>,
+    /// The `log-lines` tail of the run whose result counts, when that is
+    /// the hedge (the first run's is the caller's).
+    tail: Option<Tail>,
 }
 
-/// The speculative second run.
-struct HedgeRun {
+/// The speculative second run, watched as a first run is
+/// ([`monitor::run_speculative`]: its own timeouts and tail), with its
+/// own log file.
+struct HedgeRun<'a> {
     idx: usize,
     started: tokio::time::Instant,
-    fut: Option<futures::future::BoxFuture<'static, crate::RunOutcome>>,
+    fut: Option<futures::future::BoxFuture<'a, (Monitored, Tail)>>,
     done: Option<Monitored>,
+    tail: Option<Tail>,
+    log: HedgeLog,
     _slot: HedgeSlot,
+}
+
+impl HedgeRun<'_> {
+    /// This run's result is the build's: its log file becomes the build's
+    /// log (replacing the cancelled first run's, concern 232 (a)), and its
+    /// tail the build's tail.
+    fn take_win(&mut self) -> Option<Tail> {
+        self.log.0.commit();
+        self.tail.take()
+    }
+}
+
+/// A hedge's log, discarded unless committed (a losing, failed,
+/// pre-empted or cancelled hedge leaves no log behind).
+struct HedgeLog(crate::SpeculativeLog);
+
+impl Drop for HedgeLog {
+    fn drop(&mut self) {
+        self.0.discard();
+    }
 }
 
 /// A run's outputs if it succeeded: `Some(None)` for a local run (valid
@@ -2959,8 +2990,11 @@ fn costs_reconnect(set: &crate::ExecutorSet, i: usize) -> bool {
 ///   recorded (a reproducibility check, as `verified` agreement);
 /// - a lost original run is dropped and the hedge carries on.
 ///
-/// The hedge's events (its log) are not forwarded: clients see the
-/// original run's, and the log file stays the original run's.
+/// The hedge is a run of its own (concern 232): it has its own
+/// `max-silent-time`/`timeout`/`max-build-log-size` from its own start, and
+/// its own log file, which becomes the build's log (`nix log`) only when
+/// the hedge's result is the build's; a losing hedge's log is removed. Its
+/// events are not forwarded: clients follow the original run live.
 #[allow(clippy::too_many_arguments)]
 async fn run_hedged(
     inner: &Inner,
@@ -2991,8 +3025,8 @@ async fn run_hedged(
             .map(|e| e.as_secs_f64() / set.speed(r.idx).max(1e-3));
     let _head = expected.map(|e| book.running(started, e));
     let mut hedge_job = job.clone();
-    hedge_job.speculative = true;
     hedge_job.reservation = None;
+    let hedge_policy = policy.clone();
     let mut primary = Some(Box::pin(monitor::run(
         inner,
         r.exec.as_ref(),
@@ -3021,7 +3055,7 @@ async fn run_hedged(
             }, if primary.is_some() => {
                 primary = None;
                 if hedge.is_none() {
-                    return Raced { idx: r.idx, res: out, started, second: None };
+                    return Raced { idx: r.idx, res: out, started, second: None, tail: None };
                 }
                 if let Monitored::Done(crate::RunOutcome::Lost(l)) = &out {
                     // "If a hedge is running elsewhere, just drop this run"
@@ -3049,7 +3083,8 @@ async fn run_hedged(
             }, if hedge.as_ref().is_some_and(|h| h.fut.is_some()) => {
                 if let Some(h) = hedge.as_mut() {
                     h.fut = None;
-                    h.done = Some(Monitored::Done(out));
+                    h.done = Some(out.0);
+                    h.tail = Some(out.1);
                 }
             }
             () = tokio::time::sleep(cfg.poll) => {
@@ -3068,7 +3103,7 @@ async fn run_hedged(
                     hedge = None;
                     if let Some(res) = p_done.take() {
                         // The original run finished; it stands alone.
-                        return Raced { idx: r.idx, res, started, second: None };
+                        return Raced { idx: r.idx, res, started, second: None, tail: None };
                     }
                     if primary.is_none() {
                         // The original run was lost: re-place.
@@ -3080,6 +3115,7 @@ async fn run_hedged(
                             ))),
                             started,
                             second: None,
+                            tail: None,
                         };
                     }
                     continue;
@@ -3088,7 +3124,8 @@ async fn run_hedged(
                     && primary.is_some()
                     && attempts < 2
                     && let Some(h) = start_hedge(
-                        &r, &cfg, &book, &hedge_job, expected, started, now, &shown,
+                        inner, &hedge_policy, &r, &cfg, &book, &hedge_job, expected, started,
+                        now, &shown,
                     )
                 {
                     attempts += 1;
@@ -3120,7 +3157,8 @@ async fn run_hedged(
                 && let Some(f) = h.fut.as_mut()
                 && let Some(o) = f.now_or_never()
             {
-                h.done = Some(Monitored::Done(o));
+                h.done = Some(o.0);
+                h.tail = Some(o.1);
             }
             return match h.done.take() {
                 Some(other) => finish_both(
@@ -3147,6 +3185,7 @@ async fn run_hedged(
                         res,
                         started,
                         second: None,
+                        tail: None,
                     }
                 }
             };
@@ -3163,18 +3202,24 @@ async fn run_hedged(
                 p_done = Some(o);
             }
             drop(primary.take());
+            // The hedge's result is the build's: so is its log, which
+            // replaces the cancelled run's (concern 232 (a)).
+            let won_tail = h.take_win();
             return match p_done.take() {
-                Some(other) => finish_both(
-                    set,
-                    cx,
-                    sd,
-                    &book,
-                    &shown,
-                    r.drv_path,
-                    r.agreement,
-                    (h.idx, res, h.started),
-                    (r.idx, other, started),
-                ),
+                Some(other) => Raced {
+                    tail: won_tail,
+                    ..finish_both(
+                        set,
+                        cx,
+                        sd,
+                        &book,
+                        &shown,
+                        r.drv_path,
+                        r.agreement,
+                        (h.idx, res, h.started),
+                        (r.idx, other, started),
+                    )
+                },
                 None => {
                     if !primary_lost {
                         let elapsed = Instant::now().saturating_duration_since(started);
@@ -3197,6 +3242,7 @@ async fn run_hedged(
                         res,
                         started: h.started,
                         second: None,
+                        tail: won_tail,
                     }
                 }
             };
@@ -3210,12 +3256,16 @@ async fn run_hedged(
             // The hedge failed (or its outputs would not be imported):
             // the original run goes on alone.
             if primary_lost {
-                let Some(h) = hedge.take() else { continue };
+                // The original run was lost: the hedge's verdict is the
+                // build's, and so are its log and tail.
+                let Some(mut h) = hedge.take() else { continue };
+                let tail = h.take_win();
                 return Raced {
                     idx: h.idx,
-                    res: h.done.unwrap_or_else(cancelled_run),
+                    res: h.done.take().unwrap_or_else(cancelled_run),
                     started: h.started,
                     second: None,
+                    tail,
                 };
             }
             if succeeded(m).is_none() {
@@ -3269,6 +3319,7 @@ async fn run_hedged(
                     res,
                     started,
                     second: None,
+                    tail: None,
                 };
             }
         }
@@ -3284,7 +3335,9 @@ fn cancelled_run() -> Monitored {
 
 /// Start the second run if the policy, the cap and idle capacity allow.
 #[allow(clippy::too_many_arguments)]
-fn start_hedge(
+fn start_hedge<'a>(
+    inner: &'a Inner,
+    policy: &tokio::sync::watch::Receiver<Policy>,
     r: &Race<'_>,
     cfg: &hedge::HedgeConfig,
     book: &crate::place::HedgeBook,
@@ -3293,7 +3346,7 @@ fn start_hedge(
     started: tokio::time::Instant,
     now: tokio::time::Instant,
     shown: &str,
-) -> Option<HedgeRun> {
+) -> Option<HedgeRun<'a>> {
     let set = r.set;
     // Spare capacity only: no build waits anywhere (Decision 22).
     if set.any_waiting() {
@@ -3342,13 +3395,13 @@ fn start_hedge(
     let exec = set.get(best)?;
     let grant = exec.pool().try_acquire(r.cores)?;
     let mut job = job.clone();
+    let log = crate::SpeculativeLog::new();
+    job.speculative = Some(log.clone());
     job.staging = exec.remote().map(|_| {
         let plan = set.plan(r.pj, best);
         set.staged(best, &plan);
         plan
     });
-    // The hedge's events are dropped (its receiver is gone).
-    let (sink, _) = crate::EventSink::channel();
     tracing::info!(
         target: "ekabuild::hedge",
         "hedging {shown} ({why}) on '{}' (T={target:.1}s) beside '{}'",
@@ -3361,11 +3414,19 @@ fn start_hedge(
         hedge: exec.id(),
         why,
     });
+    // Watched as a first run, with its own deadlines and log; its events
+    // are not forwarded (concern 232).
+    let policy = policy.clone();
+    let fut = Box::pin(async move {
+        monitor::run_speculative(inner, exec.as_ref(), policy, job, grant).await
+    });
     Some(HedgeRun {
         idx: best,
         started: now,
-        fut: Some(exec.run(job, grant, sink)),
+        fut: Some(fut),
         done: None,
+        tail: None,
+        log: HedgeLog(log),
         _slot: slot,
     })
 }
@@ -3443,6 +3504,7 @@ fn finish_both(
         end: HedgeEnd::BothFinished { agree },
     });
     Raced {
+        tail: None,
         idx: win.0,
         res: win.1,
         started: win.2,
