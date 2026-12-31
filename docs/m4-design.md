@@ -384,6 +384,7 @@ This is SP §6, adapted. It lives in a new module, `ekabuild-subst/src/cas/`.
   - **its own sealed packs by range**, which is possible because the wire pack format is the local one (D2); the active pack is sealed before a manifest names it;
   - NARs rendered on the fly;
   - optionally the push endpoints, so a CI builder can `ekabuild push` to it.
+  - delta packs pushed to `push/delta-pack` (M7c) are kept in `<state>/delta-packs/` and collected with CAS compaction once every delta in a pack has a base or target the CAS no longer keeps (live or retained); `cas-serve-delta-max-size` (default 0: no cap) additionally evicts the least recently served packs. A pack being served is never removed mid-response (concern 199).
 
   Another machine then just sets `substituters = http://host:8081`. Compaction can delete a pack named in a manifest the client already holds; the client re-fetches the manifest once on a 404.
 - **Same host, another state dir** (a second instance or a chroot store): `ekacas+file:///path/to/state` opens that store's DB and packs **read-only** and is treated like a binary cache. Its signatures are checked, unless the substituter is marked trusted.

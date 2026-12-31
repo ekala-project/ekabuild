@@ -251,6 +251,7 @@ pub static KNOWN_SETTINGS: &[SettingInfo] = &[
     o("cas-serve-listen", &[], false),
     o("cas-serve-secret-key-file", &[], false),
     o("cas-serve-push-token-file", &[], false),
+    o("cas-serve-delta-max-size", &[], false),
     // ekabuild's own: the nix-grpc-store `NixRemote` front-end (M7f WP16,
     // docs/m7-design.md §7 item 4). Daemon-wide.
     o("grpc-listen", &[], false),
@@ -1148,6 +1149,13 @@ pub struct DaemonSettings {
     /// file holding the `Bearer` token that `ekabuild push` must present to
     /// the endpoint's push routes (`cas/v1/push/*`). Daemon-wide.
     pub cas_serve_push_token_file: String,
+    /// `cas-serve-delta-max-size` (ekabuild; default 0: no cap): at most
+    /// this many bytes of delta packs pushed to the endpoint
+    /// (`push/delta-pack`) are kept in `<state>/delta-packs`; past it, the
+    /// least recently served packs are removed after each push and each
+    /// CAS compaction. Packs whose bases or targets the CAS no longer keeps
+    /// go with compaction regardless (concern 199). Daemon-wide.
+    pub cas_serve_delta_max_size: u64,
     /// `builder-trust` (ekabuild; default empty): `machine=class …`, the
     /// trust class of build machines (`trusted`, `trusted-unsigned`,
     /// `verified`, `untrusted`); unnamed machines are `trusted`. A machine
@@ -1237,6 +1245,7 @@ impl DaemonSettings {
             grpc_listen: String::new(),
             cas_serve_secret_key_file: String::new(),
             cas_serve_push_token_file: String::new(),
+            cas_serve_delta_max_size: 0,
             builder_trust: Vec::new(),
             builder_keys: Vec::new(),
             remote: RemoteBuildSettings::default(),
@@ -1428,6 +1437,7 @@ impl DaemonSettings {
             "grpc-listen" => self.grpc_listen = value.trim().to_owned(),
             "cas-serve-secret-key-file" => self.cas_serve_secret_key_file = value.trim().to_owned(),
             "cas-serve-push-token-file" => self.cas_serve_push_token_file = value.trim().to_owned(),
+            "cas-serve-delta-max-size" => self.cas_serve_delta_max_size = parse_int(n, value)?,
             "builder-trust" => {
                 let v = crate::machines::parse_builder_trust(value)
                     .map_err(|e| ValueError::Invalid(n.to_owned(), value.to_owned(), e))?;
@@ -1972,6 +1982,10 @@ mod tests {
         assert_eq!(d.cas_serve_listen, "127.0.0.1:8081");
         assert_eq!(d.cas_serve_push_token_file, "/etc/ekabuild/push-token");
         assert_eq!(d.cas_serve_secret_key_file, "/etc/nix/cache.sec");
+        assert_eq!(d.cas_serve_delta_max_size, 0);
+        d.set("cas-serve-delta-max-size", "2G").unwrap();
+        assert_eq!(d.cas_serve_delta_max_size, 2 << 30);
+        assert!(d.set("cas-serve-delta-max-size", "big").is_err());
         // Session-overridable by trusted clients only; the rest daemon-wide.
         for (name, scope) in [
             ("cas-substitution", Scope::Store),
@@ -1983,6 +1997,7 @@ mod tests {
             ("cas-serve-listen", Scope::Other),
             ("cas-serve-secret-key-file", Scope::Other),
             ("cas-serve-push-token-file", Scope::Other),
+            ("cas-serve-delta-max-size", Scope::Other),
             ("grpc-listen", Scope::Other),
         ] {
             assert_eq!(lookup(name).unwrap().scope, scope, "{name}");
