@@ -5,11 +5,11 @@
 //! with the store's power-loss harness (SIGKILL mid-stream; on odd
 //! iterations also cut packs and WAL back to random lengths at or above
 //! their durable extents; reopen): the store is consistent, every object
-//! it lists reads back verified, after a plain kill every window the
-//! receiver committed survives, and a resumed push sends only what is
-//! missing. (After a power loss the last windows' index rows may be lost:
-//! the store's index commits are `Durability::Relaxed`, so those objects
-//! are simply sent again.)
+//! it lists reads back verified, after a plain kill **and after a power
+//! loss** every window the receiver committed (and acknowledged) survives
+//! (windows are committed durably, concern 167 (a)), and a resumed push
+//! sends only what is missing, nothing acknowledged. The session test
+//! also pushes with commit acks (`ekabuild-cas-stream-ack-1`) and without.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -32,7 +32,6 @@ use ekabuild_wire::client::cas::{
     PackSink, PackSource, ResumeOptions, fetch_resumable, push_resumable,
 };
 use ekabuild_wire::daemon::{ServerConfig, ServerConnection, serve_connection};
-use ekabuild_wire::version::{FEATURE_EKABUILD_CAS, FEATURE_EKABUILD_CAS_STREAM};
 
 use super::{StoreSink, key_of};
 use crate::session::Session;
@@ -62,16 +61,12 @@ fn daemon(dir: &Path) -> Arc<Daemon> {
 /// Sessions of `d`, as `ekabuildd` serves them (trusted).
 fn sessions(d: &Arc<Daemon>) -> Spawn {
     let d = Arc::clone(d);
-    Arc::new(move |s, stream| {
+    Arc::new(move |s, feats| {
         let d = Arc::clone(&d);
         tokio::spawn(async move {
             let (r, w) = tokio::io::split(s);
             let mut cfg = ServerConfig::new(true);
             cfg.store_dir = d.store_dir().clone();
-            let mut feats = vec![FEATURE_EKABUILD_CAS];
-            if stream {
-                feats.push(FEATURE_EKABUILD_CAS_STREAM);
-            }
             cfg.version = cfg.version.clone().with_features(feats);
             let Ok(conn) = ServerConnection::handshake(r, w, cfg).await else {
                 return;
@@ -119,6 +114,27 @@ async fn daemon_streams_resume_and_fall_back() {
     assert!(r.resumes >= 1);
     for (k, rec) in &objs {
         assert_eq!(read_back(d.store.objects(), k).as_ref(), Some(rec));
+    }
+
+    // The daemon acknowledges its durable commits to a sender that asked
+    // (here the end-of-stream commit: all of them), and to no other.
+    for (client, acked) in [
+        (common::features(true), true),
+        (common::features_without_acks(), false),
+    ] {
+        let tmp2 = tempfile::tempdir().unwrap();
+        let d2 = daemon(tmp2.path());
+        let mut link =
+            TestLink::with_features(sessions(&d2), vec![], common::features(true), client).await;
+        assert_eq!(link.client_mut().has_cas_stream_ack(), acked);
+        let r = push_resumable(&mut link, &keys, &src, &ResumeOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(r.acked, if acked { keys.len() as u64 } else { 0 });
+        for (k, rec) in &objs {
+            assert_eq!(read_back(d2.store.objects(), k).as_ref(), Some(rec));
+        }
+        let _ = ekabuild_store::make_tree_writable(tmp2.path());
     }
 
     // Fetch them back with cuts, then without the stream feature.
@@ -229,7 +245,7 @@ fn push_stream_survives_power_loss() {
     let dir = tmp.path().to_path_buf();
     let exe = std::env::current_exe().unwrap();
     let mut rng = Rng(0x5eed);
-    let mut cut = 0;
+    let mut noted = 0;
     for iter in 0..6u64 {
         let seed = 100 + iter;
         let min_keys = 1 + rng.next() % 1500;
@@ -272,8 +288,11 @@ fn push_stream_survives_power_loss() {
                 })
                 .unwrap();
             let lost: Vec<u64> = r.packs.iter().map(|t| t.lost()).collect();
-            cut += usize::from(
-                lost.iter().any(|l| *l > 0) || r.wal.as_ref().is_some_and(|w| w.lost() > 0),
+            // The harness ran on noted extents (with durable windows the
+            // receiver leaves little or nothing unsynced to cut).
+            noted += usize::from(
+                r.packs.iter().any(|t| t.durable.is_some())
+                    && r.wal.as_ref().is_some_and(|w| w.durable.is_some()),
             );
             format!(
                 "packs cut {lost:?}, WAL {:?}",
@@ -305,7 +324,9 @@ fn push_stream_survives_power_loss() {
                 present += 1;
             }
         }
-        // After a plain kill, every committed window survived.
+        // After a plain kill and after a power loss alike, every window
+        // the receiver committed (and would have acknowledged) survived:
+        // windows are committed durably (concern 167 (a)).
         let mut acked_lost = 0;
         for h in &acked {
             let (k, rec) = by_hex[h];
@@ -313,13 +334,11 @@ fn push_stream_survives_power_loss() {
                 acked_lost += 1;
             }
         }
-        if !power_loss {
-            assert_eq!(
-                acked_lost, 0,
-                "iteration {iter}: a committed object was lost"
-            );
-            assert!(present >= acked.len());
-        }
+        assert_eq!(
+            acked_lost, 0,
+            "iteration {iter} ({what}): an acknowledged object was lost"
+        );
+        assert!(present >= acked.len());
         // Resume: only what is missing is sent again, and all arrives.
         let missing: Vec<&(ObjectKey, Vec<u8>)> = objs
             .iter()
@@ -329,6 +348,12 @@ fn push_stream_survives_power_loss() {
             })
             .collect();
         assert_eq!(missing.len(), RECORDS - present, "iteration {iter}");
+        // Nothing before the last acknowledgement is sent again.
+        let acked_set: std::collections::HashSet<&String> = acked.iter().collect();
+        assert!(
+            missing.iter().all(|(k, _)| !acked_set.contains(&hex(k))),
+            "iteration {iter}: an acknowledged object would be re-sent"
+        );
         let mut body = Vec::new();
         for (_, r) in &missing {
             wcas::encode_record_entry(&mut body, r);
@@ -351,6 +376,6 @@ fn push_stream_survives_power_loss() {
             missing.len(),
         );
     }
-    assert!(cut > 0, "the power loss never cut anything");
+    assert!(noted > 0, "the power loss never saw a durable-extent note");
     let _ = ekabuild_store::make_tree_writable(&dir);
 }

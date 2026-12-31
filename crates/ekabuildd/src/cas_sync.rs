@@ -748,6 +748,8 @@ pub(crate) async fn receive_stage(
     let mut sink = crate::cas_ops::QuotaSink {
         inner: crate::cas_ops::StoreSink::new(Arc::clone(d)),
         peer: caller.peer,
+        // `CasStage` answers per path at its end; no mid-stream acks.
+        acks: None,
     };
     let mut window = wcas::CommitWindow::default();
     let mut batch: Vec<Vec<u8>> = Vec::new();

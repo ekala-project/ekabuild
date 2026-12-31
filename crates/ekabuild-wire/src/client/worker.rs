@@ -769,6 +769,15 @@ where
         self.has_cas() && self.version.has_feature(FEATURE_EKABUILD_CAS_STREAM)
     }
 
+    /// Whether the daemon also negotiated durable commit acks in
+    /// `CasPushStream` ([`crate::cas`], `ekabuild-cas-stream-ack-1`).
+    pub fn has_cas_stream_ack(&self) -> bool {
+        self.has_cas_stream()
+            && self
+                .version
+                .has_feature(crate::version::FEATURE_EKABUILD_CAS_STREAM_ACK)
+    }
+
     /// Whether the daemon also negotiated on-demand deltas
     /// ([`crate::cas`], `ekabuild-cas-delta-1`).
     pub fn has_cas_delta(&self) -> bool {
@@ -882,6 +891,21 @@ where
         body: &mut (dyn crate::cas::BodySource + Send),
         max_response: u64,
     ) -> ClientResult<Vec<u8>> {
+        self.private_call_streamed_with(op, body, max_response, None)
+            .await
+    }
+
+    /// As [`private_call_streamed`](Self::private_call_streamed), with
+    /// the stderr messages that arrive while the body is sent offered to
+    /// `intercept` first: those it returns `true` for are consumed, not
+    /// logged (`CasPushStream`'s commit acks, [`crate::cas::CommitAck`]).
+    pub async fn private_call_streamed_with(
+        &mut self,
+        op: crate::worker::Op,
+        body: &mut (dyn crate::cas::BodySource + Send),
+        max_response: u64,
+        intercept: Option<&mut (dyn FnMut(&StderrMessage) -> bool + Send)>,
+    ) -> ClientResult<Vec<u8>> {
         self.check_private(op)?;
         let head = self.encode(&Request::Private(op))?;
         let abort = AtomicBool::new(false);
@@ -897,9 +921,20 @@ where
             }
             f.finish().await
         };
+        let mut filtered;
+        let sink: &mut dyn LogSink = match intercept {
+            Some(f) => {
+                filtered = Intercept {
+                    inner: &mut *self.sink,
+                    f,
+                };
+                &mut filtered
+            }
+            None => &mut *self.sink,
+        };
         let (res, poisoned) = drive_upload(
             &mut self.r,
-            &mut *self.sink,
+            sink,
             &self.version,
             self.config.max_string,
             &abort,
@@ -1095,6 +1130,21 @@ where
                 }
                 return (res, poisoned);
             }
+        }
+    }
+}
+
+/// A log sink that offers each message to `f` first
+/// ([`WorkerClient::private_call_streamed_with`]).
+struct Intercept<'a> {
+    inner: &'a mut dyn LogSink,
+    f: &'a mut (dyn FnMut(&StderrMessage) -> bool + Send),
+}
+
+impl LogSink for Intercept<'_> {
+    fn log(&mut self, msg: StderrMessage) {
+        if !(self.f)(&msg) {
+            self.inner.log(msg);
         }
     }
 }

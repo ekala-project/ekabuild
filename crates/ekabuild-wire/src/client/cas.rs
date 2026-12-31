@@ -2,9 +2,10 @@
 //! ([`crate::cas`]), and the resumable transfer drivers built on them
 //! ([`push_resumable`], [`fetch_resumable`]; `docs/m6-design.md` §6).
 
+use std::collections::HashSet;
 use std::io;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use ekabuild_core::StorePath;
 use ekacas::pack::PackBuilder;
@@ -12,9 +13,9 @@ use tokio::io::{AsyncRead, AsyncWrite};
 
 use super::{ClientError, ClientResult, PrivateStream, WorkerClient};
 use crate::cas::{
-    self, BodySource, BoxFuture, CommitWindow, DeltaWant, InventoryDelta, MAX_DELTA_PAIRS,
-    MAX_DELTA_RESPONSE, MAX_RESPONSE, ObjectKey, PathManifestBody, PushSummary, Reader,
-    StageResult, StreamItem, SyncRequest, Writer,
+    self, BodySource, BoxFuture, CommitAck, CommitWindow, DeltaWant, InventoryDelta,
+    MAX_DELTA_PAIRS, MAX_DELTA_RESPONSE, MAX_RESPONSE, ObjectKey, PathManifestBody, PushSummary,
+    Reader, StageResult, StreamItem, SyncRequest, Writer,
 };
 use crate::peer::{
     NodeInfo, PeerFetchReport, PeerFetchRequest, PeerLoad, SignedGrant, WatchRequest,
@@ -100,6 +101,28 @@ where
     ) -> ClientResult<PushSummary> {
         let b = self
             .private_call_streamed(Op::CasPushStream, body, 64)
+            .await?;
+        decode(PushSummary::decode(&b))
+    }
+
+    /// [`cas_push_stream`](Self::cas_push_stream), handing each durable
+    /// commit acknowledgement to `on_ack` as it arrives, while the body is
+    /// still being sent (`ekabuild-cas-stream-ack-1`; without it none
+    /// arrive).
+    pub async fn cas_push_stream_acked(
+        &mut self,
+        body: &mut (dyn BodySource + Send),
+        on_ack: &mut (dyn FnMut(CommitAck) + Send),
+    ) -> ClientResult<PushSummary> {
+        let mut intercept = |m: &crate::daemon::StderrMessage| match CommitAck::from_stderr(m) {
+            Some(a) => {
+                on_ack(a);
+                true
+            }
+            None => false,
+        };
+        let b = self
+            .private_call_streamed_with(Op::CasPushStream, body, 64, Some(&mut intercept))
             .await?;
         decode(PushSummary::decode(&b))
     }
@@ -300,6 +323,21 @@ pub trait PackSink: Send + Sync {
     fn commit_pack(&self, pack: Vec<u8>) -> BoxFuture<'static, Result<(), String>>;
 }
 
+/// Called with the keys of each window a push's receiver acknowledged as
+/// durably committed (`ekabuild-cas-stream-ack-1`): committed progress,
+/// reported while the stream is still running.
+#[derive(Clone)]
+pub struct AckHook(pub Arc<AckFn>);
+
+/// The function of an [`AckHook`].
+pub type AckFn = dyn Fn(&[ObjectKey]) + Send + Sync;
+
+impl std::fmt::Debug for AckHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AckHook")
+    }
+}
+
 /// How long a transfer keeps trying.
 #[derive(Debug, Clone)]
 pub struct ResumeOptions {
@@ -308,6 +346,8 @@ pub struct ResumeOptions {
     pub max_stalls: u32,
     /// The receiver's commit window (fetch); tests shrink it.
     pub window: CommitWindow,
+    /// Durable commit acknowledgements of a streamed push.
+    pub on_ack: Option<AckHook>,
 }
 
 impl Default for ResumeOptions {
@@ -315,6 +355,7 @@ impl Default for ResumeOptions {
         Self {
             max_stalls: 3,
             window: CommitWindow::default(),
+            on_ack: None,
         }
     }
 }
@@ -334,6 +375,10 @@ pub struct TransferReport {
     pub rejected: u64,
     /// Whether the streamed operations were used.
     pub streamed: bool,
+    /// Records of a streamed push the receiver acknowledged as durably
+    /// committed (`ekabuild-cas-stream-ack-1`), every attempt included;
+    /// they are never asked about or sent again.
+    pub acked: u64,
 }
 
 /// Why a resumable transfer failed.
@@ -434,7 +479,10 @@ where
 /// Push the objects `keys` to the remote, resuming after lost connections
 /// (§6.2): each attempt asks `CasMissing` and sends only what is missing,
 /// by `CasPushStream` when negotiated, else by `CasPushPack`. Records the
-/// remote rejected are sent again.
+/// remote rejected are sent again. With `ekabuild-cas-stream-ack-1`, keys
+/// the remote acknowledged as durably committed are dropped for good: a
+/// resumed attempt starts after the last acknowledgement, without asking
+/// about them ([`crate::cas`], "Commit acknowledgements").
 pub async fn push_resumable<L: CasLink + ?Sized>(
     link: &mut L,
     keys: &[ObjectKey],
@@ -449,7 +497,12 @@ pub async fn push_resumable<L: CasLink + ?Sized>(
     };
     let mut pending: Vec<ObjectKey> = keys.to_vec();
     let mut first = true;
+    let mut ledger = AckLedger {
+        durable: HashSet::new(),
+        hook: opts.on_ack.clone(),
+    };
     loop {
+        pending.retain(|k| !ledger.durable.contains(k));
         let c = link.client().ok_or(TransferError::NoCas)?;
         let missing = match remote_missing(c, &pending, &mut report).await {
             Ok(m) => m,
@@ -468,7 +521,7 @@ pub async fn push_resumable<L: CasLink + ?Sized>(
         att.start(missing.len());
         let res = if c.has_cas_stream() {
             report.streamed = true;
-            push_stream(c, &missing, src, &mut report).await
+            push_stream(c, &missing, src, &mut report, &mut ledger).await
         } else {
             push_packs(c, &missing, src, &mut report).await
         };
@@ -484,6 +537,57 @@ pub async fn push_resumable<L: CasLink + ?Sized>(
     }
 }
 
+/// What a push's receiver acknowledged as durable, over every attempt.
+struct AckLedger {
+    durable: HashSet<ObjectKey>,
+    hook: Option<AckHook>,
+}
+
+/// One stream's acknowledgements: `sent` holds the key of each record
+/// entry in stream order (`None`: a record without a readable header,
+/// which the receiver rejects).
+struct StreamAcks<'l> {
+    ledger: &'l mut AckLedger,
+    sent: Arc<Mutex<Vec<Option<ObjectKey>>>>,
+    last: CommitAck,
+    acked: u64,
+}
+
+impl StreamAcks<'_> {
+    fn on_ack(&mut self, ack: CommitAck) {
+        let sent = match self.sent.lock() {
+            Ok(s) => s,
+            Err(p) => p.into_inner(),
+        };
+        // Records not sent yet, or an ack going backwards: ignored (the
+        // next `CasMissing` is exact anyway).
+        if ack.records > sent.len() as u64
+            || ack.records < self.last.records
+            || ack.rejected < self.last.rejected
+        {
+            tracing::warn!(
+                "ignoring a commit acknowledgement of {} records ({} sent, {} acknowledged)",
+                ack.records,
+                sent.len(),
+                self.last.records
+            );
+            return;
+        }
+        let window = &sent[self.last.records as usize..ack.records as usize];
+        // A window with rejections stays doubtful: `CasMissing` finds
+        // which records to send again.
+        if ack.rejected == self.last.rejected {
+            let keys: Vec<ObjectKey> = window.iter().flatten().copied().collect();
+            self.acked += keys.len() as u64;
+            self.ledger.durable.extend(keys.iter().copied());
+            if let Some(h) = &self.ledger.hook {
+                (h.0)(&keys);
+            }
+        }
+        self.last = ack;
+    }
+}
+
 /// The body of a streamed push: the records of `keys`, read from the
 /// source [`SOURCE_KEYS`] at a time.
 struct PushBody {
@@ -491,6 +595,8 @@ struct PushBody {
     keys: Vec<ObjectKey>,
     pos: usize,
     sent: Arc<AtomicU64>,
+    /// The key of each record entry produced, in order (for acks).
+    sent_keys: Arc<Mutex<Vec<Option<ObjectKey>>>>,
     /// The source's failure (the upload fails with a local error).
     source_error: Option<String>,
 }
@@ -517,8 +623,15 @@ impl BodySource for PushBody {
                 Err(e) => return Err(fail(self, format!("bad pack from the source: {e}"))),
             };
             let mut out = Vec::with_capacity(pack.len() + 16 * recs.len());
-            for r in recs {
-                cas::encode_record_entry(&mut out, r);
+            {
+                let mut sent = match self.sent_keys.lock() {
+                    Ok(s) => s,
+                    Err(p) => p.into_inner(),
+                };
+                for r in recs {
+                    cas::encode_record_entry(&mut out, r);
+                    sent.push(cas::record_key(r));
+                }
             }
             self.sent.fetch_add(out.len() as u64, Ordering::Relaxed);
             Ok(Some(out))
@@ -531,20 +644,35 @@ async fn push_stream<R, W>(
     missing: &[ObjectKey],
     src: &Arc<dyn PackSource>,
     report: &mut TransferReport,
+    ledger: &mut AckLedger,
 ) -> Result<u64, Fail>
 where
     R: AsyncRead + Unpin + Send,
     W: AsyncWrite + Unpin + Send,
 {
     let sent = Arc::new(AtomicU64::new(0));
+    let sent_keys = Arc::new(Mutex::new(Vec::new()));
     let mut body = PushBody {
         src: Arc::clone(src),
         keys: missing.to_vec(),
         pos: 0,
         sent: Arc::clone(&sent),
+        sent_keys: Arc::clone(&sent_keys),
         source_error: None,
     };
-    let res = c.cas_push_stream(&mut body).await;
+    let mut acks = StreamAcks {
+        ledger,
+        sent: sent_keys,
+        last: CommitAck::default(),
+        acked: 0,
+    };
+    let res = if c.has_cas_stream_ack() {
+        c.cas_push_stream_acked(&mut body, &mut |a| acks.on_ack(a))
+            .await
+    } else {
+        c.cas_push_stream(&mut body).await
+    };
+    report.acked += acks.acked;
     report.bytes += sent.load(Ordering::Relaxed);
     match res {
         Ok(s) => Ok(s.rejected),

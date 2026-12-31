@@ -44,7 +44,8 @@
 //!   The receiver ([`receive_push`]) verifies every record as it arrives
 //!   (BLAKE3 of the content, the store's ingest checks), stores it pending,
 //!   and **commits every [`WINDOW_BYTES`] or [`WINDOW_TIME`]** with the
-//!   store's crash-safe ordering (pack sync, then index rows). Records
+//!   store's durable ordering (pack fdatasync, then the index rows in a
+//!   `synchronous=FULL` commit; concern 167 (a)). Records
 //!   that fail verification are counted and skipped, so the stream stays
 //!   in step. Whatever arrived whole is committed even when the stream
 //!   breaks.
@@ -59,6 +60,31 @@
 //!   per cut; no offsets, tokens or transfer state are kept. The drivers
 //!   are [`crate::client::cas::push_resumable`] and
 //!   [`crate::client::cas::fetch_resumable`].
+//!
+//! # Commit acknowledgements (`ekabuild-cas-stream-ack-1`, concern 167 (b))
+//!
+//! Negotiated as
+//! [`FEATURE_EKABUILD_CAS_STREAM_ACK`](crate::version::FEATURE_EKABUILD_CAS_STREAM_ACK)
+//! on top of the stream feature. Nothing in any body changes: after each
+//! window of a `CasPushStream` is committed durably, the receiver sends a
+//! `STDERR_RESULT` (activity `0`, type [`RESULT_CAS_COMMIT`], two `Int`
+//! fields: [`CommitAck`]) while the request body is still arriving, as
+//! upstream daemons log while reading `AddMultipleToStore`'s framed
+//! stream. `records` counts the stream's records, from its start, that
+//! the commit covers (every record received whole, in stream order);
+//! `rejected` how many of those failed verification. The sender
+//! ([`crate::client::cas::push_resumable`]) then drops acknowledged keys
+//! for good: after a cut it neither asks `CasMissing` about them nor sends
+//! them again. A window with rejected records is not dropped (the sender
+//! cannot tell which records they were); its keys go back through
+//! `CasMissing`, which finds the rejected ones. Acks are never sent
+//! without the feature, so an older sender sees no new message, and a
+//! sender facing an older receiver resumes by `CasMissing` alone.
+//!
+//! `CasFetchStream` needs no acks: its receiver is the asking side, which
+//! commits its own windows durably ([`crate::client::cas::PackSink`]) and
+//! resumes from them; the sender keeps no state. `CasStage` commits its
+//! windows durably too but answers only per path, at its end.
 
 use std::future::Future;
 use std::io;
@@ -774,6 +800,61 @@ impl CommitWindow {
     }
 }
 
+/// `STDERR_RESULT` type of a durable commit acknowledgement in a
+/// `CasPushStream` ([`CommitAck`]; `ekabuild-cas-stream-ack-1`). Upstream
+/// result types are `100`–`113`; this one is in ekabuild's private
+/// opcode range and only sent to a client that negotiated the feature.
+pub const RESULT_CAS_COMMIT: u64 = 0x6b06;
+
+/// A durable commit acknowledgement: the first `records` records of the
+/// stream are committed durably, except `rejected` of them that failed
+/// verification (cumulative counts, from the start of the stream).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CommitAck {
+    pub records: u64,
+    pub rejected: u64,
+}
+
+impl CommitAck {
+    /// Sends it on `logger` (a daemon's session).
+    pub async fn send(&self, logger: &crate::daemon::Logger) {
+        use crate::daemon::{Field, ResultType};
+        let fields = vec![Field::Int(self.records), Field::Int(self.rejected)];
+        logger
+            .result(0, ResultType(RESULT_CAS_COMMIT), fields)
+            .await;
+    }
+
+    /// The `STDERR_RESULT` that carries it.
+    pub fn to_stderr(&self) -> crate::daemon::StderrMessage {
+        use crate::daemon::{Field, ResultType, StderrMessage};
+        StderrMessage::Result {
+            id: 0,
+            ty: ResultType(RESULT_CAS_COMMIT),
+            fields: vec![Field::Int(self.records), Field::Int(self.rejected)],
+        }
+    }
+
+    /// The acknowledgement `msg` carries, if it is one.
+    pub fn from_stderr(msg: &crate::daemon::StderrMessage) -> Option<Self> {
+        use crate::daemon::{Field, StderrMessage};
+        match msg {
+            StderrMessage::Result { id: 0, ty, fields } if ty.0 == RESULT_CAS_COMMIT => {
+                match fields.as_slice() {
+                    [Field::Int(records), Field::Int(rejected)] if rejected <= records => {
+                        Some(Self {
+                            records: *records,
+                            rejected: *rejected,
+                        })
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+}
+
 /// What one [`PushSink::ingest`] did.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct IngestCounts {
@@ -793,8 +874,17 @@ pub trait PushSink: Send {
     ) -> BoxFuture<'_, std::result::Result<IngestCounts, String>>;
 
     /// Make everything ingested so far durable: pack sync, then index
-    /// rows (the store's crash-safe ordering).
+    /// rows in a durable commit (concern 167 (a)).
     fn commit(&mut self) -> BoxFuture<'_, std::result::Result<(), String>>;
+
+    /// Called after each successful [`commit`](Self::commit) with what is
+    /// now durable: a receiver that negotiated
+    /// `ekabuild-cas-stream-ack-1` sends it to the sender
+    /// ([`CommitAck::to_stderr`]). The default does nothing.
+    fn committed(&mut self, ack: CommitAck) -> BoxFuture<'_, ()> {
+        let _ = ack;
+        Box::pin(async {})
+    }
 }
 
 /// Receive a `CasPushStream` body from `r` into `sink`: verify and store
@@ -835,6 +925,12 @@ where
         sink.commit().await?;
         window.reset();
         sum.commits += 1;
+        // Every record received so far was flushed before this commit.
+        sink.committed(CommitAck {
+            records: sum.received,
+            rejected: sum.rejected,
+        })
+        .await;
         Ok(())
     }
 

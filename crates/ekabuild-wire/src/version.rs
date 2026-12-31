@@ -89,6 +89,18 @@ pub const FEATURE_EKABUILD_CAS: &str = "ekabuild-cas-1";
 /// `CasFetch` instead.
 pub const FEATURE_EKABUILD_CAS_STREAM: &str = "ekabuild-cas-stream-1";
 
+/// ekabuild extension: durable commit acknowledgements in `CasPushStream`
+/// (concern 167 (b); [`crate::cas`], "Commit acknowledgements"). With it,
+/// the receiver of a pushed stream sends, after each window it committed
+/// **durably**, a `STDERR_RESULT` of type
+/// [`RESULT_CAS_COMMIT`](crate::cas::RESULT_CAS_COMMIT) while the body is
+/// still arriving, and the sender never queries or re-sends acknowledged
+/// records after a cut. No new opcode and no change to any body: without
+/// it on either side the stream runs as `ekabuild-cas-stream-1` alone
+/// (windows are still committed durably, only not acknowledged). Only
+/// meaningful with [`FEATURE_EKABUILD_CAS_STREAM`].
+pub const FEATURE_EKABUILD_CAS_STREAM_ACK: &str = "ekabuild-cas-stream-ack-1";
+
 /// ekabuild extension: on-demand byte deltas, `CasDeltas`
 /// (`docs/m6-design.md` §7, M6c; [`crate::cas`]), opcode `0x6b08`: the
 /// holder of a target blob computes (or serves cached) a `delta.v1` from a

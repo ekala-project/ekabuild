@@ -109,6 +109,15 @@ C++ daemon give identical outputs apart from upstream's own non-determinism.
   --delta-base` and CAS substitution), and `CasSync` picks each file's base over all hinted paths
   as `CasDeltas` does. A 16-path bump now moves 2.61 MB (was 16.2 MB; the complete sequence
   2.67 MB) in 1.55 s (concern 301).
+- **Durable stream windows and mid-stream commit acks** (`ekabuild-cas-stream-ack-1`):
+  every window of a `CasPushStream`, `CasStage` or fetched stream, and every `CasPushPack`, is
+  now committed durably (pack fdatasync, then the index rows in a `synchronous=FULL` commit),
+  so a power loss on the receiver keeps every window it committed. With the new feature on both
+  sides, the receiver acknowledges each durable window while the stream is still arriving (a
+  `STDERR_RESULT` of type `0x6b06`); after a cut the sender neither asks about nor re-sends
+  acknowledged records (`TransferReport::acked`, `ResumeOptions::on_ack` for progress). Older
+  peers negotiate without it and resume by `CasMissing` as before; no new settings (concern 167
+  (a), (b); concern 320).
 - **Per-phase transfer timings** in the logs of peer fetches, staging and copy-back (dial,
   handshake, grant, negotiation, data, adoption), for §8 of the sync proposal.
 
