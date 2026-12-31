@@ -645,6 +645,61 @@ where
         }
     }
 
+    /// `AddToStore` from 1.25 (`remote-store.cc` `addCAToStore`): `name`,
+    /// the method with its algorithm, references, `repair`, then `dump` as
+    /// a framed stream (the file's bytes for `flat` and `text`, a NAR
+    /// otherwise, as `daemon.cc:450-536` expects); the daemon computes the
+    /// path and answers with its full `ValidPathInfo`. Any client may use
+    /// it; it is the fallback when `ekabuild-trees-1` is not negotiated.
+    pub async fn add_to_store(
+        &mut self,
+        req: crate::daemon::AddToStoreRequest,
+        dump: &[u8],
+    ) -> ClientResult<ValidPathInfo> {
+        if !self.version.at_least(1, 25) {
+            return Err(self.unsupported("AddToStore", "needs worker protocol 1.25"));
+        }
+        self.ready()?;
+        let head = self.encode(&Request::AddToStore(req))?;
+        let abort = AtomicBool::new(false);
+        let (w, abort_ref) = (&mut self.w, &abort);
+        let up = async move {
+            w.write_all(&head).await?;
+            let mut f = Framer::new(w, abort_ref);
+            for c in dump.chunks(CHUNK) {
+                if f.aborted() {
+                    break;
+                }
+                f.push(c).await?;
+            }
+            f.finish().await
+        };
+        let (res, poisoned) = drive_upload(
+            &mut self.r,
+            &mut *self.sink,
+            &self.version,
+            self.config.max_string,
+            &abort,
+            up,
+        )
+        .await;
+        self.finish_upload(res, poisoned)?;
+        let res = async {
+            Ok(Response::read(
+                crate::worker::Op::AddToStore,
+                &self.ctx,
+                &mut self.r,
+                self.config.limits,
+            )
+            .await?)
+        }
+        .await;
+        match self.track(res)? {
+            Response::ValidPathInfo(i) => Ok(i),
+            other => Err(unexpected("AddToStore", &other)),
+        }
+    }
+
     /// `AddMultipleToStore` (from 1.32, `remote-store.cc:471-514`): each item
     /// is a path's info and a source of exactly `nar_size` NAR bytes, in
     /// the order the daemon should add them (references first). Older

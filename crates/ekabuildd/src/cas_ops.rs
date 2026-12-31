@@ -552,7 +552,7 @@ pub(crate) async fn serve_op(
     op: Op,
     payload: &mut Payload<'_>,
 ) -> Result<Vec<u8>, OpError> {
-    // Experimental tree uploads (M7f WP17), open to untrusted clients.
+    // Experimental tree uploads (M7f WP17), trusted clients only.
     if crate::trees::is_trees_op(op) {
         return crate::trees::serve_op(daemon, roots, caller, op, payload).await;
     }

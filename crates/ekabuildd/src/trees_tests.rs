@@ -1,5 +1,6 @@
 //! `ekabuild-trees-1` end to end over an in-process session (M7f WP17):
-//! an untrusted client uploads a tree, re-uploads it (nothing sent),
+//! a trusted client (the feature is trusted-only, Decision 42 (f)) uploads
+//! a tree, re-uploads it (nothing sent),
 //! changes one file (only that blob and the directories above it are
 //! sent), and gets the same paths `AddToStore` gives for the NAR.
 
@@ -190,7 +191,7 @@ fn req(name: &str, method: ContentAddressMethod, algo: HashAlgo, root: &Node) ->
 async fn upload_sends_only_what_is_missing() {
     let dir = tempfile::tempdir().unwrap();
     let d = daemon(dir.path(), "nix-command ekabuild-trees");
-    let mut c = connect(&d, false).await;
+    let mut c = connect(&d, true).await;
     assert!(c.has_trees());
 
     // Cold: everything is sent.
@@ -298,11 +299,101 @@ async fn upload_sends_only_what_is_missing() {
     assert!(matches!(res, TreeAddResult::Valid { .. }), "{res:?}");
 }
 
+/// Decision 42 (f), concern 212: an untrusted session is not offered the
+/// feature (it uses `AddToStore`, which gives the same path), and the
+/// operations it sends anyway are refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn untrusted_clients_are_not_offered_trees() {
+    use ekabuild_core::ValidPathInfo;
+    use ekabuild_wire::daemon::{AddToStoreRequest, DumpFormat};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let dir = tempfile::tempdir().unwrap();
+    let d = daemon(dir.path(), "ekabuild-trees");
+    assert!(connect(&d, true).await.has_trees());
+    let mut c = connect(&d, false).await;
+    assert!(!c.has_trees());
+    let (_, root, nar) = materialise(&source(0));
+    let r = req(
+        "source",
+        ContentAddressMethod::NixArchive,
+        HashAlgo::Sha256,
+        &root,
+    );
+    assert!(c.trees_add(std::slice::from_ref(&r)).await.is_err());
+    // The fallback: plain `AddToStore`, as the CLI does.
+    let info: ValidPathInfo = c
+        .add_to_store(
+            AddToStoreRequest {
+                name: "source".into(),
+                method: ContentAddressMethod::NixArchive,
+                hash_algo: HashAlgo::Sha256,
+                references: BTreeSet::new(),
+                repair: false,
+                dump: DumpFormat::Nar,
+            },
+            &nar,
+        )
+        .await
+        .unwrap();
+    let want = via_add_to_store(
+        &d,
+        &nar,
+        "source",
+        ContentAddressMethod::NixArchive,
+        HashAlgo::Sha256,
+    );
+    assert_eq!(info.path, want.path);
+
+    // A hand-rolled untrusted client that offers the feature and sends
+    // `TreesMissing` anyway: the daemon did not negotiate it, so the
+    // operation is refused and the connection closed.
+    let (a, b) = tokio::io::duplex(1 << 20);
+    let d2 = Arc::clone(&d);
+    tokio::spawn(async move {
+        let (r, w) = tokio::io::split(b);
+        let _ = crate::server::serve(r, w, d2, false, None).await;
+    });
+    let (mut r, mut w) = tokio::io::split(a);
+    let u64le = |n: u64| n.to_le_bytes().to_vec();
+    let s = |v: &str| {
+        let mut o = u64le(v.len() as u64);
+        o.extend_from_slice(v.as_bytes());
+        o.resize(8 + v.len().div_ceil(8) * 8, 0);
+        o
+    };
+    let mut out = u64le(ekabuild_wire::worker::WORKER_MAGIC_1);
+    out.extend(u64le(ekabuild_wire::worker::PROTOCOL_VERSION.to_wire()));
+    w.write_all(&out).await.unwrap();
+    let mut b8 = [0u8; 8];
+    r.read_exact(&mut b8).await.unwrap(); // magic 2
+    r.read_exact(&mut b8).await.unwrap(); // daemon version
+    let mut out = u64le(1);
+    out.extend(s(FEATURE_EKABUILD_TREES));
+    out.extend(u64le(0)); // CPU affinity
+    out.extend(u64le(0)); // reserve space
+    w.write_all(&out).await.unwrap();
+    let mut req_body = u64le(ekabuild_wire::worker::Op::TreesMissing as u64);
+    req_body.extend(u64le(0)); // an empty frame stream
+    w.write_all(&req_body).await.unwrap();
+    let mut all = Vec::new();
+    tokio::time::timeout(std::time::Duration::from_secs(10), r.read_to_end(&mut all))
+        .await
+        .unwrap()
+        .unwrap();
+    let text = String::from_utf8_lossy(&all);
+    assert!(
+        text.contains("invalid operation"),
+        "untrusted TreesMissing was not refused: {text:?}"
+    );
+    assert!(!text.contains(FEATURE_EKABUILD_TREES), "{text:?}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn daemon_trusts_nothing_but_the_root() {
     let dir = tempfile::tempdir().unwrap();
     let d = daemon(dir.path(), "ekabuild-trees");
-    let mut c = connect(&d, false).await;
+    let mut c = connect(&d, true).await;
     let (tree, root, _) = materialise(&source(0));
 
     // Nothing pushed: the daemon names what it lacks.

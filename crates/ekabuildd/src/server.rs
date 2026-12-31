@@ -839,8 +839,10 @@ where
             .with_features([ekabuild_wire::version::FEATURE_EKABUILD_RESERVE]);
     }
     // Experimental tree uploads (`docs/m7-design.md` §7 item 5), only with
-    // `experimental-features = ekabuild-trees`.
-    if crate::trees::enabled(&daemon) {
+    // `experimental-features = ekabuild-trees`, and only to trusted
+    // clients (Decision 42 (f), concern 212): an untrusted session never
+    // negotiates the feature and uses `AddToStore`.
+    if crate::trees::offered(&daemon, trusted && peer.is_none()) {
         config.version = config
             .version
             .clone()

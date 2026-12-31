@@ -44,10 +44,12 @@
 //! the root in the daemon's own CAS, and the narHash, the content address
 //! and the store path are the daemon's own computation (or its
 //! `RootHashCache` entry, which only ever holds hashes it computed).
-//! The added path is content-addressed, so the operations are open to
-//! untrusted clients, as `AddToStore` is. `TreesMissing` reveals which
-//! objects the store holds; every valid path's content is world-readable
-//! in the store dir anyway.
+//! The added path is content-addressed. Even so, the operations are for
+//! trusted clients only (Decision 42 (f), concern 212): `TreesMissing`
+//! answers per CAS object (including objects of deleted paths and of
+//! pushes never added), finer than `IsValidPath`, and `TreesPush`
+//! commits without a quota. The daemon offers the feature only to
+//! trusted sessions; untrusted clients use `AddToStore`.
 //!
 //!
 //! # `TreesAdd` encoding

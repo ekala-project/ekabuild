@@ -1,7 +1,8 @@
 //! `ekabuild add-tree`: adds a file system tree to the store through the
 //! experimental `ekabuild-trees-1` worker feature (`docs/m7-design.md` §7
 //! item 5, M7f WP17; [`ekabuild_wire::trees`]): only the objects the
-//! daemon lacks are sent. The test client for the feature and for
+//! daemon lacks are sent. The feature is offered to trusted clients only
+//! (Decision 42 (f)); without it, `AddToStore` is used. The test client for the feature and for
 //! `conformance/bench/eval-upload/`; not something stock clients use.
 //!
 //! The walk follows `nix:src/libutil/archive.cc` `dumpPath` (regular files
@@ -20,6 +21,7 @@ use ekabuild_core::content_address::ContentAddressMethod;
 use ekabuild_core::{HashAlgo, StoreDir};
 use ekabuild_wire::cas::ObjectKey;
 use ekabuild_wire::client::{ClientError, WorkerClient, WorkerClientConfig};
+use ekabuild_wire::daemon::{AddToStoreRequest, DumpFormat};
 use ekabuild_wire::trees::{
     FileSource, LocalTree, RecordSource, TreeAddRequest, TreeAddResult, hash_file, upload_tree,
 };
@@ -139,6 +141,60 @@ fn client_error(e: ClientError) -> Error {
     }
 }
 
+/// `ekabuild add-tree` without `ekabuild-trees-1`: the whole dump through
+/// `AddToStore` (the file's bytes for `flat`, a NAR otherwise, as
+/// `nix:src/libstore/daemon.cc` reads it from 1.25).
+async fn add_to_store<R, W>(
+    client: &mut WorkerClient<R, W>,
+    o: &Options,
+    abs: &Path,
+    name: String,
+    started: Instant,
+) -> Result<String>
+where
+    R: tokio::io::AsyncRead + Unpin + Send,
+    W: tokio::io::AsyncWrite + Unpin + Send,
+{
+    let flat = o.method == ContentAddressMethod::Flat;
+    let src = abs.to_path_buf();
+    let dump = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
+        if flat {
+            std::fs::read(&src).map_err(|e| Error::new(format!("reading '{}': {e}", src.display())))
+        } else {
+            ekabuild_nar::dump_path(&src, Vec::new())
+                .map_err(|e| Error::new(format!("dumping '{}': {e}", src.display())))
+        }
+    })
+    .await
+    .map_err(|e| Error::new(format!("internal error: {e}")))??;
+    let req = AddToStoreRequest {
+        name,
+        method: o.method,
+        hash_algo: o.algo,
+        references: BTreeSet::new(),
+        repair: false,
+        dump: if flat {
+            DumpFormat::Flat
+        } else {
+            DumpFormat::Nar
+        },
+    };
+    let info = client
+        .add_to_store(req, &dump)
+        .await
+        .map_err(client_error)?;
+    if o.json {
+        let v = serde_json::json!({
+            "path": o.store_dir.display(&info.path),
+            "fallback": "AddToStore",
+            "request_bytes": dump.len(),
+            "total_s": started.elapsed().as_secs_f64(),
+        });
+        eprintln!("{v}");
+    }
+    Ok(format!("{}\n", o.store_dir.display(&info.path)))
+}
+
 /// Runs `ekabuild add-tree`: prints the store path (and with `json`, a
 /// line of statistics on stderr).
 pub(crate) async fn run(o: Options) -> Result<String> {
@@ -151,23 +207,22 @@ pub(crate) async fn run(o: Options) -> Result<String> {
             .map(|n| n.to_string_lossy().into_owned())
             .ok_or_else(|| Error::new("cannot name a path without a file name; use --name"))?,
     };
-    let walk_path = abs.clone();
-    let (tree, root) = tokio::task::spawn_blocking(move || walk(&walk_path))
-        .await
-        .map_err(|e| Error::new(format!("internal error: {e}")))??;
-    let walked = started.elapsed();
-
     let mut cfg = WorkerClientConfig::new(o.store_dir.clone());
     cfg.version = cfg.version.with_features([FEATURE_EKABUILD_TREES]);
     let mut client = WorkerClient::connect_unix(&o.socket, cfg)
         .await
         .map_err(client_error)?;
     if !client.has_trees() {
-        return Err(Error::new(
-            "the daemon does not offer ekabuild-trees-1 (an ekabuildd with \
-             `experimental-features = ekabuild-trees` is needed)",
-        ));
+        // Not offered (not an ekabuildd with `experimental-features =
+        // ekabuild-trees`, or an untrusted client: Decision 42 (f)):
+        // plain `AddToStore`, which gives the same path.
+        return add_to_store(&mut client, &o, &abs, name, started).await;
     }
+    let walk_path = abs.clone();
+    let (tree, root) = tokio::task::spawn_blocking(move || walk(&walk_path))
+        .await
+        .map_err(|e| Error::new(format!("internal error: {e}")))??;
+    let walked = started.elapsed();
     let req = TreeAddRequest {
         name,
         method: o.method,

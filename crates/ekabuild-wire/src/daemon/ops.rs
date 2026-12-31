@@ -243,12 +243,13 @@ pub fn op_info(op: Op) -> OpInfo {
             info.input = InputStream::Framed;
         }
         // Experimental tree uploads (`docs/m7-design.md` §7 item 5,
-        // [`crate::trees`]): the daemon verifies and hashes everything and
-        // the paths are content-addressed, so any client may, as with
+        // [`crate::trees`]): trusted clients only (Decision 42 (f),
+        // concern 212: `TreesMissing` answers per CAS object and
+        // `TreesPush` commits without a quota). Untrusted clients use
         // `AddToStore`.
         Op::TreesMissing | Op::TreesPush | Op::TreesAdd => {
             info.feature = Some(FEATURE_EKABUILD_TREES);
-            info.trust = TrustRequirement::Any;
+            info.trust = TrustRequirement::TrustedRecoverable;
             info.input = InputStream::Framed;
         }
         // Reservations (`docs/m7-design.md` §5.2): as the peer operations.
