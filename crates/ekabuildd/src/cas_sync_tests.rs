@@ -639,3 +639,82 @@ async fn a_path_without_a_base_uses_the_complete_sequence() {
     .unwrap();
     assert!(adopted(&r), "{r:?}");
 }
+
+/// `info` for `nar` named `<32 × hash_char>-name`.
+fn named(hash_char: char, name: &str, nar: &[u8]) -> ekabuild_core::ValidPathInfo {
+    let mut i = info(hash_char, nar);
+    i.path =
+        StorePath::from_base_name(&format!("{}-{name}", hash_char.to_string().repeat(32))).unwrap();
+    i
+}
+
+/// A single-file NAR (a `.drv`).
+fn file_nar(contents: &[u8]) -> Vec<u8> {
+    use std::io::Write as _;
+    let mut w = ekabuild_nar::NarWriter::new(Vec::new()).unwrap();
+    w.file(false, contents.len() as u64).unwrap();
+    w.write_all(contents).unwrap();
+    w.finish().unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_version_bump_is_based_on_the_old_output_not_its_drv() {
+    // Concern 301: both sides hold `foo-1.0` and its `foo-1.0.drv`, whose
+    // versionless name is `foo` too, and the `.drv` sorts first. A bump to
+    // `foo-1.1` must be based on `foo-1.0` (share/ elided, bin/foo as a
+    // delta), as `CasDeltas` picks it, not on the `.drv`.
+    let tmp = tempfile::tempdir().unwrap();
+    let holder = daemon(&tmp.path().join("holder"));
+    let asker = daemon(&tmp.path().join("asker"));
+    let (o, n) = (nar_of(0, 100), nar_of(1, 100));
+    // The output path of the `.drv` below, as adding it checks.
+    let mut old = info('a', &o);
+    old.path = StorePath::from_base_name("ibpnvjly1a40sgkqhhqiazfhi4dpv82l-foo-1.0").unwrap();
+    let new = named('b', "foo-1.1", &n);
+    let out = holder.print(&old.path);
+    let dn = file_nar(
+        format!(
+            "Derive([(\"out\",\"{out}\",\"\",\"\")],[],[],\"x86_64-linux\",\"/bin/sh\",[],\
+             [(\"out\",\"{out}\")])"
+        )
+        .as_bytes(),
+    );
+    let drv = named('0', "foo-1.0.drv", &dn);
+    for d in [&holder, &asker] {
+        add(d, &old, &o);
+        add(d, &drv, &dn);
+    }
+    add(&holder, &new, &n);
+
+    // The asker hints only what can be a base of an output.
+    let h = hints(&asker, std::slice::from_ref(&new.path)).unwrap();
+    assert_eq!(
+        h.iter().map(|(p, _)| p.clone()).collect::<Vec<_>>(),
+        vec![old.path.clone()]
+    );
+    // And `CasStage` from home bases on the output too.
+    assert!(every_path_based(
+        &holder,
+        std::slice::from_ref(&new.path),
+        &h
+    ));
+    // A `.drv` alone is no base: the stage falls back to the complete
+    // sequence rather than sending the path whole.
+    let drv_hint = [(drv.path.clone(), root_of(&asker, &drv.path).unwrap())];
+    assert!(!every_path_based(
+        &holder,
+        std::slice::from_ref(&new.path),
+        &drv_hint
+    ));
+
+    // Even when hinted, the `.drv` is not used as the base.
+    let mut l = Local::new(&asker);
+    l.extra_hints = vec![(drv.path.clone(), root_of(&asker, &drv.path).unwrap())];
+    let (r, _) = sync(&holder, l, std::slice::from_ref(&new.path), None, true).await;
+    let r = r.unwrap();
+    assert!(adopted(&r), "{r:?}");
+    assert_eq!((r.based, r.sent.based), (1, 1), "{r:?}");
+    assert_eq!(r.deltas_applied, 1, "{r:?}");
+    assert!(r.sent.skipped > 0, "{r:?}");
+    assert!(r.bytes < 200 << 10, "{} bytes", r.bytes);
+}

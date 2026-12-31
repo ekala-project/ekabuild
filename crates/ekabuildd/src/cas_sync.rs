@@ -3,11 +3,13 @@
 //! store-side halves.
 //!
 //! - **Sender** ([`SyncSender`]): per wanted path, in order, its manifest
-//!   as `ekm.v2` (based on the first hinted path this store holds with the
-//!   same root, found by name as [`NameIndex`] finds delta bases; else
-//!   complete), then `delta.v1` records from that base's files (on-demand,
-//!   as `CasDeltas`: [`crate::peer_delta::record_for`], within the asker's
-//!   budget and the holder's CPU and memory bounds), then every object of
+//!   as `ekm.v2` (based on the hinted path this store holds with the same
+//!   root that holds most of its objects, candidates found by name and
+//!   kind as [`NameIndex`] finds delta bases; else complete), then
+//!   `delta.v1` records, each file's base chosen among all those hinted
+//!   paths as `CasDeltas` chooses it ([`crate::peer_delta::BaseFiles`]),
+//!   computed on demand ([`crate::peer_delta::record_for`], within the
+//!   asker's budget and the holder's CPU and memory bounds), then every object of
 //!   the tree that is neither in the base, nor covered by a delta, nor
 //!   sent earlier in the stream, then the path's end. It serves `CasSync`
 //!   ([`serve_sync`]) and produces home's `CasStage` body
@@ -36,7 +38,7 @@ use ekabuild_wire::client::sync::ResolvedTree;
 use ekabuild_wire::daemon::{NarSink, OpError, Payload};
 use ekacas::chunking::is_chunked;
 use ekacas::delta::MAX_DELTA_BLOB;
-use ekacas::delta_base::{FileMatcher, NameIndex, tree_files, version_of};
+use ekacas::delta_base::{NameIndex, tree_files, version_of};
 use ekacas::{
     BaseContent, BlobDigest, BlobIndex, Directory, DirectoryDigest, Layout, ManifestV2, Node,
     PathManifest, Tree,
@@ -262,25 +264,40 @@ fn plan_path(
     };
     m.sigs.extend(sigs);
     let keys = tree_keys(&m).ok()?;
-    // The first hinted candidate held here with the same root.
+    // Every hinted candidate held here with the same root: the receiver
+    // holds each, so deltas may use any of them, file by file, as
+    // `CasDeltas` does (concern 301). Candidates are by name and kind, in
+    // store path order, as `CasDeltas`' asker has them.
     let mut cands = index.candidates(p.name(), p);
     cands.sort();
-    let base = cands.into_iter().find_map(|b| {
-        let hr = hint_roots.get(&b)?;
-        (root_of(d, &b).as_ref() == Some(hr))
-            .then(|| d.store.path_manifest(d.store_dir(), &b).ok())
-            .flatten()
-            .map(|bm| (b, bm))
+    cands.retain(|b| {
+        hint_roots
+            .get(b)
+            .is_some_and(|hr| root_of(d, b).as_ref() == Some(hr))
     });
+    // The manifest's base: the candidate holding most of the tree's
+    // objects (the first on a tie).
+    let mut base: Option<(StorePath, PathManifest, HashSet<ObjectKey>, usize)> = None;
+    for b in &cands {
+        let Ok(bm) = d.store.path_manifest(d.store_dir(), b) else {
+            continue;
+        };
+        let Ok(bk) = tree_keys(&bm) else { continue };
+        let bk: HashSet<ObjectKey> = bk.into_iter().collect();
+        let n = keys.iter().filter(|k| bk.contains(*k)).count();
+        if base.as_ref().is_none_or(|(_, _, _, best)| n > *best) {
+            base = Some((b.clone(), bm, bk, n));
+        }
+    }
     if lie == Some(SyncLie::NarHash) {
         m.statement.nar_hash[0] ^= 0x01;
         tracing::warn!("lying about the narHash of '{}' in a sync", d.print(p));
     }
-    let (v2, base_keys) = match &base {
-        Some((b, bm)) => {
+    let (v2, base_keys) = match base {
+        Some((b, bm, bk, _)) => {
             let content = BaseContent::of(&bm.tree, &bm.statement.root);
-            match ManifestV2::based(&m, &d.store_dir().display(b), &content) {
-                Ok(v) => (v, tree_keys(bm).ok()?.into_iter().collect()),
+            match ManifestV2::based(&m, &d.store_dir().display(&b), &content) {
+                Ok(v) => (v, bk),
                 Err(e) => {
                     tracing::debug!("no based manifest of '{}': {e}", d.print(p));
                     (ManifestV2::full(&m).ok()?, HashSet::new())
@@ -301,10 +318,7 @@ fn plan_path(
         .copied()
         .collect();
     let mut wants = Vec::new();
-    if deltas
-        && based
-        && let Some((b, bm)) = &base
-    {
+    if deltas && !cands.is_empty() {
         let to_send: HashSet<&ObjectKey> = send.iter().collect();
         let files = file_keys(&m);
         let mut refs: HashMap<ObjectKey, u32> = HashMap::new();
@@ -315,12 +329,7 @@ fn plan_path(
         }
         let by_digest: HashMap<BlobDigest, &Vec<ObjectKey>> =
             files.iter().map(|(dg, ks)| (*dg, ks)).collect();
-        let matcher = FileMatcher::new(
-            tree_files(&bm.tree, &bm.statement.root)
-                .into_iter()
-                .map(|(r, dg, s)| (r, (dg, s))),
-            version_of(b.name()),
-        );
+        let mut bases = crate::peer_delta::BaseFiles::new(d);
         let pv = version_of(p.name());
         let mut seen = HashSet::new();
         for (rel, target, size) in tree_files(&m.tree, &m.statement.root) {
@@ -343,12 +352,9 @@ fn plan_path(
             if raw == 0 {
                 continue;
             }
-            let Some(&(bd, bs)) = matcher.find(&rel, pv) else {
+            let Some(bd) = bases.find(&cands, &rel, target, pv) else {
                 continue;
             };
-            if bd == target || !(1..=MAX_DELTA_BLOB).contains(&bs) {
-                continue;
-            }
             // What a delta replaces: the target's own objects that no
             // other file of the tree needs.
             let cover: Vec<ObjectKey> = by_digest

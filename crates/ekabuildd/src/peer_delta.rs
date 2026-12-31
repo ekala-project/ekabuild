@@ -362,6 +362,49 @@ fn chunk_key(d: &Digest) -> ObjectKey {
     k
 }
 
+/// The base file of a target file among candidate base paths this store
+/// holds (`ekacas::delta_base`'s step 2), shared by `CasDeltas`' asker
+/// ([`plan`]) and `CasSync`'s sender (`crate::cas_sync`), so both pick
+/// the same bases: the first candidate, in order, with a matching file
+/// that is not the target itself and is small enough for a delta. Each
+/// candidate's files are read once.
+pub(crate) struct BaseFiles<'a> {
+    d: &'a Daemon,
+    matchers: HashMap<StorePath, Option<FileMatcher<(BlobDigest, u64)>>>,
+}
+
+impl<'a> BaseFiles<'a> {
+    pub(crate) fn new(d: &'a Daemon) -> Self {
+        Self {
+            d,
+            matchers: HashMap::new(),
+        }
+    }
+
+    /// The base of `target` at `rel` in a path whose version is `pv`,
+    /// among `cands` (in order).
+    pub(crate) fn find(
+        &mut self,
+        cands: &[StorePath],
+        rel: &[u8],
+        target: BlobDigest,
+        pv: Option<&str>,
+    ) -> Option<BlobDigest> {
+        let d = self.d;
+        cands.iter().find_map(|b| {
+            let mt = self.matchers.entry(b.clone()).or_insert_with(|| {
+                let bm = d.store.path_manifest(d.store_dir(), b).ok()?;
+                let files = tree_files(&bm.tree, &bm.statement.root)
+                    .into_iter()
+                    .map(|(r, dg, s)| (r, (dg, s)));
+                Some(FileMatcher::new(files, version_of(b.name())))
+            });
+            let &(bd, bs) = mt.as_ref()?.find(rel, pv)?;
+            (bd != target && (1..=MAX_DELTA_BLOB).contains(&bs)).then_some(bd)
+        })
+    }
+}
+
 /// The pairs worth asking for `manifests`, of whose objects this store
 /// lacks `missing` (see the module docs).
 pub(crate) fn plan(
@@ -376,7 +419,7 @@ pub(crate) fn plan(
     let local = d.store.materialised_paths().map_err(|e| e.to_string())?;
     let index = NameIndex::new(local.iter().map(|p| (p.name(), p.clone())));
     let objects = d.store.objects();
-    let mut matchers: HashMap<StorePath, Option<FileMatcher<(BlobDigest, u64)>>> = HashMap::new();
+    let mut bases = BaseFiles::new(d);
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     for (p, bytes) in manifests {
@@ -402,18 +445,9 @@ pub(crate) fn plan(
             if raw == 0 {
                 continue;
             }
-            let base = cands.iter().find_map(|b| {
-                let mt = matchers.entry(b.clone()).or_insert_with(|| {
-                    let bm = d.store.path_manifest(d.store_dir(), b).ok()?;
-                    let files = tree_files(&bm.tree, &bm.statement.root)
-                        .into_iter()
-                        .map(|(r, dg, s)| (r, (dg, s)));
-                    Some(FileMatcher::new(files, version_of(b.name())))
-                });
-                let &(bd, bs) = mt.as_ref()?.find(&rel, pv)?;
-                (bd != target && (1..=MAX_DELTA_BLOB).contains(&bs)).then_some(bd)
-            });
-            let Some(base) = base else { continue };
+            let Some(base) = bases.find(&cands, &rel, target, pv) else {
+                continue;
+            };
             let held = objects
                 .contains(base.digest(), ObjectKind::BlobIndex)
                 .unwrap_or(false)

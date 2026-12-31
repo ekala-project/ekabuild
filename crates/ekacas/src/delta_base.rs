@@ -14,7 +14,10 @@
 //!    (`name-version`: a rebuild), else with the same name once the version
 //!    component is dropped (`foo-1.2-dev` ↔ `foo-1.3-dev`: a version
 //!    change), else with the same [`pname`] (the name up to the first
-//!    `-<digit>`).
+//!    `-<digit>`). Only paths of the same kind are candidates: a `.drv`
+//!    for a `.drv`, an output for an output (`foo-1.0.drv` has the
+//!    versionless name `foo`, as `foo-1.1` does, but its file never
+//!    matches an output's; concern 301).
 //! 2. **Base file** ([`FileMatcher`]): within a base path, the file at the
 //!    same relative path; else the file whose relative path is equal once
 //!    16-hex-digit hashes (`librustc_driver-<hash>.so`, `*.rmeta`) are
@@ -63,12 +66,21 @@ pub fn pname(name: &str) -> &str {
     name
 }
 
+/// Whether `name` is a derivation's (`.drv`): such a path is a base only
+/// of another derivation, and an output only of another output.
+pub fn is_drv(name: &str) -> bool {
+    name.ends_with(".drv")
+}
+
+/// A tier key: the kind ([`is_drv`]) and the name part.
+type Key = (bool, String);
+
 /// Candidate base paths by name (step 1), over items `T` (store paths).
 #[derive(Debug, Clone)]
 pub struct NameIndex<T> {
     by_name: HashMap<String, Vec<T>>,
-    by_key: HashMap<String, Vec<T>>,
-    by_pname: HashMap<String, Vec<T>>,
+    by_key: HashMap<Key, Vec<T>>,
+    by_pname: HashMap<Key, Vec<T>>,
 }
 
 impl<T> Default for NameIndex<T> {
@@ -91,9 +103,12 @@ impl<T: Clone + Eq + Hash> NameIndex<T> {
             if !seen.insert(p.clone()) {
                 continue;
             }
-            b.by_key.entry(versionless(n)).or_default().push(p.clone());
+            b.by_key
+                .entry((is_drv(n), versionless(n)))
+                .or_default()
+                .push(p.clone());
             b.by_pname
-                .entry(pname(n).to_owned())
+                .entry((is_drv(n), pname(n).to_owned()))
                 .or_default()
                 .push(p.clone());
             b.by_name.entry(n.to_owned()).or_default().push(p);
@@ -109,11 +124,11 @@ impl<T: Clone + Eq + Hash> NameIndex<T> {
         }
         v.push(p.clone());
         self.by_key
-            .entry(versionless(name))
+            .entry((is_drv(name), versionless(name)))
             .or_default()
             .push(p.clone());
         self.by_pname
-            .entry(pname(name).to_owned())
+            .entry((is_drv(name), pname(name).to_owned()))
             .or_default()
             .push(p);
     }
@@ -124,15 +139,17 @@ impl<T: Clone + Eq + Hash> NameIndex<T> {
     }
 
     /// The candidate base paths of `p` named `name`: the first non-empty
-    /// tier, without `p` itself; none if `p` is itself indexed.
+    /// tier, without `p` itself, of the same kind ([`is_drv`]); none if
+    /// `p` is itself indexed.
     pub fn candidates(&self, name: &str, p: &T) -> Vec<T> {
         if self.by_name.get(name).is_some_and(|v| v.contains(p)) {
             return Vec::new();
         }
+        let drv = is_drv(name);
         let tiers = [
             self.by_name.get(name),
-            self.by_key.get(&versionless(name)),
-            self.by_pname.get(pname(name)),
+            self.by_key.get(&(drv, versionless(name))),
+            self.by_pname.get(&(drv, pname(name).to_owned())),
         ];
         for t in tiers.into_iter().flatten() {
             let c: Vec<T> = t.iter().filter(|b| *b != p).cloned().collect();
@@ -301,6 +318,19 @@ mod tests {
         // A path of the base generations gets no delta.
         assert!(idx.candidates(old, &1).is_empty());
         assert!(idx.candidates("bar-1.0", &5).is_empty());
+    }
+
+    #[test]
+    fn a_drv_is_a_base_only_of_a_drv() {
+        // Concern 301: `foo-1.0.drv` is versionless `foo`, as `foo-1.1` is.
+        let idx = NameIndex::new([("foo-1.0.drv", 1), ("foo-1.0", 2), ("foo-1.0-dev.drv", 3)]);
+        assert_eq!(idx.candidates("foo-1.1", &4), vec![2]);
+        assert_eq!(idx.candidates("foo-1.1.drv", &5), vec![1]);
+        assert_eq!(idx.candidates("foo-2", &6), vec![2]);
+        assert_eq!(idx.candidates("foo-1.1-dev.drv", &7), vec![3]);
+        let drvs = NameIndex::new([("foo-1.0.drv", 1)]);
+        assert!(drvs.candidates("foo-1.1", &2).is_empty());
+        assert!(drvs.candidates("foo-2.0-dev", &2).is_empty());
     }
 
     #[test]

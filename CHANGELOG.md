@@ -97,6 +97,12 @@ C++ daemon give identical outputs apart from upstream's own non-determinism.
   second session); `CasStage` stages from home with no round trip before the data, using
   `CASRoot`s now carried in inventories. Older peers fall back unchanged; no new settings
   (Decision 18, `research/cas/single-round-trip-sync.md`).
+- **Fix: `CasSync` on version bumps** sent 5.6–6.6× the bytes of the complete sequence: the
+  receiver hinted the old version's `.drv` as a base and the sender used it. Delta bases are now
+  of the same kind (a `.drv` only for a `.drv`, also for `CasStage`, `CasDeltas`, `ekabuild push
+  --delta-base` and CAS substitution), and `CasSync` picks each file's base over all hinted paths
+  as `CasDeltas` does. A 16-path bump now moves 2.61 MB (was 16.2 MB; the complete sequence
+  2.67 MB) in 1.55 s (concern 301).
 - **Per-phase transfer timings** in the logs of peer fetches, staging and copy-back (dial,
   handshake, grant, negotiation, data, adoption), for §8 of the sync proposal.
 
