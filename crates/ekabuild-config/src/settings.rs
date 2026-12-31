@@ -233,6 +233,7 @@ pub static KNOWN_SETTINGS: &[SettingInfo] = &[
     o("cas-retention-max-size", &[], false),
     // ekabuild's own: the GC (Decision 42 (j)). Daemon-wide.
     o("gc-trash", &[], false),
+    o("gc-mark", &[], false),
     o("cas-compaction-dead-percent", &[], false),
     o("cas-compact-on-gc", &[], false),
     // ekabuild's own: chunk-level substitution and the cold tier
@@ -1178,6 +1179,12 @@ pub struct DaemonSettings {
     /// background after `gc.lock` is released. Output, `bytesFreed` and
     /// the deleted set are unchanged. Daemon-wide.
     pub gc_trash: bool,
+    /// `gc-mark` (ekabuild; default `auto`, Decision 42 (j)): how a
+    /// whole-store GC computes liveness. `walk`: upstream's per-candidate
+    /// walk, a store query per question; `memory`: a snapshot of the whole
+    /// graph and a one-pass mark (the same answers, concern 13); `auto`:
+    /// `memory` once the store dir has 64 entries. Daemon-wide.
+    pub gc_mark: String,
     /// `cas-compaction-dead-percent` (ekabuild; default 50): a pack is
     /// rewritten once at least this percentage of it is reclaimable (1–100).
     pub cas_compaction_dead_percent: u8,
@@ -1328,6 +1335,7 @@ impl DaemonSettings {
             cas_retention_period: 14 * 24 * 3600,
             cas_retention_max_size: 4 << 30,
             gc_trash: true,
+            gc_mark: "auto".to_owned(),
             cas_compaction_dead_percent: 50,
             cas_compact_on_gc: true,
             cas_substitution: true,
@@ -1520,6 +1528,17 @@ impl DaemonSettings {
             "cas-retention-period" => self.cas_retention_period = parse_duration(n, value)?,
             "cas-retention-max-size" => self.cas_retention_max_size = parse_int(n, value)?,
             "gc-trash" => self.gc_trash = b(value)?,
+            "gc-mark" => {
+                let v = value.trim();
+                if !matches!(v, "auto" | "walk" | "memory") {
+                    return Err(ValueError::Invalid(
+                        n.to_owned(),
+                        v.to_owned(),
+                        "expected 'auto', 'walk' or 'memory'".to_owned(),
+                    ));
+                }
+                self.gc_mark = v.to_owned();
+            }
             "cas-compaction-dead-percent" => {
                 self.cas_compaction_dead_percent = parse_int(n, value)
                     .ok()

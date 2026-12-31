@@ -1069,3 +1069,88 @@ async fn guest_unlinks_trash_leftovers_and_refuses_gc() {
         .unwrap_err();
     assert!(e.msg.contains("coexistence mode 'guest'"), "{}", e.msg);
 }
+
+/// Names (without hash) of a GC's paths.
+fn bare_names(r: &GcResults) -> Vec<String> {
+    let mut v: Vec<String> = r
+        .paths
+        .iter()
+        .map(|p| p.rsplit('/').next().unwrap()[33..].to_owned())
+        .collect();
+    v.sort();
+    v
+}
+
+/// One store, GC'd with `gc-mark = conf`: every action's answer, and the
+/// deletion order (from the client's `deleting` lines). The store is
+/// relocated with the same logical store dir each time, so paths (and the
+/// orders that follow from them) are the same.
+async fn mark_answers(conf: &str) -> Vec<(Vec<String>, u64)> {
+    let base = ekabuild_store::testutil::TestDir::new().unwrap();
+    let rel = base.path().canonicalize().unwrap().join("rel");
+    std::fs::create_dir_all(rel.join("nix/store")).unwrap();
+    let logical = "/ekabuild-gc-test/store";
+    let mut d = Daemon::start(
+        &[
+            "--force-trusted",
+            "--store",
+            &format!("{}?store={logical}", rel.display()),
+        ],
+        conf,
+    );
+    d.store_dir = ekabuild_core::StoreDir::new(logical);
+    let mut c = d.connect().await;
+    // A rooted chain with shared dependencies, dead chains, a dead path
+    // referencing a live one, and a dead diamond.
+    let base = add_text(&mut c, "base", "base", &[]).await;
+    let lib = add_text(&mut c, "lib", "lib", &[&base]).await;
+    let app = add_text(&mut c, "app", "app", &[&lib, &base]).await;
+    let old = add_text(&mut c, "old-app", &"o".repeat(3000), &[&lib]).await;
+    let _older = add_text(&mut c, "older-app", &"p".repeat(2000), &[&old]).await;
+    let x = add_text(&mut c, "x", &"x".repeat(1000), &[]).await;
+    let y = add_text(&mut c, "y", &"y".repeat(1100), &[&x]).await;
+    let z = add_text(&mut c, "z", &"z".repeat(1200), &[&x]).await;
+    add_text(&mut c, "top", &"t".repeat(1300), &[&y, &z]).await;
+    let link = d.root().join("result");
+    c.call(&Request::AddPermRoot(AddPermRootRequest {
+        path: app.clone(),
+        gc_root: link.to_string_lossy().into_owned(),
+    }))
+    .await
+    .unwrap();
+    drop(c);
+    let mut c = d.connect().await;
+    until_unrooted(&mut c, &x).await;
+    let mut out = Vec::new();
+    for (action, max) in [
+        (GcAction::ReturnLive, u64::MAX),
+        (GcAction::ReturnDead, u64::MAX),
+        (GcAction::DeleteDead, 2500),
+        (GcAction::DeleteDead, u64::MAX),
+    ] {
+        let (log, r) = c.call_logged(&gc(action, None, max)).await;
+        let Response::Gc(r) = r.unwrap() else {
+            panic!()
+        };
+        let order: Vec<String> = log
+            .lines()
+            .filter_map(|l| l.strip_prefix("deleting '"))
+            .map(|p| p.trim_end_matches('\'').to_owned())
+            .collect();
+        out.push((bare_names(&r), r.bytes_freed));
+        out.push((order, 0));
+    }
+    out
+}
+
+/// Decision 42 (j), concern 13: the in-memory mark (the DB snapshot of
+/// `Store::gc_graph`) answers as the per-path walk through the daemon.
+#[tokio::test(flavor = "multi_thread")]
+async fn mark_strategies_agree_through_the_daemon() {
+    let walk = mark_answers("gc-mark = walk\n").await;
+    let memory = mark_answers("gc-mark = memory\n").await;
+    assert_eq!(memory, walk);
+    // ReturnLive lists the rooted closure, ReturnDead the six dead paths.
+    assert_eq!(walk[0].0, ["app", "base", "lib"]);
+    assert_eq!(walk[2].0.len(), 6, "{:?}", walk[2]);
+}

@@ -5,11 +5,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use ekabuild_core::{StoreDir, StorePath, nix32};
 use ekabuild_gc::{
-    BoxError, CppInterop, DeleteError, GcLayout, GcPathInfo, GcSettings, GcStore, PathValidity,
-    RuntimeRoots, TempRootRegistry,
+    BoxError, CppInterop, DeleteError, GcLayout, GcPathInfo, GcSettings, GcSnapshot, GcStore,
+    PathValidity, RuntimeRoots, TempRootRegistry,
 };
 use parking_lot::Mutex;
 
@@ -42,6 +43,8 @@ pub struct MockState {
     pub extra: BTreeSet<String>,
     pub deleted: Vec<String>,
     pub in_use: BTreeSet<StorePath>,
+    /// Valid paths missing from the store dir listing.
+    pub hidden: BTreeSet<StorePath>,
 }
 
 type Hook = Box<dyn Fn(&StorePath) + Send + Sync>;
@@ -50,6 +53,8 @@ pub struct MockStore {
     pub dir: StoreDir,
     pub state: Mutex<MockState>,
     pub on_delete: Mutex<Option<Hook>>,
+    /// Answer [`GcStore::graph_snapshot`] (else the GC discovers the graph).
+    pub snapshot: AtomicBool,
 }
 
 impl MockStore {
@@ -58,6 +63,7 @@ impl MockStore {
             dir: StoreDir::default(),
             state: Mutex::new(MockState::default()),
             on_delete: Mutex::new(None),
+            snapshot: AtomicBool::new(false),
         }
     }
 
@@ -142,7 +148,12 @@ impl GcStore for MockStore {
 
     fn list_store_dir(&self) -> Result<Vec<String>, BoxError> {
         let s = self.state.lock();
-        let mut v: Vec<String> = s.valid.keys().map(|p| p.to_string()).collect();
+        let mut v: Vec<String> = s
+            .valid
+            .keys()
+            .filter(|p| !s.hidden.contains(*p))
+            .map(|p| p.to_string())
+            .collect();
         v.extend(s.extra.iter().cloned());
         v.push(".links".into());
         Ok(v)
@@ -181,6 +192,36 @@ impl GcStore for MockStore {
         };
         s.deleted.push(path.to_string());
         Ok(size)
+    }
+
+    fn graph_snapshot(&self) -> Result<Option<GcSnapshot>, BoxError> {
+        if !self.snapshot.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        let s = self.state.lock();
+        // Rows: valid paths, and invalid ones they reference (cas-only).
+        let mut rows: BTreeMap<StorePath, Option<&Node>> =
+            s.valid.iter().map(|(p, n)| (p.clone(), Some(n))).collect();
+        for n in s.valid.values() {
+            for r in &n.refs {
+                rows.entry(r.clone()).or_insert(None);
+            }
+        }
+        let pos: BTreeMap<&StorePath, u32> = rows
+            .keys()
+            .enumerate()
+            .map(|(i, p)| (p, u32::try_from(i).expect("small")))
+            .collect();
+        let mut snap = GcSnapshot::default();
+        for (p, n) in &rows {
+            snap.paths.push(p.clone());
+            snap.valid.push(n.is_some());
+            snap.deriver.push(n.and_then(|n| n.deriver.clone()));
+            for r in n.map(|n| n.refs.as_slice()).unwrap_or_default() {
+                snap.refs.push((pos[p], pos[r]));
+            }
+        }
+        Ok(Some(snap))
     }
 
     fn delete_entry(&self, name: &str) -> Result<Option<u64>, DeleteError> {
