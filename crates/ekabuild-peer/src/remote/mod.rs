@@ -1291,6 +1291,10 @@ macro_rules! remote_executor_impl {
                 self.machine.0.peer_node()
             }
 
+            fn substitutes(&self) -> bool {
+                self.machine.0.settings.use_substitutes
+            }
+
             fn bw_from(&self, source: &ekabuild_sched::executor::ExecutorId) -> Option<f64> {
                 self.machine
                     .0

@@ -150,6 +150,11 @@ pub(crate) struct PlaceJob<'a> {
     pub(crate) meta: &'a HashMap<StorePath, PathMeta>,
     /// Closure paths not valid at home (held remotely).
     pub(crate) home_missing: &'a BTreeSet<StorePath>,
+    /// Closure paths not valid at home whose substitution was deferred
+    /// (`remote-defer-substitution`): a remote that substitutes fetches
+    /// them itself ([`StageSource::SelfSubstitute`]); home substitutes them
+    /// before the job runs anywhere else.
+    pub(crate) deferred: &'a BTreeSet<StorePath>,
     pub(crate) seq: u64,
     /// The pool the job is waiting in now, if any (not counted as load).
     pub(crate) waiting_in: Option<usize>,
@@ -336,6 +341,25 @@ impl ExecutorSet {
             .read()
             .iter()
             .any(|m| m.exec.remote().and_then(|r| r.chunk_samples()).is_some())
+    }
+
+    /// Whether an input may be left unsubstituted at home for now
+    /// (`remote-defer-substitution`): the setting is on and some machine
+    /// that takes new jobs substitutes itself.
+    pub(crate) fn defers_substitution(&self) -> bool {
+        self.config.defer_substitution
+            && self
+                .remotes(&Remotes::Daemon)
+                .into_iter()
+                .any(|i| self.substitutes(i))
+    }
+
+    /// Whether executor `i` is a remote that substitutes itself.
+    pub(crate) fn substitutes(&self, i: usize) -> bool {
+        i != 0
+            && self
+                .member(i)
+                .is_some_and(|m| m.exec.remote().is_some_and(|r| r.substitutes()))
     }
 
     pub fn holders(&self) -> &Holders {
@@ -739,14 +763,22 @@ impl ExecutorSet {
             self.queue.load(i, job.seq, now)
         };
         let ship = if m.exec.remote().is_none() {
-            let bytes: u64 = job.home_missing.iter().map(|p| self.size_of(job, p)).sum();
+            // Remote-only inputs are copied home and deferred ones
+            // substituted at home first.
+            let bytes: u64 = job
+                .home_missing
+                .iter()
+                .chain(job.deferred.iter())
+                .map(|p| self.size_of(job, p))
+                .sum();
             Ship {
-                paths: job.home_missing.len() as f64,
+                paths: (job.home_missing.len() + job.deferred.len()) as f64,
                 bytes: bytes as f64,
                 peer_secs: 0.0,
                 cas: None,
                 stats: ExecStats::default(),
-                chunk_bytes: job.home_missing.is_empty().then_some(0.0),
+                chunk_bytes: (job.home_missing.is_empty() && job.deferred.is_empty())
+                    .then_some(0.0),
             }
         } else {
             self.remote_ship(job, i, now, true)
@@ -1068,6 +1100,9 @@ impl ExecutorSet {
     /// ekabuildd peers ([`StageSource::Peer`], preferring a usable holder
     /// that is a peer), relayed through home otherwise.
     fn source_for(&self, job: &PlaceJob<'_>, i: usize, p: &StorePath) -> StageSource {
+        if job.deferred.contains(p) {
+            return StageSource::SelfSubstitute;
+        }
         if !job.home_missing.contains(p) {
             return StageSource::Home;
         }

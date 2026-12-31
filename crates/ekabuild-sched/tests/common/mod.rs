@@ -286,6 +286,10 @@ pub struct FakeSubst {
     /// Build-trace entries the cache has: `(drv, output)` to path.
     pub traces: Mutex<HashMap<(StorePath, String), StorePath>>,
     pub trace_calls: Mutex<Vec<(StorePath, String)>>,
+    /// Sizes and references the cache reports (`query_meta`; offered
+    /// paths without an entry: 1000 bytes, no references).
+    pub metas: Mutex<HashMap<StorePath, PathMeta>>,
+    pub meta_calls: AtomicUsize,
 }
 
 impl FakeSubst {
@@ -297,6 +301,8 @@ impl FakeSubst {
             calls: Mutex::new(Vec::new()),
             traces: Mutex::new(HashMap::new()),
             trace_calls: Mutex::new(Vec::new()),
+            metas: Mutex::new(HashMap::new()),
+            meta_calls: AtomicUsize::new(0),
         })
     }
 
@@ -344,6 +350,28 @@ impl Substitute for FakeSubst {
             }
         }
         .boxed()
+    }
+
+    fn query_meta(
+        &self,
+        paths: Vec<StorePath>,
+    ) -> BoxFuture<'static, Result<BTreeMap<StorePath, PathMeta>, String>> {
+        self.meta_calls.fetch_add(1, Ordering::SeqCst);
+        let offered = self.paths.lock();
+        let metas = self.metas.lock();
+        let r = paths
+            .into_iter()
+            .filter(|p| offered.contains_key(p))
+            .map(|p| {
+                let m = metas.get(&p).cloned().unwrap_or(PathMeta {
+                    nar_size: 1000,
+                    references: BTreeSet::new(),
+                    samples: None,
+                });
+                (p, m)
+            })
+            .collect();
+        ready(Ok(r))
     }
 
     fn substitute_trace_entry(

@@ -99,6 +99,12 @@ struct FakeRemote {
     lose_holders: AtomicUsize,
     /// Its chunk sample (M6c), once one was applied.
     chunks: ChunkSamples,
+    /// `builders-use-substitutes`: it substitutes `SelfSubstitute` paths
+    /// that its cache has.
+    subst: std::sync::atomic::AtomicBool,
+    cache: Mutex<BTreeSet<StorePath>>,
+    /// What it substituted itself.
+    self_substituted: Mutex<Vec<StorePath>>,
 }
 
 impl FakeRemote {
@@ -159,6 +165,9 @@ impl FakeRemote {
             plans: Mutex::new(Vec::new()),
             lose_holders: AtomicUsize::new(0),
             chunks: ChunkSamples::new(),
+            subst: std::sync::atomic::AtomicBool::new(false),
+            cache: Mutex::new(BTreeSet::new()),
+            self_substituted: Mutex::new(Vec::new()),
         })
     }
 
@@ -173,6 +182,25 @@ impl FakeRemote {
 
     fn built(&self, name: &str) -> usize {
         self.built.lock().iter().filter(|n| *n == name).count()
+    }
+
+    /// Substitute the plan's `SelfSubstitute` paths from its cache; one it
+    /// cannot get is not at home either (deferred): staging is lost.
+    fn self_substitute(&self, plan: &StagingPlan) -> Result<(), Lost> {
+        for m in &plan.missing {
+            if m.source != StageSource::SelfSubstitute || self.holds(&m.path) {
+                continue;
+            }
+            if !self.subst.load(Ordering::SeqCst) || !self.cache.lock().contains(&m.path) {
+                return Err(Lost::new(
+                    LostAt::Staging,
+                    format!("'{}' is not valid at home", m.path),
+                ));
+            }
+            self.valid.lock().insert(m.path.clone());
+            self.self_substituted.lock().push(m.path.clone());
+        }
+        Ok(())
     }
 
     fn stage_now(&self, plan: &StagingPlan) {
@@ -281,6 +309,9 @@ impl Executor for FakeRemote {
                     Lost::new(LostAt::Staging, "the holder is gone").with_holders_lost(gone),
                 );
             }
+            if let Err(l) = me.self_substitute(&plan) {
+                return RunOutcome::Lost(l);
+            }
             me.stage_now(&plan);
             // Every input must be there now.
             for p in &plan.closure {
@@ -334,6 +365,9 @@ impl RemoteExecutor for FakeRemote {
     }
 
     fn stage(&self, plan: StagingPlan, _events: EventSink) -> BoxFuture<'static, Result<(), Lost>> {
+        if let Err(l) = self.self_substitute(&plan) {
+            return futures::future::ready(Err(l)).boxed();
+        }
         self.stage_now(&plan);
         futures::future::ready(Ok(())).boxed()
     }
@@ -388,6 +422,10 @@ impl RemoteExecutor for FakeRemote {
 
     fn chunk_samples(&self) -> Option<&ChunkSamples> {
         self.chunks.is_ready().then_some(&self.chunks)
+    }
+
+    fn substitutes(&self) -> bool {
+        self.subst.load(Ordering::SeqCst)
     }
 }
 
@@ -1182,6 +1220,134 @@ async fn transient_failures_move() {
 
 // ---------------------------------------------------------------------
 // M7d estimates (`docs/m7-design.md` §5.1; concern 175)
+
+/// `remote-defer-substitution` (`docs/m5-design.md` WP10): a fleet whose
+/// one machine substitutes, home's substituter offering `offered` (not
+/// valid at home), and a request using it.
+fn deferring(defer: bool, offered: &[&StorePath]) -> (Fleet, Arc<FakeSubst>) {
+    let store = Arc::new(FakeStore::default());
+    let r1 = FakeRemote::new("r1", 1, 1.0);
+    r1.subst.store(true, Ordering::SeqCst);
+    let subst = FakeSubst::new("cache", &store);
+    for p in offered {
+        subst.offer(p, SubstBehaviour::Ok(Duration::from_secs(1)));
+        r1.cache.lock().insert((*p).clone());
+    }
+    let f = Fleet::with_config(
+        1,
+        vec![r1],
+        store,
+        PlaceConfig {
+            defer_substitution: defer,
+            ..PlaceConfig::default()
+        },
+    );
+    (f, subst)
+}
+
+/// What home substituted, but the target `x`'s output (which every
+/// goal first tries to substitute).
+fn inputs_substituted(subst: &FakeSubst) -> Vec<StorePath> {
+    let x = out_path("x", "out");
+    subst
+        .calls
+        .lock()
+        .iter()
+        .filter(|p| **p != x)
+        .cloned()
+        .collect()
+}
+
+async fn build_with(
+    f: &Fleet,
+    subst: &Arc<FakeSubst>,
+    drvs: &[&StorePath],
+    opts: RequestOptions,
+) -> Vec<BuildStatus> {
+    let mut req = request(drvs.iter().map(|d| built(d)).collect(), opts);
+    req.substituter = Some(Arc::clone(subst) as Arc<dyn ekabuild_sched::Substitute>);
+    let res = f.sched.submit(req).finish().await.unwrap();
+    res.into_iter().map(|r| r.unwrap().status()).collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn deferred_inputs_are_substituted_by_the_remote() {
+    // An input source and an input derivation's output, both in the cache.
+    let src = sp("src");
+    let dep_out = out_path("dep", "out");
+    let (f, subst) = deferring(true, &[&src, &dep_out]);
+    let dep = f.store.drv("dep", &[], &[]);
+    let x = f.store.drv("x", &[&dep], &[&src]);
+    assert_eq!(build_with(&f, &subst, &[&x], no_local()).await, vec![BUILT]);
+    let r1 = &f.remotes[0];
+    assert_eq!(r1.built("x"), 1);
+    // Neither was fetched home, nor was `dep` built anywhere.
+    assert_eq!(inputs_substituted(&subst), Vec::<StorePath>::new());
+    assert!(!f.store.is_valid_now(&src) && !f.store.is_valid_now(&dep_out));
+    assert_eq!(r1.built("dep"), 0);
+    let mut got = r1.self_substituted.lock().clone();
+    got.sort();
+    let mut want = vec![src.clone(), dep_out.clone()];
+    want.sort();
+    assert_eq!(got, want);
+    let plan = r1.plans.lock().last().cloned().unwrap();
+    assert!(
+        plan.missing
+            .iter()
+            .filter(|m| m.path == src || m.path == dep_out)
+            .all(|m| m.source == StageSource::SelfSubstitute)
+    );
+    // `x` itself (the target) is copied home.
+    assert!(f.store.is_valid_now(&out_path("x", "out")));
+}
+
+#[tokio::test(start_paused = true)]
+async fn deferral_off_substitutes_at_home() {
+    let src = sp("src");
+    let (f, subst) = deferring(false, &[&src]);
+    let x = f.store.drv("x", &[], &[&src]);
+    assert_eq!(build_with(&f, &subst, &[&x], no_local()).await, vec![BUILT]);
+    assert_eq!(inputs_substituted(&subst), vec![src.clone()]);
+    assert_eq!(subst.meta_calls.load(Ordering::SeqCst), 0);
+    assert!(f.remotes[0].self_substituted.lock().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_remote_that_cannot_substitute_falls_back_to_home() {
+    let src = sp("src");
+    let (f, subst) = deferring(true, &[&src]);
+    // The machine's caches lack it after all.
+    f.remotes[0].cache.lock().clear();
+    let x = f.store.drv("x", &[], &[&src]);
+    assert_eq!(build_with(&f, &subst, &[&x], no_local()).await, vec![BUILT]);
+    assert_eq!(inputs_substituted(&subst), vec![src.clone()]);
+    assert!(f.store.is_valid_now(&src));
+    assert_eq!(f.remotes[0].built("x"), 1);
+    // Not the machine's fault: it is not backing off.
+    assert!(
+        f.sched
+            .executors()
+            .health(1)
+            .unwrap()
+            .usable(tokio::time::Instant::now())
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn deferred_inputs_of_a_local_job_are_substituted_at_home() {
+    let src = sp("src");
+    let (f, subst) = deferring(true, &[&src]);
+    let x = f.store.drv("x", &[], &[&src]);
+    // `preferLocalBuild`: placed at home.
+    f.store.set_env(&x, "preferLocalBuild", "1");
+    assert_eq!(
+        build_with(&f, &subst, &[&x], RequestOptions::default()).await,
+        vec![BUILT]
+    );
+    assert_eq!(inputs_substituted(&subst), vec![src.clone()]);
+    assert_eq!(f.remotes[0].built("x"), 0);
+    assert!(f.remotes[0].self_substituted.lock().is_empty());
+}
 
 fn history_cfg() -> PlaceConfig {
     PlaceConfig {

@@ -211,6 +211,23 @@ pub trait Substitute: Send + Sync + 'static {
             msg: String::new(),
         })))
     }
+
+    /// `querySubstitutablePathInfos` for placement: the NAR size and
+    /// references of those of `paths` some substituter has, without
+    /// fetching anything (`remote-defer-substitution`, `docs/m5-design.md`
+    /// WP10). The default knows none, so nothing is deferred.
+    fn query_meta(
+        &self,
+        paths: Vec<StorePath>,
+    ) -> BoxFuture<
+        'static,
+        Result<std::collections::BTreeMap<StorePath, crate::place::PathMeta>, String>,
+    > {
+        let _ = paths;
+        Box::pin(futures::future::ready(
+            Ok(std::collections::BTreeMap::new()),
+        ))
+    }
 }
 
 /// A substituter compared and hashed by its [`Substitute::key`].

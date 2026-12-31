@@ -234,6 +234,7 @@ pub(crate) fn place_config(r: &RemoteBuildSettings) -> PlaceConfig {
         trusted_only: r.trusted_only.clone(),
         transient_retries: r.transient_retries,
         chunk_affinity: r.chunk_affinity,
+        defer_substitution: r.defer_substitution,
         estimates: if r.placement_estimates {
             ekabuild_sched::place::Estimates::History
         } else {

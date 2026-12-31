@@ -58,6 +58,18 @@ pub struct PlaceConfig {
     /// where the first grant comes from. Off (the default): one machine
     /// per job, as before.
     pub late_binding: bool,
+    /// `remote-defer-substitution` (`docs/m5-design.md` WP10, upstream
+    /// issue #13475): an input that a substituter has and that is not
+    /// valid at home is not substituted at home before its consumer is
+    /// placed; a remote that substitutes ([`RemoteExecutor::substitutes`])
+    /// fetches it itself ([`StageSource::SelfSubstitute`]), and it is
+    /// substituted at home only when the consumer is placed at home, on a
+    /// remote that does not substitute, or when the remote could not get
+    /// it. Off (the default): upstream's order, inputs first at home.
+    ///
+    /// [`RemoteExecutor::substitutes`]: crate::executor::RemoteExecutor::substitutes
+    /// [`StageSource::SelfSubstitute`]: super::StageSource::SelfSubstitute
+    pub defer_substitution: bool,
 }
 
 /// `keep-intermediates` (`docs/m5-design.md` §4.2).
@@ -135,6 +147,7 @@ impl Default for PlaceConfig {
             estimates: super::estimate::Estimates::Off,
             hedge: super::hedge::HedgeConfig::default(),
             late_binding: false,
+            defer_substitution: false,
         }
     }
 }
