@@ -877,13 +877,14 @@ impl Executor for Tracked {
         });
         // The build log is kept at home, wherever the build runs
         // (`nix log`), as for local builds.
-        // A speculative second run (M7e) leaves the log file to the first.
-        let log = if job.speculative {
-            None
-        } else {
-            self.log.clone()
-        };
-        let (relay, log_done) = log_relay(log, &job.drv_path, events);
+        // A speculative second run (M7e) writes its own, which becomes the
+        // build's only if it wins (concern 232 (a)).
+        let (relay, log_done) = log_relay(
+            self.log.clone(),
+            &job.drv_path,
+            job.speculative.clone(),
+            events,
+        );
         let events = relay.clone();
         let warn_to = relay;
         let key = self.next.fetch_add(1, Ordering::Relaxed);
@@ -927,6 +928,7 @@ impl Executor for Tracked {
 fn log_relay(
     log: Option<LogFileSettings>,
     drv_path: &StorePath,
+    speculative: Option<ekabuild_sched::SpeculativeLog>,
     events: EventSink,
 ) -> (EventSink, BoxFuture<'static, ()>) {
     let (relay, mut rx) = EventSink::channel();
@@ -934,7 +936,9 @@ fn log_relay(
     let writer = log.map(|ls| {
         let drv_path = drv_path.clone();
         tokio::task::spawn_blocking(move || {
-            let mut f = match ekabuild_build::log::LogFile::create(&ls, &drv_path) {
+            let created =
+                ekabuild_build::log::LogFile::create_for(&ls, &drv_path, speculative.as_ref());
+            let mut f = match created {
                 Ok(f) => f,
                 Err(e) => {
                     tracing::warn!("{e}");

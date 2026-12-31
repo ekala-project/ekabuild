@@ -1411,17 +1411,10 @@ fn prepare(
         id_map,
     };
 
-    // A speculative second run (M7e) leaves the log file to the first.
-    let log = if job.speculative {
-        let off = LogFileSettings {
-            keep_log: false,
-            ..c.log.clone()
-        };
-        LogFile::create(&off, &job.drv_path)
-    } else {
-        LogFile::create(&c.log, &job.drv_path)
-    }
-    .map_err(|e| misc(e.to_string()))?;
+    // A speculative second run (M7e) writes its own log, which becomes
+    // the build's only if it wins (concern 232 (a)).
+    let log = LogFile::create_for(&c.log, &job.drv_path, job.speculative.as_ref())
+        .map_err(|e| misc(e.to_string()))?;
     Ok(Prepared {
         locks,
         build_dir,

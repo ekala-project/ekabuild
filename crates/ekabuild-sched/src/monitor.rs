@@ -114,6 +114,42 @@ pub(crate) async fn run(
     grant: Grant,
     tail: &mut Tail,
 ) -> Monitored {
+    supervise(inner, executor, Some(cx), policy, job, grant, tail).await
+}
+
+/// A speculative second run (M7e, concern 232 (b)): watched exactly as
+/// [`run`] watches a build's first run, with its own `max-silent-time`,
+/// `timeout` and `max-build-log-size` counted from its own start and its
+/// own output, and its own `log-lines` tail (returned). Its events are
+/// not forwarded to the build's clients, who follow the first run; its
+/// log file is its own ([`crate::SpeculativeLog`]).
+pub(crate) async fn run_speculative(
+    inner: &Inner,
+    executor: &dyn Executor,
+    mut policy: watch::Receiver<Policy>,
+    job: BuildJob,
+    grant: Grant,
+) -> (Monitored, Tail) {
+    let mut tail = Tail::default();
+    let m = supervise(inner, executor, None, &mut policy, job, grant, &mut tail).await;
+    (m, tail)
+}
+
+/// [`run`], forwarding events to `forward` if given.
+async fn supervise(
+    inner: &Inner,
+    executor: &dyn Executor,
+    forward: Option<&NodeCx>,
+    policy: &mut watch::Receiver<Policy>,
+    job: BuildJob,
+    grant: Grant,
+    tail: &mut Tail,
+) -> Monitored {
+    let emit = |ev: &BuildEvent| {
+        if let Some(cx) = forward {
+            cx.emit(ev);
+        }
+    };
     let (tx, mut rx) = mpsc::unbounded_channel();
     let started = Instant::now();
     let mut last_output = started;
@@ -142,7 +178,7 @@ pub(crate) async fn run(
                     if let BuildEvent::Log(b) = &ev {
                         tail.push(b, p.log_lines);
                     }
-                    cx.emit(&ev);
+                    emit(&ev);
                 }
                 return Monitored::Done(out);
             }
@@ -159,7 +195,7 @@ pub(crate) async fn run(
                     }
                     tail.push(b, p.log_lines);
                 }
-                cx.emit(&ev);
+                emit(&ev);
             }
             () = sleep_until(dl.map(|d| d.0)), if dl.is_some() => {
                 if let Some((_, limit)) = dl {

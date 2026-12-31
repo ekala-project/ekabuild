@@ -148,6 +148,10 @@ impl LogFile {
     /// symlinks, a FIXME there), mode 0666 minus the umask.
     pub fn create(settings: &LogFileSettings, drv_path: &StorePath) -> io::Result<Self> {
         let path = log_file_path(&settings.log_dir, drv_path, settings.compress);
+        Self::create_at(settings, path)
+    }
+
+    fn create_at(settings: &LogFileSettings, path: PathBuf) -> io::Result<Self> {
         if !settings.keep_log {
             return Ok(Self { sink: None, path });
         }
@@ -179,6 +183,42 @@ impl LogFile {
             sink: Some(sink),
             path,
         })
+    }
+
+    /// The log file of one run of `drv_path`: the build's own
+    /// ([`LogFile::create`]) for a first run, or, for a speculative second
+    /// run (M7e, concern 232 (a)), a private file beside it
+    /// (`<log file><suffix>`) that is renamed over the build's log if the
+    /// run wins and removed otherwise ([`ekabuild_sched::SpeculativeLog`]).
+    /// Either way it is written exactly as a build's log is.
+    pub fn create_for(
+        settings: &LogFileSettings,
+        drv_path: &StorePath,
+        speculative: Option<&ekabuild_sched::SpeculativeLog>,
+    ) -> io::Result<Self> {
+        let Some(spec) = speculative else {
+            return Self::create(settings, drv_path);
+        };
+        let target = log_file_path(&settings.log_dir, drv_path, settings.compress);
+        let mut name = target.clone().into_os_string();
+        name.push(spec.suffix());
+        let path = PathBuf::from(name);
+        let file = Self::create_at(settings, path.clone())?;
+        if file.is_enabled() {
+            spec.on_decided(move |won| {
+                let r = if won {
+                    std::fs::rename(&path, &target)
+                } else {
+                    std::fs::remove_file(&path)
+                };
+                if let Err(e) = r
+                    && e.kind() != io::ErrorKind::NotFound
+                {
+                    tracing::warn!("settling speculative log '{}': {e}", path.display());
+                }
+            });
+        }
+        Ok(file)
     }
 
     /// Where the log goes.
@@ -279,6 +319,58 @@ mod tests {
         assert_eq!(
             log_file_path(Path::new("/l"), &p, false),
             Path::new("/l/drvs/ff/ffffffffffffffffffffffffffffff-x.drv")
+        );
+    }
+
+    /// Concern 232 (a): a speculative run's log is private until its run
+    /// wins; then it replaces the build's (the cancelled first run's
+    /// partial log is not served), and a losing run's log is removed.
+    #[test]
+    fn speculative_logs() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = StorePath::from_base_name("ffffffffffffffffffffffffffffffff-x.drv").unwrap();
+        let s = LogFileSettings {
+            log_dir: dir.path().to_owned(),
+            keep_log: true,
+            compress: false,
+        };
+        let target = log_file_path(dir.path(), &p, false);
+        let mut first = LogFile::create_for(&s, &p, None).unwrap();
+        assert_eq!(first.path(), target);
+        first.write(b"straggler, partial\n").unwrap();
+
+        let lost = ekabuild_sched::SpeculativeLog::new();
+        let mut l = LogFile::create_for(&s, &p, Some(&lost)).unwrap();
+        assert_ne!(l.path(), target);
+        l.write(b"loser\n").unwrap();
+        let lost_path = l.path().to_owned();
+        l.finish().unwrap();
+        lost.discard();
+        assert!(!lost_path.exists());
+
+        let won = ekabuild_sched::SpeculativeLog::new();
+        let mut w = LogFile::create_for(&s, &p, Some(&won)).unwrap();
+        w.write(b"hedge\n").unwrap();
+        let won_path = w.path().to_owned();
+        w.finish().unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"straggler, partial\n");
+        won.commit();
+        // The cancelled first run's writer may still be open: its bytes go
+        // to the replaced file, not the build's log.
+        first.write(b"late\n").unwrap();
+        drop(first);
+        assert!(!won_path.exists());
+        assert_eq!(std::fs::read(&target).unwrap(), b"hedge\n");
+
+        // Decided before the file exists (a hedge cancelled early): it is
+        // removed as soon as it is created.
+        let early = ekabuild_sched::SpeculativeLog::new();
+        early.discard();
+        let e = LogFile::create_for(&s, &p, Some(&early)).unwrap();
+        assert!(!e.path().exists());
+        assert_eq!(
+            std::fs::read_dir(target.parent().unwrap()).unwrap().count(),
+            1
         );
     }
 

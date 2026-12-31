@@ -93,6 +93,14 @@ struct Machine {
     killed: Mutex<Vec<String>>,
     /// Temp roots held by live runs (released when a run is dropped).
     roots: AtomicUsize,
+    /// Writes a log line every 5 s while running (resets
+    /// `max-silent-time`); silent otherwise.
+    chatty: std::sync::atomic::AtomicBool,
+    /// Runs that wrote the build's log file directly (first runs).
+    first_runs: AtomicUsize,
+    /// Speculative runs' private logs, and how each was settled
+    /// (`true`: it became the build's log; concern 232 (a)).
+    spec_logs: Arc<Mutex<Vec<(String, bool)>>>,
 }
 
 impl Machine {
@@ -129,6 +137,9 @@ impl Machine {
             finished: Mutex::new(Vec::new()),
             killed: Mutex::new(Vec::new()),
             roots: AtomicUsize::new(0),
+            chatty: std::sync::atomic::AtomicBool::new(false),
+            first_runs: AtomicUsize::new(0),
+            spec_logs: Arc::default(),
         })
     }
 
@@ -224,13 +235,33 @@ impl Executor for Machine {
             events.send(BuildEvent::Started {
                 machine: me.name.clone(),
             });
+            match &job.speculative {
+                None => {
+                    me.first_runs.fetch_add(1, Ordering::SeqCst);
+                }
+                Some(log) => {
+                    let (logs, name) = (Arc::clone(&me.spec_logs), job.drv.name.clone());
+                    log.on_decided(move |won| logs.lock().push((name, won)));
+                }
+            }
             let d = me
                 .durations
                 .lock()
                 .get(&job.drv.name)
                 .copied()
                 .unwrap_or(Duration::from_secs(1));
-            tokio::time::sleep(d).await;
+            if me.chatty.load(Ordering::SeqCst) {
+                let end = tokio::time::Instant::now() + d;
+                while tokio::time::Instant::now() < end {
+                    events.log(Bytes::from_static(b"working\n"));
+                    tokio::time::sleep_until(
+                        end.min(tokio::time::Instant::now() + Duration::from_secs(5)),
+                    )
+                    .await;
+                }
+            } else {
+                tokio::time::sleep(d).await;
+            }
             let mut outs = BTreeMap::new();
             for (o, p) in &job.outputs {
                 let p = p.clone().unwrap();
@@ -482,6 +513,64 @@ async fn the_winner_passes_the_import_check() {
     );
     let st = f.sched.executors().hedges().stats();
     assert_eq!((st.started, st.both_finished, st.mismatches), (1, 1, 0));
+    // The original run's result counts: the hedge's log is removed.
+    assert_eq!(slow.first_runs.load(Ordering::SeqCst), 1);
+    assert_eq!(*fast.spec_logs.lock(), vec![("x-1.0".to_owned(), false)]);
+    f.assert_idle();
+}
+
+/// Concern 232 (a): a hedge writes its own log, not the build's; when it
+/// wins, its log becomes the build's (the straggler's partial log is not
+/// served), and a losing hedge's log is removed.
+#[tokio::test(start_paused = true)]
+async fn the_winners_log_is_the_builds_log() {
+    let (f, x) = straggler_fleet(Speculative::Stragglers);
+    assert_eq!(f.build(&[&x], no_local()).await, vec![BUILT]);
+    let (slow, fast) = (&f.machines[0], &f.machines[1]);
+    assert_eq!(slow.killed("x-1.0"), 1);
+    // The first run wrote the build's log; the hedge its own, committed.
+    assert_eq!(slow.first_runs.load(Ordering::SeqCst), 1);
+    assert!(slow.spec_logs.lock().is_empty());
+    assert_eq!(fast.first_runs.load(Ordering::SeqCst), 0);
+    assert_eq!(*fast.spec_logs.lock(), vec![("x-1.0".to_owned(), true)]);
+    f.assert_idle();
+}
+
+/// Concern 232 (b): a hedge has its own `max-silent-time`, counted from
+/// its own output. The straggler keeps writing and finishes; the hedge
+/// hangs silently and is killed at its own deadline (freeing its slot)
+/// instead of running until the straggler ends, and its log is removed.
+#[tokio::test(start_paused = true)]
+async fn a_hedge_has_its_own_max_silent_time() {
+    let (f, x) = straggler_fleet(Speculative::Stragglers);
+    let (slow, fast) = (&f.machines[0], &f.machines[1]);
+    slow.chatty.store(true, Ordering::SeqCst);
+    fast.takes("x-1.0", 1000);
+    let opts = RequestOptions {
+        max_silent_time: 60,
+        ..no_local()
+    };
+    assert_eq!(f.build(&[&x], opts).await, vec![BUILT]);
+    assert_eq!(slow.finished("x-1.0"), 1);
+    assert_eq!(fast.finished("x-1.0"), 0);
+    let failed = f
+        .events()
+        .iter()
+        .filter(|e| {
+            matches!(e, HedgeEvent::Ended { end: HedgeEnd::HedgeFailed, hedge, .. }
+                if hedge.0 == "fast")
+        })
+        .count();
+    let st = f.sched.executors().hedges().stats();
+    // Each hedge started on `fast` was timed out (at most two attempts).
+    assert!(failed >= 1, "{:?}", f.events());
+    assert_eq!(st.hedge_failed, st.started, "{st:?}");
+    assert_eq!(st.primary_won, 0, "{st:?}");
+    let logs = fast.spec_logs.lock().clone();
+    assert!(
+        !logs.is_empty() && logs.iter().all(|(_, won)| !won),
+        "{logs:?}"
+    );
     f.assert_idle();
 }
 

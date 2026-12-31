@@ -129,6 +129,10 @@ C++ daemon give identical outputs apart from upstream's own non-determinism.
 - **Build-time estimates** (`placement-estimates`, off by default) and **fair-share reservations**
   across orchestrators (`peer-reservations`, off) (M7d).
 - **Speculative execution** (`speculative`, `speculative-max-share`; off by default) (M7e).
+- **A hedged run has its own log and timeouts:** a speculative second run writes its own log
+  file, which replaces the build's log only when its result is the build's (a losing run's log is
+  never served by `nix log`), and has its own `max-silent-time`, `timeout` and
+  `max-build-log-size` (concern 232).
 
 ### Remote builds and orchestration
 

@@ -172,13 +172,144 @@ pub struct BuildJob {
     /// valid at home.
     pub staging: Option<StagingPlan>,
     /// A speculative second run of a build that is already running
-    /// elsewhere (`docs/m7-design.md` §6): it must not write the build's
-    /// log file, which belongs to the first run.
-    pub speculative: bool,
+    /// elsewhere (`docs/m7-design.md` §6): it writes its own log file
+    /// beside the build's, which becomes the build's log only if this run
+    /// wins the race (concern 232 (a), [`SpeculativeLog`]). `None` for a
+    /// build's first run, which writes the build's log file directly.
+    pub speculative: Option<SpeculativeLog>,
     /// A reservation the executor granted for this job before it was
     /// placed there (late binding, `docs/m7-design.md` §5.2): the remote
     /// binds the build to it instead of reserving anew. `None` otherwise.
     pub reservation: Option<ReservationToken>,
+}
+
+/// The log file of a speculative run (M7e, concern 232 (a)).
+///
+/// A build's first run writes the build's log file (`nix log`) as any
+/// build does. A hedge writes its own, at a private name beside it
+/// ([`SpeculativeLog::suffix`]); once the race is decided the scheduler
+/// either commits it (the hedge's result is the build's: its log replaces
+/// the cancelled run's, atomically, by rename) or discards it. The
+/// executor that creates the file says what committing and discarding
+/// mean with [`SpeculativeLog::on_decided`], so the scheduler needs no
+/// knowledge of log files. Undecided at the last clone's drop means
+/// discarded.
+#[derive(Clone)]
+pub struct SpeculativeLog(Arc<SpecLogInner>);
+
+struct SpecLogInner {
+    tag: u64,
+    state: parking_lot::Mutex<SpecState>,
+}
+
+type Finisher = Box<dyn FnOnce(bool) + Send>;
+
+enum SpecState {
+    Open(Vec<Finisher>),
+    Committed,
+    Discarded,
+}
+
+impl std::fmt::Debug for SpeculativeLog {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let state = match &*self.0.state.lock() {
+            SpecState::Open(v) => format!("open ({} pending)", v.len()),
+            SpecState::Committed => "committed".to_owned(),
+            SpecState::Discarded => "discarded".to_owned(),
+        };
+        f.debug_struct("SpeculativeLog")
+            .field("tag", &self.0.tag)
+            .field("state", &state)
+            .finish()
+    }
+}
+
+impl Default for SpeculativeLog {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SpeculativeLog {
+    /// A new, undecided log with a tag unique in this process.
+    pub fn new() -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        Self(Arc::new(SpecLogInner {
+            tag: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            state: parking_lot::Mutex::new(SpecState::Open(Vec::new())),
+        }))
+    }
+
+    /// The suffix of this run's private log file name,
+    /// `.hedge-<pid>-<tag>`: distinct from the build's log and from other
+    /// hedges' (`nix log` never reads it).
+    pub fn suffix(&self) -> String {
+        format!(".hedge-{}-{}", std::process::id(), self.0.tag)
+    }
+
+    /// Run `f(true)` when this run's log becomes the build's, `f(false)`
+    /// when it is dropped; at once if that is decided already.
+    pub fn on_decided(&self, f: impl FnOnce(bool) + Send + 'static) {
+        let mut st = self.0.state.lock();
+        match &mut *st {
+            SpecState::Open(v) => v.push(Box::new(f)),
+            SpecState::Committed => {
+                drop(st);
+                f(true);
+            }
+            SpecState::Discarded => {
+                drop(st);
+                f(false);
+            }
+        }
+    }
+
+    fn decide(&self, won: bool) {
+        let pending = {
+            let mut st = self.0.state.lock();
+            if !matches!(&*st, SpecState::Open(_)) {
+                // Decided once only.
+                return;
+            }
+            let next = if won {
+                SpecState::Committed
+            } else {
+                SpecState::Discarded
+            };
+            match std::mem::replace(&mut *st, next) {
+                SpecState::Open(v) => v,
+                _ => Vec::new(),
+            }
+        };
+        for f in pending {
+            f(won);
+        }
+    }
+
+    /// This run's result is the build's: its log becomes the build's log.
+    pub fn commit(&self) {
+        self.decide(true);
+    }
+
+    /// This run lost (or was cancelled): its log is removed.
+    pub fn discard(&self) {
+        self.decide(false);
+    }
+
+    /// Whether [`SpeculativeLog::commit`] was called.
+    pub fn is_committed(&self) -> bool {
+        matches!(&*self.0.state.lock(), SpecState::Committed)
+    }
+}
+
+impl Drop for SpecLogInner {
+    fn drop(&mut self) {
+        if let SpecState::Open(v) = std::mem::replace(self.state.get_mut(), SpecState::Discarded) {
+            for f in v {
+                f(false);
+            }
+        }
+    }
 }
 
 /// A structured `@nix` log line or activity (`LogJson` in the design);
