@@ -103,6 +103,7 @@ There is one graph per daemon, shared by all sessions. Nodes are deduplicated by
 - (c) (b) plus a GNU make jobserver FIFO (`MAKEFLAGS=--jobserver-auth=fifo:…`, bind-mounted) so builds can borrow idle tokens dynamically. This changes the exact env contract, and stdenv's explicit `-j` overrides it anyway.
 - **Recommend (b) now, (c) as an opt-in setting later.** The `jobserver` crate is cached, but a FIFO with N bytes needs no crate.
 - *Clarified 2026-12-30 (user):* (c) is **opt-in per derivation**, not a change for every build. `NIX_BUILD_CORES` stays (b)'s rough share, the heuristic that keeps most builds from oversubscribing; only builds that opt in draw tokens from the jobserver. The daemon must not put `MAKEFLAGS=--jobserver-auth=…` into every builder's environment: GNU make honours an inherited jobserver even without `-j`, which would parallelise builds that run make serially on purpose (`enableParallelBuilding = false`). So the FIFO is bind-mounted and its path exposed (e.g. `NIX_JOBSERVER_FIFO`) only for a derivation that asks for it, and the derivation's setup hook sets `MAKEFLAGS` and drops its own `-j`. Builds that do not opt in see exactly today's environment. One FIFO per build, topped up from and drained back to the daemon-wide pool, with every token reclaimed when the build's cgroup exits (the lost-token concern of NixOS/nix#14556). Behind a daemon setting that is off by default.
+- *Abandoned 2026-12-31 (user):* (c) will not be built. `NIX_BUILD_CORES` from (b)'s dynamic share is the whole contract; no jobserver FIFO, opt-in or otherwise.
 
 ### 3.3 Executor trait (the seam for M5)
 
@@ -410,7 +411,7 @@ Each package has an exclusive file-ownership boundary.
 | D1 | Split M3 | M3a builds (conformance, unsandboxed), M3b sandbox (dogfood, difftest), M3c dynamic/recursive |
 | D2 | `unsafe` for `unshare`/`personality`/seccomp install | Extend Decision 24 with a narrow "sandbox helper syscalls" category in `ekabuild-sys::sandbox` (~60 lines) |
 | D3 | Build-uid isolation | Single uid (upstream single-user parity) for M3b, behind a `UidBroker` seam; subuid via `newuidmap` as the first follow-up; privhelper stays deferred |
-| D4 | `NIX_BUILD_CORES` and the token pool | Dynamic share at admission; jobserver FIFO opt-in later |
+| D4 | `NIX_BUILD_CORES` and the token pool | Dynamic share at admission; jobserver FIFO abandoned (2026-12-31) |
 | D5 | FOD network | `fod-network = host` (parity) in M3b, switch to `pasta` after the difftest |
 | D6 | `builders` / build hook in M3 | Not supported (warn); remote executors in M5 |
 | D7 | `sandbox-fallback` default | Keep upstream's `true`, with loud startup and per-build warnings |
