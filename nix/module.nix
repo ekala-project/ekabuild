@@ -348,6 +348,15 @@ let
   # The drain at stop, plus a minute to shut down (`0`: no limit).
   dialinStopTimeout =
     if cfg.dialin.drainTimeout == "0" then "infinity" else "${cfg.dialin.drainTimeout} 60s";
+  # `grpc-listen` (Decision 42 (b)): a Unix socket, or TCP on a loopback
+  # address only (127.0.0.0/8 or [::1]), as ekabuildd's own check
+  # (`crates/ekabuildd/src/grpc/mod.rs` `parse_listen`).
+  isGrpcListen =
+    a:
+    lib.hasPrefix "unix:" a
+    || lib.hasPrefix "/" a
+    || builtins.match "(127\\.[0-9]+\\.[0-9]+\\.[0-9]+|\\[::1]):[0-9]+" a != null;
+  grpcListenSetting = cfg.settings.grpc-listen or null;
 
   subuid = cfg.buildUsers == "subuid";
   idRange = "${toString cfg.subUidRange.start}:${toString cfg.subUidRange.count}";
@@ -991,6 +1000,22 @@ in
       };
     };
 
+    grpcListen = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      example = "127.0.0.1:50051";
+      description = ''
+        `grpc-listen`: where ekabuildd serves nix-grpc-store's `NixRemote`
+        gRPC service (docs/m7-design.md §7 item 4). Loopback only
+        (Decision 42 (b)): `HOST:PORT` must be a loopback address
+        (`127.0.0.0/8` or `[::1]`), plaintext and every client untrusted;
+        or `unix:PATH` (an absolute path), whose clients are trusted
+        exactly as on the daemon socket (`allowed-users`,
+        `trusted-users`). Any other address is refused here and by
+        ekabuildd. Null: not served.
+      '';
+    };
+
     delegateSubgroup = lib.mkOption {
       type = lib.types.str;
       default = "supervisor";
@@ -1029,6 +1054,14 @@ in
           {
             assertion = cfg.coexistence != "guest" || cfg.socketPath != nixDaemonSocket || !config.nix.enable;
             message = "services.ekabuild: a guest cannot listen on nix-daemon's socket; set socketPath.";
+          }
+          {
+            assertion = grpcListenSetting == null || isGrpcListen (toString grpcListenSetting);
+            message = ''
+              services.ekabuild.grpcListen: ${toString grpcListenSetting}: gRPC is served on a loopback
+              address only (Decision 42 (b); no TLS or authentication): want 127.x.y.z:PORT, [::1]:PORT
+              or unix:PATH.
+            '';
           }
           {
             assertion = lib.all isListenAddr cfg.peer.listen;
@@ -1137,6 +1170,7 @@ in
           builder-trust = lib.mkIf (cfg.builderTrust != { }) (lib.mkDefault (keyed cfg.builderTrust));
           builder-keys = lib.mkIf (cfg.builderKeys != { }) (lib.mkDefault (keyedLists cfg.builderKeys));
           peer-listen = lib.mkIf peering (lib.mkDefault cfg.peer.listen);
+          grpc-listen = lib.mkIf (cfg.grpcListen != null) (lib.mkDefault cfg.grpcListen);
           peer-allow = lib.mkIf (cfg.peer.allow != { }) (
             lib.mkDefault (keyed (lib.mapAttrs (_: lib.concatStringsSep ",") cfg.peer.allow))
           );
