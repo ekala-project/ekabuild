@@ -490,6 +490,10 @@ impl Store {
                 reg.drv_outputs.clone(),
                 root_from_node(&root),
                 nar.clone(),
+                // The persistent `(root -> hash)` rows (concern 204): the
+                // narHash this ingest computed, and what else the daemon
+                // computed for the root; written with the path row.
+                self.root_hashes().rows_for(&root, Some(&nar)),
             ));
             kept.push((root, nar, stats, lease));
         }
@@ -505,11 +509,12 @@ impl Store {
                     .execute(rusqlite::params![name, dir, seq])?;
             }
             let mut outcomes = Vec::with_capacity(rows.len());
-            for (path, info, drv_outputs, db_root, actual) in &rows {
+            for (path, info, drv_outputs, db_root, actual, cache_rows) in &rows {
                 let outcome =
                     register_row(t, path, info.clone(), drv_outputs, db_root, actual, initial)?;
                 if outcome.is_ok() {
                     clear_failure(t.conn(), path.base_name())?;
+                    crate::manifest::insert_root_hash_rows(t.conn(), cache_rows);
                 }
                 outcomes.push(outcome);
             }

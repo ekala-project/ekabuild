@@ -341,6 +341,16 @@ impl Store {
     }
 }
 
+/// Writes persistent `(root → hash)` rows on `conn`, each only if a
+/// registered path has its root ([`crate::root_hash_db::insert`]). Best
+/// effort: a failed row is skipped (each statement is atomic), so a cache
+/// write never fails the transaction it rides in.
+pub(crate) fn insert_root_hash_rows(conn: &rusqlite::Connection, rows: &[RootHashRow]) {
+    for r in rows {
+        let _ = crate::root_hash_db::insert(conn, &r.key, r.kind, &r.hash, r.nar_size);
+    }
+}
+
 /// Inserts `CASSig` texts for path row `id` (duplicates ignored).
 pub(crate) fn insert_cas_sigs(
     conn: &rusqlite::Connection,
@@ -407,27 +417,67 @@ struct RootHashInner {
 /// whose NAR is at least [`ROOT_HASH_MIN_NAR`] bytes: other entries are
 /// accepted only for roots that already have a `Nar(Sha256)` one, or are a
 /// file of at least that size.
+///
+/// Below it is the persistent tier (`root_hashes`, concern 204,
+/// [`crate::root_hash_db`]): rows for roots of registered paths, deleted
+/// with the last path that has the root, checked on every read. A memory
+/// miss looks there; a hit is brought into memory.
 #[derive(Debug, Default)]
 pub struct RootHashCache {
     inner: parking_lot::Mutex<RootHashInner>,
     hits: AtomicU64,
+    db_hits: AtomicU64,
     misses: AtomicU64,
+    rejected: AtomicU64,
 }
 
 /// [`RootHashCache`] counters, since the store was opened.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RootHashStats {
-    /// Lookups answered from the cache.
+    /// Lookups answered from the cache (either tier).
     pub hits: u64,
+    /// Of `hits`, those answered by the persistent tier.
+    pub db_hits: u64,
     /// Lookups that were not.
     pub misses: u64,
+    /// Persistent rows that failed their checks (and were deleted).
+    pub rejected: u64,
     /// Entries now held.
     pub entries: usize,
 }
 
+/// Every kind an entry can have, for copying a root's entries.
+const ALL_KINDS: [RootHashKind; 10] = [
+    RootHashKind::Nar(HashAlgo::Sha256),
+    RootHashKind::Nar(HashAlgo::Md5),
+    RootHashKind::Nar(HashAlgo::Sha1),
+    RootHashKind::Nar(HashAlgo::Sha512),
+    RootHashKind::Nar(HashAlgo::Blake3),
+    RootHashKind::Git(HashAlgo::Md5),
+    RootHashKind::Git(HashAlgo::Sha1),
+    RootHashKind::Git(HashAlgo::Sha256),
+    RootHashKind::Git(HashAlgo::Sha512),
+    RootHashKind::Git(HashAlgo::Blake3),
+];
+
+/// One row for the persistent tier, made from a memory entry or an ingest.
+#[derive(Debug, Clone)]
+pub(crate) struct RootHashRow {
+    key: crate::root_hash_db::RootKey,
+    kind: RootHashKind,
+    hash: Hash,
+    nar_size: Option<u64>,
+}
+
 impl RootHashCache {
+    /// The memory tier alone (no counters).
+    fn peek(&self, root: &Node, kind: RootHashKind) -> Option<RootHash> {
+        self.inner.lock().map.get(&(root.clone(), kind)).cloned()
+    }
+
+    #[cfg(test)]
     fn get(&self, root: &Node, kind: RootHashKind) -> Option<RootHash> {
-        let hit = self.inner.lock().map.get(&(root.clone(), kind)).cloned();
+        let hit = self.peek(root, kind);
         let counter = if hit.is_some() {
             &self.hits
         } else {
@@ -437,10 +487,9 @@ impl RootHashCache {
         hit
     }
 
-    fn insert(&self, root: &Node, kind: RootHashKind, value: RootHash) {
-        let key = (root.clone(), kind);
-        let mut inner = self.inner.lock();
-        let big = match (kind, value.nar_size) {
+    /// Whether an entry for `root` under `kind` is worth keeping.
+    fn big(inner: &RootHashInner, root: &Node, kind: RootHashKind, nar_size: Option<u64>) -> bool {
+        match (kind, nar_size) {
             (RootHashKind::Nar(_), Some(n)) => n >= ROOT_HASH_MIN_NAR,
             _ => {
                 matches!(root, Node::File { size, .. } if *size >= ROOT_HASH_MIN_NAR)
@@ -448,10 +497,21 @@ impl RootHashCache {
                         .map
                         .contains_key(&(root.clone(), RootHashKind::Nar(HashAlgo::Sha256)))
             }
-        };
-        if !big {
-            return;
         }
+    }
+
+    /// Inserts if the entry is worth keeping; returns whether it was.
+    fn insert(&self, root: &Node, kind: RootHashKind, value: RootHash) -> bool {
+        let mut inner = self.inner.lock();
+        if !Self::big(&inner, root, kind, value.nar_size) {
+            return false;
+        }
+        Self::put(&mut inner, root, kind, value);
+        true
+    }
+
+    fn put(inner: &mut RootHashInner, root: &Node, kind: RootHashKind, value: RootHash) {
+        let key = (root.clone(), kind);
         if inner.map.insert(key.clone(), value).is_none() {
             inner.order.push_back(key);
             while inner.order.len() > ROOT_HASH_CAPACITY {
@@ -462,11 +522,56 @@ impl RootHashCache {
         }
     }
 
+    /// The rows the persistent tier should hold for `root`: its memory
+    /// entries, with `nar` (an ingest's narHash and narSize) as the
+    /// narHash if given. Empty for a symlink or a tree too small to keep.
+    pub(crate) fn rows_for(&self, root: &Node, nar: Option<&NarDigest>) -> Vec<RootHashRow> {
+        let Some(key) = crate::root_hash_db::RootKey::of(root) else {
+            return Vec::new();
+        };
+        let sha = RootHashKind::Nar(HashAlgo::Sha256);
+        let inner = self.inner.lock();
+        let mut rows = Vec::new();
+        let nar = nar
+            .map(|n| (n.hash.clone(), n.size))
+            .or_else(|| {
+                let v = inner.map.get(&(root.clone(), sha))?;
+                Some((v.hash.clone(), v.nar_size?))
+            })
+            .filter(|(_, size)| *size >= ROOT_HASH_MIN_NAR);
+        let has_nar = nar.is_some();
+        if let Some((hash, size)) = nar {
+            rows.push(RootHashRow {
+                key,
+                kind: sha,
+                hash,
+                nar_size: Some(size),
+            });
+        }
+        let big_file = matches!(root, Node::File { size, .. } if *size >= ROOT_HASH_MIN_NAR);
+        for kind in ALL_KINDS.into_iter().filter(|k| *k != sha) {
+            let Some(v) = inner.map.get(&(root.clone(), kind)) else {
+                continue;
+            };
+            if has_nar || big_file {
+                rows.push(RootHashRow {
+                    key,
+                    kind,
+                    hash: v.hash.clone(),
+                    nar_size: v.nar_size,
+                });
+            }
+        }
+        rows
+    }
+
     /// The counters.
     pub fn stats(&self) -> RootHashStats {
         RootHashStats {
             hits: self.hits.load(Ordering::Relaxed),
+            db_hits: self.db_hits.load(Ordering::Relaxed),
             misses: self.misses.load(Ordering::Relaxed),
+            rejected: self.rejected.load(Ordering::Relaxed),
             entries: self.inner.lock().map.len(),
         }
     }
@@ -476,7 +581,76 @@ impl Store {
     /// The cached hash of the tree `root` under `kind`, if any
     /// ([`RootHashCache`]).
     pub fn cached_root_hash(&self, root: &Node, kind: RootHashKind) -> Option<Hash> {
-        self.root_hashes().get(root, kind).map(|v| v.hash)
+        self.lookup_root_hash(root, kind).map(|v| v.hash)
+    }
+
+    /// Memory, then the persistent tier (a verified row is brought into
+    /// memory; a row that fails its checks is deleted and is a miss).
+    fn lookup_root_hash(&self, root: &Node, kind: RootHashKind) -> Option<RootHash> {
+        use crate::root_hash_db::{Lookup, RootKey};
+        let cache = self.root_hashes();
+        if let Some(v) = cache.peek(root, kind) {
+            cache.hits.fetch_add(1, Ordering::Relaxed);
+            return Some(v);
+        }
+        let found = RootKey::of(root).and_then(|key| {
+            // Best effort: an unreadable tier (a read-only DB of an older
+            // schema) is a miss.
+            let r = self
+                .db()
+                .read(|r| crate::root_hash_db::lookup(r.conn(), &key, kind))
+                .ok()?;
+            match r {
+                Lookup::Hit(hash, nar_size) => Some(RootHash { hash, nar_size }),
+                Lookup::Miss => None,
+                Lookup::Rejected(why) => {
+                    cache.rejected.fetch_add(1, Ordering::Relaxed);
+                    eprintln!(
+                        "warning: ignoring a damaged (root -> hash) cache row for {root:?}: {why}"
+                    );
+                    let _ = self.db().write(ekabuild_db::Durability::Relaxed, move |t| {
+                        crate::root_hash_db::delete(t.conn(), &key, kind)
+                    });
+                    None
+                }
+            }
+        });
+        match found {
+            Some(v) => {
+                cache.hits.fetch_add(1, Ordering::Relaxed);
+                cache.db_hits.fetch_add(1, Ordering::Relaxed);
+                RootHashCache::put(&mut cache.inner.lock(), root, kind, v.clone());
+                Some(v)
+            }
+            None => {
+                cache.misses.fetch_add(1, Ordering::Relaxed);
+                None
+            }
+        }
+    }
+
+    /// Whether some registered path (any state) has `root` as its content:
+    /// one indexed read. `false` for a symlink root or on a DB error.
+    pub fn root_is_registered(&self, root: &Node) -> bool {
+        crate::root_hash_db::RootKey::of(root).is_some_and(|key| {
+            self.db()
+                .read(|r| crate::root_hash_db::root_registered(r.conn(), &key))
+                .unwrap_or(false)
+        })
+    }
+
+    /// Writes `root`'s memory entries to the persistent tier if a
+    /// registered path has the root (best effort; nothing is written for a
+    /// root no path has, see [`crate::root_hash_db`]).
+    fn persist_root_hashes(&self, root: &Node) {
+        let rows = self.root_hashes().rows_for(root, None);
+        if rows.is_empty() || !self.root_is_registered(root) {
+            return;
+        }
+        let _ = self.db().write(ekabuild_db::Durability::Relaxed, move |t| {
+            insert_root_hash_rows(t.conn(), &rows);
+            Ok(())
+        });
     }
 
     /// Records `hash` as the hash of the tree `root` under `kind`.
@@ -496,14 +670,18 @@ impl Store {
                 .and_then(|v| v.nar_size),
             RootHashKind::Git(_) => None,
         };
-        self.root_hashes()
-            .insert(root, kind, RootHash { hash, nar_size });
+        if self
+            .root_hashes()
+            .insert(root, kind, RootHash { hash, nar_size })
+        {
+            self.persist_root_hashes(root);
+        }
     }
 
     /// Records `nar` (narHash and narSize) for the tree `root`: called by
     /// every ingest, which computes both over the bytes it verified.
     pub(crate) fn note_root_nar(&self, root: &Node, nar: &NarDigest) {
-        self.root_hashes().insert(
+        let _ = self.root_hashes().insert(
             root,
             RootHashKind::Nar(HashAlgo::Sha256),
             RootHash {
@@ -521,17 +699,27 @@ impl Store {
     ///
     /// A hit does not check that the tree's objects are still present.
     pub fn root_nar_digest(&self, root: &Node) -> Result<NarDigest, StoreError> {
-        let kind = RootHashKind::Nar(HashAlgo::Sha256);
-        if let Some(RootHash {
-            hash,
-            nar_size: Some(size),
-        }) = self.root_hashes().get(root, kind)
-        {
-            return Ok(NarDigest { hash, size });
+        if let Some(nar) = self.cached_root_nar(root) {
+            return Ok(nar);
         }
         let nar = self.render_nar_digest(root)?;
         self.note_root_nar(root, &nar);
+        // Rendered just now from verified objects: kept across restarts
+        // too, if a registered path has the tree.
+        self.persist_root_hashes(root);
         Ok(nar)
+    }
+
+    /// The cached narHash and narSize of the tree `root` (either tier), if
+    /// any. A hit does not check that the tree's objects are present.
+    pub fn cached_root_nar(&self, root: &Node) -> Option<NarDigest> {
+        match self.lookup_root_hash(root, RootHashKind::Nar(HashAlgo::Sha256)) {
+            Some(RootHash {
+                hash,
+                nar_size: Some(size),
+            }) => Some(NarDigest { hash, size }),
+            _ => None,
+        }
     }
 
     /// The narHash and narSize of `root`, rendered from the CAS (never

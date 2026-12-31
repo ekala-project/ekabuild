@@ -185,6 +185,14 @@ C++ daemon give identical outputs apart from upstream's own non-determinism.
 
 - **`ekabuild-trees-1`** (`AddTrees`/`DirRef`): an unchanged source tree re-adds without
   resending it (M7f).
+- **Persistent `(root → narHash)` cache and one-pass tree adds:** the hashes the daemon
+  computed for a large tree (≥ 256 KiB of NAR) now survive a restart in the store DB
+  (`root_hashes`, store migration 8), so an unchanged tree re-added after a restart is
+  answered without re-rendering it. Rows exist only while a registered path has the tree,
+  are deleted with its last path (GC, delete, repair), and are checked on every read
+  (checksum, the path's own narHash); nothing a client sends is stored. A new tree added
+  by root is staged while it is hashed and renamed into its computed path, one render
+  instead of two (write-behind adds; concerns 204, 213). No setting.
 - **gRPC `NixRemote`** (`grpc-listen`, loopback only) (M7f).
 
 ### Tools

@@ -149,7 +149,7 @@ pub(crate) type BeforePublish<'a> =
 
 /// What staging one path while rendering its NAR wrote.
 #[derive(Debug, Default)]
-struct RenderCounts {
+pub(crate) struct RenderCounts {
     files: u64,
     bytes: u64,
     symlinks: u64,
@@ -636,7 +636,7 @@ impl Store {
     }
 
     /// Stages one path as `name` under `batch_fd` while rendering its NAR.
-    fn stage_render_path(
+    pub(crate) fn stage_render_path(
         &self,
         name: &[u8],
         root: &Node,

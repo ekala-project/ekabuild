@@ -57,6 +57,7 @@ pub mod powerloss;
 mod read_only;
 pub mod recovery;
 mod render;
+mod root_hash_db;
 pub mod samples;
 mod store;
 pub mod swap;
@@ -88,4 +89,6 @@ pub use store::{Store, StoreConfig};
 pub use takeover::{INCOMPLETE_MARKER, TakeoverOptions, TakeoverReport, takeover_incomplete};
 pub use tmpdir::StoreTmpDir;
 pub use verify::dump_digest;
-pub use writebehind::{DeferredStage, WriteBehindConfig, WriteBehindRecovery, WriteBehindTicket};
+pub use writebehind::{
+    DeferredStage, UnnamedStage, WriteBehindConfig, WriteBehindRecovery, WriteBehindTicket,
+};
