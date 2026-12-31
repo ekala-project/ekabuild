@@ -590,6 +590,10 @@ impl OpHandler for Session {
             trusted: cx.trusted,
             peer: self.peer.as_ref(),
             settings: &self.settings,
+            acks: cx
+                .version
+                .has_feature(ekabuild_wire::version::FEATURE_EKABUILD_CAS_STREAM_ACK)
+                .then_some(&cx.logger),
         };
         crate::cas_ops::serve_op(&self.daemon, &self.roots, caller, op, payload).await
     }

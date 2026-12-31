@@ -527,4 +527,28 @@ impl ObjectIndex for SqliteIndex {
             })
             .map_err(IndexError::new)
     }
+
+    /// A `synchronous=FULL` group commit ([`Durability::Durable`]): it
+    /// syncs the WAL, so every earlier (relaxed) commit is durable too.
+    fn insert_batch_durable(&self, entries: &[ObjectEntry]) -> Result<(), IndexError> {
+        if entries.is_empty() {
+            return self.sync_durable();
+        }
+        let entries = entries.to_vec();
+        self.db
+            .write(Durability::Durable, move |t| {
+                insert_object_rows(t.conn(), &entries)
+            })
+            .map_err(IndexError::new)
+    }
+
+    /// A transaction that writes nothing syncs nothing, so this
+    /// checkpoints instead: SQLite syncs the WAL before copying it into
+    /// the database file and syncs that file after
+    /// ([`Db::checkpoint`]). Only needed when a durable commit has no
+    /// rows of its own (every object was committed already, perhaps
+    /// relaxed).
+    fn sync_durable(&self) -> Result<(), IndexError> {
+        self.db.checkpoint().map_err(IndexError::new)
+    }
 }

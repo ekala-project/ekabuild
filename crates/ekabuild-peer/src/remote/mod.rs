@@ -748,6 +748,7 @@ impl Core {
                     cfg.version = cfg.version.with_features([
                         ekabuild_wire::version::FEATURE_EKABUILD_CAS,
                         ekabuild_wire::version::FEATURE_EKABUILD_CAS_STREAM,
+                        ekabuild_wire::version::FEATURE_EKABUILD_CAS_STREAM_ACK,
                         ekabuild_wire::version::FEATURE_EKABUILD_CAS_DELTA,
                         ekabuild_wire::version::FEATURE_EKABUILD_PEER,
                     ]);

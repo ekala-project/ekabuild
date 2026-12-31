@@ -540,6 +540,19 @@ impl ObjectStore {
         Ok(entries.len())
     }
 
+    /// [`commit_set`](Self::commit_set), **durably** (concern 167 (a)):
+    /// pack sync, then the index rows in a durable commit
+    /// ([`ObjectIndex::insert_batch_durable`]). When it returns, every
+    /// object of `set` is on stable storage, including those another
+    /// writer committed first (perhaps relaxed), so a receiver may
+    /// acknowledge them. Returns the number of rows committed here.
+    pub fn commit_set_durable(&self, set: &CommitSet) -> Result<usize, ObjectError> {
+        let entries = self.prepare_commit_set(set)?;
+        self.index.insert_batch_durable(&entries)?;
+        self.mark_committed(&entries);
+        Ok(entries.len())
+    }
+
     /// The whole stored record of `(kind, digest)` (header and stored
     /// data), verified, e.g. to copy it verbatim into a published pack.
     pub fn read_record(&self, digest: Digest, kind: ObjectKind) -> Result<Vec<u8>, ObjectError> {

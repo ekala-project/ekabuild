@@ -24,13 +24,17 @@
 //!   ([`ekabuild_store::inventory`]);
 //! - `CasPushStream`, `CasFetchStream` (`ekabuild-cas-stream-1`,
 //!   `docs/m6-design.md` §6): the streamed, resumable variants. A pushed
-//!   stream is verified record by record and **committed every 64 MiB or
-//!   2 s** ([`StoreSink`]); a fetched one is read from the store as it is
-//!   sent ([`StoreSource`]).
+//!   stream is verified record by record and **committed durably every
+//!   64 MiB or 2 s** ([`StoreSink`]), each commit acknowledged mid-stream
+//!   to a sender that negotiated `ekabuild-cas-stream-ack-1` (concern 167
+//!   (b)); a fetched one is read from the store as it is sent
+//!   ([`StoreSource`]).
 //!
-//! Every ingested pack or window is committed (pack sync, then index rows)
-//! before the operation answers, so what a peer was told is stored
-//! survives a crash, and a resumed transfer's `CasMissing` sees it.
+//! Every ingested pack or window is committed durably (pack fdatasync,
+//! then the index rows in a `synchronous=FULL` commit; concern 167 (a))
+//! before the operation answers or acknowledges it, so what a peer was
+//! told is stored survives a crash or a power loss, and a resumed
+//! transfer's `CasMissing` sees it.
 //! Committed objects no path refers to yet are kept by compaction's
 //! retention period (14 days).
 //!
@@ -58,7 +62,7 @@ use ekabuild_store::objects::{CommitSet, ObjectError, ObjectKind, ObjectStore, R
 use ekabuild_subst::cas::trust;
 use ekabuild_subst::{PublicKeys, TrustPolicy, VerifiedTree};
 use ekabuild_wire::cas::{self as wcas, InventoryDelta, ObjectKey, PathManifestBody, Reader};
-use ekabuild_wire::daemon::{NarSink, OpError, Payload};
+use ekabuild_wire::daemon::{Logger, NarSink, OpError, Payload};
 use ekabuild_wire::peer::NodeInfo;
 use ekabuild_wire::worker::Op;
 use ekacas::pack::{PackBuilder, PackRecords};
@@ -142,8 +146,10 @@ pub(crate) fn missing(d: &Daemon, keys: &[ObjectKey]) -> Result<Vec<ObjectKey>, 
     Ok(out)
 }
 
-/// Verify and store a published pack's records, then commit them (pack
-/// sync, then index rows). Returns how many were not committed already.
+/// Verify and store a published pack's records, then commit them durably
+/// (pack sync, then index rows in a durable commit: `CasPushPack`, and
+/// copy-back's and peer fetches' windows through [`CasImport::ingest_pack`]
+/// and their `PackSink`s). Returns how many were not committed already.
 pub(crate) fn ingest_pack(d: &Daemon, pack: &[u8]) -> Result<usize, String> {
     let records = PackRecords::published(pack)
         .map_err(|e| format!("bad pack: {e}"))?
@@ -156,7 +162,7 @@ pub(crate) fn ingest_pack(d: &Daemon, pack: &[u8]) -> Result<usize, String> {
         .ingest_records(&raw)
         .map_err(|e| format!("bad pack: {e}"))?;
     objects
-        .commit_set(&set)
+        .commit_set_durable(&set)
         .map_err(|e| format!("cannot commit objects: {e}"))?;
     Ok(set.len())
 }
@@ -183,11 +189,14 @@ pub(crate) type OnCommit = Box<dyn FnMut(&[ObjectKey]) + Send>;
 
 /// The receiving store of a `CasPushStream` ([`wcas::receive_push`]):
 /// verifies and appends each batch (pending), and commits the window's
-/// objects with the store's crash-safe ordering.
+/// objects durably ([`ObjectStore::commit_set_durable`]).
 pub(crate) struct StoreSink<H: HasObjects> {
     pub(crate) owner: Arc<H>,
     /// The window's uncommitted objects.
     set: CommitSet,
+    /// Whether the window holds a record that verified (stored now or
+    /// before): only then is there anything to make durable.
+    seen: bool,
     /// Called after each commit with the keys it made durable (tests).
     pub(crate) on_commit: Option<OnCommit>,
     window_keys: Vec<ObjectKey>,
@@ -198,6 +207,7 @@ impl<H: HasObjects> StoreSink<H> {
         Self {
             owner,
             set: CommitSet::new(),
+            seen: false,
             on_commit: None,
             window_keys: Vec::new(),
         }
@@ -253,6 +263,7 @@ impl<H: HasObjects> wcas::PushSink for StoreSink<H> {
                     .await
                     .map_err(|e| format!("internal error: {e}"))??;
             self.set.extend_from(&set);
+            self.seen |= keys.len() as u64 > 0;
             if self.on_commit.is_some() {
                 self.window_keys.extend(keys);
             }
@@ -264,10 +275,15 @@ impl<H: HasObjects> wcas::PushSink for StoreSink<H> {
         Box::pin(async move {
             let owner = Arc::clone(&self.owner);
             let set = std::mem::take(&mut self.set);
-            tokio::task::spawn_blocking(move || owner.objects().commit_set(&set).map(drop))
+            // A window of rejected records only has nothing to sync.
+            if std::mem::take(&mut self.seen) {
+                tokio::task::spawn_blocking(move || {
+                    owner.objects().commit_set_durable(&set).map(drop)
+                })
                 .await
                 .map_err(|e| format!("internal error: {e}"))?
                 .map_err(|e| format!("cannot commit objects: {e}"))?;
+            }
             if let Some(f) = &mut self.on_commit {
                 f(&std::mem::take(&mut self.window_keys));
             }
@@ -485,13 +501,19 @@ pub(crate) struct Caller<'a> {
     /// The session's settings (`trusted-public-keys` for a peer's
     /// imports).
     pub(crate) settings: &'a DaemonSettings,
+    /// The session's logger when it negotiated
+    /// `ekabuild-cas-stream-ack-1`: a pushed stream's durable commits are
+    /// acknowledged on it (concern 167 (b)).
+    pub(crate) acks: Option<&'a Logger>,
 }
 
 /// A [`StoreSink`] that charges each batch to a peer's pending quota
-/// before storing it (§8.3).
+/// before storing it (§8.3), and acknowledges each durable commit on
+/// `acks` (`ekabuild-cas-stream-ack-1`).
 pub(crate) struct QuotaSink<'a, H: HasObjects> {
     pub(crate) inner: StoreSink<H>,
     pub(crate) peer: Option<&'a Arc<PeerSession>>,
+    pub(crate) acks: Option<&'a Logger>,
 }
 
 impl<H: HasObjects> wcas::PushSink for QuotaSink<'_, H> {
@@ -509,6 +531,15 @@ impl<H: HasObjects> wcas::PushSink for QuotaSink<'_, H> {
 
     fn commit(&mut self) -> wcas::BoxFuture<'_, Result<(), String>> {
         self.inner.commit()
+    }
+
+    fn committed(&mut self, ack: wcas::CommitAck) -> wcas::BoxFuture<'_, ()> {
+        let logger = self.acks.cloned();
+        Box::pin(async move {
+            if let Some(l) = logger {
+                ack.send(&l).await;
+            }
+        })
     }
 }
 
@@ -530,6 +561,7 @@ pub(crate) async fn serve_op(
         let mut sink = QuotaSink {
             inner: StoreSink::new(Arc::clone(daemon)),
             peer: caller.peer,
+            acks: caller.acks,
         };
         let sum = wcas::receive_push(payload, &mut sink, wcas::CommitWindow::default())
             .await

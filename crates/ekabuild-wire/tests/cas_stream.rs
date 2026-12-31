@@ -3,22 +3,25 @@
 //! connections: resumption after cuts at random points (deterministic
 //! seeds) re-sends at most one window per cut; corrupted records are
 //! rejected and sent again; peers without `ekabuild-cas-stream-1` get the
-//! non-streamed ops.
+//! non-streamed ops; with `ekabuild-cas-stream-ack-1` nothing the receiver
+//! acknowledged is sent again after a cut, and peers without it still push.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 #[path = "cas_common/mod.rs"]
 mod common;
 
-use std::sync::Arc;
+use std::collections::HashSet;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 
 use common::{MapSink, MapSource, PIPE, Rng, Shared, TestLink, objects};
-use ekabuild_wire::cas::{CommitWindow, MAX_RECORD, ObjectKey, StreamItem};
+use ekabuild_wire::cas::{BoxFuture, CommitWindow, MAX_RECORD, ObjectKey, StreamItem};
 use ekabuild_wire::client::ClientError;
 use ekabuild_wire::client::cas::{
-    PackSink, PackSource, ResumeOptions, TransferError, fetch_resumable, push_resumable,
+    AckHook, PackSink, PackSource, ResumeOptions, TransferError, fetch_resumable, push_resumable,
 };
+use ekabuild_wire::daemon::StderrMessage;
 
 /// The receivers' commit window in these tests.
 const WINDOW: u64 = 1 << 20;
@@ -27,6 +30,7 @@ fn opts() -> ResumeOptions {
     ResumeOptions {
         max_stalls: 3,
         window: CommitWindow::new(WINDOW, std::time::Duration::from_secs(3600)),
+        on_ack: None,
     }
 }
 
@@ -333,4 +337,139 @@ async fn malformed_fetch_request_is_recoverable() {
     assert!(matches!(e, ClientError::Remote(_)), "{e}");
     assert!(!c.is_broken());
     assert!(c.cas_missing(&[]).await.unwrap().is_empty());
+}
+
+// ---------------------------------------------------------------------
+// Durable commit acks (`ekabuild-cas-stream-ack-1`, concern 167 (b))
+
+/// What a push did, in order: the source read a key (it is about to be
+/// sent), or the receiver acknowledged it as durably committed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Event {
+    Read(ObjectKey),
+    Acked(ObjectKey),
+}
+
+/// A source that logs every key it reads.
+struct LoggedSource {
+    inner: Arc<MapSource>,
+    log: Arc<Mutex<Vec<Event>>>,
+}
+
+impl PackSource for LoggedSource {
+    fn pack(&self, keys: Vec<ObjectKey>) -> BoxFuture<'static, Result<Vec<u8>, String>> {
+        self.log
+            .lock()
+            .unwrap()
+            .extend(keys.iter().map(|k| Event::Read(*k)));
+        self.inner.pack(keys)
+    }
+}
+
+#[tokio::test]
+async fn push_resumes_after_the_last_durable_ack() {
+    let objs = objects(8, 1200);
+    let size: u64 = objs.iter().map(|o| o.1.len() as u64).sum();
+    for seed in 21..=28u64 {
+        let mut rng = Rng(seed);
+        let cuts = 1 + (rng.next() % 3) as usize;
+        let budgets: Vec<u64> = (0..cuts)
+            .map(|_| rng.range(2 * WINDOW + (64 << 10), size / 2))
+            .collect();
+        let shared = Shared::new(WINDOW);
+        let mut link = TestLink::new(Arc::clone(&shared), budgets, true, true).await;
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let src: Arc<dyn PackSource> = Arc::new(LoggedSource {
+            inner: source(&objs),
+            log: Arc::clone(&log),
+        });
+        let mut o = opts();
+        let (hook_log, hook_shared) = (Arc::clone(&log), Arc::clone(&shared));
+        o.on_ack = Some(AckHook(Arc::new(move |keys: &[ObjectKey]| {
+            // Acknowledged only once the receiver committed them.
+            let committed = hook_shared.committed.lock().unwrap();
+            assert!(keys.iter().all(|k| committed.contains_key(k)));
+            hook_log
+                .lock()
+                .unwrap()
+                .extend(keys.iter().map(|k| Event::Acked(*k)));
+        })));
+        let r = push_resumable(&mut link, &keys(&objs), &src, &o)
+            .await
+            .unwrap();
+        assert!(r.resumes >= 1, "seed {seed}");
+        assert!(r.acked > 0, "seed {seed}");
+        let got = shared.committed.lock().unwrap();
+        for (k, rec) in &objs {
+            assert_eq!(got.get(k), Some(rec), "seed {seed}");
+        }
+        // Nothing acknowledged is read (sent) again.
+        let log = log.lock().unwrap();
+        let mut acked = HashSet::new();
+        for e in log.iter() {
+            match e {
+                Event::Acked(k) => {
+                    acked.insert(*k);
+                }
+                Event::Read(k) => {
+                    assert!(!acked.contains(k), "seed {seed}: re-sent after its ack");
+                }
+            }
+        }
+        assert_eq!(acked.len() as u64, r.acked, "seed {seed}");
+        eprintln!(
+            "ack seed {seed}: {} cuts, {} of {} records acknowledged",
+            r.resumes,
+            r.acked,
+            objs.len()
+        );
+    }
+}
+
+#[tokio::test]
+async fn peers_without_acks_still_push() {
+    let objs = objects(9, 600);
+    let size: u64 = objs.iter().map(|o| o.1.len() as u64).sum();
+    let with = common::features(true);
+    let without = common::features_without_acks();
+    for (server, client, ctx) in [
+        (without.clone(), with.clone(), "old receiver"),
+        (with.clone(), without.clone(), "old sender"),
+        (without.clone(), without.clone(), "neither"),
+    ] {
+        for budgets in [vec![], vec![size / 2]] {
+            let shared = Shared::new(WINDOW);
+            let mut link = TestLink::with_features(
+                common::mem_server(Arc::clone(&shared)),
+                budgets.clone(),
+                server.clone(),
+                client.clone(),
+            )
+            .await;
+            assert!(link.client_mut().has_cas_stream(), "{ctx}");
+            assert!(!link.client_mut().has_cas_stream_ack(), "{ctx}");
+            let logged = Arc::new(Mutex::new(Vec::new()));
+            let l2 = Arc::clone(&logged);
+            link.client_mut()
+                .set_log_sink(Box::new(move |m: StderrMessage| l2.lock().unwrap().push(m)));
+            let src: Arc<dyn PackSource> = source(&objs);
+            let r = push_resumable(&mut link, &keys(&objs), &src, &opts())
+                .await
+                .unwrap();
+            assert!(r.streamed, "{ctx}");
+            assert_eq!(r.acked, 0, "{ctx}");
+            assert_eq!(r.resumes as usize, budgets.len(), "{ctx}");
+            // The receiver sent no ack the sender did not ask for.
+            assert!(shared.acks.lock().unwrap().is_empty(), "{ctx}");
+            assert!(
+                !logged
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|m| matches!(m, StderrMessage::Result { .. })),
+                "{ctx}"
+            );
+            assert_eq!(shared.committed.lock().unwrap().len(), objs.len(), "{ctx}");
+        }
+    }
 }

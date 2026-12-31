@@ -36,6 +36,21 @@ pub trait ObjectIndex: Send + Sync + std::fmt::Debug {
     /// Inserts `entries` atomically, ignoring keys that already exist.
     fn insert_batch(&self, entries: &[ObjectEntry]) -> Result<(), IndexError>;
 
+    /// [`insert_batch`](Self::insert_batch), **durably**: when it returns,
+    /// these rows and every row inserted before them are on stable
+    /// storage (a power loss keeps them). For a backend with no weaker
+    /// mode (in memory) it is `insert_batch`.
+    fn insert_batch_durable(&self, entries: &[ObjectEntry]) -> Result<(), IndexError> {
+        self.insert_batch(entries)
+    }
+
+    /// Makes every row inserted so far durable, as
+    /// [`insert_batch_durable`](Self::insert_batch_durable) with nothing to
+    /// insert.
+    fn sync_durable(&self) -> Result<(), IndexError> {
+        Ok(())
+    }
+
     /// Looks up one key.
     fn lookup(&self, key: &ObjectKey) -> Result<Option<ObjectLocation>, IndexError> {
         Ok(self

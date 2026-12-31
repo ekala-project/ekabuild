@@ -16,16 +16,18 @@ use std::time::Duration;
 
 use ekabuild_core::StoreDir;
 use ekabuild_wire::cas::{
-    self, BoxFuture, CommitWindow, FetchSource, IngestCounts, MAX_REQUEST, ObjectKey, PushSink,
-    Reader, StreamWriter, Writer,
+    self, BoxFuture, CommitAck, CommitWindow, FetchSource, IngestCounts, MAX_REQUEST, ObjectKey,
+    PushSink, Reader, StreamWriter, Writer,
 };
 use ekabuild_wire::client::cas::{CasLink, PackSink, PackSource};
 use ekabuild_wire::client::{WorkerClient, WorkerClientConfig};
 use ekabuild_wire::daemon::{
-    NarSink, OpContext, OpError, OpHandler, OpResult, Payload, ServerConfig, ServerConnection,
-    serve_connection,
+    Logger, NarSink, OpContext, OpError, OpHandler, OpResult, Payload, ServerConfig,
+    ServerConnection, serve_connection,
 };
-use ekabuild_wire::version::{FEATURE_EKABUILD_CAS, FEATURE_EKABUILD_CAS_STREAM};
+use ekabuild_wire::version::{
+    FEATURE_EKABUILD_CAS, FEATURE_EKABUILD_CAS_STREAM, FEATURE_EKABUILD_CAS_STREAM_ACK,
+};
 use ekabuild_wire::worker::Op;
 use ekacas::Digest;
 use ekacas::pack::{Codec, ObjectKind, PackBuilder, encode_record};
@@ -120,6 +122,8 @@ pub struct Shared {
     pub discard: AtomicBool,
     /// Generates served objects on the fly (memory test).
     pub generator: Mutex<Option<Generator>>,
+    /// Commit acknowledgements the push receiver sent.
+    pub acks: Mutex<Vec<CommitAck>>,
 }
 
 impl Shared {
@@ -145,6 +149,8 @@ impl Shared {
 struct MemPushSink {
     s: Arc<Shared>,
     pending: Vec<(ObjectKey, Vec<u8>)>,
+    /// The session's logger, when it negotiated commit acks.
+    acks: Option<Logger>,
 }
 
 impl PushSink for MemPushSink {
@@ -176,6 +182,15 @@ impl PushSink for MemPushSink {
             m.extend(self.pending.drain(..));
             self.s.commits.fetch_add(1, Ordering::Relaxed);
             Ok(())
+        })
+    }
+
+    fn committed(&mut self, ack: CommitAck) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            if let Some(l) = &self.acks {
+                self.s.acks.lock().unwrap().push(ack);
+                ack.send(l).await;
+            }
         })
     }
 }
@@ -217,11 +232,15 @@ fn body_keys(b: &[u8]) -> Vec<ObjectKey> {
 impl OpHandler for Handler {
     fn private_op(
         &mut self,
-        _: &OpContext,
+        cx: &OpContext,
         op: Op,
         payload: &mut Payload<'_>,
     ) -> impl Future<Output = OpResult<Vec<u8>>> + Send {
         let s = Arc::clone(&self.0);
+        let acks = cx
+            .version
+            .has_feature(FEATURE_EKABUILD_CAS_STREAM_ACK)
+            .then(|| cx.logger.clone());
         async move {
             if op == Op::CasPushStream {
                 let window =
@@ -229,6 +248,7 @@ impl OpHandler for Handler {
                 let mut sink = MemPushSink {
                     s: Arc::clone(&s),
                     pending: Vec::new(),
+                    acks,
                 };
                 let sum = cas::receive_push(payload, &mut sink, window)
                     .await
@@ -405,20 +425,32 @@ impl AsyncWrite for CutWrite {
 /// receiver's window.
 pub const PIPE: usize = 64 << 10;
 
+/// The CAS features a side offers: with `stream`, the streamed transfers
+/// and their commit acks.
+pub fn features(stream: bool) -> Vec<&'static str> {
+    let mut f = vec![FEATURE_EKABUILD_CAS];
+    if stream {
+        f.extend([FEATURE_EKABUILD_CAS_STREAM, FEATURE_EKABUILD_CAS_STREAM_ACK]);
+    }
+    f
+}
+
+/// The streamed transfers without commit acks (`ekabuild-cas-stream-1`
+/// alone, as a peer from before them).
+pub fn features_without_acks() -> Vec<&'static str> {
+    vec![FEATURE_EKABUILD_CAS, FEATURE_EKABUILD_CAS_STREAM]
+}
+
 /// Serves one connection (the server end of a duplex pipe), advertising
-/// the stream feature or not.
-pub type Spawn = Arc<dyn Fn(DuplexStream, bool) -> JoinHandle<()> + Send + Sync>;
+/// these features.
+pub type Spawn = Arc<dyn Fn(DuplexStream, Vec<&'static str>) -> JoinHandle<()> + Send + Sync>;
 
 /// The in-memory peer as a [`Spawn`].
 pub fn mem_server(shared: Arc<Shared>) -> Spawn {
-    Arc::new(move |s, stream| {
+    Arc::new(move |s, feats| {
         let shared = Arc::clone(&shared);
         tokio::spawn(async move {
             let (r, w) = split(s);
-            let mut feats = vec![FEATURE_EKABUILD_CAS];
-            if stream {
-                feats.push(FEATURE_EKABUILD_CAS_STREAM);
-            }
             let mut cfg = ServerConfig::new(true);
             cfg.version = cfg.version.clone().with_features(feats);
             let Ok(conn) = ServerConnection::handshake(r, w, cfg).await else {
@@ -438,8 +470,8 @@ pub struct TestLink {
     pub budgets: Vec<u64>,
     pub connections: usize,
     /// Features the server advertises / the client offers.
-    pub server_stream: bool,
-    pub client_stream: bool,
+    pub server_features: Vec<&'static str>,
+    pub client_features: Vec<&'static str>,
     client: Option<WorkerClient<CutRead, CutWrite>>,
 }
 
@@ -459,13 +491,28 @@ impl TestLink {
         server_stream: bool,
         client_stream: bool,
     ) -> Self {
+        Self::with_features(
+            spawn,
+            budgets,
+            features(server_stream),
+            features(client_stream),
+        )
+        .await
+    }
+
+    pub async fn with_features(
+        spawn: Spawn,
+        budgets: Vec<u64>,
+        server_features: Vec<&'static str>,
+        client_features: Vec<&'static str>,
+    ) -> Self {
         let mut l = Self {
             spawn,
             wire: Arc::new(Wire::default()),
             budgets,
             connections: 0,
-            server_stream,
-            client_stream,
+            server_features,
+            client_features,
             client: None,
         };
         l.open().await.unwrap();
@@ -485,15 +532,11 @@ impl TestLink {
         self.connections += 1;
         self.wire.budget.store(budget, Ordering::Relaxed);
         let (c, s) = tokio::io::duplex(PIPE);
-        let task = (self.spawn)(s, self.server_stream);
+        let task = (self.spawn)(s, self.server_features.clone());
         *self.wire.server.lock().unwrap() = Some(task.abort_handle());
         let (r, w) = split(c);
         let mut cfg = WorkerClientConfig::new(StoreDir::default());
-        let mut offer = vec![FEATURE_EKABUILD_CAS];
-        if self.client_stream {
-            offer.push(FEATURE_EKABUILD_CAS_STREAM);
-        }
-        cfg.version = cfg.version.with_features(offer);
+        cfg.version = cfg.version.with_features(self.client_features.clone());
         let c = WorkerClient::handshake(
             CutRead(r, Arc::clone(&self.wire)),
             CutWrite(w, Arc::clone(&self.wire)),
