@@ -219,8 +219,6 @@ The largest difference is by design: ekabuildd is not root (Decision 23).
   - `QueryActiveBuilds` (Determinate's op 48, which ekabuild never advertises) from an untrusted
     client is a recoverable error. Its entries carry extra keys (`sandbox`, `cgroup`, CPU and
     memory figures) (#89, #97).
-  - `QueryReferrers` of a path that isn't valid is an error; upstream returns an empty set
-    (#272).
   - Operation errors (`STDERR_ERROR`) have upstream's text without its ANSI magenta around
     paths and hashes (#274).
   - An `AddToStoreNar` or `AddMultipleToStore` item with both a wrong NAR hash and a reference
