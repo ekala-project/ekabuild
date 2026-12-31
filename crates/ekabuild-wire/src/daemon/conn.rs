@@ -98,6 +98,15 @@ pub struct ServerConfig {
     /// Advertised version and feature set (default
     /// [`WorkerVersion::latest`]: 1.38 with upstream's three features).
     pub version: WorkerVersion,
+    /// Features of [`version`](Self::version) advertised only to a client
+    /// that offered them (concern 450): the client sends its set first and
+    /// computes the intersection itself
+    /// (`nix:src/libstore/worker-protocol-connection.cc:156-166`, `:182-192`),
+    /// so leaving out a feature it did not offer changes nothing it
+    /// negotiates, and a client that offers none of these (every stock
+    /// Nix) reads exactly the set upstream's daemon sends. Used for
+    /// Determinate Nix's features.
+    pub on_request: BTreeSet<String>,
     /// Sent from 1.33 (`nixVersion`; `nix-daemon --version` prints
     /// `nix (Nix) 2.37.0`).
     pub daemon_nix_version: String,
@@ -127,6 +136,7 @@ impl ServerConfig {
     pub fn new(trusted: bool) -> Self {
         Self {
             version: WorkerVersion::latest(),
+            on_request: BTreeSet::new(),
             daemon_nix_version: "2.37.0".to_owned(),
             trusted,
             remote_trusts_us: Some(if trusted {
@@ -341,7 +351,14 @@ impl ServerConnection {
             let ctx = WireContext::common();
             client_features = aio::read_value(&mut r, &ctx, &shapes::STRS, limits).await?;
             let mut out = Vec::new();
-            write_strings(&mut out, config.version.features.iter().map(String::as_str))?;
+            let advertised = config
+                .version
+                .features
+                .iter()
+                .filter(|f| !config.on_request.contains(*f) || client_features.contains(*f))
+                .map(String::as_str)
+                .collect::<Vec<_>>();
+            write_strings(&mut out, advertised)?;
             aio::write_all_flush(&mut w, &out).await?;
         }
         let version = WorkerVersion {
