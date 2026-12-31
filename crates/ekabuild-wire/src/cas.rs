@@ -650,13 +650,16 @@ pub fn record_key(record: &[u8]) -> Option<ObjectKey> {
 /// ingests; this check lets a receiver drop a bad record and keep the
 /// rest of its window.
 pub fn verify_record(record: &[u8], expected: &ObjectKey) -> std::result::Result<(), String> {
-    let (h, n, raw) = epack::parse_record_raw(record).map_err(|e| e.to_string())?;
-    if n != record.len() {
-        return Err("trailing bytes after the record".into());
-    }
+    // The header first: an unasked-for object, or a `raw_len` over its
+    // kind's cap, is refused before anything is decompressed (concern 281).
+    let h = epack::parse_header(record).map_err(|e| e.to_string())?;
     if h.kind as u8 != expected[0] || h.digest.as_bytes()[..] != expected[1..] {
         return Err("not the object asked for".into());
     }
+    if h.record_len() < record.len() as u64 {
+        return Err("trailing bytes after the record".into());
+    }
+    let (h, _, raw) = epack::parse_record_raw(record).map_err(|e| e.to_string())?;
     if h.kind == ObjectKind::Directory {
         ekacas::Directory::decode(&raw).map_err(|e| format!("bad directory: {e}"))?;
     }
@@ -1593,6 +1596,31 @@ mod tests {
         let mut long = r1.clone();
         long.push(0);
         assert!(verify_record(&long, &k1).is_err());
+        // Refused on its header before any decompression (concern 281):
+        // an unasked-for record, and one over its kind's cap.
+        let junk = vec![0u8; 64];
+        let d = ekacas::Digest::of(b"dir");
+        let header_only = |raw_len| {
+            epack::encode_record(
+                ObjectKind::Directory,
+                d,
+                epack::Codec::Zstd,
+                raw_len,
+                &junk,
+                None,
+            )
+            .unwrap()
+            .bytes
+        };
+        let mut kd = [0u8; 33];
+        kd[0] = ObjectKind::Directory as u8;
+        kd[1..].copy_from_slice(d.as_bytes());
+        assert_eq!(
+            verify_record(&header_only(1 << 20), &k1),
+            Err("not the object asked for".into())
+        );
+        let e = verify_record(&header_only(256 << 20), &kd).unwrap_err();
+        assert!(e.contains("more than the"), "{e}");
 
         let mut p = epack::PackBuilder::published();
         p.push_bytes(&r1);

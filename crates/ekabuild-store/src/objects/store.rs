@@ -14,8 +14,7 @@ use ekacas::{
 };
 use parking_lot::{Condvar, Mutex, MutexGuard, RwLock};
 
-use super::codec;
-use super::format::{EncodedRecord, encode_record, parse_record_raw};
+use super::format::{EncodedRecord, parse_record_raw};
 use super::pack::{PACK_TARGET_SIZE, Packs};
 use super::{ObjectEntry, ObjectError, ObjectIndex, ObjectKey, ObjectKind, ObjectLocation};
 
@@ -886,22 +885,23 @@ impl ObjectStore {
     }
 }
 
-/// Compresses `raw` and encodes its pack record. Pure: the same inputs
-/// always give the same bytes, on any thread.
+/// Compresses `raw` and encodes its pack record ([`ekacas::pack::prepare_record`]).
+/// Pure: the same inputs always give the same bytes, on any thread.
+/// Refuses an object above its kind's [`ekacas::pack::max_raw_len`], which
+/// no reader would accept, and stores a blob index raw when zstd would
+/// exceed the ratio readers allow (concern 281).
 pub(crate) fn prepare_record(
     kind: ObjectKind,
     digest: Digest,
     raw: &[u8],
 ) -> Result<EncodedRecord, ObjectError> {
-    let too_large = || ObjectError::TooLarge {
-        kind,
-        len: raw.len() as u64,
-    };
-    let raw_len = u32::try_from(raw.len()).map_err(|_| too_large())?;
-    let (codec, compressed) = codec::compress(raw).map_err(ObjectError::Compress)?;
-    let stored = compressed.as_deref().unwrap_or(raw);
-    let check = (kind == ObjectKind::BlobIndex).then(|| Digest::of(raw));
-    encode_record(kind, digest, codec, raw_len, stored, check).ok_or_else(too_large)
+    ekacas::pack::prepare_record(kind, digest, raw).map_err(|e| match e {
+        ekacas::pack::PrepareError::Compress(e) => ObjectError::Compress(e),
+        _ => ObjectError::TooLarge {
+            kind,
+            len: raw.len() as u64,
+        },
+    })
 }
 
 /// A written, uncommitted object.

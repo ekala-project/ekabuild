@@ -7,9 +7,14 @@ pub use ekacas::pack::{
     CHECK_LEN, PACK_HEADER_LEN, PACK_MAGIC, RECORD_HEADER_LEN, RECORD_MAGIC, RecordError,
 };
 pub(crate) use ekacas::pack::{
-    EncodedRecord, RecordHeader, decode_payload, encode_record, header_len, pack_header,
-    parse_header, parse_pack_header, parse_record, parse_record_raw,
+    EncodedRecord, RecordHeader, decode_payload, header_len, pack_header, parse_pack_header,
+    parse_record_raw,
 };
+// The store's own packs may hold zstd blob indexes written before the
+// blob-index ratio rule (concern 281): read them without it. Records from
+// elsewhere go through the strict [`parse_record_raw`] or
+// [`ekacas::pack::parse_header`].
+pub(crate) use ekacas::pack::{parse_header_own as parse_header, parse_record_own as parse_record};
 
 use super::{ObjectEntry, ObjectLocation};
 

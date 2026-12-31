@@ -47,7 +47,7 @@ All identities are plain unkeyed BLAKE3 (Decision 19). Objects are keyed by
 | Kind | Byte | Content | Key |
 |---|---|---|---|
 | chunk | 1 | raw file bytes, 0 to 65536 bytes | `BLAKE3(content)` |
-| directory | 2 | `directory.v1` | `BLAKE3(encoding)` |
+| directory | 2 | `directory.v1`, at most 64 MiB | `BLAKE3(encoding)` |
 | blob-index | 3 | `blob.v1` | the **blob** digest, `BLAKE3(whole file)` |
 
 Kind 4 (`delta`, §7) is not an object of this model: it exists only in
@@ -76,6 +76,18 @@ entry_count × (strictly ascending by raw name bytes):
 A directory's recursive count (`size`) is the sum over its entries of 1,
 plus the child's own `size` for subdirectories.
 
+The encoding is at most **64 MiB** (67,108,864 bytes, `MAX_DIRECTORY_LEN`;
+rule added 2026-12-30, concern 281). An entry is at most 305 bytes (a file
+with a 255-byte name; 304 for a directory) or 4367 (a symlink with a
+4095-byte target), but nothing bounds their number, so the cap is fixed
+rather than derived: it holds at least 220,000 entries with maximal names,
+about 800,000 at 30-byte names, and 15,000 maximal symlinks. A writer
+refuses a larger directory (the path cannot be ingested, a divergence from
+Nix, which has no such limit) and every reader rejects one, as a record
+(§2.2) and in a manifest (§3). Directories are not bounded by a ratio as
+blob indexes are (§2.2): a symlink farm's targets are repetitive and
+compress well, so a ratio rule would store common directories raw.
+
 ### 1.2 `blob.v1`
 
 ```text
@@ -87,7 +99,9 @@ chunk_count × (content order):
 ```
 
 Length is exactly `16 + 36 × chunk_count`, and the lengths sum to
-`total_size`. Correctness (that the chunks really make up the blob) is
+`total_size`. There is no cap on `chunk_count` below the record's `u32`
+`raw_len` (a file's size is not bounded, as in Nix); a zstd blob-index
+record is instead bounded by its compression ratio (§2.2). Correctness (that the chunks really make up the blob) is
 proven only by re-hashing the concatenation against the blob digest.
 
 ## 2. Packs: `EKBPACK1` / `EKOB` (local and wire, Decision 30 D2)
@@ -127,9 +141,38 @@ Rules (all checked by `pack::parse_header` / `pack::decode_payload`):
 
 - codec 0 (raw): `stored_len == raw_len`, and data is the object.
 - codec 1 (zstd): `stored_len < raw_len` (an encoder stores raw unless zstd
-  is strictly smaller, and always raw when empty); data is one zstd frame
-  (§0) declaring exactly `raw_len` bytes.
-- chunk: `raw_len ≤ 65536`.
+  is strictly smaller and, for a blob index, within the ratio below; and
+  always raw when empty); data is one zstd frame
+  (§0) declaring exactly `raw_len` bytes, decompressed into a buffer of
+  exactly `raw_len` bytes (a frame producing more fails there).
+- `raw_len` is at most the cap of its kind (`pack::max_raw_len`): chunk
+  65536; directory 67,108,864 (64 MiB, §1.1); blob-index `u32::MAX`; a
+  delta record (kind 4) is raw and at most `MAX_DELTA_LEN` (64 MiB, §7.2).
+- A **zstd blob-index** record has `raw_len ≤ 2 × stored_len + 4096`
+  (`pack::zstd_ratio_ok`). A `blob.v1` is 36-byte entries whose first 32
+  bytes are a BLAKE3 digest, which does not compress: measured at level 3
+  (level 19), real indexes shrink by 0.6–1.6 % (1.7–2.5 %): libLLVM
+  (220 MB, 10,214 chunks) 1.015 (1.025), a firmware blob 1.016, the
+  mysql, rustc-src, dotnet-sdk and VSCodium tarballs (213–567 MB)
+  1.006–1.013 (1.017–1.018); a file half random, half zeros 1.31 (1.33).
+  Only an index of repeated chunks (runs of one byte value; a 1 GiB file of
+  zeros: 5129) compresses more, and a writer stores such an index **raw**
+  (codec 0, `stored_len == raw_len`), which this rule does not touch, so
+  it refuses no object; it only loses the compression of an index that is
+  about 0.05 % of its file. The 4096 bytes of slack keep small indexes free
+  to compress.
+- These bounds were added on 2026-12-30/31 (concern 281): before, a record
+  of a few KiB could declare up to 4 GiB of zstd RLE blocks and a reader
+  decompressed all of it before the hash check failed; now a bomb inflates
+  at most 64 MiB (directory) or 2× its size plus 4 KiB (blob index). A
+  reader checks them on the header, before allocating or decompressing.
+  A store reading **its own** packs (`pack::parse_header_own`) skips only
+  the ratio rule, so zstd blob indexes it wrote before the rule stay
+  readable; it re-encodes such a record before it leaves the store.
+- A reader that asked for one object (a cache range, a wire record
+  stream, the local index) compares the header's kind and digest (and
+  `raw_len`, when it knows it) with the key it asked for before
+  decompressing (`pack::parse_record_for`).
 - chunk and directory: `BLAKE3(raw) == digest`.
 - blob-index: `BLAKE3(raw) == check`, and `raw` decodes as a strict
   `blob.v1`.

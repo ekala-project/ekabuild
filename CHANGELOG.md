@@ -70,6 +70,12 @@ C++ daemon give identical outputs apart from upstream's own non-determinism.
 - **Write-behind ingest and a cold tier:** paths can live only in the CAS and are
   materialised on demand (M4, Decision 31, concern 203).
 - **Background compaction** after GC (M3c).
+- **Bounded record decoding:** a pack record can no longer make a reader decompress up to
+  4 GiB before its hash check. A directory record is capped at 64 MiB; a zstd blob-index
+  record at 2× its stored size plus 4 KiB (real indexes compress by under 2 %; writers store an
+  index of repeated chunks raw, so no file is refused); readers compare the requested key
+  before decompressing. A path with a directory encoding over 64 MiB can no longer be added
+  (concerns 277, 281).
 
 ### CAS transfers (ekabuild to ekabuild)
 

@@ -466,15 +466,27 @@ impl Packs {
             }
             Err(e) => return Err(io_err("reading pack", &path())(e)),
         }
-        let (h, n) = parse_record(&buf).map_err(corrupt)?;
-        if n != buf.len()
-            || h.kind != kind
+        // The header must be the indexed object's before the payload is
+        // decompressed (concern 281).
+        let h = parse_header(&buf).map_err(corrupt)?;
+        if h.kind != kind
             || h.digest != digest
             || h.codec != loc.codec
             || h.raw_len != loc.raw_len
             || h.stored_len != loc.stored_len
         {
             return Err(corrupt(RecordError::HeaderMismatch));
+        }
+        let (_, n) = parse_record(&buf).map_err(corrupt)?;
+        if n != buf.len() {
+            return Err(corrupt(RecordError::HeaderMismatch));
+        }
+        // These bytes leave the store (pushes, peers, `serve`): a zstd blob
+        // index written before the ratio rule (concern 281) is re-encoded
+        // as the writers now do, so that readers elsewhere accept it.
+        if ekacas::pack::parse_header(&buf).is_err() {
+            let raw = decode_payload(&h, &buf[header_len(kind)..]).map_err(corrupt)?;
+            return Ok(super::store::prepare_record(kind, digest, &raw)?.bytes);
         }
         Ok(buf)
     }

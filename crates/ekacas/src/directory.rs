@@ -20,8 +20,8 @@
 //! node's tag), as in casita.
 //!
 //! [`Directory::decode`] accepts exactly the outputs of
-//! [`Directory::encode`], so each directory digest has a single valid
-//! preimage.
+//! [`Directory::encode`] of at most [`MAX_DIRECTORY_LEN`] bytes, so each
+//! directory digest has a single valid preimage.
 
 use std::collections::BTreeMap;
 use std::collections::btree_map::{self, Entry};
@@ -36,6 +36,17 @@ pub const TAG_DIRECTORY: u8 = 0;
 pub const TAG_FILE: u8 = 1;
 /// Tag byte for [`Node::Symlink`].
 pub const TAG_SYMLINK: u8 = 2;
+
+/// Largest `directory.v1` encoding (64 MiB), the cap on a directory
+/// record's `raw_len` (`FORMATS.md` §1.1, concern 281). The format bounds
+/// an entry (at most 305 bytes for a file or directory with a 255-byte
+/// name, 4367 for a symlink with a 4095-byte target) but not their number,
+/// so this is a fixed bound: at least 220,000 entries even with maximal
+/// names, about 800,000 at 30-byte names, and 15,000 if every entry is a
+/// maximal symlink. It is 1/8 of a manifest's content cap
+/// ([`crate::manifest::MAX_CONTENT_LEN`]), which holds a path's
+/// directories.
+pub const MAX_DIRECTORY_LEN: usize = 64 << 20;
 
 /// Errors from building a [`Directory`].
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -83,6 +94,9 @@ pub enum DecodeError {
     /// The recursive descendant count overflows `u64`.
     #[error("recursive directory size overflows u64")]
     SizeOverflow,
+    /// The encoding is longer than [`MAX_DIRECTORY_LEN`].
+    #[error("directory encoding of {0} bytes exceeds {MAX_DIRECTORY_LEN}")]
+    TooLarge(usize),
 }
 
 /// A directory: a map from [`Name`] to [`Node`], kept in canonical order.
@@ -228,6 +242,9 @@ impl Directory {
     /// allocation. The caller must still check the digest of `bytes` against
     /// the address they were fetched under.
     pub fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
+        if bytes.len() > MAX_DIRECTORY_LEN {
+            return Err(DecodeError::TooLarge(bytes.len()));
+        }
         let mut r = Reader(bytes);
         let count = r.u64()?;
         let mut dir = Self::new();
