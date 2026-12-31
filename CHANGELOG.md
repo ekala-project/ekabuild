@@ -62,6 +62,13 @@ C++ daemon give identical outputs apart from upstream's own non-determinism.
 - **Rootless `systemd --user` unit** (mode C) and an **AppArmor profile** for Ubuntu 24.04's
   user-namespace restriction (M7a).
 - **`ekabuild-roots`:** a root-run, read-only reader of other users' GC roots (Decision 37 (a)).
+- **Security: build directories** (CVE-2025-52991 class, concern 290). A world-writable
+  `build-dir` (or one with a world-writable or symlinked ancestor) is refused with subordinate
+  uids, with upstream's `checkNotWorldWritable` error. The `nix-<pid>-<n>` directory is held
+  open from creation; writing builder files, the cleanup (chmod and delete, never following a
+  symlink), the sandbox helper's chown to the build uid and hand-back, and the `/build` bind
+  mount (checked by device and inode) all go through it, so a symlink swapped in by another
+  user can no longer redirect them.
 
 ### Block content-addressed store (CAS)
 

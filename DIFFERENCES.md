@@ -109,6 +109,13 @@ The largest difference is by design: ekabuildd is not root (Decision 23).
     refused.
   - `sandbox-fallback` warns on every build, not once per process.
   - Bind-mount lines at `-vvv` show ekabuild's chroot paths (#196).
+- **Build directory** (#290). A `build-dir` that is world-writable, or has a world-writable or
+  symlinked ancestor, is refused with upstream's error when builds run as subordinate uids
+  (`build-uid-broker = subuid`), as upstream refuses it with build users; with `single` it is
+  accepted, as in upstream's single-user mode. Beyond upstream, the daemon holds its
+  `nix-<pid>-<n>` directory open from creation and only works beneath that fd, so renaming it
+  mid-build can't redirect the cleanup, the chown to the build's uid or the `/build` bind mount;
+  the build fails instead if it was replaced before the sandbox started.
 - **Landlock.** The abstract-socket scope is applied as upstream. Filesystem rules, which upstream
   doesn't have, are opt-in (`sandbox-landlock-filesystem`, #196, #237).
 - **Fixed-output networking.** FODs use `pasta` by default, not the host's network namespace

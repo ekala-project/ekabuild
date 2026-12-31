@@ -75,7 +75,7 @@ pub use compact::{
     read_cas_substitution, read_last_compaction,
 };
 pub use error::{NarDigest, StoreError};
-pub use fsutil::{make_tree_writable, remove_tree};
+pub use fsutil::{make_tree_writable, open_dir_beneath, remove_tree};
 pub use import::{ImportFailure, ImportOptions, ImportProgress, ImportReport};
 pub use index_db::{IngestFailureRecord, STORE_DOMAIN, STORE_MIGRATIONS, SqliteIndex};
 pub use ingest::{AddNar, AddOutcome, CasTree, IngestedNar, OutputCommit, Registration};
