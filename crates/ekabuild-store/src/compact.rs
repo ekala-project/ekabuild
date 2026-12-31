@@ -175,6 +175,12 @@ pub struct CompactOptions {
     /// packs of abandoned ingests and pushes can be compacted. `None`
     /// (the default) keeps every pending object.
     pub pending_expiry: Option<Duration>,
+    /// Blobs whose liveness the caller wants to know (ekabuildd's served
+    /// delta packs, concern 199): those neither live, retained nor touched
+    /// by ingest when the mark completes are listed in
+    /// [`CompactReport::watched_dead`]. Nothing is kept or dropped because
+    /// of this list.
+    pub watch_blobs: Vec<BlobDigest>,
 }
 
 impl fmt::Debug for CompactOptions {
@@ -189,6 +195,7 @@ impl fmt::Debug for CompactOptions {
             .field("progress", &self.progress.is_some())
             .field("cancel", &self.cancel)
             .field("pending_expiry", &self.pending_expiry)
+            .field("watch_blobs", &self.watch_blobs.len())
             .finish()
     }
 }
@@ -205,6 +212,7 @@ impl Default for CompactOptions {
             progress: None,
             cancel: None,
             pending_expiry: None,
+            watch_blobs: Vec::new(),
         }
     }
 }
@@ -255,6 +263,12 @@ impl CompactOptions {
     /// Sets [`CompactOptions::pending_expiry`].
     pub fn with_pending_expiry(mut self, d: Option<Duration>) -> Self {
         self.pending_expiry = d;
+        self
+    }
+
+    /// Sets [`CompactOptions::watch_blobs`].
+    pub fn with_watch_blobs(mut self, blobs: Vec<BlobDigest>) -> Self {
+        self.watch_blobs = blobs;
         self
     }
 
@@ -325,6 +339,11 @@ pub struct CompactReport {
     pub batches_retried: u64,
     /// Pending objects expired ([`CompactOptions::pending_expiry`]).
     pub pending_expired: u64,
+    /// The [`CompactOptions::watch_blobs`] that no registered path holds
+    /// and no retained root or ingest keeps (whether or not their records
+    /// are dropped by this run). Empty if the run was skipped before its
+    /// mark completed.
+    pub watched_dead: Vec<BlobDigest>,
     /// Time spent computing liveness.
     pub mark_time: Duration,
     /// Total time.
@@ -487,6 +506,40 @@ impl Marker<'_> {
                 Ok(())
             }
         }
+    }
+}
+
+impl Marker<'_> {
+    /// The blobs of `watch` that this run neither marked nor saw touched:
+    /// an unchunked blob is its chunk row, a chunked one its blob index
+    /// row. A blob in neither loaded row is dead unless it was committed
+    /// (or is pending) since the index was loaded.
+    fn dead_blobs(&self, watch: &[BlobDigest]) -> Vec<BlobDigest> {
+        let mut dead = Vec::new();
+        for b in watch {
+            let d = b.digest();
+            let keys = [
+                chunk_key(d),
+                ObjectKey {
+                    kind: ObjectKind::BlobIndex,
+                    digest: d,
+                },
+            ];
+            let found: Vec<usize> = keys.iter().filter_map(|k| self.find(k)).collect();
+            let alive = if found.is_empty() {
+                // Unknown (an error) counts as alive: nothing is reported.
+                keys.iter()
+                    .any(|k| self.objects.contains(k.digest, k.kind).unwrap_or(true))
+            } else {
+                found
+                    .iter()
+                    .any(|&i| self.marks[i].load(Ordering::Relaxed) != UNMARKED)
+            };
+            if !alive {
+                dead.push(*b);
+            }
+        }
+        dead
     }
 }
 
@@ -743,6 +796,7 @@ impl Store {
 
         // Dedup hits so far count as live.
         apply_touched(&tracking, &rows, &marks);
+        report.watched_dead = marker.dead_blobs(&opts.watch_blobs);
         for p in packs.values_mut() {
             p.kept_bytes = p
                 .rows

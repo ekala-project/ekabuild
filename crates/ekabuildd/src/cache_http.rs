@@ -8,7 +8,10 @@
 //! - `cas-serve-listen = HOST:PORT`: off when empty (the default);
 //! - `cas-serve-secret-key-file`: sign `Sig` and `CASSig` on serve;
 //! - `cas-serve-push-token-file`: enables the push routes, which require
-//!   `Authorization: Bearer <token>`.
+//!   `Authorization: Bearer <token>`;
+//! - `cas-serve-delta-max-size`: caps the pushed delta packs' total size
+//!   (least recently served go first; dead ones go with CAS compaction,
+//!   [`crate::cache_deltas`]).
 //!
 //! Push routes: `POST cas/v1/push/missing`, `PUT cas/v1/push/pack`, `PUT
 //! cas/v1/push/path/<hashpart>`, and (M7c WP10) `PUT
@@ -74,7 +77,7 @@ use hyper_util::rt::TokioIo;
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 
-use crate::cache_deltas::{DELTA_PACK_PREFIX, DeltaPacks};
+use crate::cache_deltas::{DELTA_PACK_PREFIX, DeltaPacks, Serving};
 use crate::state::Daemon;
 
 type Body = BoxBody<Bytes, io::Error>;
@@ -153,9 +156,14 @@ pub(crate) async fn start(
         .map(|d| d.as_nanos() as u64)
         .unwrap_or_default();
     let deltas = Arc::new(
-        DeltaPacks::open(&daemon.store.state_dir().join("delta-packs"))
-            .map_err(|e| format!("opening the delta packs: {e}"))?,
+        DeltaPacks::open(
+            &daemon.store.state_dir().join("delta-packs"),
+            s.cas_serve_delta_max_size,
+        )
+        .map_err(|e| format!("opening the delta packs: {e}"))?,
     );
+    // Compaction collects the packs of dead blobs (concern 199).
+    let _ = daemon.delta_packs.set(deltas.clone());
     let source = LayoutSource::new(
         Arc::new(DaemonStore(Arc::clone(daemon))),
         daemon.store_dir().clone(),
@@ -328,14 +336,14 @@ async fn serve(server: &Arc<Server>, req: Request<Incoming>, path: String) -> Re
     let head = req.method() == Method::HEAD;
     if path.starts_with(DELTA_PACK_PREFIX) {
         return match server.deltas.pack(&path) {
-            Some(pack) => serve_pack(req, pack, head).await,
+            Some((pack, guard)) => serve_pack(req, pack, head, Some(guard)).await,
             None => status(StatusCode::NOT_FOUND, "not found"),
         };
     }
     if path.starts_with(LOCAL_PACK_PREFIX) {
         let s = Arc::clone(server);
         return match tokio::task::spawn_blocking(move || s.source.path_pack(&path)).await {
-            Ok(Ok(Some(pack))) => serve_pack(req, pack, head).await,
+            Ok(Ok(Some(pack))) => serve_pack(req, pack, head, None).await,
             Ok(Ok(None)) => status(StatusCode::NOT_FOUND, "not found"),
             Ok(Err(e)) => internal(e),
             Err(e) => internal(e),
@@ -401,8 +409,14 @@ async fn serve(server: &Arc<Server>, req: Request<Incoming>, path: String) -> Re
 }
 
 /// A range of a pack URL: only whole records of its path
-/// ([`PathPack::covers`]), with the bytes between them zeroed.
-async fn serve_pack(req: Request<Incoming>, pack: PathPack, head: bool) -> Response<Body> {
+/// ([`PathPack::covers`]), with the bytes between them zeroed. `guard`
+/// (a delta pack's) is held until the last byte is sent.
+async fn serve_pack(
+    req: Request<Incoming>,
+    pack: PathPack,
+    head: bool,
+    guard: Option<Serving>,
+) -> Response<Body> {
     let file = &pack.file;
     let size = match std::fs::metadata(file) {
         Ok(m) => m.len(),
@@ -433,6 +447,7 @@ async fn serve_pack(req: Request<Incoming>, pack: PathPack, head: bool) -> Respo
         let (mut w, body) = channel_body();
         let file: PathBuf = file.to_owned();
         tokio::task::spawn_blocking(move || {
+            let _guard = guard;
             let r = (|| -> io::Result<()> {
                 let mut f = std::fs::File::open(&file)?;
                 f.seek(io::SeekFrom::Start(start))?;

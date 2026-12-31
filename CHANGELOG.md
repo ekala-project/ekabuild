@@ -97,6 +97,12 @@ C++ daemon give identical outputs apart from upstream's own non-determinism.
   second session); `CasStage` stages from home with no round trip before the data, using
   `CASRoot`s now carried in inventories. Older peers fall back unchanged; no new settings
   (Decision 18, `research/cas/single-round-trip-sync.md`).
+- **Delta packs on ekabuildd's cache endpoint are garbage-collected:** a pack pushed to
+  `push/delta-pack` goes with the CAS compaction after a deleting GC once every delta in it has
+  a base or target blob the CAS no longer keeps (neither live nor retained). Optional size cap
+  `cas-serve-delta-max-size` (default 0: none) evicts the least recently served packs. Packs
+  being served are never cut; the index is rebuilt from `<state>/delta-packs/` at start
+  (concern 199).
 - **Fix: `CasSync` on version bumps** sent 5.6–6.6× the bytes of the complete sequence: the
   receiver hinted the old version's `.drv` as a base and the sender used it. Delta bases are now
   of the same kind (a `.drv` only for a `.drv`, also for `CasStage`, `CasDeltas`, `ekabuild push

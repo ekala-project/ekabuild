@@ -283,7 +283,13 @@ pub(crate) fn worth_compacting(pending: u64, pack_bytes: u64, dead_percent: u8) 
 pub(crate) fn run_compaction(d: &Daemon, cancel: &Arc<AtomicBool>) {
     // Deletions from now on count towards the next run.
     d.compactor.pending_dead.store(0, Ordering::Relaxed);
-    let opts = compact_options(&d.settings).with_cancel(Arc::clone(cancel));
+    // The served delta packs' blobs (concern 199): their liveness comes
+    // back in the report.
+    let deltas = d.delta_packs.get();
+    let (watch, upto) = deltas.map(|p| p.watch()).unwrap_or_default();
+    let opts = compact_options(&d.settings)
+        .with_cancel(Arc::clone(cancel))
+        .with_watch_blobs(watch);
     let line = match d.store.compact_objects(&opts) {
         Ok(r) => {
             tracing::info!(
@@ -293,7 +299,26 @@ pub(crate) fn run_compaction(d: &Daemon, cancel: &Arc<AtomicBool>) {
                 "{}",
                 r.summary()
             );
-            r.summary()
+            let mut line = r.summary();
+            if let Some(p) = deltas
+                && r.skipped.is_none()
+            {
+                let dead = p.collect_dead(&r.watched_dead, upto);
+                let capped = p.enforce_cap(None);
+                if dead.packs + capped.packs + dead.deferred > 0 {
+                    let more = format!(
+                        "; delta packs: {} of dead blobs and {} over cas-serve-delta-max-size \
+                         removed ({:.1} MiB), {} deferred while served",
+                        dead.packs,
+                        capped.packs,
+                        (dead.bytes + capped.bytes) as f64 / f64::from(1u32 << 20),
+                        dead.deferred,
+                    );
+                    tracing::info!("{}", &more[2..]);
+                    line.push_str(&more);
+                }
+            }
+            line
         }
         Err(e) => {
             let msg = format!("CAS compaction failed: {e}");

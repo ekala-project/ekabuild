@@ -38,6 +38,9 @@ pub(crate) struct Daemon {
     pub(crate) builds: std::sync::OnceLock<crate::build_ops::Builds>,
     /// Background CAS compaction after deleting GCs.
     pub(crate) compactor: Arc<crate::compactor::Compactor>,
+    /// Delta packs pushed to the cache endpoint (set when it starts), so
+    /// that compaction collects those of dead blobs (concern 199).
+    pub(crate) delta_packs: std::sync::OnceLock<Arc<crate::cache_deltas::DeltaPacks>>,
     /// Automatic GC (`min-free`/`max-free`).
     pub(crate) auto_gc: crate::autogc::AutoGc,
     /// This daemon, once shared ([`Daemon::builds`] sets it): for work
@@ -188,6 +191,7 @@ impl Daemon {
             masked_cache: ekabuild_core::derivation::MaskedHashCache::default(),
             builds: std::sync::OnceLock::new(),
             compactor: Arc::default(),
+            delta_packs: std::sync::OnceLock::new(),
             auto_gc: crate::autogc::AutoGc::default(),
             me: std::sync::OnceLock::new(),
             mesh,

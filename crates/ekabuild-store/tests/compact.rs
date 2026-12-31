@@ -586,3 +586,40 @@ fn abandoned_pending_objects_expire() {
         &BTreeMap::from([(sp(1), nar(1, 1)), (sp(2), nar(2, 1))]),
     );
 }
+
+/// `watch_blobs` (served delta packs, concern 199): blobs of live paths
+/// and of retained roots are alive, those of collected paths dead.
+#[test]
+fn watched_blobs_report_liveness() {
+    use ekacas::BlobDigest;
+    let tmp = ekabuild_store::testutil::TestDir::new().unwrap();
+    let store = Store::open(tmp.path().join("state"), config()).unwrap();
+    add(&store, &sp(1), &nar(1, 0));
+    add(&store, &sp(2), &nar(2, 0));
+    delete(&store, &sp(2));
+    let own1 = BlobDigest::of(&pseudo(3001, 1001));
+    let own2 = BlobDigest::of(&pseudo(3002, 1002));
+    // Chunked (a blob index row), live through sp(1).
+    let mut big = pseudo(300_000, 7);
+    big[997] ^= 0xff;
+    let big1 = BlobDigest::of(&big);
+    let absent = BlobDigest::of(b"never stored");
+    let watch = vec![own1, own2, big1, absent];
+    // sp(2) is retained: only the absent blob is dead.
+    let r = store
+        .compact_objects(&CompactOptions::default().with_watch_blobs(watch.clone()))
+        .unwrap();
+    assert_eq!(r.watched_dead, vec![absent], "{r:?}");
+    // Without retention sp(2)'s own blob is dead too: in a dry run, the run
+    // that drops it, and every run after.
+    for dry in [true, false, false] {
+        let r = store
+            .compact_objects(
+                &no_retention()
+                    .with_dry_run(dry)
+                    .with_watch_blobs(watch.clone()),
+            )
+            .unwrap();
+        assert_eq!(r.watched_dead, vec![own2, absent], "{r:?}");
+    }
+}
