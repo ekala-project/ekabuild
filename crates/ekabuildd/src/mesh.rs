@@ -69,6 +69,8 @@ pub(crate) struct Mesh {
     pub(crate) nonces: parking_lot::Mutex<HashMap<[u8; 16], SeenGrant>>,
     /// Leases lent and borrowed (M6b).
     pub(crate) leases: crate::lease::LeaseBook,
+    /// `peer-bandwidth`: each node's token buckets (§8.3).
+    bandwidth: ekabuild_peer::bandwidth::PeerBuckets,
 }
 
 /// A grant whose nonce was seen: its encoding and expiry.
@@ -88,6 +90,7 @@ impl Mesh {
             node_key: std::sync::OnceLock::new(),
             nonces: parking_lot::Mutex::new(HashMap::new()),
             leases: crate::lease::LeaseBook::default(),
+            bandwidth: ekabuild_peer::bandwidth::PeerBuckets::new(settings.bandwidth),
         }
     }
 
@@ -271,6 +274,15 @@ async fn session(daemon: Weak<Daemon>, s: PeerStream) {
             }
         });
     }
+    // `peer-bandwidth` (§8.3): what this node may move through all its
+    // sessions here, each way.
+    let (tx, rx) = daemon
+        .mesh
+        .bandwidth
+        .of(&node.to_string())
+        .map_or((None, None), |(tx, rx)| (Some(tx), Some(rx)));
+    let recv = ekabuild_peer::bandwidth::Throttled::new(recv, rx);
+    let send = ekabuild_peer::bandwidth::Throttled::new(send, tx);
     if let Err(e) = crate::server::serve(recv, send, daemon, false, Some(peer)).await {
         if conn.close_reason().is_some() {
             // The peer went away (or restarted) mid-session.

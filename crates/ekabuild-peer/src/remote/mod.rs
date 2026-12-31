@@ -230,6 +230,10 @@ pub struct RemoteSettings {
     pub reservations: bool,
     /// `peer-reserve-ttl`: the ttl asked for.
     pub reserve_ttl: Duration,
+    /// `remote-upload-bandwidth` (`docs/m5-design.md` §3.4): one token
+    /// bucket, shared by every machine, for all bytes home sends on its
+    /// connections to them (staging, requests); unlimited without one.
+    pub upload_bucket: crate::bandwidth::SharedBucket,
 }
 
 impl Default for RemoteSettings {
@@ -244,6 +248,7 @@ impl Default for RemoteSettings {
             inventory_ttl: Duration::from_secs(600),
             reservations: false,
             reserve_ttl: Duration::from_secs(10),
+            upload_bucket: crate::bandwidth::SharedBucket::default(),
         }
     }
 }
@@ -729,6 +734,11 @@ impl Core {
         let attempt = async {
             let link = self.endpoint.open().await.map_err(|e| e.to_string())?;
             let ssh::Link { r, w, mut guard } = link;
+            // `remote-upload-bandwidth`: home's uplink to its machines.
+            let w: ssh::BoxWrite = match &self.settings.upload_bucket.0 {
+                Some(b) => Box::new(crate::bandwidth::Throttled::new(w, Some(Arc::clone(b)))),
+                None => w,
+            };
             let client = match self.endpoint.protocol {
                 Protocol::Worker => {
                     // Offer ekabuild's CAS operations (§2.4); stock

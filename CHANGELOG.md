@@ -130,6 +130,10 @@ C++ daemon give identical outputs apart from upstream's own non-determinism.
 - **Builders' own load in placement:** ekabuildd peers are pinged (`Ping`) and a machine full
   with other work, under CPU/memory/IO pressure or short of disk waits longer in the cost
   model; machines' status shows the last report (concerns 169 (b), 312).
+- **Bandwidth limits:** `remote-upload-bandwidth` (bytes/s, one token bucket for everything home
+  sends to its machines) and the new `peer-bandwidth` (bytes/s, a bucket per peer node and
+  direction on the serving daemon); 0, the default, is unlimited (m5-design §3.4, m6-design
+  §8.3, concern 313).
 
 ### Peers and leases
 
