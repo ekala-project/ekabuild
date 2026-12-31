@@ -699,17 +699,17 @@ fn bomb_record(kind: ObjectKind) -> Vec<u8> {
     rec
 }
 
-/// Directory and blob-index records have no cap on `raw_len` below
-/// `u32::MAX` (`FORMATS.md` §2.2), so the frame may declare ~4 GiB. The
-/// decoder must fail cleanly, not abort, when that much cannot be
-/// allocated (run under `ulimit -v`); the zstd crate reserves fallibly.
-/// A frame of real RLE blocks (4 bytes per 128 KiB) does decompress to
-/// its declared size before the digest check: concern 277.
+/// A frame declaring ~4 GiB: the decoder must fail cleanly, not abort or
+/// inflate it. Since concern 281 the header alone refuses it (the
+/// directory cap, the blob-index ratio), before anything is allocated.
 #[test]
 fn declared_size_bomb() {
     for kind in [ObjectKind::Directory, ObjectKind::BlobIndex] {
         let rec = bomb_record(kind);
-        assert!(pack::parse_header(&rec).is_ok());
+        assert!(matches!(
+            pack::parse_header(&rec),
+            Err(pack::RecordError::TooLarge { .. })
+        ));
         assert!(pack::parse_record(&rec).is_err());
     }
 }

@@ -77,18 +77,16 @@ pub fn max_record_len(kind: ObjectKind, max_run: u64) -> u64 {
 /// the authenticated tree says how long the object is), and its payload
 /// decompresses within `raw_len` to content whose BLAKE3 is the digest
 /// (the blob-index `check`, for blob indexes).
+///
+/// The header (kind, digest, `raw_len` within its kind's cap, length) is
+/// checked before the payload is decompressed, so an unasked-for or
+/// oversized record costs no decompression (concern 281).
 pub fn verify_record(
     key: ObjectKey,
     raw_len: Option<u32>,
     bytes: Bytes,
 ) -> Result<VerifiedRecord, String> {
-    let (h, n, _raw) = pack::parse_record_raw(&bytes).map_err(|e| e.to_string())?;
-    if n != bytes.len() {
-        return Err(format!(
-            "record is {n} bytes, the location says {}",
-            bytes.len()
-        ));
-    }
+    let h = pack::parse_header(&bytes).map_err(|e| e.to_string())?;
     if (h.kind, h.digest) != key {
         return Err(format!(
             "record is {} {}, not the requested {} {}",
@@ -100,6 +98,14 @@ pub fn verify_record(
     {
         return Err(format!("object is {} bytes, the tree says {l}", h.raw_len));
     }
+    if h.record_len() < bytes.len() as u64 {
+        return Err(format!(
+            "record is {} bytes, the location says {}",
+            h.record_len(),
+            bytes.len()
+        ));
+    }
+    let (h, _, _raw) = pack::parse_record_raw(&bytes).map_err(|e| e.to_string())?;
     Ok(VerifiedRecord::new(h, bytes))
 }
 
@@ -163,5 +169,37 @@ mod tests {
         let last = bad.len() - 1;
         bad[last] ^= 1;
         assert!(verify_record((ObjectKind::Chunk, d), None, Bytes::from(bad)).is_err());
+    }
+
+    /// The header is checked before the payload is touched (concern 281):
+    /// an unasked-for object or an oversized one is refused on its header,
+    /// whatever its (here undecodable) payload.
+    #[test]
+    fn header_is_checked_before_decompressing() {
+        let d = Digest::of(b"dir");
+        let junk = vec![0u8; 100];
+        let rec = |raw_len| {
+            let r = pack::encode_record(
+                ObjectKind::Directory,
+                d,
+                pack::Codec::Zstd,
+                raw_len,
+                &junk,
+                None,
+            )
+            .unwrap();
+            Bytes::from(r.bytes)
+        };
+        let other = (ObjectKind::Directory, Digest::of(b"other"));
+        let e = verify_record(other, None, rec(1 << 20)).err().unwrap();
+        assert!(e.contains("not the requested"), "{e}");
+        let e = verify_record((ObjectKind::Directory, d), Some(5), rec(1 << 20))
+            .err()
+            .unwrap();
+        assert!(e.contains("the tree says 5"), "{e}");
+        let e = verify_record((ObjectKind::Directory, d), None, rec(256 << 20))
+            .err()
+            .unwrap();
+        assert!(e.contains("more than the 67108864 allowed"), "{e}");
     }
 }

@@ -22,9 +22,15 @@
 //! ```
 //!
 //! Every record is self-verifying: [`decode_payload`] decompresses with a cap
-//! of `raw_len` and checks BLAKE3 against the digest (or `check`). Encoders
-//! store a record raw unless zstd makes it strictly smaller, so decoders
-//! reject a zstd record that is not ([`RecordError::NonCanonical`]).
+//! of `raw_len` and checks BLAKE3 against the digest (or `check`).
+//! [`parse_header`] bounds `raw_len` before anything is allocated or
+//! decompressed, so a small record cannot make a reader inflate gigabytes
+//! before the hash check fails (concern 281): a cap per kind
+//! ([`max_raw_len`]) and, for a zstd blob index, a ratio
+//! ([`zstd_ratio_ok`]). Encoders store a record raw unless zstd makes it
+//! strictly smaller (and, for a blob index, stays within the ratio), so
+//! decoders reject a zstd record that is not smaller
+//! ([`RecordError::NonCanonical`]).
 
 use std::fmt;
 use std::io;
@@ -32,6 +38,7 @@ use std::io;
 use crate::blob::{BlobIndex, BlobIndexError};
 use crate::chunking::CHUNK_MAX;
 use crate::digest::{DIGEST_LEN, Digest};
+use crate::directory::MAX_DIRECTORY_LEN;
 use crate::frame;
 
 pub use crate::frame::ZSTD_LEVEL;
@@ -132,6 +139,48 @@ pub const fn header_len(kind: ObjectKind) -> usize {
     match kind {
         ObjectKind::BlobIndex => RECORD_HEADER_LEN + CHECK_LEN,
         ObjectKind::Chunk | ObjectKind::Directory => RECORD_HEADER_LEN,
+    }
+}
+
+/// The largest `raw_len` a record of `kind` may declare (`FORMATS.md`
+/// §2.2): `CHUNK_MAX` (64 KiB) for a chunk,
+/// [`MAX_DIRECTORY_LEN`](crate::directory::MAX_DIRECTORY_LEN) (64 MiB) for
+/// a directory; a blob index has no cap below `u32::MAX` (a file's size is
+/// not bounded), its zstd records are bounded by [`zstd_ratio_ok`] instead.
+/// Readers reject a larger declaration before allocating; writers refuse
+/// to produce one.
+pub const fn max_raw_len(kind: ObjectKind) -> u32 {
+    match kind {
+        ObjectKind::Chunk => CHUNK_MAX,
+        ObjectKind::Directory => MAX_DIRECTORY_LEN as u32,
+        ObjectKind::BlobIndex => u32::MAX,
+    }
+}
+
+/// Largest ratio `raw_len / stored_len` of a zstd blob-index record, plus
+/// [`BLOB_INDEX_ZSTD_SLACK`]: `raw_len ≤ 2 × stored_len + 4096`.
+pub const BLOB_INDEX_ZSTD_RATIO: u64 = 2;
+/// Bytes a zstd blob-index record may decompress to beyond
+/// [`BLOB_INDEX_ZSTD_RATIO`] times its stored length.
+pub const BLOB_INDEX_ZSTD_SLACK: u64 = 4096;
+
+/// Whether a record of `kind` stored as zstd in `stored_len` bytes may
+/// declare `raw_len` (`FORMATS.md` §2.2, concern 281). Always true but for
+/// blob indexes, which must satisfy `raw_len ≤ 2 × stored_len + 4096`. A
+/// `blob.v1` is 36-byte entries of a 32-byte BLAKE3 digest (incompressible)
+/// and a length, so a real one compresses by under 2 % (measured ratios
+/// 1.006 to 1.016 at level 3, up to 1.025 at level 19, on libLLVM,
+/// firmware and 213 to 567 MB tarballs) and a file half random, half zeros
+/// gives 1.31; only
+/// repeated chunks (long runs of one byte) compress further. Such an index
+/// is stored raw by the writers, so the rule refuses no object, while a
+/// bomb's amplification is bounded by 2× plus 4 KiB.
+pub const fn zstd_ratio_ok(kind: ObjectKind, raw_len: u32, stored_len: u32) -> bool {
+    match kind {
+        ObjectKind::BlobIndex => {
+            (raw_len as u64) <= BLOB_INDEX_ZSTD_RATIO * stored_len as u64 + BLOB_INDEX_ZSTD_SLACK
+        }
+        ObjectKind::Chunk | ObjectKind::Directory => true,
     }
 }
 
@@ -245,10 +294,18 @@ pub fn prepare_record_level(
         len: raw.len() as u64,
     };
     let raw_len = u32::try_from(raw.len()).map_err(|_| too_large())?;
-    if kind == ObjectKind::Chunk && raw_len > CHUNK_MAX {
+    if raw_len > max_raw_len(kind) {
         return Err(too_large());
     }
-    let (codec, compressed) = compress_object_level(raw, level).map_err(PrepareError::Compress)?;
+    let (codec, compressed) = match compress_object_level(raw, level) {
+        Ok((Codec::Zstd, Some(z)))
+            if !zstd_ratio_ok(kind, raw_len, u32::try_from(z.len()).unwrap_or(u32::MAX)) =>
+        {
+            // A blob index of repeated chunks: stored raw (concern 281).
+            (Codec::Raw, None)
+        }
+        r => r.map_err(PrepareError::Compress)?,
+    };
     let stored = compressed.as_deref().unwrap_or(raw);
     let check = (kind == ObjectKind::BlobIndex).then(|| Digest::of(raw));
     encode_record(kind, digest, codec, raw_len, stored, check).ok_or_else(too_large)
@@ -332,6 +389,18 @@ pub enum RecordError {
     /// strictly smaller than its raw data, or a chunk above `CHUNK_MAX`.
     #[error("non-canonical record: {0}")]
     NonCanonical(&'static str),
+    /// A directory record declaring more than [`max_raw_len`] bytes, or a
+    /// zstd blob-index record over [`zstd_ratio_ok`]'s bound (rejected
+    /// before decompressing).
+    #[error("{kind} record declares {raw_len} bytes, more than the {max} allowed")]
+    TooLarge {
+        /// Object kind.
+        kind: ObjectKind,
+        /// Declared `raw_len`.
+        raw_len: u32,
+        /// [`max_raw_len`] of the kind, or the ratio bound.
+        max: u32,
+    },
 }
 
 fn read_u32(b: &[u8]) -> Result<u32, RecordError> {
@@ -343,6 +412,23 @@ fn read_u32(b: &[u8]) -> Result<u32, RecordError> {
 /// Parses a record header from the start of `bytes`. Checks the magic, the
 /// kind and codec bytes and the length rules; the data is not looked at.
 pub fn parse_header(bytes: &[u8]) -> Result<RecordHeader, RecordError> {
+    parse_header_inner(bytes, true)
+}
+
+/// As [`parse_header`] without the blob-index ratio rule
+/// ([`zstd_ratio_ok`]), for a store reading the packs **it wrote itself**:
+/// a zstd blob index of repeated chunks written before the rule
+/// (2026-12-31) stays readable. Never for bytes from elsewhere.
+pub fn parse_header_own(bytes: &[u8]) -> Result<RecordHeader, RecordError> {
+    parse_header_inner(bytes, false)
+}
+
+/// As [`parse_record`] with [`parse_header_own`].
+pub fn parse_record_own(bytes: &[u8]) -> Result<(RecordHeader, usize), RecordError> {
+    decode_record(bytes, parse_header_own(bytes)?).map(|(h, n, _)| (h, n))
+}
+
+fn parse_header_inner(bytes: &[u8], ratio: bool) -> Result<RecordHeader, RecordError> {
     let h = bytes
         .get(..RECORD_HEADER_LEN)
         .ok_or(RecordError::Truncated)?;
@@ -368,8 +454,20 @@ pub fn parse_header(bytes: &[u8]) -> Result<RecordHeader, RecordError> {
         }
         _ => {}
     }
-    if kind == ObjectKind::Chunk && raw_len > CHUNK_MAX {
-        return Err(RecordError::NonCanonical("chunk larger than CHUNK_MAX"));
+    let max = max_raw_len(kind);
+    if raw_len > max {
+        return Err(match kind {
+            ObjectKind::Chunk => RecordError::NonCanonical("chunk larger than CHUNK_MAX"),
+            _ => RecordError::TooLarge { kind, raw_len, max },
+        });
+    }
+    if ratio && codec == Codec::Zstd && !zstd_ratio_ok(kind, raw_len, stored_len) {
+        let bound = BLOB_INDEX_ZSTD_RATIO * u64::from(stored_len) + BLOB_INDEX_ZSTD_SLACK;
+        return Err(RecordError::TooLarge {
+            kind,
+            raw_len,
+            max: u32::try_from(bound).unwrap_or(u32::MAX),
+        });
     }
     let check = if kind == ObjectKind::BlobIndex {
         let c = bytes
@@ -417,6 +515,22 @@ pub fn decode_payload(h: &RecordHeader, stored: &[u8]) -> Result<Vec<u8>, Record
     Ok(raw)
 }
 
+/// As [`parse_record_raw`] for a reader that asked for one object: the
+/// header's kind and digest must be `(kind, digest)`
+/// ([`RecordError::HeaderMismatch`] otherwise), checked before the payload
+/// is decompressed or hashed.
+pub fn parse_record_for(
+    bytes: &[u8],
+    kind: ObjectKind,
+    digest: Digest,
+) -> Result<(RecordHeader, usize, Vec<u8>), RecordError> {
+    let h = parse_header(bytes)?;
+    if h.kind != kind || h.digest != digest {
+        return Err(RecordError::HeaderMismatch);
+    }
+    decode_record(bytes, h)
+}
+
 /// Parses and verifies the record at the start of `bytes`, returning its
 /// header and total length.
 pub fn parse_record(bytes: &[u8]) -> Result<(RecordHeader, usize), RecordError> {
@@ -425,7 +539,13 @@ pub fn parse_record(bytes: &[u8]) -> Result<(RecordHeader, usize), RecordError> 
 
 /// As [`parse_record`], also returning the raw (decompressed) data.
 pub fn parse_record_raw(bytes: &[u8]) -> Result<(RecordHeader, usize, Vec<u8>), RecordError> {
-    let h = parse_header(bytes)?;
+    decode_record(bytes, parse_header(bytes)?)
+}
+
+fn decode_record(
+    bytes: &[u8],
+    h: RecordHeader,
+) -> Result<(RecordHeader, usize, Vec<u8>), RecordError> {
     let start = h.len();
     let end = start
         .checked_add(h.stored_len as usize)
