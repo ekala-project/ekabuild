@@ -268,6 +268,10 @@ pub(crate) struct Inner {
     pub(crate) roots: Mutex<BTreeMap<StorePath, usize>>,
     pub(crate) locks: Arc<locks::OutputLocks>,
     pub(crate) subst_jobs: Option<Semaphore>,
+    /// Inputs whose substitution at home was deferred
+    /// (`remote-defer-substitution`), with what the substituters said of
+    /// them and how to obtain them at home after all.
+    pub(crate) deferred: Mutex<std::collections::HashMap<StorePath, nodes::Deferred>>,
     next_request: AtomicU64,
 }
 
@@ -375,6 +379,7 @@ impl Scheduler {
                 roots: Mutex::new(BTreeMap::new()),
                 locks: Arc::default(),
                 subst_jobs,
+                deferred: Mutex::default(),
                 next_request: AtomicU64::new(0),
             }),
         }

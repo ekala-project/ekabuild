@@ -1105,6 +1105,33 @@ impl Substitute for DaemonSubst {
                 .map_err(|(status, msg)| SubstFailure { status, msg })
         })
     }
+
+    fn query_meta(
+        &self,
+        paths: Vec<StorePath>,
+    ) -> BoxFuture<'static, Result<BTreeMap<StorePath, ekabuild_sched::place::PathMeta>, String>>
+    {
+        let cx = self.cx.clone();
+        Box::pin(async move {
+            let infos = tokio::task::spawn_blocking(move || cx.infos(paths))
+                .await
+                .map_err(|e| format!("internal error: {e}"))?
+                .map_err(|e| e.msg)?;
+            Ok(infos
+                .into_iter()
+                .map(|(p, i)| {
+                    (
+                        p,
+                        ekabuild_sched::place::PathMeta {
+                            nar_size: i.nar_size,
+                            references: i.references,
+                            samples: None,
+                        },
+                    )
+                })
+                .collect())
+        })
+    }
 }
 
 // ---------------------------------------------------------------------

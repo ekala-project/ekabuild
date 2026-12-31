@@ -119,6 +119,10 @@ C++ daemon give identical outputs apart from upstream's own non-determinism.
   (M5, M6).
 - **Shorter inventory TTL for `ssh://` remotes:** half of `remote-inventory-ttl`
   (concern 164).
+- **Deferred substitution** (`remote-defer-substitution = true`, default off; upstream issue
+  #13475): an input only a remote job needs is substituted by the machine itself
+  (`builders-use-substitutes`), not first at home; home falls back to substituting it when the
+  job runs elsewhere or the machine cannot get it (m5-design WP10, concern 310).
 
 ### Peers and leases
 

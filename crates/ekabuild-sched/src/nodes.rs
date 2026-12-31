@@ -735,6 +735,21 @@ async fn ensure_home(
     drv_path: Option<&StorePath>,
 ) -> Result<Option<BuildResult>, String> {
     let sd = inner.store_dir();
+    // References of the remote outputs whose substitution was deferred
+    // (`remote-defer-substitution`) must be valid at home first.
+    let deferred = deferred_closure(inner, paths).await?;
+    if !deferred.is_empty()
+        && let Err(n) = obtain_deferred(inner, parent, &deferred).await?
+    {
+        let shown = drv_path.or(paths.first());
+        return Ok(Some(failure(
+            BuildFailureStatus::DependencyFailed,
+            format!(
+                "{n} deferred inputs{} could not be substituted at home",
+                shown.map_or_else(String::new, |d| format!(" of '{}'", msg::m(sd.display(d))))
+            ),
+        )));
+    }
     let mut attempts = 0;
     loop {
         let lost = match inner.executors.materialise(&inner.store, paths).await {
@@ -1347,6 +1362,27 @@ async fn output_node(
         if available(&inner, p).await? {
             continue;
         }
+        // `remote-defer-substitution`: an output its derivation lets be
+        // substituted, left for a remote to substitute.
+        if !store_drv
+            && !repair
+            && let SingleDerivedPath::Opaque(idrv_path) = idrv
+            && inner.executors.defers_substitution()
+            && substitutes_allowed(&inner, idrv_path).await
+            && defer(
+                &inner,
+                &input_profile,
+                p,
+                Obtain::Goal {
+                    drv: idrv.clone(),
+                    output: o.clone(),
+                    profile: input_profile.clone(),
+                },
+            )
+            .await?
+        {
+            continue;
+        }
         deps.push(goal_dep(
             &inner,
             me,
@@ -1407,6 +1443,21 @@ async fn output_node(
         }
         if !profile.use_substitutes {
             return Err(msg::no_substitution(sd, p, &drv_path));
+        }
+        if !store_drv
+            && !repair
+            && inner.executors.defers_substitution()
+            && defer(
+                &inner,
+                &profile,
+                p,
+                Obtain::Path {
+                    subst: profile.subst.clone(),
+                },
+            )
+            .await?
+        {
+            continue;
         }
         deps.push(path_dep(
             &inner,
@@ -2113,12 +2164,25 @@ async fn build_node(
     let mut ticks = set.subscribe();
     let mut excluded: BTreeSet<usize> = BTreeSet::new();
     let mut home_missing: BTreeSet<StorePath> = BTreeSet::new();
+    // Inputs left for a remote to substitute (`remote-defer-substitution`).
+    let mut deferred: BTreeSet<StorePath>;
     let mut lost = 0;
     let mut transient = 0;
     let lost_msg = |l: &Lost| msg::lost(sd, &drv_path, &l.reason);
     loop {
         if multi {
             home_missing = missing_at_home(&inner, &shape.input_closure).await?;
+        }
+        deferred = deferred_closure(&inner, drv.inputs.iter()).await?;
+        if !deferred.is_empty() && !set.defers_substitution() {
+            // No machine substitutes any more (a reload): home does.
+            if let Err(n) = obtain_deferred(&inner, Parent::Node(cx.id), &deferred).await? {
+                return Ok(failure(
+                    BuildFailureStatus::DependencyFailed,
+                    msg::dependencies_failed(sd, &drv_path, &known, n),
+                ));
+            }
+            deferred.clear();
         }
         // Placement and admission; re-evaluated when the interested
         // requests change and, with a choice, on every tick.
@@ -2163,6 +2227,15 @@ async fn build_node(
             }
             let cands = live(&p, &excluded);
             if p.nested && cands.contains(&0) {
+                if !deferred.is_empty() {
+                    if let Err(n) = obtain_deferred(&inner, Parent::Node(cx.id), &deferred).await? {
+                        return Ok(failure(
+                            BuildFailureStatus::DependencyFailed,
+                            msg::dependencies_failed(sd, &drv_path, &known, n),
+                        ));
+                    }
+                    deferred.clear();
+                }
                 break 'admit (0, local_pool.acquire_nested(p.cores));
             }
             if multi {
@@ -2173,6 +2246,7 @@ async fn build_node(
                 shape: &shape,
                 meta: &meta,
                 home_missing: &home_missing,
+                deferred: &deferred,
                 seq: ticket.seq(),
                 waiting_in: None,
             };
@@ -2199,6 +2273,18 @@ async fn build_node(
                     idx = winner;
                     held = Some(h);
                 }
+            }
+            // Deferred inputs: placed where the machine does not
+            // substitute them itself, home substitutes them first.
+            if !deferred.is_empty() && !set.substitutes(idx) {
+                if let Err(n) = obtain_deferred(&inner, Parent::Node(cx.id), &deferred).await? {
+                    return Ok(failure(
+                        BuildFailureStatus::DependencyFailed,
+                        msg::dependencies_failed(sd, &drv_path, &known, n),
+                    ));
+                }
+                deferred.clear();
+                continue 'admit;
             }
             let Some(exec) = set.get(idx) else {
                 return Err("internal error: placement chose no executor".to_owned());
@@ -2265,6 +2351,7 @@ async fn build_node(
                             shape: &shape,
                             meta: &meta,
                             home_missing: &home_missing,
+                            deferred: &deferred,
                             seq: ticket.seq(),
                             waiting_in: Some(idx),
                         };
@@ -2280,6 +2367,30 @@ async fn build_node(
                     } => {
                         stage = None;
                         if let Err(l) = r {
+                            // The machine could not substitute a deferred
+                            // input: home obtains them, and places again.
+                            if !deferred.is_empty() && l.at == LostAt::Staging {
+                                drop_lost_holders(&set, idx, &l);
+                                not_staged(&set, idx, &deferred);
+                                cx.warn(&format!(
+                                    "{}; substituting the inputs here",
+                                    lost_msg(&l)
+                                ));
+                                if let Err(n) = obtain_deferred(
+                                    &inner,
+                                    Parent::Node(cx.id),
+                                    &deferred,
+                                )
+                                .await?
+                                {
+                                    return Ok(failure(
+                                        BuildFailureStatus::DependencyFailed,
+                                        msg::dependencies_failed(sd, &drv_path, &known, n),
+                                    ));
+                                }
+                                deferred.clear();
+                                continue 'admit;
+                            }
                             if !drop_lost_holders(&set, idx, &l) {
                                 set.lost(idx);
                             }
@@ -2319,6 +2430,7 @@ async fn build_node(
                 shape: &shape,
                 meta: &meta,
                 home_missing: &home_missing,
+                deferred: &deferred,
                 seq: ticket.seq(),
                 waiting_in: None,
             };
@@ -2358,6 +2470,7 @@ async fn build_node(
                 .into_iter()
                 .filter(|&i| {
                     i != idx
+                        && (deferred.is_empty() || set.substitutes(i))
                         && id_of(i) != id_of(idx)
                         && (!agreement || class_of(idx) != TrustClass::Verified || confirms(i, idx))
                 })
@@ -2367,6 +2480,7 @@ async fn build_node(
                 shape: &shape,
                 meta: &meta,
                 home_missing: &home_missing,
+                deferred: &deferred,
                 seq: ticket.seq(),
                 waiting_in: None,
             };
@@ -2672,6 +2786,24 @@ async fn build_node(
                 BuildResult {
                     outcome: BuildOutcome::Failure(f),
                     timings,
+                }
+            }
+            Monitored::Done(crate::RunOutcome::Lost(l))
+                if !deferred.is_empty() && l.at == LostAt::Staging =>
+            {
+                // The machine could not substitute a deferred input
+                // (`remote-defer-substitution`): home obtains them, and
+                // the job is placed again; the machine is not at fault.
+                drop_lost_holders(&set, idx, &l);
+                not_staged(&set, idx, &deferred);
+                cx.warn(&format!("{}; substituting the inputs here", lost_msg(&l)));
+                if let Err(n) = obtain_deferred(&inner, Parent::Node(cx.id), &deferred).await? {
+                    failure(
+                        BuildFailureStatus::DependencyFailed,
+                        msg::dependencies_failed(sd, &drv_path, &known, n),
+                    )
+                } else {
+                    continue;
                 }
             }
             Monitored::Done(crate::RunOutcome::Lost(l)) => {
@@ -3402,6 +3534,218 @@ fn keep_intermediates(
     });
 }
 
+// ---------------------------------------------------------------------
+// Deferred substitution (`remote-defer-substitution`, `docs/m5-design.md`
+// WP10, upstream issue #13475)
+
+/// An input whose substitution at home was deferred.
+#[derive(Debug, Clone)]
+pub(crate) struct Deferred {
+    /// Its NAR size and references, from the substituters.
+    pub(crate) meta: PathMeta,
+    /// How home obtains it after all.
+    pub(crate) obtain: Obtain,
+}
+
+/// How home obtains a deferred input after all.
+#[derive(Debug, Clone)]
+pub(crate) enum Obtain {
+    /// The goal of the derivation output it is, as without deferral: it
+    /// substitutes the output or, failing that, builds it.
+    Goal {
+        drv: SingleDerivedPath,
+        output: String,
+        profile: Profile,
+    },
+    /// Its substitution (an input source, or a reference of a deferred
+    /// input).
+    Path { subst: Option<SubstRef> },
+}
+
+/// Whether derivation `drv_path` lets its outputs be substituted
+/// (`allowSubstitutes`, or `always-allow-substitutes`).
+async fn substitutes_allowed(inner: &Inner, drv_path: &StorePath) -> bool {
+    let Ok(drv) = inner.store.read_derivation(drv_path).await else {
+        return false;
+    };
+    drv.options(inner.store_dir(), inner.config.xp)
+        .is_ok_and(|(o, _)| o.substitutes_allowed(inner.config.always_allow_substitutes))
+}
+
+/// Defer the substitution of input `p` (not valid at home, held by no
+/// remote) if `profile` substitutes and its substituters know `p` and
+/// every reference of it that home lacks: then the closure is recorded in
+/// [`Inner::deferred`] (`p` with `obtain`, the references with their
+/// substitution) and `true` is returned. Any error asking means `false`:
+/// the input is substituted at home as upstream does.
+async fn defer(
+    inner: &Arc<Inner>,
+    profile: &Profile,
+    p: &StorePath,
+    obtain: Obtain,
+) -> Result<bool, String> {
+    if !profile.use_substitutes || profile.mode == BuildMode::Repair {
+        return Ok(false);
+    }
+    let Some(sub) = &profile.subst else {
+        return Ok(false);
+    };
+    let mut found: BTreeMap<StorePath, PathMeta> = BTreeMap::new();
+    let mut ask = vec![p.clone()];
+    while !ask.is_empty() {
+        let got = match sub.0.query_meta(ask.clone()).await {
+            Ok(g) => g,
+            Err(e) => {
+                tracing::debug!(
+                    target: "ekabuild::place",
+                    "not deferring '{}': {e}",
+                    inner.store_dir().display(p)
+                );
+                return Ok(false);
+            }
+        };
+        let mut next: Vec<StorePath> = Vec::new();
+        for q in ask {
+            let Some(m) = got.get(&q) else {
+                return Ok(false);
+            };
+            for r in &m.references {
+                let known = *r == q
+                    || found.contains_key(r)
+                    || next.contains(r)
+                    || got.contains_key(r)
+                    || inner.deferred.lock().contains_key(r);
+                if !known && !available(inner, r).await? {
+                    next.push(r.clone());
+                }
+            }
+            found.insert(q, m.clone());
+        }
+        ask = next;
+    }
+    let mut d = inner.deferred.lock();
+    for (q, meta) in found {
+        let o = if q == *p {
+            obtain.clone()
+        } else {
+            Obtain::Path {
+                subst: profile.subst.clone(),
+            }
+        };
+        match d.get_mut(&q) {
+            // A goal (which may build) beats a plain substitution.
+            Some(e) if matches!(e.obtain, Obtain::Path { .. }) => e.obtain = o,
+            Some(_) => {}
+            None => {
+                d.insert(q, Deferred { meta, obtain: o });
+            }
+        }
+    }
+    tracing::debug!(
+        target: "ekabuild::place",
+        "deferred substituting '{}' to the machine that builds with it",
+        inner.store_dir().display(p)
+    );
+    Ok(true)
+}
+
+/// The deferred inputs, not valid at home, in the closure of `roots`
+/// (through deferred inputs' and remote holders' references). Entries
+/// that became valid at home are forgotten.
+async fn deferred_closure<'a>(
+    inner: &Inner,
+    roots: impl IntoIterator<Item = &'a StorePath>,
+) -> Result<BTreeSet<StorePath>, String> {
+    let mut out = BTreeSet::new();
+    if inner.deferred.lock().is_empty() {
+        return Ok(out);
+    }
+    let mut seen: BTreeSet<StorePath> = BTreeSet::new();
+    let mut stack: Vec<StorePath> = roots.into_iter().cloned().collect();
+    while let Some(p) = stack.pop() {
+        if !seen.insert(p.clone()) {
+            continue;
+        }
+        let refs = inner
+            .deferred
+            .lock()
+            .get(&p)
+            .map(|d| d.meta.references.clone());
+        if let Some(refs) = refs {
+            if inner.store.is_valid(&p).await? {
+                inner.deferred.lock().remove(&p);
+            } else {
+                out.insert(p);
+                stack.extend(refs);
+            }
+            continue;
+        }
+        if let Some(h) = inner.executors.holders().get(&p)
+            && !inner.store.is_valid(&p).await?
+        {
+            stack.extend(h.meta.references);
+        }
+    }
+    Ok(out)
+}
+
+/// Obtain the deferred inputs `paths` at home after all: first those that
+/// are derivation outputs (their goals substitute or build them, with
+/// their references), then whatever is still missing by substitution.
+/// `Err(n)`: `n` of them could not be obtained.
+async fn obtain_deferred(
+    inner: &Arc<Inner>,
+    parent: Parent,
+    paths: &BTreeSet<StorePath>,
+) -> Result<Result<(), usize>, String> {
+    for goals in [true, false] {
+        let mut deps = Vec::new();
+        for p in paths {
+            let Some(d) = inner.deferred.lock().get(p).cloned() else {
+                continue;
+            };
+            if inner.store.is_valid(p).await? {
+                continue;
+            }
+            match (d.obtain, goals) {
+                (
+                    Obtain::Goal {
+                        drv,
+                        output,
+                        profile,
+                    },
+                    true,
+                ) => deps.push(goal_dep(
+                    inner,
+                    parent,
+                    drv,
+                    OutputsSpec::names([output]),
+                    profile,
+                )),
+                (Obtain::Path { subst }, false) => {
+                    deps.push(path_dep(inner, parent, p.clone(), false, subst, None));
+                }
+                _ => {}
+            }
+        }
+        let j = join(deps, false).await;
+        if let Some(e) = j.error {
+            return Err(e);
+        }
+        if j.nr_failed() != 0 {
+            return Ok(Err(j.nr_failed()));
+        }
+        if j.results.iter().any(Option::is_none) {
+            return Err("cancelled".to_owned());
+        }
+    }
+    let mut d = inner.deferred.lock();
+    for p in paths {
+        d.remove(p);
+    }
+    Ok(Ok(()))
+}
+
 /// The closure of `inputs`, as far as the store (and the holders) know
 /// references; fills `meta` with what is known of each path.
 async fn input_closure(
@@ -3417,7 +3761,10 @@ async fn input_closure(
         }
         let m = match inner.store.path_meta(&p).await? {
             Some(m) => Some(m),
-            None => inner.executors.holders().get(&p).map(|h| h.meta),
+            None => match inner.executors.holders().get(&p) {
+                Some(h) => Some(h.meta),
+                None => inner.deferred.lock().get(&p).map(|d| d.meta.clone()),
+            },
         };
         if let Some(m) = m {
             stack.extend(m.references.iter().filter(|r| !seen.contains(*r)).cloned());
@@ -3470,6 +3817,17 @@ fn drop_lost_holders(set: &crate::ExecutorSet, idx: usize, l: &Lost) -> bool {
         );
     }
     !l.holders_lost.is_empty()
+}
+
+/// The deferred inputs a lost staging to `idx` did not deliver: not on
+/// `idx` after all (the plan marked them present optimistically).
+fn not_staged(set: &crate::ExecutorSet, idx: usize, deferred: &BTreeSet<StorePath>) {
+    if let Some(exec) = set.get(idx)
+        && let Some(r) = exec.remote()
+    {
+        r.inventory()
+            .mark_absent(deferred.iter(), tokio::time::Instant::now());
+    }
 }
 
 async fn missing_at_home(

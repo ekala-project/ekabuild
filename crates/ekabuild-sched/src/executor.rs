@@ -567,6 +567,16 @@ pub trait RemoteExecutor: Send + Sync {
     /// The transfer calibration for the cost model.
     fn stats(&self) -> ExecStats;
 
+    /// Whether the remote substitutes [`StageSource::SelfSubstitute`]
+    /// paths itself (`builders-use-substitutes`): only then may a job's
+    /// inputs be left unsubstituted at home for it
+    /// (`remote-defer-substitution`). `false` (the default).
+    ///
+    /// [`StageSource::SelfSubstitute`]: crate::place::StageSource::SelfSubstitute
+    fn substitutes(&self) -> bool {
+        false
+    }
+
     /// The remote's peer node id (lowercase hex) if it is an ekabuildd
     /// peer that can fetch directly from other peers
     /// ([`StageSource::Peer`](crate::place::StageSource::Peer),
