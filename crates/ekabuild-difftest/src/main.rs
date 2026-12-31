@@ -21,6 +21,14 @@
 //!                   [--exact-errors] [--no-builds] [--replay FILE]
 //!                   [--reference B] [--candidate B] [--nix-bin DIR]
 //!                   [--ekabuildd PATH] [--shell PATH] [--work DIR] [--json FILE]
+//!
+//! ekabuild-difftest record --listen SOCK --upstream SOCK --out FILE
+//!                   [--store-dir DIR] [--sessions N]
+//! ekabuild-difftest record --backend cpp|ekabuild --root DIR --script FILE
+//!                   --out FILE [--shell PATH] [--nix-bin DIR] [--ekabuildd PATH]
+//!                   [--keep]
+//! ekabuild-difftest replay FILE... [--backend cpp|ekabuild] [--divergences FILE]
+//!                   [--nix-bin DIR] [--ekabuildd PATH] [--keep] [--json FILE]
 //! ```
 //!
 //! Exit status: 0 when every probe is the same (or unsupported, unless
@@ -107,6 +115,37 @@ builders' bash), --work, --json apply; --corpus, --coreutils and
   --no-builds           no derivation builds
   --replay FILE         run the sequence in FILE (a JSON array printed by an
                         earlier run) once and print each step's outcomes
+
+Recording client sessions (`record`, Decision 42 (a)): a transparent proxy
+between clients and a daemon socket writes every connection, cut per worker
+operation, to a recording.
+
+  --listen SOCK         the socket clients connect to
+  --upstream SOCK       the daemon's socket (never the host's nix-daemon)
+  --store-dir DIR       the daemon's store dir (default $NIX_STORE_DIR, else
+                        /nix/store)
+  --sessions N          stop after N connections (default: on SIGINT/SIGTERM)
+  --out FILE            the recording
+Or, with a fresh daemon on a run directory:
+  --backend B           cpp (default) or ekabuild
+  --root DIR            the run directory (store DIR/store; a replay uses the
+                        same path; deleted and recreated, so it must be absent
+                        or made by an earlier record or replay)
+  --script FILE         a bash script of client commands; NIX_REMOTE points at
+                        the recorder, EKB_ROOT at the run directory, PATH starts
+                        with --nix-bin
+  --shell PATH          the bash that runs it (default: from PATH)
+  --keep                keep the run directory
+
+Replaying recordings (`replay FILE...`): each recording is replayed on a fresh
+daemon at the recording's store dir and every answer is compared with the
+recorded one (volatile fields normalised); exits 1 on a divergence that the
+registry does not accept.
+
+  --backend B           cpp or ekabuild (default ekabuild)
+  --divergences FILE    the registry (default conformance/difftest/divergences.toml)
+  --json FILE           the reports as JSON
+  --keep                keep the run directory
 ";
 
 const CACHE_NIXOS_ORG_KEY: &str = "cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=";
@@ -151,6 +190,18 @@ struct Args {
     exact_errors: bool,
     no_builds: bool,
     replay: Option<PathBuf>,
+    record_mode: bool,
+    replay_mode: bool,
+    files: Vec<PathBuf>,
+    listen: Option<PathBuf>,
+    upstream: Option<PathBuf>,
+    out: Option<PathBuf>,
+    store_dir: Option<String>,
+    sessions: Option<u64>,
+    backend: Option<String>,
+    root: Option<PathBuf>,
+    script: Option<PathBuf>,
+    divergences: Option<PathBuf>,
 }
 
 fn number<T: std::str::FromStr>(v: String, flag: &str) -> Result<T, Error> {
@@ -228,7 +279,19 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, Error> {
             "--exact-errors" => a.exact_errors = true,
             "--no-builds" => a.no_builds = true,
             "--replay" => a.replay = Some(value(&arg)?.into()),
+            "record" if !a.replay_mode => a.record_mode = true,
+            "replay" if !a.record_mode => a.replay_mode = true,
+            "--listen" => a.listen = Some(value(&arg)?.into()),
+            "--upstream" => a.upstream = Some(value(&arg)?.into()),
+            "--out" => a.out = Some(value(&arg)?.into()),
+            "--store-dir" => a.store_dir = Some(value(&arg)?),
+            "--sessions" => a.sessions = Some(number(value(&arg)?, &arg)?),
+            "--backend" => a.backend = Some(value(&arg)?),
+            "--root" => a.root = Some(value(&arg)?.into()),
+            "--script" => a.script = Some(value(&arg)?.into()),
+            "--divergences" => a.divergences = Some(value(&arg)?.into()),
             "-h" | "--help" => a.help = true,
+            other if a.replay_mode && !other.starts_with('-') => a.files.push(other.into()),
             other => return Err(Error::new(format!("unrecognised argument '{other}'"))),
         }
     }
@@ -418,7 +481,181 @@ fn run_ops(args: Args) -> Result<ExitCode, Error> {
     res
 }
 
+fn backend_tools(args: &Args, backend: Backend) -> Result<Tools, Error> {
+    Ok(Tools {
+        nix_bin: match &args.nix_bin {
+            Some(d) => absolute(d.clone())?,
+            None => parent(&which("nix-daemon")?, 1)?,
+        },
+        ekabuildd: match &args.ekabuildd {
+            Some(p) => absolute(p.clone())?,
+            None if backend.is_ekabuild() => which("ekabuildd")?,
+            None => PathBuf::new(),
+        },
+    })
+}
+
+fn single_backend(name: Option<&str>, default: &str) -> Result<Backend, Error> {
+    let b = Backend::parse(name.unwrap_or(default))?;
+    if b == Backend::EkabuildPeers {
+        return Err(Error::new("record and replay use cpp or ekabuild"));
+    }
+    Ok(b)
+}
+
+/// `record`: the recording proxy, standalone or around a fresh daemon.
+fn run_record(args: Args) -> Result<ExitCode, Error> {
+    use ekabuild_difftest::replay;
+    use ekabuild_wire::recording;
+    let out = absolute(
+        args.out
+            .clone()
+            .ok_or_else(|| Error::new("'record' needs '--out FILE'"))?,
+    )?;
+    if let Some(script) = &args.script {
+        let backend = single_backend(args.backend.as_deref(), "cpp")?;
+        let root = args
+            .root
+            .clone()
+            .ok_or_else(|| Error::new("'record --script' needs '--root DIR'"))?;
+        let cfg = replay::RecordConfig {
+            backend,
+            root: absolute(root)?,
+            script: absolute(script.clone())?,
+            shell: match &args.shell {
+                Some(p) => absolute(p.clone())?,
+                None => which("bash")?,
+            },
+            out: out.clone(),
+            keep: args.keep,
+        };
+        let tools = backend_tools(&args, backend)?;
+        let n = replay::record_script(&cfg, &tools)?;
+        let rec = recording::Recording::read_file(&out)
+            .map_err(|e| Error::new(format!("{}: {e}", out.display())))?;
+        println!(
+            "recorded {n} session(s), {} operation(s) to {}",
+            rec.op_count(),
+            out.display()
+        );
+        for s in &rec.sessions {
+            if let Some(t) = &s.tail {
+                println!("  session {}: tail: {}", s.id, t.reason);
+            }
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+    let listen = args
+        .listen
+        .clone()
+        .ok_or_else(|| Error::new("'record' needs '--listen SOCK' (or '--script FILE')"))?;
+    let upstream = args
+        .upstream
+        .clone()
+        .ok_or_else(|| Error::new("'record' needs '--upstream SOCK'"))?;
+    // Recordings are made against temporary daemons only.
+    if std::fs::canonicalize(&upstream).ok().as_deref()
+        == Some(Path::new("/nix/var/nix/daemon-socket/socket"))
+    {
+        return Err(Error::new(
+            "refusing to record the host's nix-daemon; start a temporary daemon \
+             (e.g. 'record --backend cpp --root DIR --script FILE')",
+        ));
+    }
+    let store_dir = args
+        .store_dir
+        .clone()
+        .or_else(|| std::env::var("NIX_STORE_DIR").ok())
+        .unwrap_or_else(|| "/nix/store".into());
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .map_err(|e| Error::new(format!("tokio: {e}")))?;
+    let meta = std::collections::BTreeMap::from([
+        (recording::META_STORE_DIR.to_owned(), store_dir.clone()),
+        ("recordedWith".to_owned(), "proxy".to_owned()),
+    ]);
+    let writer = recording::RecordingWriter::create(&out, &meta)
+        .map_err(|e| Error::new(format!("{}: {e}", out.display())))?;
+    let n = rt
+        .block_on(async {
+            let _ = std::fs::remove_file(&listen);
+            let listener = tokio::net::UnixListener::bind(&listen)?;
+            let stop = async {
+                use tokio::signal::unix::{SignalKind, signal};
+                match (
+                    signal(SignalKind::interrupt()),
+                    signal(SignalKind::terminate()),
+                ) {
+                    (Ok(mut i), Ok(mut t)) => {
+                        tokio::select! {
+                            _ = i.recv() => {}
+                            _ = t.recv() => {}
+                        }
+                    }
+                    _ => std::future::pending::<()>().await,
+                }
+            };
+            let res = recording::run_proxy(
+                listener,
+                recording::ProxyConfig {
+                    upstream,
+                    store_dir: ekabuild_core::store_path::StoreDir::new(&store_dir),
+                    max_sessions: args.sessions,
+                    drain: std::time::Duration::from_secs(10),
+                },
+                std::sync::Arc::new(std::sync::Mutex::new(writer)),
+                stop,
+            )
+            .await;
+            let _ = std::fs::remove_file(&listen);
+            res
+        })
+        .map_err(|e| Error::new(format!("recorder: {e}")))?;
+    println!("recorded {n} session(s) to {}", out.display());
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `replay FILE...`: replay recordings on a fresh daemon and compare.
+fn run_replay(args: Args) -> Result<ExitCode, Error> {
+    use ekabuild_difftest::replay;
+    if args.files.is_empty() {
+        return Err(Error::new("'replay' needs at least one recording"));
+    }
+    let backend = single_backend(args.backend.as_deref(), "ekabuild")?;
+    let tools = backend_tools(&args, backend)?;
+    let registry = replay::Registry::load(
+        &args
+            .divergences
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("conformance/difftest/divergences.toml")),
+    )?;
+    let mut reports = Vec::new();
+    for f in &args.files {
+        let r = replay::replay_file(&absolute(f.clone())?, backend, &tools, &registry, args.keep)?;
+        print!("{}", r.render());
+        reports.push(r);
+    }
+    if let Some(j) = &args.json {
+        let text =
+            serde_json::to_string_pretty(&reports).map_err(|e| Error::new(format!("JSON: {e}")))?;
+        std::fs::write(j, text).map_err(|e| Error::new(format!("{}: {e}", j.display())))?;
+    }
+    Ok(if reports.iter().all(replay::ReplayReport::is_clean) {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
+}
+
 fn run(args: Args) -> Result<ExitCode, Error> {
+    if args.record_mode {
+        return run_record(args);
+    }
+    if args.replay_mode {
+        return run_replay(args);
+    }
     if args.ops {
         return run_ops(args);
     }

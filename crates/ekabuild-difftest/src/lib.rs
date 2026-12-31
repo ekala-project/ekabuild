@@ -23,6 +23,7 @@ pub mod nixpkgs;
 pub mod ops;
 pub mod peers;
 pub mod record;
+pub mod replay;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

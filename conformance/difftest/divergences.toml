@@ -1,0 +1,115 @@
+# Known, accepted differences between the C++ nix-daemon of the pin and
+# ekabuildd, as `ekabuild-difftest replay` sees them (Decision 42 (a),
+# research/conformance-testing.md §2.4 item 4).
+#
+# A replay compares each recorded answer with the replayed one field by
+# field (`end`, `error.msg`, `result.<name>`, `result[N].<name>`,
+# `stderr.activities`, `stderr.log`, `trailing.activities`, `nar.sha256`, …;
+# see crates/ekabuild-difftest/src/replay.rs). A difference that no entry
+# accepts is an unknown divergence, and the replay exits 1.
+#
+# Each entry:
+#   op                  operation name (`QueryPathInfo`), `handshake`, or `*`
+#   field               field name; a trailing `*` matches by prefix
+#   concern             the docs/concerns.md row that documents it
+#   reason              one line
+#   backend             optional: only when replaying against `cpp` or `ekabuild`
+#   compare             optional: `any` (default) or `strip-ansi` (accepted only
+#                       if the values agree once ANSI escapes are removed)
+#   reference_contains  optional: the recorded value must contain this text
+#   candidate_contains  optional: the replayed value must contain this text
+#
+# Recordings are made with the C++ daemon, so `reference` is upstream and
+# `candidate` the daemon replayed against. Every entry is limited to
+# `backend = "ekabuild"`: a C++ recording replayed on the C++ daemon must
+# show no difference at all (the harness self-check).
+
+# Operation errors carry no ANSI colour; upstream's HintFmt wraps paths and
+# hashes in magenta. The text is otherwise identical.
+[[divergence]]
+op = "*"
+field = "error.msg"
+concern = 274
+reason = "STDERR_ERROR text without upstream's ANSI magenta around paths and hashes"
+backend = "ekabuild"
+compare = "strip-ansi"
+
+# The same, for the second STDERR_ERROR of a fatal error (sent before the
+# daemon closes the connection).
+[[divergence]]
+op = "*"
+field = "trailing.activities"
+concern = 274
+reason = "the closing STDERR_ERROR of a fatal error, without upstream's ANSI magenta"
+backend = "ekabuild"
+compare = "strip-ansi"
+
+# A failed add or a wrong-hash fixed-output build leaves nothing in the store
+# dir with ekabuildd; upstream leaves the path and its .lock file for the
+# next GC to list and delete, so GC reports differ (class N).
+[[divergence]]
+op = "CollectGarbage"
+field = "result.paths"
+concern = 273
+reason = "upstream's GC also lists what failed adds and builds left in the store dir"
+backend = "ekabuild"
+
+[[divergence]]
+op = "CollectGarbage"
+field = "result.bytesFreed"
+concern = 273
+reason = "upstream's GC also frees what failed adds and builds left in the store dir"
+backend = "ekabuild"
+
+# With both a wrong NAR hash and a reference that is not valid, upstream
+# reports the hash mismatch (it hashes the NAR first); ekabuildd reports the
+# reference (class N).
+[[divergence]]
+op = "AddToStoreNar"
+field = "error.msg"
+concern = 275
+reason = "which check wins: upstream's hash mismatch vs ekabuildd's invalid reference"
+backend = "ekabuild"
+reference_contains = "hash mismatch importing path"
+candidate_contains = "is not valid"
+
+[[divergence]]
+op = "AddMultipleToStore"
+field = "error.msg"
+concern = 275
+reason = "which check wins: upstream's hash mismatch vs ekabuildd's invalid reference"
+backend = "ekabuild"
+reference_contains = "hash mismatch importing path"
+candidate_contains = "is not valid"
+
+# DeleteSpecific of a path in use by another process: upstream silently
+# skips it, ekabuildd (as Determinate Nix) reports it as still alive.
+[[divergence]]
+op = "CollectGarbage"
+field = "error.msg"
+concern = 12
+reason = "DeleteSpecific of a path in use reports it as still alive (adopted from Determinate)"
+backend = "ekabuild"
+candidate_contains = "since it is still alive"
+
+[[divergence]]
+op = "CollectGarbage"
+field = "end"
+concern = 12
+reason = "DeleteSpecific of a path in use fails instead of skipping it (see error.msg)"
+backend = "ekabuild"
+reference_contains = "last"
+candidate_contains = "error"
+
+# actOptimiseStore starts at level Info; upstream's short Activity
+# constructor uses lvlError (`Activity act(*logger, actOptimiseStore)`,
+# nix:src/libstore/optimise-store.cc). Open: fix in
+# crates/ekabuildd/src/optimise.rs, then drop this entry.
+[[divergence]]
+op = "OptimiseStore"
+field = "stderr.activities"
+concern = 391
+reason = "actOptimiseStore's start level: Info instead of upstream's Error"
+backend = "ekabuild"
+reference_contains = "type=106 level=Error"
+candidate_contains = "type=106 level=Info"

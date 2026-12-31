@@ -744,6 +744,17 @@
             program = pkgs.lib.getExe (pkgs.callPackage ./nix/fuzz.nix { });
             meta.description = "Coverage-guided fuzzing of the decoders (cargo-fuzz)";
           };
+          # nix run .#difftest-replay -- [--backend cpp|ekabuild] [FILE.ekwrec…]
+          #   [--json FILE] [--keep]
+          # Protocol replay (Decision 42 (a)): recorded stock-client sessions
+          # (default: conformance/difftest/replay/recordings) replayed on a
+          # fresh daemon, answers compared op by op, unknown divergences
+          # (not in conformance/difftest/divergences.toml) fail.
+          difftest-replay = {
+            type = "app";
+            program = pkgs.lib.getExe (difftestFor pkgs).replayWrapper;
+            meta.description = "Recorded client sessions replayed on a fresh daemon and compared";
+          };
           # nix run .#difftest-nixpkgs -- [--attr NAME]… [--check-mismatches]
           #   [--cache-hashes] [--keep] [--work DIR] [--json FILE]
           # The nixpkgs differential sample (M3b exit; needs the network for
@@ -1153,6 +1164,12 @@
             # The same with `sandbox = true` in both daemons (no fallback) and
             # the sandbox probes (M3b gate: every probe the same).
             difftest-control-sandbox = (difftestFor pkgs).check { sandbox = true; };
+
+            # Protocol replay of the sample recordings (Decision 42 (a)):
+            # on the C++ daemon (harness self-check: no difference at all)
+            # and on ekabuildd (only registered divergences).
+            replay-control = (difftestFor pkgs).replay { };
+            replay-ekabuild = (difftestFor pkgs).replay { backend = "ekabuild"; };
             difftest-ekabuild-sandbox = (difftestFor pkgs).check {
               candidate = "ekabuild";
               sandbox = true;
