@@ -623,6 +623,8 @@ fn file_id(p: &Path) -> io::Result<(u64, u64)> {
 /// asked to stop early; otherwise it is waited for (`--stdio`: the session
 /// asked for it). The wait is bounded either way.
 async fn stop_compactor(daemon: &Arc<Daemon>, cancel: bool) {
+    // At exit: the last uses of paths (`gc-retention-period`) persist.
+    crate::gc::save_last_uses(daemon);
     let c = Arc::clone(&daemon.compactor);
     let timeout = Duration::from_secs(if cancel { 5 } else { 3600 });
     let done = tokio::task::spawn_blocking(move || c.close(cancel, timeout))

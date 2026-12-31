@@ -207,6 +207,12 @@ impl Daemon {
             publish_temp_roots_to_cpp(&temp_roots, &gc_layout);
         }
         let gc_trash = open_gc_trash(&store, &settings, &store_dir_path);
+        // Last uses of paths (`gc-retention-period`) from earlier runs.
+        let uses = store.state_dir().join("gc-last-use");
+        match ekabuild_gc::policy::read_last_uses(&uses) {
+            Ok(u) => temp_roots.load_last_uses(u),
+            Err(e) => tracing::warn!("reading '{}': {e}", uses.display()),
+        }
         Self {
             store,
             paths,

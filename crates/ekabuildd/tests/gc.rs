@@ -1154,3 +1154,92 @@ async fn mark_strategies_agree_through_the_daemon() {
     assert_eq!(walk[0].0, ["app", "base", "lib"]);
     assert_eq!(walk[2].0.len(), 6, "{:?}", walk[2]);
 }
+
+/// Adds `n` dead paths (their session ends) and returns them.
+async fn dead_paths(d: &Daemon, n: usize) -> Vec<StorePath> {
+    let mut c = d.connect().await;
+    let mut v = Vec::new();
+    for i in 0..n {
+        v.push(add_text(&mut c, &format!("dead{i}"), &format!("dead {i}"), &[]).await);
+    }
+    drop(c);
+    let mut q = d.connect().await;
+    until_unrooted(&mut q, &v[0]).await;
+    v
+}
+
+/// `gc-retention-period` (Decision 42 (j)): just-registered dead paths
+/// are kept by every whole-store action, and `nix-store --delete` still
+/// deletes them. Last uses persist in `<ekabuild state>/gc-last-use`.
+#[tokio::test(flavor = "multi_thread")]
+async fn retention_period_keeps_recent_paths() {
+    let d = Daemon::start(&["--force-trusted"], "gc-retention-period = 1h\n");
+    let dead = dead_paths(&d, 3).await;
+    let mut c = d.connect().await;
+    let r = collect(&mut c, &gc(GcAction::ReturnDead, None, u64::MAX)).await;
+    assert!(r.paths.is_empty(), "{r:?}");
+    let (log, r) = c
+        .call_logged(&gc(GcAction::DeleteDead, None, u64::MAX))
+        .await;
+    let Response::Gc(r) = r.unwrap() else {
+        panic!()
+    };
+    assert!(r.paths.is_empty(), "{r:?}");
+    assert!(
+        log.contains("keeping 3 dead paths by the retention policy"),
+        "{log}"
+    );
+    let r = collect(
+        &mut c,
+        &gc(GcAction::DeleteSpecific, Some(&[&dead[0]]), u64::MAX),
+    )
+    .await;
+    assert_eq!(names(&d, &r), [dead[0].to_string()].into());
+    let uses = std::fs::read_to_string(d.root().join("var/nix/ekabuild/gc-last-use")).unwrap();
+    assert!(uses.contains(dead[1].hash_part()), "{uses}");
+    assert!(!uses.contains(dead[0].hash_part()), "deleted: forgotten");
+
+    // Without the policy, they go.
+    let plain = Daemon::start(&["--force-trusted"], "");
+    let dead = dead_paths(&plain, 3).await;
+    let mut c = plain.connect().await;
+    let r = collect(&mut c, &gc(GcAction::DeleteDead, None, u64::MAX)).await;
+    assert_eq!(r.paths.len(), dead.len(), "{r:?}");
+}
+
+/// `gc-retention-unsubstitutable`: with no substituter nothing can give a
+/// dead path back (Decision 31: nor the cold tier), so it stays; with one
+/// configured, paths with CAS content go to the cold tier and are deleted.
+#[tokio::test(flavor = "multi_thread")]
+async fn retention_unsubstitutable_follows_the_cold_tier() {
+    let d = Daemon::start(
+        &["--force-trusted"],
+        "gc-retention-unsubstitutable = true\n",
+    );
+    dead_paths(&d, 2).await;
+    let mut c = d.connect().await;
+    let r = collect(&mut c, &gc(GcAction::DeleteDead, None, u64::MAX)).await;
+    assert!(r.paths.is_empty(), "{r:?}");
+
+    let cache = ekabuild_store::testutil::TestDir::new().unwrap();
+    let conf = format!(
+        "gc-retention-unsubstitutable = true\nsubstituters = file://{}\n",
+        cache.path().display()
+    );
+    let d = Daemon::start(&["--force-trusted"], &conf);
+    let dead = dead_paths(&d, 2).await;
+    let mut c = d.connect().await;
+    let r = collect(&mut c, &gc(GcAction::DeleteDead, None, u64::MAX)).await;
+    assert_eq!(r.paths.len(), dead.len(), "{r:?}");
+    // ... and the cold tier gives them back.
+    let Response::PathSet(back) = c
+        .call(&Request::QuerySubstitutablePaths(
+            dead.iter().cloned().collect(),
+        ))
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(back.len(), dead.len(), "{back:?}");
+}

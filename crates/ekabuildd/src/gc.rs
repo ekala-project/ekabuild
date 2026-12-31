@@ -16,6 +16,7 @@
 //! background ([`crate::compactor`]), and reports it separately: in the
 //! daemon's log and in `<state>/cas/last-compaction`.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -23,7 +24,8 @@ use ekabuild_core::{StoreDir, StorePath};
 use ekabuild_db::{DbError, Durability, PathState};
 use ekabuild_gc::{
     BoxError, DeleteError, GarbageCollector, GcAction, GcError, GcOptions, GcPathInfo, GcPaths,
-    GcResults, GcSettings, GcSnapshot, GcStore, MarkStrategy, PathValidity, Roots, fsutil,
+    GcResults, GcRetention, GcSettings, GcSnapshot, GcStore, MarkStrategy, PathValidity, Roots,
+    fsutil,
 };
 use ekabuild_store::CompactOptions;
 use ekabuild_wire::daemon::{self as wire, OpError};
@@ -42,11 +44,19 @@ pub(crate) struct GcView<'a>(
     AtomicU64,
     bool,
     Option<Arc<ekabuild_gc::Trash>>,
+    Option<&'a ekabuild_config::DaemonSettings>,
 );
 
 impl<'a> GcView<'a> {
     pub(crate) fn new(d: &'a Daemon) -> Self {
-        Self(d, AtomicU64::new(0), false, None)
+        Self(d, AtomicU64::new(0), false, None, None)
+    }
+
+    /// The session's settings, for [`GcStore::restorable`]
+    /// (`gc-retention-unsubstitutable`).
+    pub(crate) fn with_settings(mut self, s: &'a ekabuild_config::DaemonSettings) -> Self {
+        self.4 = Some(s);
+        self
     }
 
     /// Deleted valid paths go to the cold tier.
@@ -85,6 +95,8 @@ impl GcStore for GcView<'_> {
             .map(|r| GcPathInfo {
                 references: r.info.info.references.into_iter().collect(),
                 deriver: r.info.info.deriver,
+                nar_size: r.info.info.nar_size,
+                registration_time: u64::try_from(r.info.info.registration_time).unwrap_or(0),
             }))
     }
 
@@ -226,7 +238,50 @@ impl GcStore for GcView<'_> {
             valid: g.valid,
             deriver: g.deriver,
             refs: g.refs,
+            nar_size: g.nar_size,
+            registration_time: g.registration_time,
         }))
+    }
+
+    /// `gc-retention-unsubstitutable`: a dead path can be given back if it
+    /// goes to the cold tier (content in the CAS, `cas-cold-tier`) or a
+    /// configured substituter has it (`querySubstitutablePaths`). Either
+    /// needs substitution configured (`substitute`, a substituter;
+    /// Decision 31: the cold tier restores only then). Without a runtime to
+    /// ask substituters on (an auto-GC started by a build's background
+    /// check), only the cold tier counts, which keeps more.
+    fn restorable(&self, paths: &[StorePath]) -> Result<HashSet<StorePath>, BoxError> {
+        let (d, Some(s)) = (self.0, self.4) else {
+            return Ok(HashSet::new());
+        };
+        let Some(sub) = d.subst.get(s) else {
+            return Ok(HashSet::new());
+        };
+        let mut out = HashSet::new();
+        let mut rest = std::collections::BTreeSet::new();
+        for p in paths {
+            let cold = s.cas_cold_tier
+                && d.store
+                    .path_record(p)
+                    .map_err(boxed)?
+                    .is_some_and(|r| r.root.is_some());
+            if cold {
+                out.insert(p.clone());
+            } else {
+                rest.insert(p.clone());
+            }
+        }
+        if !rest.is_empty() {
+            match tokio::runtime::Handle::try_current() {
+                Ok(rt) => out.extend(rt.block_on(sub.query_substitutable_paths(rest))),
+                Err(_) => tracing::debug!(
+                    "gc-retention-unsubstitutable: no runtime to ask the substituters; \
+                     keeping {} paths only they could give back",
+                    rest.len()
+                ),
+            }
+        }
+        Ok(out)
     }
 
     fn gc_started(&self, deleting: bool) -> Result<(), BoxError> {
@@ -248,6 +303,29 @@ impl GcStore for GcView<'_> {
             None => fsutil::clean_links_dir(&links)?,
         };
         Ok(())
+    }
+}
+
+/// Where the last uses of paths (`gc-retention-period`) persist across
+/// restarts: `<ekabuild state>/gc-last-use`.
+pub(crate) fn last_uses_path(d: &Daemon) -> std::path::PathBuf {
+    d.store.state_dir().join("gc-last-use")
+}
+
+/// Persist the registry's last uses (after each GC and at exit); entries
+/// older than a year are dropped. Errors are logged.
+pub(crate) fn save_last_uses(d: &Daemon) {
+    if d.gc_interop().is_none() {
+        return;
+    }
+    let cutoff = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |t| t.as_secs())
+        .saturating_sub(366 * 24 * 3600);
+    d.temp_roots.retain_last_uses(|_, t| t >= cutoff);
+    let path = last_uses_path(d);
+    if let Err(e) = ekabuild_gc::policy::write_last_uses(&path, &d.temp_roots.last_uses()) {
+        tracing::warn!("saving '{}': {e}", path.display());
     }
 }
 
@@ -274,6 +352,13 @@ fn gc_settings(d: &Daemon, s: &ekabuild_config::DaemonSettings) -> Option<GcSett
         ignore_delete_failure: d.ignore_gc_delete_failure,
         interop,
         mark,
+        retention: GcRetention {
+            period: s.gc_retention_period,
+            max_size: s.gc_retention_max_size,
+            unsubstitutable: s.gc_retention_unsubstitutable,
+            now: None,
+        },
+        last_uses: None,
     })
 }
 
@@ -539,7 +624,8 @@ pub(crate) fn collect_garbage(
     let trash = d.gc_trash.clone().filter(|_| deleting);
     let view = GcView::new(d)
         .with_cold_tier(action == GcAction::DeleteDead && s.cas_cold_tier)
-        .with_trash(trash.clone());
+        .with_trash(trash.clone())
+        .with_settings(s);
     let gc = GarbageCollector::new(&view, &d.gc_layout, &d.temp_roots, settings);
     // `collectGarbage` (`nix:src/libstore/gc.cc`): free the reserve before
     // anything else, so that the database can commit the deletions on a
@@ -562,6 +648,17 @@ pub(crate) fn collect_garbage(
         reserve_space(d);
     }
     let r: GcResults = r.map_err(gc_err)?;
+    // Last uses of deleted paths are forgotten; the rest is persisted.
+    if deleting {
+        let gone: HashSet<&str> = r
+            .paths
+            .iter()
+            .filter_map(|p| p.rsplit('/').next())
+            .filter_map(|b| b.get(..32))
+            .collect();
+        d.temp_roots.retain_last_uses(|h, _| !gone.contains(h));
+    }
+    save_last_uses(d);
     // After the path-level run (and outside `gc.lock`): CAS objects are
     // never roots or paths, and compaction never changes what is valid.
     drop(_builds);

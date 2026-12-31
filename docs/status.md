@@ -24,7 +24,7 @@ machine, the 7-day VM soak has to pass. It is running now (restarted on `dba2294
 | `ekabuild-store` | ingest, CAS, NAR render, materialisation, write-behind, cold tier, takeover import, history |
 | `ekabuild-config` | `nix.conf` parsing, daemon settings, machines, client overrides |
 | `ekabuild-coexist` | detection of a running C++ Nix; the fence |
-| `ekabuild-gc` | roots, temp roots, liveness, `ekabuild-roots` |
+| `ekabuild-gc` | roots, temp roots, liveness (per-path walk and in-memory mark), trash, retention policies, `ekabuild-roots` |
 | `ekabuild-subst` | narinfo/NAR and CAS substitution clients |
 | `ekabuild-build` | local builds: environment, build dir, executor, registration, uid broker |
 | `ekabuild-sandbox` | unprivileged namespace sandbox helper (seccomp, Landlock, `pasta`, subuids) |

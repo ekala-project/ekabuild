@@ -234,6 +234,9 @@ pub static KNOWN_SETTINGS: &[SettingInfo] = &[
     // ekabuild's own: the GC (Decision 42 (j)). Daemon-wide.
     o("gc-trash", &[], false),
     o("gc-mark", &[], false),
+    o("gc-retention-period", &[], false),
+    o("gc-retention-max-size", &[], false),
+    o("gc-retention-unsubstitutable", &[], false),
     o("cas-compaction-dead-percent", &[], false),
     o("cas-compact-on-gc", &[], false),
     // ekabuild's own: chunk-level substitution and the cold tier
@@ -1185,6 +1188,20 @@ pub struct DaemonSettings {
     /// graph and a one-pass mark (the same answers, concern 13); `auto`:
     /// `memory` once the store dir has 64 entries. Daemon-wide.
     pub gc_mark: String,
+    /// `gc-retention-period` (ekabuild; default 0: off, Decision 42 (j)):
+    /// a whole-store GC keeps dead paths last used (registered, or
+    /// temp-rooted by a client) less than this long ago. Suffixes as for
+    /// `cas-retention-period`. Daemon-wide.
+    pub gc_retention_period: u64,
+    /// `gc-retention-max-size` (ekabuild; default 0: no cap): of the dead
+    /// paths `gc-retention-period` keeps (every dead path when it is 0),
+    /// at most this many NAR bytes, most recently used first (an LRU).
+    /// Suffixes as for `min-free`. Daemon-wide.
+    pub gc_retention_max_size: u64,
+    /// `gc-retention-unsubstitutable` (ekabuild; default `false`): a
+    /// whole-store GC deletes only dead paths a configured substituter or
+    /// the cold tier can give back, and keeps the rest. Daemon-wide.
+    pub gc_retention_unsubstitutable: bool,
     /// `cas-compaction-dead-percent` (ekabuild; default 50): a pack is
     /// rewritten once at least this percentage of it is reclaimable (1–100).
     pub cas_compaction_dead_percent: u8,
@@ -1336,6 +1353,9 @@ impl DaemonSettings {
             cas_retention_max_size: 4 << 30,
             gc_trash: true,
             gc_mark: "auto".to_owned(),
+            gc_retention_period: 0,
+            gc_retention_max_size: 0,
+            gc_retention_unsubstitutable: false,
             cas_compaction_dead_percent: 50,
             cas_compact_on_gc: true,
             cas_substitution: true,
@@ -1528,6 +1548,9 @@ impl DaemonSettings {
             "cas-retention-period" => self.cas_retention_period = parse_duration(n, value)?,
             "cas-retention-max-size" => self.cas_retention_max_size = parse_int(n, value)?,
             "gc-trash" => self.gc_trash = b(value)?,
+            "gc-retention-period" => self.gc_retention_period = parse_duration(n, value)?,
+            "gc-retention-max-size" => self.gc_retention_max_size = parse_int(n, value)?,
+            "gc-retention-unsubstitutable" => self.gc_retention_unsubstitutable = b(value)?,
             "gc-mark" => {
                 let v = value.trim();
                 if !matches!(v, "auto" | "walk" | "memory") {
@@ -2086,6 +2109,37 @@ mod tests {
         assert!(d.set("cores", "4294967296").is_err());
         d.set("builders", "").unwrap();
         assert_eq!(d.builders, "");
+    }
+
+    /// Decision 42 (j): the GC's own settings and their defaults (policies
+    /// off, trash on, `auto` mark), daemon-wide.
+    #[test]
+    fn gc_settings() {
+        let mut d = DaemonSettings::default();
+        assert!(d.gc_trash);
+        assert_eq!(d.gc_mark, "auto");
+        assert_eq!((d.gc_retention_period, d.gc_retention_max_size), (0, 0));
+        assert!(!d.gc_retention_unsubstitutable);
+        d.set("gc-trash", "false").unwrap();
+        d.set("gc-mark", "memory").unwrap();
+        assert!(d.set("gc-mark", "fast").is_err());
+        d.set("gc-retention-period", "2w").unwrap();
+        d.set("gc-retention-max-size", "10G").unwrap();
+        d.set("gc-retention-unsubstitutable", "true").unwrap();
+        assert!(!d.gc_trash);
+        assert_eq!(d.gc_mark, "memory");
+        assert_eq!(d.gc_retention_period, 14 * 24 * 3600);
+        assert_eq!(d.gc_retention_max_size, 10 << 30);
+        assert!(d.gc_retention_unsubstitutable);
+        for n in [
+            "gc-trash",
+            "gc-mark",
+            "gc-retention-period",
+            "gc-retention-max-size",
+            "gc-retention-unsubstitutable",
+        ] {
+            assert_eq!(lookup(n).unwrap().scope, Scope::Other, "{n}");
+        }
     }
 
     #[test]

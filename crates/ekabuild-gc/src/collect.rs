@@ -26,6 +26,10 @@ pub struct GcPathInfo {
     pub references: Vec<StorePath>,
     /// The deriver, if recorded.
     pub deriver: Option<StorePath>,
+    /// NAR size (for `gc-retention-max-size`).
+    pub nar_size: u64,
+    /// Registration time, unix seconds (for `gc-retention-period`).
+    pub registration_time: u64,
 }
 
 /// The store operations the GC needs. `ekabuild-store` implements this over
@@ -92,6 +96,14 @@ pub trait GcStore: PathValidity + Sync {
     fn graph_snapshot(&self) -> Result<Option<GcSnapshot>, BoxError> {
         Ok(None)
     }
+
+    /// Which of these (valid, dead) paths something can give back after
+    /// deletion: a configured substituter has it, or it goes to the cold
+    /// tier (`gc-retention-unsubstitutable`). The default: none.
+    fn restorable(&self, paths: &[StorePath]) -> Result<HashSet<StorePath>, BoxError> {
+        let _ = paths;
+        Ok(HashSet::new())
+    }
 }
 
 /// [`GcStore::graph_snapshot`]: parallel vectors, one entry per path.
@@ -106,6 +118,10 @@ pub struct GcSnapshot {
     /// `(referrer, reference)` indices into `paths`, self-references
     /// included, of every path (valid or not).
     pub refs: Vec<(u32, u32)>,
+    /// Each one's NAR size (may be empty: 0), for the retention policies.
+    pub nar_size: Vec<u64>,
+    /// Each one's registration time, unix seconds (may be empty: 0).
+    pub registration_time: Vec<u64>,
 }
 
 /// `GCOptions::GCAction` (wire u64 0..=3).
@@ -214,6 +230,12 @@ pub struct GcSettings {
     pub interop: CppInterop,
     /// How a whole-store run computes liveness (`gc-mark`).
     pub mark: MarkStrategy,
+    /// `gc-retention-*`: dead paths a whole-store run keeps anyway.
+    pub retention: crate::policy::GcRetention,
+    /// Last uses by hash part for `gc-retention-period`; `None`: the
+    /// registry's ([`TempRootRegistry::last_uses`]), read when the run
+    /// needs them.
+    pub last_uses: Option<Arc<HashMap<String, u64>>>,
 }
 
 impl Default for GcSettings {
@@ -224,6 +246,8 @@ impl Default for GcSettings {
             ignore_delete_failure: false,
             interop: CppInterop::default(),
             mark: MarkStrategy::default(),
+            retention: crate::policy::GcRetention::default(),
+            last_uses: None,
         }
     }
 }
@@ -528,9 +552,49 @@ impl<'a, S: GcStore + ?Sized> GarbageCollector<'a, S> {
                 MarkStrategy::InMemory => true,
                 MarkStrategy::Auto { threshold } => n.len() >= threshold,
             });
-        if in_memory && let Ok(n) = &names {
-            let graph = crate::mark::MemGraph::build(self.store, n, &root_map, &self.settings)
+        // Retention policies (whole-store only, and never for a run that
+        // does nothing): the paths they keep join the roots.
+        let mut graph = None;
+        if whole_store
+            && options.max_freed != 0
+            && options.action != GcAction::DeleteSpecific
+            && self.settings.retention.active()
+            && let Ok(n) = &names
+        {
+            let mut g = crate::mark::MemGraph::build(self.store, n, &root_map, &self.settings)
                 .map_err(GcError::Store)?;
+            let uses = match &self.settings.last_uses {
+                Some(u) => Arc::clone(u),
+                None => Arc::new(self.registry.last_uses()),
+            };
+            let kept = crate::policy::retention_roots(
+                &mut g,
+                self.store,
+                &root_map,
+                &self.settings,
+                &uses,
+            )
+            .map_err(GcError::Store)?;
+            if !kept.is_empty() {
+                crate::print_info!(
+                    "keeping {} dead paths by the retention policy (gc-retention-*)",
+                    kept.len()
+                );
+            }
+            for p in kept {
+                root_map
+                    .entry(p)
+                    .or_default()
+                    .insert(crate::policy::RETENTION_ROOT.to_owned());
+            }
+            graph = Some(g);
+        }
+        if in_memory && let Ok(n) = &names {
+            let graph = match graph {
+                Some(g) => g,
+                None => crate::mark::MemGraph::build(self.store, n, &root_map, &self.settings)
+                    .map_err(GcError::Store)?,
+            };
             let mut run = Run::new(self, graph, epoch, options, deleting, &root_map);
             if options.max_freed != 0 {
                 run.seed(n).map_err(GcError::Store)?;

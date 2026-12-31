@@ -95,6 +95,10 @@ pub(crate) struct MemGraph<'s, S: GcStore + ?Sized> {
     /// derivers of a node, as the store answered them.
     outputs: HashMap<u32, Vec<u32>>,
     derivers: HashMap<u32, Vec<u32>>,
+    /// NAR size and registration time (unix seconds) of each node, for the
+    /// retention policies (0 when unknown).
+    nar_size: Vec<u64>,
+    reg_time: Vec<u64>,
 }
 
 fn idx(i: usize) -> Result<u32, BoxError> {
@@ -134,6 +138,8 @@ impl<'s, S: GcStore + ?Sized> MemGraph<'s, S> {
             valid,
             deriver,
             refs,
+            nar_size,
+            registration_time,
         } = snapshot;
         if valid.len() != paths.len() || deriver.len() != paths.len() {
             return Err("inconsistent GC snapshot".into());
@@ -163,12 +169,15 @@ impl<'s, S: GcStore + ?Sized> MemGraph<'s, S> {
         let mut renum = vec![0u32; valid.len()];
         let mut index = HashMap::with_capacity(n);
         let mut new_valid = vec![false; n];
+        let (mut new_size, mut new_reg) = (vec![0u64; n], vec![0u64; n]);
         for (i, (p, old)) in all.iter().enumerate() {
             let i = idx(i)?;
             index.insert(p.clone(), i);
             if let Some(o) = old {
                 renum[*o] = i;
                 new_valid[i as usize] = valid[*o];
+                new_size[i as usize] = nar_size.get(*o).copied().unwrap_or(0);
+                new_reg[i as usize] = registration_time.get(*o).copied().unwrap_or(0);
             }
         }
         let mut new_deriver = vec![None; n];
@@ -201,6 +210,8 @@ impl<'s, S: GcStore + ?Sized> MemGraph<'s, S> {
             rrefs,
             outputs: HashMap::new(),
             derivers: HashMap::new(),
+            nar_size: new_size,
+            reg_time: new_reg,
         })
     }
 
@@ -236,6 +247,9 @@ impl<'s, S: GcStore + ?Sized> MemGraph<'s, S> {
             snap.valid.push(valid);
             snap.deriver
                 .push(info.as_ref().and_then(|i| i.deriver.clone()));
+            snap.nar_size.push(info.as_ref().map_or(0, |i| i.nar_size));
+            snap.registration_time
+                .push(info.as_ref().map_or(0, |i| i.registration_time));
             if let Some(info) = info {
                 for r in &info.references {
                     d.add(r);
@@ -284,8 +298,79 @@ impl<'s, S: GcStore + ?Sized> MemGraph<'s, S> {
         &self.rrefs[self.rrefs_off[i] as usize..self.rrefs_off[i + 1] as usize]
     }
 
-    fn is_valid(&self, id: u32) -> bool {
+    pub(crate) fn is_valid(&self, id: u32) -> bool {
         self.valid[self.row(id)]
+    }
+
+    /// Number of nodes.
+    pub(crate) fn len(&self) -> u32 {
+        self.paths.len() as u32
+    }
+
+    /// The node of `path`.
+    pub(crate) fn node(&self, path: &StorePath) -> Option<u32> {
+        self.index.get(path).copied()
+    }
+
+    pub(crate) fn path_of(&self, id: u32) -> &StorePath {
+        &self.paths[self.row(id)]
+    }
+
+    pub(crate) fn nar_size(&self, id: u32) -> u64 {
+        self.nar_size[self.row(id)]
+    }
+
+    pub(crate) fn registration_time(&self, id: u32) -> u64 {
+        self.reg_time[self.row(id)]
+    }
+
+    /// The nodes `mark_alive(from)` would add to `live` (with
+    /// `(keep-outputs, keep-derivations)`), without adding them.
+    pub(crate) fn closure_outside(
+        &mut self,
+        from: u32,
+        live: &HashSet<u32>,
+        (keep_outputs, keep_derivations): (bool, bool),
+    ) -> Result<Vec<u32>, BoxError> {
+        let mut seen: HashSet<u32> = HashSet::new();
+        let mut out = Vec::new();
+        let mut stack = vec![from];
+        while let Some(x) = stack.pop() {
+            if live.contains(&x) || !seen.insert(x) {
+                continue;
+            }
+            out.push(x);
+            if !self.is_valid(x) {
+                continue;
+            }
+            stack.extend(self.references_of(x).iter().copied().filter(|r| *r != x));
+            if keep_outputs && self.paths[x as usize].is_derivation() {
+                for o in self.raw_outputs(x)? {
+                    if self.is_valid(o) {
+                        stack.push(o);
+                    }
+                }
+            }
+            if keep_derivations
+                && let Some(d) = self.deriver[x as usize]
+                && self.is_valid(d)
+            {
+                stack.push(d);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Add `mark_alive(from)` to `live`; returns the added nodes.
+    pub(crate) fn close(
+        &mut self,
+        from: u32,
+        live: &mut HashSet<u32>,
+        flags: (bool, bool),
+    ) -> Result<Vec<u32>, BoxError> {
+        let added = self.closure_outside(from, live, flags)?;
+        live.extend(added.iter().copied());
+        Ok(added)
     }
 
     /// Outputs as the store lists them, cached (unknown paths dropped:

@@ -50,6 +50,17 @@ pub struct TempRootRegistry {
     /// Where sessions also publish their roots for a C++ GC
     /// ([`TempRootRegistry::publish_to_cpp`]).
     cpp: OnceLock<CppTempRoots>,
+    /// Hash part → last time (unix seconds) it was temp-rooted: the "last
+    /// use" of the GC's retention policy (`gc-retention-period`), sharded
+    /// like `shards`.
+    uses: Box<[Mutex<HashMap<HashPart, u64>>]>,
+}
+
+/// Unix seconds now.
+pub(crate) fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 /// A C++ Nix state dir whose GC must see this daemon's session roots
@@ -122,6 +133,7 @@ impl Default for TempRootRegistry {
             gc: Mutex::new(GcState::default()),
             wakeup: Condvar::new(),
             cpp: OnceLock::new(),
+            uses: (0..SHARDS).map(|_| Mutex::new(HashMap::new())).collect(),
         }
     }
 }
@@ -142,6 +154,44 @@ impl TempRootRegistry {
     fn shard(&self, hash: &str) -> &Mutex<HashMap<HashPart, u32>> {
         let i = self.hasher.hash_one(hash) as usize % SHARDS;
         &self.shards[i]
+    }
+
+    /// Record a use of `hash` now (a new temp root of a session, a
+    /// scheduler hold, a `gc-socket` client).
+    fn note_use(&self, hash: &str) {
+        let i = self.hasher.hash_one(hash) as usize % SHARDS;
+        self.uses[i].lock().insert(hash.into(), unix_now());
+    }
+
+    /// Hash part → last use (unix seconds): when a client last temp-rooted
+    /// the path (ops 11/49, every path a session adds, substitutes or
+    /// builds, the scheduler's inputs, `gc-socket` clients), since the
+    /// daemon started or the last [`Self::load_last_uses`].
+    pub fn last_uses(&self) -> HashMap<String, u64> {
+        let mut out = HashMap::new();
+        for shard in self.uses.iter() {
+            for (h, t) in shard.lock().iter() {
+                out.insert(h.to_string(), *t);
+            }
+        }
+        out
+    }
+
+    /// Merge persisted last uses (keeping the later time per path).
+    pub fn load_last_uses(&self, uses: impl IntoIterator<Item = (String, u64)>) {
+        for (h, t) in uses {
+            let i = self.hasher.hash_one(h.as_str()) as usize % SHARDS;
+            let mut shard = self.uses[i].lock();
+            let e = shard.entry(h.into_boxed_str()).or_insert(t);
+            *e = (*e).max(t);
+        }
+    }
+
+    /// Forget the last uses for which `keep` is false.
+    pub fn retain_last_uses(&self, mut keep: impl FnMut(&str, u64) -> bool) {
+        for shard in self.uses.iter() {
+            shard.lock().retain(|h, t| keep(h, *t));
+        }
     }
 
     fn incr(&self, hash: &str) {
@@ -202,6 +252,7 @@ impl TempRootRegistry {
         let hash: HashPart = path.hash_part().into();
         self.incr(&hash);
         self.pin_for_running_gc(&hash);
+        self.note_use(&hash);
         TempRootHold {
             registry: self.clone(),
             hash,
@@ -285,6 +336,7 @@ impl TempRootRegistry {
     /// the client also writes its temp-roots file.
     pub fn add_gc_scoped(&self, path: &StorePath) {
         let hash = path.hash_part();
+        self.note_use(hash);
         {
             let mut gc = self.gc.lock();
             if !gc.running {
@@ -357,6 +409,7 @@ impl TempRootSession {
             let hash = path.hash_part();
             self.registry.incr(hash);
             self.registry.pin_for_running_gc(hash);
+            self.registry.note_use(hash);
             self.registry.wait_not_pending(hash);
         }
         let Some(cpp) = self.registry.cpp.get() else {
