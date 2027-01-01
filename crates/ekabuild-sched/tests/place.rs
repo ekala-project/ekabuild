@@ -97,6 +97,9 @@ struct FakeRemote {
     plans: Mutex<Vec<StagingPlan>>,
     /// Runs left whose `Peer`/`Relay` sources are lost at staging.
     lose_holders: AtomicUsize,
+    /// Home's store (set by [`Fleet`]): a `Home` source home lacks fails
+    /// the staging, as on a real machine.
+    home: Mutex<Option<Arc<FakeStore>>>,
     /// Its chunk sample (M6c), once one was applied.
     chunks: ChunkSamples,
     /// `builders-use-substitutes`: it substitutes `SelfSubstitute` paths
@@ -168,6 +171,7 @@ impl FakeRemote {
             peer: std::sync::atomic::AtomicBool::new(false),
             plans: Mutex::new(Vec::new()),
             lose_holders: AtomicUsize::new(0),
+            home: Mutex::new(None),
             chunks: ChunkSamples::new(),
             subst: std::sync::atomic::AtomicBool::new(false),
             cache: Mutex::new(BTreeSet::new()),
@@ -374,6 +378,17 @@ impl RemoteExecutor for FakeRemote {
         if let Err(l) = self.self_substitute(&plan) {
             return futures::future::ready(Err(l)).boxed();
         }
+        if let Some(home) = self.home.lock().as_ref()
+            && let Some(m) = plan.missing.iter().find(|m| {
+                m.source == StageSource::Home && !self.holds(&m.path) && !home.is_valid_now(&m.path)
+            })
+        {
+            return futures::future::ready(Err(Lost::new(
+                LostAt::Staging,
+                format!("'{}' is not valid at the local store", m.path),
+            )))
+            .boxed();
+        }
         self.stage_now(&plan);
         futures::future::ready(Ok(())).boxed()
     }
@@ -485,6 +500,7 @@ impl Fleet {
             .with_import_sink(Arc::clone(&sink) as Arc<dyn ImportSink>)
             .with_config(config);
         for r in &remotes {
+            *r.home.lock() = Some(Arc::clone(&store));
             set = set.with_remote(Arc::clone(r) as Arc<dyn Executor>, r.spec.speed_factor);
         }
         let sched = Scheduler::with_executors(
@@ -1037,6 +1053,71 @@ async fn a_lost_holder_rebuilds_the_intermediate() {
     assert_eq!(f.remotes[1].built("y"), 1);
     // Rebuilt, then home for the rebuild (the `Rebuild` transition).
     assert!(f.store.is_valid_now(&out_path("x", "out")));
+}
+
+/// A draining machine (a dial-in builder, concern 462): the outputs only
+/// it holds are listed and copied home before it leaves, so no consumer
+/// depends on it afterwards.
+#[tokio::test(start_paused = true)]
+async fn evacuate_copies_sole_held_outputs_home() {
+    let store = Arc::new(FakeStore::default());
+    let r1 = FakeRemote::new("r1", 1, 1.0);
+    let f = Fleet::new(0, vec![r1], store);
+    let x = f.store.drv("x", &[], &[]);
+    let y = f.store.drv("y", &[&x], &[]);
+    assert_eq!(f.build(&[&y], no_local()).await, vec![BUILT]);
+    let r1 = ExecutorId("r1".into());
+    // y is home (requested); x is only on r1.
+    assert_eq!(
+        f.sched.sole_held(&r1).await.unwrap(),
+        vec![out_path("x", "out")]
+    );
+    assert!(!f.store.is_valid_now(&out_path("x", "out")));
+    f.sched.evacuate(&r1).await.unwrap();
+    assert!(f.store.is_valid_now(&out_path("x", "out")));
+    assert!(f.sched.sole_held(&r1).await.unwrap().is_empty());
+}
+
+/// Concern 463: the background copy home of an intermediate
+/// (`keep-intermediates`) fails because its only holder lost it. The path
+/// stays known without a holder, so its consumer in the same request sees
+/// it orphaned and rebuilds it (the `Rebuild` transition), instead of
+/// staging it from home, where it is not, until its retries run out.
+#[tokio::test(start_paused = true)]
+async fn a_failed_background_copy_keeps_the_intermediate_rebuildable() {
+    let store = Arc::new(FakeStore::default());
+    let a = FakeRemote::with_features("a", 1, 1.0, &["on-a"], &[]);
+    let b = FakeRemote::with_features("b", 1, 1.0, &["on-b"], &[]);
+    // x's background copy: 3 attempts from its only holder, all failing.
+    a.fetch_failures.store(3, Ordering::SeqCst);
+    let cfg = PlaceConfig {
+        keep_intermediates: KeepIntermediates::All,
+        ..PlaceConfig::default()
+    };
+    let f = Fleet::with_config(0, vec![a, b], store, cfg);
+    let x = f.store.drv("x", &[], &[]);
+    f.store.set_env(&x, "requiredSystemFeatures", "on-a");
+    // z waits for the slow w, so it is staged after the copy failed.
+    let w = f.store.drv("w", &[], &[]);
+    f.store.set_env(&w, "requiredSystemFeatures", "on-b");
+    f.remotes[1]
+        .durations
+        .lock()
+        .insert("w".into(), Duration::from_secs(10));
+    let z = f.store.drv("z", &[&x, &w], &[]);
+    f.store.set_env(&z, "requiredSystemFeatures", "on-b");
+    // `a` loses x while the copy is attempted (a reset or a GC).
+    let lost = Arc::clone(&f.remotes[0]);
+    let x_out = out_path("x", "out");
+    tokio::spawn(async move {
+        while lost.built("x") == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        lost.valid.lock().remove(&x_out);
+    });
+    assert_eq!(f.build(&[&z], no_local()).await, vec![BUILT]);
+    assert_eq!(f.remotes[0].built("x"), 2, "x was not rebuilt");
+    assert_eq!(f.remotes[1].built("z"), 1);
 }
 
 // ---------------------------------------------------------------------

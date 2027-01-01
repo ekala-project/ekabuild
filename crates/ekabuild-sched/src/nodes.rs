@@ -1404,6 +1404,24 @@ async fn output_node(
     if j.results.iter().any(Option::is_none) {
         return cancelled();
     }
+    // Inputs whose every holder was lost after their goals finished (a
+    // holder that left, a failed copy home; concern 463): the goals report
+    // success, but the outputs are nowhere. They are rebuilt and copied
+    // home (the `Rebuild` transition, as placement does for orphaned
+    // inputs) instead of being looked for in the substituters.
+    if !inner.executors.holders().is_empty() {
+        let mut orphans = Vec::new();
+        for (p, _, _) in &origins {
+            if inner.executors.holders().get(p).is_some() && !available(&inner, p).await? {
+                orphans.push(p.clone());
+            }
+        }
+        if !orphans.is_empty()
+            && let Some(f) = ensure_home(&inner, me, &orphans, Some(&drv_path)).await?
+        {
+            return Ok(f);
+        }
+    }
 
     let basic: BasicDerivation = (*drv).clone().map_inputs(|_| srcs);
     // The resolved `.drv` stays rooted while this goal lives (concern 67):

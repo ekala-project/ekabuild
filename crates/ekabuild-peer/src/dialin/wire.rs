@@ -84,6 +84,11 @@ pub struct JoinReply {
     /// Builds the orchestrator runs on this builder now.
     #[serde(default)]
     pub running: u64,
+    /// Outputs only this builder holds that the orchestrator is copying
+    /// home while it drains; it leaves once this and `running` are 0
+    /// (concern 462).
+    #[serde(default)]
+    pub held: u64,
     /// The orchestrator's ping interval, seconds.
     #[serde(default)]
     pub heartbeat: u64,
@@ -98,6 +103,7 @@ impl JoinReply {
             status,
             state: String::new(),
             running: 0,
+            held: 0,
             heartbeat: 0,
             executor: String::new(),
         }
@@ -158,7 +164,7 @@ mod tests {
         assert_eq!(d, JoinRequest::Drain);
         assert_eq!(
             serde_json::to_string(&JoinReply::refused(JoinStatus::BadToken)).unwrap(),
-            r#"{"status":"bad-token","state":"","running":0,"heartbeat":0,"executor":""}"#
+            r#"{"status":"bad-token","state":"","running":0,"held":0,"heartbeat":0,"executor":""}"#
         );
         let a: AdminRequest =
             serde_json::from_str(r#"{"action":"issue-token","duration":60}"#).unwrap();

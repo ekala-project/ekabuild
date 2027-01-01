@@ -223,6 +223,11 @@ C++ daemon give identical outputs apart from upstream's own non-determinism.
   1h) then leave; `ekabuild dialin status` on either side. A builder that disconnects or
   misses its pings is removed and its builds are rescheduled. NixOS:
   `services.ekabuild.dialin.{enable,heartbeat,heartbeatMisses,tokenFile,maxJobs,speedFactor,drainTimeout}`.
+  A drain also waits while the orchestrator copies home the outputs only that builder holds
+  (intermediates that stay remote by default), so the fleet can scale in mid-build; the
+  drain reply's new `held` count says how many are left (concern 462). An intermediate whose
+  only holder is lost (a killed builder, a failed `keep-intermediates` copy) is rebuilt for
+  its consumer instead of failing it with "1 dependency failed" (concern 463).
 
 ### Peers and leases
 
@@ -326,6 +331,12 @@ Nix reads the same feature set as from upstream's daemon and sees no change at a
   .#difftest-ops -- --cases N --seed S`) runs random worker-op sequences on the C++ daemon and
   ekabuildd, compares them step by step and shrinks a divergence to a replayable minimal
   sequence (`--replay FILE`) (conformance-testing §2.4 5(b); first findings concerns 272–275).
+- **Dial-in fleet simulation:** `conformance/dialin-sim/sim.py` runs an orchestrator
+  (`max-jobs = 0`) and an auto-scaling fleet of ephemeral dial-in builders on relocated
+  stores: instances join with one token, are replaced after `--lifetime` seconds (drain, then
+  leave), are spot-killed every `--spot-every` seconds, and scale to zero at the end, while a
+  stock `nix-build -j0` builds a package DAG whose chained digest checks every intermediate
+  (`--workers`, `--width`, `--depth`, `--keep-intermediates`, `--seed`; concerns 462, 463).
 - **Protocol record/replay:** `ekabuild-difftest record` (a transparent recording proxy,
   `--listen SOCK --upstream SOCK --out FILE`, or `--backend cpp --root DIR --script FILE`
   around a fresh daemon) writes client sessions cut per worker op; `ekabuild-difftest replay
