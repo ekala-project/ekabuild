@@ -354,6 +354,9 @@
           grep -qx 'SetCredential=netrc:#missing' $out/ekabuild.service
           grep -qx 'netrc-file = /run/credentials/ekabuild.service/netrc' $out/nix.conf
           grep -q '^Environment="CURL_CA_BUNDLE=/nix/store/.*/ca-bundle.crt"' $out/ekabuild.service
+          # Concern 470: two malloc arenas (glibc's per-thread arenas kept RSS
+          # growing without bound in the soak).
+          grep -qx 'Environment="MALLOC_ARENA_MAX=2"' $out/ekabuild.service
           grep -qx 'LoadCredential=aws-credentials:/root/.aws/credentials' $out/ekabuild.service
           grep -qx 'Environment="AWS_SHARED_CREDENTIALS_FILE=/run/credentials/ekabuild.service/aws-credentials"' $out/ekabuild.service
           ! grep -q AWS_CONFIG_FILE $out/ekabuild.service
@@ -474,6 +477,7 @@
           u=${userUnits}/share/systemd/user
           grep -q '^ExecStart=.*ekabuildd --coexistence isolated' $u/ekabuild.service
           grep -q '^Delegate=yes' $u/ekabuild.service
+          grep -qx 'Environment=MALLOC_ARENA_MAX=2' $u/ekabuild.service
           ! grep -q '^NoNewPrivileges' $u/ekabuild.service
           grep -q '^build-userns-spawn = true' ${userUnits}/share/ekabuild/nix.conf
         '';

@@ -133,6 +133,9 @@ let
     Environment=NIX_CONF_DIR=%E/ekabuild
     Environment=NIX_DAEMON_SOCKET_PATH=%t/ekabuild/socket
     Environment=NIX_USER_CONF_FILES=
+    # Two malloc arenas: glibc's per-thread arenas kept the ingest's freed
+    # buffers, so RSS grew without bound (concern 470).
+    Environment=MALLOC_ARENA_MAX=2
     # newuidmap/newgidmap: setuid wrappers on NixOS, /usr/bin elsewhere.
     Environment=PATH=/run/wrappers/bin:/usr/local/bin:/usr/bin:/bin
     Restart=on-failure

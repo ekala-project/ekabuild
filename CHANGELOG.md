@@ -297,6 +297,9 @@ Nix reads the same feature set as from upstream's daemon and sees no change at a
   device, while `/proc/locks` prints the superblock's; no `big-lock`, `gc.lock` or
   `temproots/*` holder was ever seen there. Files are now matched by inode and their mount's
   superblock device from `/proc/self/mountinfo` (concern 360).
+- **`MALLOC_ARENA_MAX=2` in the units:** the NixOS module's `ekabuild.service` and the user
+  unit run ekabuildd with two glibc malloc arenas, which bounds the RSS growth the 2 h smoke
+  soak failed on (`services.ekabuild.envVars` can override it; concern 470).
 
 ### Evaluator co-design (internal)
 
