@@ -211,6 +211,13 @@ The largest difference is by design: ekabuildd is not root (Decision 23).
   the build runs locally; upstream's hook fails the build (#149).
 - **Placement** across machines follows ekabuild's scheduler, not the hook's per-goal choice
   (#141).
+- **Intermediates stay on the machines.** Upstream's build hook copies every remotely built
+  output back to the local store. ekabuildd copies back only the requested outputs and the
+  inputs of local builds; the others stay on the machine that built them and are fetched
+  when something needs them (Decision 8, `docs/m5-design.md` §4.2). So after a build,
+  `nix path-info` of an intermediate at home can say it isn't valid. `keep-intermediates =
+  all` copies them home in the background, as upstream ends up. A dial-in builder that
+  drains copies its own home before it leaves (#462).
 - **`machines` parsing** (#134): `@file` nesting is capped at 32 (upstream overflows its stack on
   a cycle). Percent-encoding isn't normalised.
 

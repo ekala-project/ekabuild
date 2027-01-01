@@ -421,6 +421,42 @@ impl Scheduler {
         &self.inner.executors
     }
 
+    /// Remote-only outputs (valid on a machine, not at home) that only
+    /// executor `id` holds: what a draining machine must not take away
+    /// (concern 462).
+    pub async fn sole_held(&self, id: &ExecutorId) -> Result<Vec<StorePath>, String> {
+        let mut out = Vec::new();
+        for p in self.inner.executors.holders().sole(id) {
+            if !self.inner.store.is_valid(&p).await? {
+                out.push(p);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Copy home the outputs only executor `id` holds ([`sole_held`]),
+    /// before it leaves. A path it cannot deliver stays known without a
+    /// holder and is rebuilt when a consumer needs it (concern 463); an
+    /// output home rejects is forgotten, as for any copy home.
+    ///
+    /// [`sole_held`]: Self::sole_held
+    pub async fn evacuate(&self, id: &ExecutorId) -> Result<(), String> {
+        let paths = self.sole_held(id).await?;
+        if paths.is_empty() {
+            return Ok(());
+        }
+        match self
+            .inner
+            .executors
+            .materialise(&self.inner.store, &paths)
+            .await
+        {
+            Ok(()) | Err(place::MaterialiseError::Lost(_)) => Ok(()),
+            Err(place::MaterialiseError::Rejected(why)) => Err(why),
+            Err(place::MaterialiseError::Error(e)) => Err(e),
+        }
+    }
+
     /// Unfinished goals in the graph (diagnostics).
     pub fn live_goals(&self) -> usize {
         self.inner.graph.state.lock().live_nodes()

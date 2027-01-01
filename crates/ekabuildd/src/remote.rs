@@ -655,6 +655,12 @@ impl RemoteBuilders {
         Some(exec.pool().in_use().0 as u64)
     }
 
+    /// The executor of a machine added at run time.
+    pub(crate) fn dynamic_executor(&self, kind: DynamicKind, id: &str) -> Option<ExecutorId> {
+        let idx = lock(&self.state).by_key.get(&kind.key(id))?.idx;
+        Some(self.set.get(idx)?.id())
+    }
+
     fn retire(&self, e: &Entry) {
         self.set.retire(e.idx);
         e.machine.drain_idle();

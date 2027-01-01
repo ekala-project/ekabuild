@@ -466,6 +466,20 @@ impl Holders {
             .is_some_and(|h| !h.holders.is_empty())
     }
 
+    /// The paths `exec` is the only holder of, sorted: lost if it leaves
+    /// (a draining dial-in builder copies them home first, concern 462).
+    pub fn sole(&self, exec: &ExecutorId) -> Vec<StorePath> {
+        let mut out: Vec<StorePath> = self
+            .paths
+            .read()
+            .iter()
+            .filter(|(_, h)| h.holders.len() == 1 && h.holders[0] == *exec)
+            .map(|(p, _)| p.clone())
+            .collect();
+        out.sort();
+        out
+    }
+
     /// `exec` no longer has `path` (a failed fetch, a GC race).
     pub fn drop_holder(&self, path: &StorePath, exec: &ExecutorId) {
         let mut m = self.paths.write();

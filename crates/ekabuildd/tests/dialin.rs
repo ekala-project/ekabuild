@@ -274,20 +274,35 @@ fn plain(e: &OpError) -> String {
 
 /// An input-addressed derivation running `script` with `/bin/sh`.
 fn derivation(name: &str, script: &str, extra: &[(&str, &str)]) -> Derivation {
+    derivation_with_outputs(name, script, extra, &["out"])
+}
+
+/// An input-addressed derivation with `outputs`, running `script`.
+fn derivation_with_outputs(
+    name: &str,
+    script: &str,
+    extra: &[(&str, &str)],
+    outputs: &[&str],
+) -> Derivation {
     let store_dir = StoreDir::default();
+    let names = outputs.join(" ");
     let env: BTreeMap<_, _> = [
         ("builder", "/bin/sh"),
         ("name", name),
         ("system", "x86_64-linux"),
-        ("out", ""),
     ]
     .into_iter()
+    .chain(outputs.iter().map(|o| (*o, "")))
+    .chain((outputs != ["out"]).then_some(("outputs", names.as_str())))
     .chain(extra.iter().copied())
     .map(|(k, v)| (k.as_bytes().into(), v.as_bytes().into()))
     .collect();
     let mut drv = Derivation {
         name: name.to_owned(),
-        outputs: [("out".to_owned(), DerivationOutput::Deferred)].into(),
+        outputs: outputs
+            .iter()
+            .map(|o| ((*o).to_owned(), DerivationOutput::Deferred))
+            .collect(),
         inputs: DerivationInputs {
             srcs: BTreeSet::new(),
             drvs: BTreeMap::new(),
@@ -314,7 +329,11 @@ fn derivation(name: &str, script: &str, extra: &[(&str, &str)]) -> Derivation {
 }
 
 fn out_path(d: &Derivation) -> StorePath {
-    let DerivationOutput::InputAddressed { path } = &d.outputs["out"] else {
+    output_path(d, "out")
+}
+
+fn output_path(d: &Derivation, output: &str) -> StorePath {
+    let DerivationOutput::InputAddressed { path } = &d.outputs[output] else {
         panic!()
     };
     path.clone()
@@ -323,6 +342,16 @@ fn out_path(d: &Derivation) -> StorePath {
 /// Build `drv` through `c` (its `.drv` added first): the output, or the
 /// failure.
 async fn build(c: &mut Client, drv: &Derivation) -> Result<StorePath, String> {
+    build_outputs(c, drv, OutputsSpec::All, "out").await
+}
+
+/// Build `outputs` of `drv` through `c`: output `shown`, or the failure.
+async fn build_outputs(
+    c: &mut Client,
+    drv: &Derivation,
+    outputs: OutputsSpec,
+    shown: &str,
+) -> Result<StorePath, String> {
     let text = String::from_utf8(drv.to_aterm(&StoreDir::default()).unwrap()).unwrap();
     let drv_path = match c
         .call(&Request::AddTextToStore(AddTextToStoreRequest {
@@ -336,7 +365,7 @@ async fn build(c: &mut Client, drv: &Derivation) -> Result<StorePath, String> {
         r => panic!("{r:?}"),
     };
     let req = Request::BuildPathsWithResults(BuildPathsRequest {
-        paths: vec![DerivedPath::built(drv_path, OutputsSpec::All)],
+        paths: vec![DerivedPath::built(drv_path, outputs)],
         mode: BuildMode::Normal,
     });
     c.send(&req).await;
@@ -358,7 +387,7 @@ async fn build(c: &mut Client, drv: &Derivation) -> Result<StorePath, String> {
         panic!("{r:?}")
     };
     match &r[0].result.outcome {
-        BuildOutcome::Success(s) => Ok(s.built_outputs["out"].out_path.clone()),
+        BuildOutcome::Success(s) => Ok(s.built_outputs[shown].out_path.clone()),
         BuildOutcome::Failure(f) => Err(format!("{f:?}")),
     }
 }
@@ -684,6 +713,54 @@ async fn lost_builder_build_is_rescheduled() {
         .unwrap_or_else(|e| panic!("{e}\nO:\n{}\nsurvivor:\n{}", f.o.log(), survivor.log()));
     assert_eq!(std::fs::read_to_string(f.o.real(&out)).unwrap(), "done\n");
     assert!(survivor.real(&out).exists(), "rebuilt on the other builder");
+}
+
+/// Concern 462: a draining builder leaves only once the outputs only it
+/// holds are home. Here that is the output of a build the client did not
+/// ask for (`dev`); an intermediate of a larger build is the same case.
+/// Leaving earlier made the next consumer fail or rebuild it.
+#[tokio::test(flavor = "multi_thread")]
+async fn drain_copies_sole_held_outputs_home() {
+    if !sandbox_shell() {
+        return;
+    }
+    let f = Fleet::start("max-jobs = 0\n");
+    let (_, token) = f.o.issue(json!({"keys": [f.pk]})).await;
+    let mut b = f.builder("b", &token, "");
+    let exec = f.joined(&b);
+
+    let drv = derivation_with_outputs(
+        "split",
+        "echo out > $out; echo dev > $dev",
+        &[],
+        &["out", "dev"],
+    );
+    let mut c = f.o.connect().await;
+    let out = build_outputs(&mut c, &drv, OutputsSpec::names(["out".to_owned()]), "out")
+        .await
+        .unwrap_or_else(|e| panic!("{e}\nO:\n{}\nB:\n{}", f.o.log(), b.log()));
+    let dev = output_path(&drv, "dev");
+    assert!(f.o.real(&out).exists());
+    assert!(b.real(&dev).exists());
+    assert!(
+        !f.o.real(&dev).exists(),
+        "the unrequested output came home at once"
+    );
+
+    b.signal(rustix::process::Signal::TERM);
+    assert!(
+        b.wait_exit(Duration::from_secs(30)),
+        "the builder did not exit after draining\n{}",
+        b.log()
+    );
+    assert!(b.log().contains("left the orchestrator"), "{}", b.log());
+    assert_eq!(
+        std::fs::read_to_string(f.o.real(&dev)).unwrap_or_default(),
+        "dev\n",
+        "the output only the builder held was not copied home\nO:\n{}",
+        f.o.log()
+    );
+    f.o.status("builder gone", |v| machine(v, &exec).is_none());
 }
 
 /// Revoking a token disconnects its builders at once; they are refused

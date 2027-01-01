@@ -147,6 +147,8 @@ pub(crate) struct Member {
     jobs: u32,
     speed: f32,
     draining: AtomicBool,
+    /// A drain's copy home of the outputs only this member holds runs.
+    evacuating: AtomicBool,
     misses: AtomicU32,
     /// Set when removed (by whoever removed it first).
     gone: AtomicBool,
@@ -381,12 +383,13 @@ pub(crate) async fn join(
                 };
                 admit(d, p, &node, &token, &secret, announced)
             }
-            JoinRequest::Drain => match d.mesh.dialin.members.lock().get(&node).cloned() {
+            JoinRequest::Drain => match member(d, &node) {
                 Some(m) => {
                     if !m.draining.swap(true, Ordering::SeqCst) {
                         tracing::info!("dial-in builder {} is draining", short(&node));
                     }
-                    member_reply(d, &m)
+                    let held = evacuate(d, &m).await;
+                    member_reply(d, &m, held)
                 }
                 None => JoinReply::refused(JoinStatus::NotMember),
             },
@@ -405,6 +408,48 @@ pub(crate) async fn join(
     serde_json::to_vec(&reply).map_err(op_err)
 }
 
+/// The member of `node` (the lock released).
+fn member(d: &Daemon, node: &str) -> Option<Arc<Member>> {
+    d.mesh.dialin.members.lock().get(node).cloned()
+}
+
+/// A draining member: the outputs only it holds (remote-only, not at
+/// home), which would be lost when it leaves, so consumers would have to
+/// rebuild them. Their copy home starts (once at a time); the builder
+/// waits while the count is not 0 (concern 462). A path it cannot deliver
+/// or home rejects stops counting (`Scheduler::evacuate`).
+async fn evacuate(d: &Arc<Daemon>, m: &Arc<Member>) -> u64 {
+    let b = d.builds();
+    let Some(id) = b.remotes.dynamic_executor(DynamicKind::Dialin, &m.node) else {
+        return 0;
+    };
+    let held = match b.scheduler.sole_held(&id).await {
+        Ok(h) => h,
+        Err(e) => {
+            tracing::warn!("dial-in builder {}: outputs it holds: {e}", short(&m.node));
+            return 0;
+        }
+    };
+    if !held.is_empty() && !m.evacuating.swap(true, Ordering::SeqCst) {
+        tracing::info!(
+            "dial-in builder {} is draining: copying home {} output(s) only it holds",
+            short(&m.node),
+            held.len()
+        );
+        let (sched, m) = (b.scheduler.clone(), Arc::clone(m));
+        tokio::spawn(async move {
+            if let Err(e) = sched.evacuate(&id).await {
+                tracing::warn!(
+                    "dial-in builder {}: copying its outputs home: {e}",
+                    short(&m.node)
+                );
+            }
+            m.evacuating.store(false, Ordering::SeqCst);
+        });
+    }
+    held.len() as u64
+}
+
 /// What a joining builder offers.
 struct Announced {
     systems: Vec<String>,
@@ -414,7 +459,7 @@ struct Announced {
     speed_factor: f32,
 }
 
-fn member_reply(d: &Arc<Daemon>, m: &Member) -> JoinReply {
+fn member_reply(d: &Arc<Daemon>, m: &Member, held: u64) -> JoinReply {
     JoinReply {
         status: JoinStatus::Ok,
         state: m.state().into(),
@@ -423,6 +468,7 @@ fn member_reply(d: &Arc<Daemon>, m: &Member) -> JoinReply {
             .remotes
             .dynamic_running(DynamicKind::Dialin, &m.node)
             .unwrap_or(0),
+        held,
         heartbeat: d.settings.dialin.heartbeat,
         executor: DynamicKind::Dialin.key(&m.node),
     }
@@ -495,6 +541,7 @@ fn admit(
             1.0
         },
         draining: AtomicBool::new(false),
+        evacuating: AtomicBool::new(false),
         misses: AtomicU32::new(0),
         gone: AtomicBool::new(false),
     });
@@ -557,7 +604,7 @@ fn admit(
         t.trust
     );
     tokio::spawn(monitor(Arc::downgrade(d), Arc::clone(&m)));
-    member_reply(d, &m)
+    member_reply(d, &m, 0)
 }
 
 /// Remove `node`'s membership (`only`: if it is still that one), retire
@@ -933,11 +980,12 @@ pub(crate) async fn leave(d: &Arc<Daemon>) -> Option<String> {
         let mut said = false;
         loop {
             match dlib::join(&conn, &JoinRequest::Drain).await {
-                Ok(r) if r.status == JoinStatus::Ok && r.running > 0 => {
+                Ok(r) if r.status == JoinStatus::Ok && (r.running > 0 || r.held > 0) => {
                     if !said {
                         eprintln!(
-                            "ekabuildd: draining: waiting for {} build(s) of the orchestrator",
-                            r.running
+                            "ekabuildd: draining: waiting for {} build(s) of the orchestrator \
+                             and the copy of {} output(s) only this builder holds",
+                            r.running, r.held
                         );
                         said = true;
                     }

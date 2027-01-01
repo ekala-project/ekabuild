@@ -1299,6 +1299,12 @@ impl ExecutorSet {
     /// Copy the remote-only paths among `paths` and their references
     /// home (home demand, §4.2): references first, from the first holder
     /// up to 3 times with backoff, then from any other holder.
+    ///
+    /// A path no holder delivers stays known with the holders that failed
+    /// dropped, rather than forgotten: whoever needs it next sees it
+    /// orphaned and rebuilds its producer (the `Rebuild` transition). A
+    /// background copy (`keep-intermediates`, a drain's evacuation) that
+    /// forgot it left consumers looking for it at home (concern 463).
     pub(crate) async fn materialise(
         &self,
         store: &Arc<dyn StoreView>,
@@ -1357,6 +1363,8 @@ impl ExecutorSet {
             let mut rejected: Option<String> = None;
             for (k, h) in held.holders.iter().enumerate() {
                 let Some(i) = self.index_of(h) else {
+                    // No longer a member: it cannot deliver anything.
+                    self.holders.drop_holder(&p, h);
                     continue;
                 };
                 let m = self.m(i);
@@ -1405,9 +1413,6 @@ impl ExecutorSet {
         if lost.is_empty() {
             Ok(())
         } else {
-            for (p, _) in &lost {
-                self.holders.forget(p);
-            }
             Err(MaterialiseError::Lost(lost))
         }
     }
