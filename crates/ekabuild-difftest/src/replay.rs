@@ -317,12 +317,23 @@ fn put(f: &mut Fields, k: impl Into<String>, v: impl AsRef<str>) {
 }
 
 fn field_list(fields: &[Field]) -> String {
-    let v: Vec<String> = fields
+    let v: Vec<String> = fields.iter().map(field).collect();
+    format!("[{}]", v.join(", "))
+}
+
+fn field(f: &Field) -> String {
+    match f {
+        Field::Int(n) => n.to_string(),
+        Field::String(s) => format!("{s:?}"),
+        Field::Json(s) => format!("json:{s}"),
+    }
+}
+
+/// Determinate's named fields (`*_STRINGLY` messages).
+fn metadata_list(metadata: &[(String, Field)]) -> String {
+    let v: Vec<String> = metadata
         .iter()
-        .map(|f| match f {
-            Field::Int(n) => n.to_string(),
-            Field::String(s) => format!("{s:?}"),
-        })
+        .map(|(k, f)| format!("{k}={}", field(f)))
         .collect();
     format!("[{}]", v.join(", "))
 }
@@ -363,6 +374,25 @@ fn stderr_fields(msgs: &[StderrMessage], ids: &mut Ids, prefix: &str, f: &mut Fi
                     field_list(fields)
                 ));
             }
+            StderrMessage::StartActivityStringly {
+                id,
+                level,
+                name,
+                text,
+                metadata,
+                parent,
+            } => {
+                let (id, parent) = (ids.get(*id), ids.get(*parent));
+                acts.push(format!(
+                    "start {id} parent={parent} name={name:?} level={level:?} text={text:?} metadata={}",
+                    metadata_list(metadata)
+                ));
+            }
+            StderrMessage::ResultStringly { id, metadata } => acts.push(format!(
+                "result {} metadata={}",
+                ids.get(*id),
+                metadata_list(metadata)
+            )),
             StderrMessage::StopActivity(id) => acts.push(format!("stop {}", ids.get(*id))),
             StderrMessage::Result { ty, .. }
                 if ty.0 == ResultType::PROGRESS.0 || ty.0 == ResultType::SET_EXPECTED.0 => {}

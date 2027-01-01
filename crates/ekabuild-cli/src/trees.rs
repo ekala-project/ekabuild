@@ -173,6 +173,7 @@ where
         hash_algo: o.algo,
         references: BTreeSet::new(),
         repair: false,
+        provenance: None,
         dump: if flat {
             DumpFormat::Flat
         } else {

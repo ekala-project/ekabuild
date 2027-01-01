@@ -330,6 +330,7 @@ async fn untrusted_clients_are_not_offered_trees() {
                 hash_algo: HashAlgo::Sha256,
                 references: BTreeSet::new(),
                 repair: false,
+                provenance: None,
                 dump: DumpFormat::Nar,
             },
             &nar,
