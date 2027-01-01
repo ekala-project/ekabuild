@@ -1208,7 +1208,7 @@ impl OpHandler for Session {
         let reserved = self
             .reservation()
             .await
-            .map(|h| h.attach(build_ops::target_drvs(std::slice::from_ref(&target))));
+            .map(|h| h.attach(build_ops::target_drvs(&targets)));
         let results = build_ops::run(
             &build_ops::RequestCx {
                 priority,
