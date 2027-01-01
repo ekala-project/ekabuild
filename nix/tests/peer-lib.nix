@@ -191,7 +191,9 @@ rec {
         raise Exception(f"no machine {name} in {status(m)}")
 
     def wait_status(m, pred, timeout=60):
-        # machines.json is rewritten every 2 s.
+        # machines.json is rewritten every 2 s, the first time 2 s after the
+        # daemon starts: until then there is none.
+        m.wait_for_file(f"{STATE}/remote/machines.json", timeout=30)
         for _ in range(timeout):
             s = status(m)
             if pred(s):
