@@ -115,9 +115,11 @@ fn optimise_store(
 /// progress and `resFileLinked` results, then upstream's notice.
 pub(crate) async fn serve(daemon: &Arc<Daemon>, roots: &Roots, cx: &OpContext) -> OpResult<()> {
     let logger = &cx.logger;
+    // Upstream's short `Activity(logger, type)` constructor starts it at
+    // `lvlError` (`nix:src/libstore/optimise-store.cc`, concern 391).
     let act = logger
         .start_activity(
-            Verbosity::Info,
+            Verbosity::Error,
             ActivityType::OPTIMISE_STORE,
             "",
             Vec::new(),

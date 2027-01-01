@@ -1483,3 +1483,61 @@ async fn an_evaluation_blocking_build_is_admitted_first() {
     assert_eq!(got.len(), 4, "{got:?}");
     assert_eq!(&got[..2], ["gate", "y"], "{got:?}");
 }
+
+/// Concern 165: a client add of a path races the build that produces it.
+/// Upstream serialises both on `<path>.lock` (the build holds it from the
+/// start; the add waits, then finds the path valid and skips it). Whatever
+/// the order, the store must stay consistent: the bytes on disk are the
+/// ones the path's registered narHash names.
+#[tokio::test(flavor = "multi_thread")]
+async fn client_add_racing_a_build_of_the_same_path_stays_consistent() {
+    let d = Daemon::start(&["--force-trusted"], "sandbox = false\nmax-jobs = 1\n");
+    let mut c = d.connect().await;
+    let mut drvs = Drvs::new(d.store_dir.clone());
+    let Some(sleep) = tool("sleep") else {
+        eprintln!("skipping: no sleep on PATH");
+        return;
+    };
+    let drv = drvs.make(
+        "raced",
+        &["out"],
+        &format!("{sleep} 3; echo built > $out"),
+        &[],
+    );
+    let drv = drvs.add(&mut c, drv).await;
+    let out = drvs.out(&drv, "out");
+
+    let mut b = d.connect().await;
+    let drv2 = drv.clone();
+    let building =
+        tokio::spawn(async move { build(&mut b, vec![all(&drv2)], BuildMode::Normal).await.0 });
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+
+    // Another client adds the build's output path with other bytes.
+    let nar = file_nar(b"added\n", false);
+    let mut a = d.connect().await;
+    let added = a
+        .call_framed(&nar_req(info_for(out.clone(), &nar)), &nar)
+        .await;
+    let results = building.await.unwrap();
+    eprintln!("add: {added:?}\nbuild: {:?}", results[0].result.outcome);
+
+    let Response::PathInfo(Some(info)) =
+        c.call(&Request::QueryPathInfo(out.clone())).await.unwrap()
+    else {
+        panic!("the output is not valid")
+    };
+    let on_disk = read_file(&d, &out);
+    let disk_hash = Hash::compute(HashAlgo::Sha256, &file_nar(on_disk.as_bytes(), false));
+    assert_eq!(
+        info.nar_hash, disk_hash,
+        "registered narHash does not match the bytes on disk ({on_disk:?})"
+    );
+    // Upstream's order: the build holds the lock, so its output wins and
+    // the add finds the path valid.
+    assert_eq!(
+        on_disk, "built\n",
+        "the add was not serialised behind the build"
+    );
+    assert!(added.is_ok(), "{added:?}");
+}

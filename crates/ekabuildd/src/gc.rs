@@ -364,7 +364,16 @@ fn gc_settings(d: &Daemon, s: &ekabuild_config::DaemonSettings) -> Option<GcSett
 
 fn gc_err(e: GcError) -> OpError {
     let trace = e.trace();
-    let err = OpError::new(e.to_string());
+    let msg = match &e {
+        // The path in magenta, as upstream's `HintFmt` (`gc.cc`, concern 274).
+        GcError::StillAlive { path, .. } => e.to_string().replacen(
+            &format!("'{path}'"),
+            &format!("'{}'", wire::magenta(path)),
+            1,
+        ),
+        _ => e.to_string(),
+    };
+    let err = OpError::new(msg);
     match trace {
         Some(t) => err.with_trace(t),
         None => err,

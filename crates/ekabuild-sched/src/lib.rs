@@ -419,6 +419,14 @@ impl Scheduler {
         self.inner.executors.local().pool()
     }
 
+    /// The scheduler's path locks, which build goals hold on their
+    /// outputs: an add a client asks for takes them too, so it waits for a
+    /// build producing the same path (upstream: one `<path>.lock` for both,
+    /// concern 165).
+    pub fn path_locks(&self) -> PathLocks {
+        PathLocks::new(Arc::clone(&self.inner.locks))
+    }
+
     /// The executors builds are placed on.
     pub fn executors(&self) -> &Arc<ExecutorSet> {
         &self.inner.executors

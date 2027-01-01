@@ -463,7 +463,7 @@ pub(crate) fn adopt_pushed(
             {
                 let e = format!(
                     "cannot add path '{}' because it lacks a signature by a trusted key",
-                    d.print(&a.path.info.path)
+                    ekabuild_wire::daemon::magenta(d.print(&a.path.info.path))
                 );
                 return (a.path.info.path.clone(), Some(e));
             }

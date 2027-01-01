@@ -121,8 +121,8 @@ blocks.
 | 255 | harmonia ≥ 3 (`services.harmonia` in current nixpkgs) cannot serve an owner-mode store: it reads C++ Nix's `db.sqlite` itself, which ekabuild never writes (Decision 12), so ekabuild-era paths are missing and collected paths keep stale narinfos. Workaround: nix-serve (`services.nix-serve`) or harmonia 1.x, which ask the daemon (both tested in `vm-owner-tooling`). Decided as a known difference (user, 2026-12-28). |
 | 272 | Found by `ekabuild-difftest ops` (2026-12-30). Fixed 2026-12-31 (concern 280): `QueryReferrers` of a path that is not valid returns an empty set, as upstream. |
 | 273 (new) | `CollectGarbage` reports fewer paths: upstream leaves a failed add's (or a wrong-hash FOD's) path and `.lock` file in the store dir and later lists and deletes them; ekabuild cleans up at once. Accepted. |
-| 274 (new) | Open: operation errors (`STDERR_ERROR`) lack upstream's ANSI magenta around paths and hashes (text otherwise identical). |
-| 275 (new) | Open: `AddToStoreNar`/`AddMultipleToStore` with both a wrong NAR hash and an invalid reference report the reference, upstream the hash mismatch. |
+| 274 (new) | **Fixed 2027-01-01:** operation errors carry upstream's ANSI magenta around paths and hashes. |
+| 275 (new) | **Fixed 2027-01-01:** a wrong NAR hash is reported before an invalid reference, as upstream. |
 | 391 (new) | Found by protocol replay (concern 390, 2026-12-31). Open: `OptimiseStore`'s `actOptimiseStore` activity starts at level Info, upstream's at Error (one-line fix in `ekabuildd/src/optimise.rs`); registered in `conformance/difftest/divergences.toml` until fixed. |
 
 ## 4. D: deferred until after the beta

@@ -138,8 +138,8 @@ async fn roots_actions_and_errors() {
     assert_eq!(
         e.msg,
         format!(
-            "Cannot delete path '{}' since it is still alive. To find out why, use: nix-store \
-             --query --roots and nix-store --query --referrers",
+            "Cannot delete path '\x1b[35;1m{}\x1b[0m' since it is still alive. To find out \
+             why, use: nix-store --query --roots and nix-store --query --referrers",
             d.store_dir.display(&a)
         )
     );

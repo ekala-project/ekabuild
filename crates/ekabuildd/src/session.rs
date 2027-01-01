@@ -525,7 +525,7 @@ impl Session {
         {
             return Err(OpError::new(format!(
                 "cannot add path '{}' because it lacks a signature by a trusted key",
-                self.daemon.print(&info.path)
+                ekabuild_wire::daemon::magenta(self.daemon.print(&info.path))
             )));
         }
         Ok(())
