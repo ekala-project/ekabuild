@@ -577,10 +577,28 @@ pub(crate) fn reserve_space(d: &Daemon) {
 /// `CollectGarbage` (op 20). Blocking. Returns the results and, after a
 /// deleting run, what to ask of the CAS compactor
 /// ([`schedule_compaction`], once the reply is sent).
+/// The last progress counters of a run (Determinate's `nix.gc.*`).
+#[derive(Default)]
+pub(crate) struct LastProgress(std::sync::Mutex<ekabuild_gc::GcProgress>);
+
+impl LastProgress {
+    pub(crate) fn get(&self) -> ekabuild_gc::GcProgress {
+        *crate::state::lock(&self.0)
+    }
+}
+
+impl ekabuild_gc::GcObserver for LastProgress {
+    fn progress(&self, p: &ekabuild_gc::GcProgress) {
+        *crate::state::lock(&self.0) = *p;
+    }
+}
+
+/// `CollectGarbage`; `progress`, if given, receives the run's counters.
 pub(crate) fn collect_garbage(
     d: &Daemon,
     s: &ekabuild_config::DaemonSettings,
     opts: wire::GcOptions,
+    progress: Option<&LastProgress>,
 ) -> Result<(wire::GcResults, Option<CompactRequest>), OpError> {
     // `daemon.cc`: refused for every client.
     if opts.ignore_liveness {
@@ -635,7 +653,10 @@ pub(crate) fn collect_garbage(
         .with_cold_tier(action == GcAction::DeleteDead && s.cas_cold_tier)
         .with_trash(trash.clone())
         .with_settings(s);
-    let gc = GarbageCollector::new(&view, &d.gc_layout, &d.temp_roots, settings);
+    let mut gc = GarbageCollector::new(&view, &d.gc_layout, &d.temp_roots, settings);
+    if let Some(p) = progress {
+        gc = gc.with_observer(p);
+    }
     // `collectGarbage` (`nix:src/libstore/gc.cc`): free the reserve before
     // anything else, so that the database can commit the deletions on a
     // full disk. Upstream's next `LocalStore` (the next connection) makes

@@ -969,24 +969,40 @@ impl OpHandler for Session {
         // The GC's lines (`finding garbage collector roots...`, `deleting
         // '…'`, …) and warnings reach the client as it runs, as upstream's
         // `printInfo` in the daemon's worker (concern 76).
-        // Determinate's named GC activity and its `nix.gc.*` result
-        // (`named-activities`/`stringly-results` only; nothing otherwise).
-        let gc_act = cx
-            .logger
-            .start_named_activity(
-                Verbosity::Info,
-                "nix.gc",
-                "collecting garbage",
-                Vec::new(),
-                0,
-            )
-            .await;
+        // Determinate's `CollectGarbage` activity (`named-activities`;
+        // nothing otherwise), as its `LocalStore::collectGarbage`
+        // (`det:src/libstore/gc.cc`): level Debug, `nix.gc.dry_run` at the
+        // start, none for an empty `DeleteSpecific` (it returns early).
+        let deleting = matches!(
+            opts.action,
+            ekabuild_wire::worker::GcAction::DeleteDead
+                | ekabuild_wire::worker::GcAction::DeleteSpecific
+        );
+        let empty = matches!(&opts.paths, ekabuild_wire::daemon::GcPaths::Specific { paths, .. } if paths.is_empty());
+        let gc_act = if empty {
+            None
+        } else {
+            cx.logger
+                .start_named_activity(
+                    Verbosity::Debug,
+                    "CollectGarbage",
+                    "",
+                    vec![(
+                        "nix.gc.dry_run".to_owned(),
+                        ekabuild_wire::daemon::Field::Int(u64::from(!deleting)),
+                    )],
+                    0,
+                )
+                .await
+        };
+        let progress = Arc::new(gc::LastProgress::default());
+        let progress2 = Arc::clone(&progress);
         let cap = Captured::default();
         let live = log::LiveForward::start(&cap, &cx.logger);
         let cap2 = Arc::clone(&cap);
         let r = blocking(&self.daemon, move |d| {
             log::capture(&cap2, || {
-                let (r, cas) = gc::collect_garbage(d, &settings, opts)?;
+                let (r, cas) = gc::collect_garbage(d, &settings, opts, Some(&progress2))?;
                 if let Some(req) = cas {
                     gc::schedule_compaction(&daemon, req);
                 }
@@ -999,8 +1015,10 @@ impl OpHandler for Session {
             log::send_line(&cx.logger, &line).await;
         }
         if let Some(act) = gc_act {
-            if let Ok(res) = &r {
-                cx.logger.named_result(act, gc_result_metadata(res)).await;
+            if let Ok(res) = &r
+                && let Some(fields) = gc_result_metadata(res, &progress.get(), deleting)
+            {
+                cx.logger.named_result(act, fields).await;
             }
             cx.logger.stop_activity(act).await;
         }
@@ -1471,19 +1489,35 @@ impl OpHandler for Session {
     }
 }
 
-/// Determinate's GC result fields (`nix.gc.deleted_paths`,
-/// `nix.gc.freed_bytes`; `research/upstream/determinate-nix.md` §2.6).
-/// Determinate also streams `nix.gc.alive_paths` and `nix.gc.dead_paths`
-/// while it runs; ekabuildd reports the totals once, at the end.
-fn gc_result_metadata(res: &GcResults) -> Vec<(String, ekabuild_wire::daemon::Field)> {
+/// Determinate's GC progress result (`reportProgress` in
+/// `det:src/libstore/gc.cc`): `nix.gc.alive_paths`, then
+/// `nix.gc.deleted_paths` (the paths deleted) and `nix.gc.freed_bytes`
+/// when deleting, `nix.gc.dead_paths` in a dry run. Determinate sends it
+/// whenever the counters change while it runs; ekabuildd sends the final
+/// counters once, and, as Determinate, nothing when they are all zero.
+fn gc_result_metadata(
+    res: &GcResults,
+    p: &ekabuild_gc::GcProgress,
+    deleting: bool,
+) -> Option<Vec<(String, ekabuild_wire::daemon::Field)>> {
     use ekabuild_wire::daemon::Field;
-    vec![
-        (
-            "nix.gc.deleted_paths".to_owned(),
-            Field::Int(res.paths.len() as u64),
-        ),
-        ("nix.gc.freed_bytes".to_owned(), Field::Int(res.bytes_freed)),
-    ]
+    let dead = if deleting {
+        res.paths.len() as u64
+    } else {
+        p.dead_paths
+    };
+    let freed = res.bytes_freed;
+    if p.alive_paths == 0 && dead == 0 && freed == 0 {
+        return None;
+    }
+    let mut out = vec![("nix.gc.alive_paths".to_owned(), Field::Int(p.alive_paths))];
+    if deleting {
+        out.push(("nix.gc.deleted_paths".to_owned(), Field::Int(dead)));
+        out.push(("nix.gc.freed_bytes".to_owned(), Field::Int(freed)));
+    } else {
+        out.push(("nix.gc.dead_paths".to_owned(), Field::Int(dead)));
+    }
+    Some(out)
 }
 
 /// The wire form of what a substituter knows about a path.

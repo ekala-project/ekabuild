@@ -95,17 +95,30 @@ pub fn copied(from: &str, next: Option<&str>) -> String {
     Value::Object(m).to_string()
 }
 
-/// `build-provenance-tags` (Determinate, `det:src/libstore/include/nix/store/
-/// worker-settings.hh:386-400`) as `key=value` words; a word without `=` is
-/// a key with an empty value.
-pub fn parse_tags(value: &str) -> BTreeMap<String, String> {
-    value
-        .split_whitespace()
-        .map(|w| match w.split_once('=') {
-            Some((k, v)) => (k.to_owned(), v.to_owned()),
-            None => (w.to_owned(), String::new()),
-        })
-        .collect()
+/// `build-provenance-tags` (Determinate's `JSONSetting<StringMap>`,
+/// `det:src/libstore/include/nix/store/worker-settings.hh`,
+/// `det:src/libstore/globals.cc`): a JSON object of strings, e.g.
+/// `{"ci": "1", "team": "core"}`; empty is `{}` (its default). Tag names
+/// must match `^[A-Za-z_][A-Za-z0-9_+-]*$` (`checkProvenanceTagName`,
+/// `det:src/libstore/provenance.cc`).
+pub fn parse_tags(value: &str) -> Result<BTreeMap<String, String>, String> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let tags: BTreeMap<String, String> = serde_json::from_str(value)
+        .map_err(|e| format!("parsing setting 'build-provenance-tags': {e}"))?;
+    for name in tags.keys() {
+        let mut chars = name.chars();
+        let ok = chars
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '+' | '-'));
+        if !ok {
+            return Err(format!("tag name '{name}' is invalid"));
+        }
+    }
+    Ok(tags)
 }
 
 #[cfg(test)]
@@ -131,7 +144,14 @@ mod tests {
     #[test]
     fn build_chain() {
         let next = r#"{"type":"derivation","meta":{"x":1},"next":{"type":"zz-unknown","k":[1]}}"#;
-        let tags = parse_tags("ci=1 team=core flag");
+        let tags = parse_tags(r#"{"ci": "1", "team": "core", "flag": ""}"#).unwrap();
+        assert!(parse_tags("").unwrap().is_empty());
+        assert!(parse_tags("ci=1").is_err());
+        assert_eq!(
+            parse_tags(r#"{"1ci": "x"}"#).unwrap_err(),
+            "tag name '1ci' is invalid"
+        );
+        assert!(parse_tags(r#"{"a_b+c-d": "x"}"#).is_ok());
         let b = build(
             &drv(),
             "out",

@@ -556,6 +556,14 @@ impl GraphState {
                 },
                 Err(_) => Err(ekabuild_core::BuildFailureStatus::MiscFailure),
             };
+            let result = match out.as_ref() {
+                Ok(r) => r.clone(),
+                Err(e) => ekabuild_core::BuildResult::failure(
+                    ekabuild_core::BuildFailureStatus::MiscFailure,
+                    e.to_string(),
+                ),
+            };
+            self.emit(id, &BuildEvent::Outcome(result));
             self.emit(id, &BuildEvent::Finished(status));
         }
         let Some(e) = self.entries.get_mut(&id) else {

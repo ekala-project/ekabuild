@@ -1244,7 +1244,7 @@ async fn builds_record_provenance_and_named_results() {
     let d = Daemon::start(
         &["--force-trusted"],
         "sandbox = false\nexperimental-features = provenance\nhost-name = test-host\n\
-         build-provenance-tags = ci=1 team=core\n",
+         build-provenance-tags = {\"ci\": \"1\", \"team\": \"core\"}\n",
     );
     let det = ekabuild_wire::WorkerVersion::latest().with_features([
         FEATURE_PROVENANCE,
@@ -1315,10 +1315,19 @@ async fn builds_record_provenance_and_named_results() {
     let Field::Json(j) = &named[0][0].1 else {
         panic!("{named:?}")
     };
+    // Determinate's `KeyedBuildResult` JSON (concern 423).
     let j: serde_json::Value = serde_json::from_str(j).unwrap();
-    assert_eq!(j, serde_json::json!({"success": true, "status": "Built"}));
-
     let out = drvs.out(&drv_path, "out");
+    assert_eq!(j["success"], true, "{j}");
+    assert_eq!(j["status"], "Built", "{j}");
+    assert_eq!(j["timesBuilt"], 1, "{j}");
+    assert!(j["startTime"].is_i64() && j["stopTime"].is_i64(), "{j}");
+    assert_eq!(
+        j["path"],
+        serde_json::json!({"drvPath": drv_path.base_name(), "outputs": ["*"]})
+    );
+    assert_eq!(j["builtOutputs"]["out"]["outPath"], out.base_name(), "{j}");
+
     let Response::PathInfo(Some(info)) =
         c.call(&Request::QueryPathInfo(out.clone())).await.unwrap()
     else {

@@ -83,26 +83,161 @@ impl std::fmt::Debug for Builds {
 }
 
 /// `experimental-features` of `s`, as names.
-/// The named fields of Determinate's build result
-/// (`research/upstream/determinate-nix.md` §2.1, §2.4), sent with
-/// `STDERR_RESULT_STRINGLY` on a build's `actBuild` as it ends:
-/// `nix.build.result`, a JSON object with upstream's `BuildResult` JSON
-/// keys `success` and `status` (`nix:src/libstore/build-result.cc`,
-/// `to_json`), and on failure `error.type`, the failure status (the
-/// OpenTelemetry attribute Determinate uses).
+/// The named fields of Determinate's build result (`logBuildResult`,
+/// `det:src/libstore/build-result.cc`), sent with `STDERR_RESULT_STRINGLY`
+/// on a build's `actBuild` as it ends: `nix.build.result`, the
+/// `KeyedBuildResult` as JSON (`build_result_json`, the path being the
+/// derivation with all outputs, as its `reportResult`), and on a failure
+/// other than `NoSubstituters`, `error.type` (the status) and
+/// `error.message` (the message without ANSI escapes, `filterANSIEscapes`).
 pub(crate) fn build_result_metadata(
+    drv: &StorePath,
     status: &Result<ekabuild_core::BuildSuccessStatus, BuildFailureStatus>,
+    result: Option<&ekabuild_core::BuildResult>,
 ) -> Vec<(String, Field)> {
-    let (success, name) = match status {
-        Ok(s) => (true, format!("{s:?}")),
-        Err(f) => (false, format!("{f:?}")),
+    let fallback;
+    let result = match result {
+        Some(r) => r,
+        None => {
+            fallback = match status {
+                Ok(s) => ekabuild_core::BuildResult::success(*s),
+                Err(f) => ekabuild_core::BuildResult::failure(*f, ""),
+            };
+            &fallback
+        }
     };
     let mut out = vec![(
         "nix.build.result".to_owned(),
-        Field::Json(serde_json::json!({ "status": name, "success": success }).to_string()),
+        Field::Json(build_result_json(drv, result).to_string()),
     )];
-    if !success {
-        out.push(("error.type".to_owned(), Field::String(name)));
+    if let ekabuild_core::BuildOutcome::Failure(f) = &result.outcome
+        && f.status != BuildFailureStatus::NoSubstituters
+    {
+        out.push((
+            "error.type".to_owned(),
+            Field::String(format!("{:?}", f.status)),
+        ));
+        out.push((
+            "error.message".to_owned(),
+            Field::String(filter_ansi_escapes(&f.msg)),
+        ));
+    }
+    out
+}
+
+/// Upstream's JSON of a `KeyedBuildResult` for derivation `drv` (all
+/// outputs), as `adl_serializer<KeyedBuildResult>::to_json`
+/// (`det:src/libstore/build-result.cc`): store paths as base names,
+/// realisations as `{outPath, signatures}`, signatures as `{keyName, sig}`.
+/// serde_json's objects sort their keys, as nlohmann's do.
+fn build_result_json(drv: &StorePath, r: &ekabuild_core::BuildResult) -> serde_json::Value {
+    use serde_json::{Value, json};
+    let t = &r.timings;
+    let mut o = serde_json::Map::new();
+    o.insert("timesBuilt".into(), json!(t.times_built));
+    o.insert("startTime".into(), json!(t.start_time));
+    o.insert("stopTime".into(), json!(t.stop_time));
+    if let Some(u) = t.cpu_user {
+        o.insert("cpuUser".into(), json!(u));
+    }
+    if let Some(s) = t.cpu_system {
+        o.insert("cpuSystem".into(), json!(s));
+    }
+    match &r.outcome {
+        ekabuild_core::BuildOutcome::Success(s) => {
+            o.insert("success".into(), json!(true));
+            o.insert("status".into(), json!(format!("{:?}", s.status)));
+            let outputs: serde_json::Map<String, Value> = s
+                .built_outputs
+                .iter()
+                .map(|(name, real)| {
+                    let sigs: Vec<Value> = real
+                        .signatures
+                        .iter()
+                        .map(|sig| {
+                            let text = sig.to_string();
+                            let b64 = text.split_once(':').map_or("", |(_, b)| b).to_owned();
+                            json!({ "keyName": sig.key_name, "sig": b64 })
+                        })
+                        .collect();
+                    (
+                        name.clone(),
+                        json!({ "outPath": real.out_path.base_name(), "signatures": sigs }),
+                    )
+                })
+                .collect();
+            o.insert("builtOutputs".into(), Value::Object(outputs));
+        }
+        ekabuild_core::BuildOutcome::Failure(f) => {
+            o.insert("success".into(), json!(false));
+            o.insert("status".into(), json!(format!("{:?}", f.status)));
+            o.insert("errorMsg".into(), json!(f.msg));
+            o.insert("isNonDeterministic".into(), json!(f.is_non_deterministic));
+        }
+    }
+    o.insert(
+        "path".into(),
+        json!({ "drvPath": drv.base_name(), "outputs": ["*"] }),
+    );
+    Value::Object(o)
+}
+
+/// `filterANSIEscapes(s, true)` (`nix:src/libutil/terminal.cc`, no width
+/// limit): escape sequences (`eatEscape`) and `\r`/`\a` removed, tabs
+/// expanded to the next multiple of 8 columns, counted over the whole
+/// string as upstream. Upstream counts East Asian wide characters as two
+/// columns; here every character is one (tab stops after them differ).
+fn filter_ansi_escapes(s: &str) -> String {
+    let c: Vec<char> = s.chars().collect();
+    let mut out = String::with_capacity(s.len());
+    let mut w = 0usize;
+    let mut i = 0;
+    while i < c.len() {
+        match c[i] {
+            '\x1b' => {
+                i += 1;
+                if i < c.len() && c[i] == '[' {
+                    i += 1;
+                    while i < c.len() && ('\x30'..='\x3f').contains(&c[i]) {
+                        i += 1;
+                    }
+                    while i < c.len() && ('\x20'..='\x2f').contains(&c[i]) {
+                        i += 1;
+                    }
+                    if i < c.len() && ('\x40'..='\x7e').contains(&c[i]) {
+                        i += 1;
+                    }
+                } else if i < c.len() && c[i] == ']' {
+                    i += 1;
+                    while i < c.len() && c[i] != '\x1b' && c[i] != '\x07' {
+                        i += 1;
+                    }
+                    if i < c.len() {
+                        let v = c[i];
+                        i += 1;
+                        if i < c.len() && v == '\x1b' && c[i] == '\\' {
+                            i += 1;
+                        }
+                    }
+                }
+            }
+            '\t' => {
+                loop {
+                    w += 1;
+                    out.push(' ');
+                    if w.is_multiple_of(8) {
+                        break;
+                    }
+                }
+                i += 1;
+            }
+            '\r' | '\x07' => i += 1,
+            ch => {
+                w += 1;
+                out.push(ch);
+                i += 1;
+            }
+        }
     }
     out
 }
@@ -1571,6 +1706,8 @@ struct Activities<'a> {
     builds_act: ActivityId,
     copies_act: ActivityId,
     builds: BTreeMap<StorePath, BuildAct>,
+    /// Each build's whole result, until its `Finished` (concern 423).
+    outcomes: BTreeMap<StorePath, ekabuild_core::BuildResult>,
     waiting: HashMap<StorePath, ActivityId>,
     /// Builds that count as expected (seen waiting or running, not
     /// finished), and those running.
@@ -1611,6 +1748,7 @@ impl<'a> Activities<'a> {
             builds_act: builds,
             copies_act: copies,
             builds: BTreeMap::new(),
+            outcomes: BTreeMap::new(),
             waiting: HashMap::new(),
             pending: BTreeSet::new(),
             running: BTreeSet::new(),
@@ -1717,13 +1855,17 @@ impl<'a> Activities<'a> {
         if let Some(b) = self.builds.get_mut(drv) {
             b.parser.finish(&mut lines);
         }
+        if self.builds.get(drv).is_none_or(|b| b.id == 0) {
+            self.outcomes.remove(drv);
+        }
         self.lines(drv, lines).await;
         if let Some(b) = self.builds.get(drv)
             && b.id != 0
         {
             // Determinate's `nix.build.result` (stringly-results only).
+            let outcome = self.outcomes.remove(drv);
             self.logger
-                .named_result(b.id, build_result_metadata(&status))
+                .named_result(b.id, build_result_metadata(drv, &status, outcome.as_ref()))
                 .await;
         }
         if let Some(b) = self.builds.remove(drv) {
@@ -1823,6 +1965,9 @@ impl<'a> Activities<'a> {
                     self.build_counts.running += 1;
                 }
                 self.update_progress().await;
+            }
+            BuildEvent::Outcome(r) => {
+                self.outcomes.insert(drv, r);
             }
             BuildEvent::Finished(status) => self.build_finished(&drv, status).await,
             BuildEvent::Log(data) => {
@@ -2466,6 +2611,56 @@ mod tests {
         assert_eq!(
             request_priority(Paths, &[], n, true, false),
             Priority::Interactive
+        );
+    }
+}
+
+#[cfg(test)]
+mod determinate_result_tests {
+    use super::*;
+
+    #[test]
+    fn filters_escapes_like_upstream() {
+        assert_eq!(
+            filter_ansi_escapes("a\x1b[35;1mb\x1b[0m\tc\r\x07"),
+            "ab      c"
+        );
+        // A lone ESC eats nothing else; an OSC ends at BEL or ESC \\.
+        assert_eq!(filter_ansi_escapes("\x1bx"), "x");
+        assert_eq!(filter_ansi_escapes("\x1b]8;;u\x07t\x1b]8;;\x1b\\e"), "te");
+        // Tab stops count over the whole string.
+        assert_eq!(filter_ansi_escapes("ab\ncd\te"), "ab\ncd   e");
+    }
+
+    #[test]
+    fn keyed_build_result_json_as_determinate() {
+        let drv = StorePath::from_base_name("7rjj86a15146cq1d9aqcjhb3xfbyy0lc-x.drv").unwrap();
+        let out = StorePath::from_base_name("8rjj86a15146cq1d9aqcjhb3xfbyy0lc-x").unwrap();
+        let sig = ekabuild_core::Signature::parse("k1:YWJj").unwrap();
+        let mut r = ekabuild_core::BuildResult::success(ekabuild_core::BuildSuccessStatus::Built);
+        if let ekabuild_core::BuildOutcome::Success(s) = &mut r.outcome {
+            let mut real = ekabuild_core::UnkeyedRealisation::new(out);
+            real.signatures.insert(sig);
+            s.built_outputs.insert("out".into(), real);
+        }
+        r.timings.times_built = 1;
+        r.timings.cpu_user = Some(5);
+        assert_eq!(
+            build_result_json(&drv, &r).to_string(),
+            r#"{"builtOutputs":{"out":{"outPath":"8rjj86a15146cq1d9aqcjhb3xfbyy0lc-x","signatures":[{"keyName":"k1","sig":"YWJj"}]}},"cpuUser":5,"path":{"drvPath":"7rjj86a15146cq1d9aqcjhb3xfbyy0lc-x.drv","outputs":["*"]},"startTime":0,"status":"Built","stopTime":0,"success":true,"timesBuilt":1}"#
+        );
+        let f = ekabuild_core::BuildResult::failure(
+            BuildFailureStatus::PermanentFailure,
+            "builder for '\x1b[35;1mx\x1b[0m' failed",
+        );
+        let m = build_result_metadata(&drv, &Err(BuildFailureStatus::PermanentFailure), Some(&f));
+        let names: Vec<&str> = m.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(names, ["nix.build.result", "error.type", "error.message"]);
+        assert_eq!(m[2].1, Field::String("builder for 'x' failed".into()));
+        let n = ekabuild_core::BuildResult::failure(BuildFailureStatus::NoSubstituters, "none");
+        assert_eq!(
+            build_result_metadata(&drv, &Err(BuildFailureStatus::NoSubstituters), Some(&n)).len(),
+            1
         );
     }
 }

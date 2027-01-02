@@ -276,17 +276,21 @@ Nix reads the same feature set as from upstream's daemon and sees no change at a
   from `AddToStore`/`AddToStoreNar`/`AddMultipleToStore`, sent with every path info, kept by
   `nix copy` to the daemon, served as a `Provenance:` narinfo line by the HTTP cache and
   published by `ekabuild push`. Local builds record a `build` record (`host-name`,
-  `build-provenance-tags`) whose `next` is the derivation's provenance; substitutions from a
-  binary cache record `copied{from}` around the narinfo's (concerns 420, 421).
+  `build-provenance-tags`, a JSON object of strings as Determinate's, e.g.
+  `build-provenance-tags = {"ci": "1"}`) whose `next` is the derivation's provenance;
+  substitutions from a binary cache record `copied{from}` around the narinfo's (concerns 420,
+  421, 424).
 - **`versionedAddToStoreMultiple`:** `AddMultipleToStore`'s path infos at the negotiated
   version, so provenance survives `nix copy` (concern 421).
 - **`open-telemetry`:** the client's W3C `traceparent` (once per session, once per
   operation) is read and logged as `trace_id`/`parent_span_id` on the daemon's per-operation
   `tracing` span (`EKABUILD_LOG=ekabuild_wire=debug`); there is no exporter (concern 422).
 - **`named-activities` / `stringly-results`:** `STDERR_START_ACTIVITY_STRINGLY` and
-  `STDERR_RESULT_STRINGLY` with JSON fields (tag 2): `nix.build.result` (and `error.type`)
-  as each build ends, and a `nix.gc` activity with `nix.gc.deleted_paths`/`freed_bytes`
-  (concern 423).
+  `STDERR_RESULT_STRINGLY` with JSON fields (tag 2): `nix.build.result` (the
+  `KeyedBuildResult` JSON, with `error.type` and `error.message` on a failure) as each build
+  ends, and Determinate's `CollectGarbage` activity (level Debug, `nix.gc.dry_run`) with
+  `nix.gc.alive_paths`, `deleted_paths` or `dead_paths`, and `freed_bytes`; checked against
+  Determinate's source (concerns 423, 424).
 
 ### Coexistence and deployment
 

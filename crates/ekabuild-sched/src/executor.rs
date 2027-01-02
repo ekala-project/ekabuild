@@ -346,6 +346,9 @@ pub enum BuildEvent {
     /// build as done or failed (`derivation-building-goal.cc`, `init`).
     /// Not sent for a cancelled build.
     Finished(Result<BuildSuccessStatus, BuildFailureStatus>),
+    /// The node's whole result, sent just before [`BuildEvent::Finished`]
+    /// (Determinate's `nix.build.result`, concern 423).
+    Outcome(ekabuild_core::BuildResult),
     /// The build's peak memory in bytes (its cgroup's `memory.peak`), sent
     /// by the local executor when the builder is gone. The scheduler keeps
     /// it for the build history (Decision 42 (e)) and does not forward it
