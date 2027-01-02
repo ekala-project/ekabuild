@@ -92,7 +92,10 @@ pub use executor::{
 };
 pub use locks::{PathLockGuard, PathLocks};
 pub use place::{ExecutorSet, MachineSpec, PlaceConfig, Remotes, StagingPlan};
-pub use pool::{Grant, Priority, Share, SlotLatch, Ticket, TokenPool};
+pub use pool::{
+    DEFAULT_MEMORY_RECHECK, Grant, MemoryGate, MemoryProbe, Priority, Share, SlotLatch, Ticket,
+    TokenPool,
+};
 pub use store::{
     Clock, RootHold, StoreResult, StoreView, SubstFailure, SubstOutcome, Substitute, SystemClock,
 };
@@ -414,6 +417,14 @@ impl Scheduler {
     /// The local executor's pool (Decision 22's daemon-wide pool).
     pub fn pool(&self) -> &TokenPool {
         self.inner.executors.local().pool()
+    }
+
+    /// The scheduler's path locks, which build goals hold on their
+    /// outputs: an add a client asks for takes them too, so it waits for a
+    /// build producing the same path (upstream: one `<path>.lock` for both,
+    /// concern 165).
+    pub fn path_locks(&self) -> PathLocks {
+        PathLocks::new(Arc::clone(&self.inner.locks))
     }
 
     /// The executors builds are placed on.

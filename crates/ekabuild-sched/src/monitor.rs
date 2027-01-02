@@ -30,6 +30,9 @@ pub(crate) struct Tail {
     current: Vec<u8>,
     pos: usize,
     pending_cr: bool,
+    /// Not log: the run's [`BuildEvent::MemoryPeak`], kept here because
+    /// the tail is what a monitored run leaves behind.
+    pub(crate) memory_peak: Option<u64>,
 }
 
 impl Tail {
@@ -175,6 +178,10 @@ async fn supervise(
             out = &mut fut => {
                 // Forward what the executor sent before it finished.
                 while let Ok(ev) = rx.try_recv() {
+                    if let BuildEvent::MemoryPeak(m) = ev {
+                        tail.memory_peak = Some(m);
+                        continue;
+                    }
                     if let BuildEvent::Log(b) = &ev {
                         tail.push(b, p.log_lines);
                     }
@@ -187,6 +194,10 @@ async fn supervise(
                     events_open = false;
                     continue;
                 };
+                if let BuildEvent::MemoryPeak(m) = ev {
+                    tail.memory_peak = Some(m);
+                    continue;
+                }
                 if let BuildEvent::Log(b) = &ev {
                     last_output = Instant::now();
                     log_size += b.len() as u64;

@@ -138,8 +138,8 @@ async fn roots_actions_and_errors() {
     assert_eq!(
         e.msg,
         format!(
-            "Cannot delete path '{}' since it is still alive. To find out why, use: nix-store \
-             --query --roots and nix-store --query --referrers",
+            "Cannot delete path '\x1b[35;1m{}\x1b[0m' since it is still alive. To find out \
+             why, use: nix-store --query --roots and nix-store --query --referrers",
             d.store_dir.display(&a)
         )
     );
@@ -1242,4 +1242,115 @@ async fn retention_unsubstitutable_follows_the_cold_tier() {
         panic!()
     };
     assert_eq!(back.len(), dead.len(), "{back:?}");
+}
+
+/// Determinate's `CollectGarbage` activity (concern 423, as
+/// `det:src/libstore/gc.cc`): level Debug, `nix.gc.dry_run` at its start,
+/// and the progress result (`alive_paths`, `deleted_paths`, `freed_bytes`
+/// when deleting). None for an empty `DeleteSpecific`, or for a client
+/// without the features.
+#[tokio::test(flavor = "multi_thread")]
+async fn gc_named_activity_as_determinate() {
+    use ekabuild_wire::daemon::{Field, StderrMessage, Verbosity};
+    use ekabuild_wire::version::{FEATURE_NAMED_ACTIVITIES, FEATURE_STRINGLY_RESULTS};
+    let d = Daemon::start(&["--force-trusted"], "");
+    let det =
+        WorkerVersion::latest().with_features([FEATURE_NAMED_ACTIVITIES, FEATURE_STRINGLY_RESULTS]);
+    // One dead path, added on a connection that is gone (no temp root).
+    {
+        let mut a = d.connect().await;
+        let nar = file_nar(b"dead\n", false);
+        a.call_framed(&nar_req(info_for(input_addressed("dead"), &nar)), &nar)
+            .await
+            .unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut c = d.connect_with(&det).await;
+
+    async fn run(c: &mut Client, req: &Request) -> Vec<StderrMessage> {
+        c.send(req).await;
+        let (msgs, err) = c.messages().await;
+        assert!(err.is_none(), "{err:?}");
+        let r = Response::read(
+            req.op(),
+            &c.ctx,
+            &mut c.r,
+            ekabuild_wire::aio::ReadLimits::default(),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(r, Response::Gc(_)), "{r:?}");
+        msgs
+    }
+
+    let msgs = run(&mut c, &gc(GcAction::DeleteDead, None, u64::MAX)).await;
+    let start = msgs
+        .iter()
+        .find_map(|m| match m {
+            StderrMessage::StartActivityStringly {
+                level,
+                name,
+                text,
+                metadata,
+                ..
+            } => Some((*level, name.clone(), text.clone(), metadata.clone())),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no named activity: {msgs:?}"));
+    assert_eq!(
+        start,
+        (
+            Verbosity::Debug,
+            "CollectGarbage".to_owned(),
+            String::new(),
+            vec![("nix.gc.dry_run".to_owned(), Field::Int(0))]
+        )
+    );
+    let result: Vec<_> = msgs
+        .iter()
+        .filter_map(|m| match m {
+            StderrMessage::ResultStringly { metadata, .. } => Some(metadata.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(result.len(), 1, "{msgs:?}");
+    let keys: Vec<&str> = result[0].iter().map(|(k, _)| k.as_str()).collect();
+    assert_eq!(
+        keys,
+        [
+            "nix.gc.alive_paths",
+            "nix.gc.deleted_paths",
+            "nix.gc.freed_bytes"
+        ]
+    );
+    assert!(
+        matches!(result[0][1].1, Field::Int(n) if n >= 1),
+        "{result:?}"
+    );
+
+    // A dry run reports `dead_paths`; an empty DeleteSpecific nothing.
+    let msgs = run(&mut c, &gc(GcAction::ReturnDead, None, u64::MAX)).await;
+    assert!(
+        msgs.iter().any(|m| matches!(m,
+        StderrMessage::StartActivityStringly { metadata, .. }
+            if metadata == &[("nix.gc.dry_run".to_owned(), Field::Int(1))])),
+        "{msgs:?}"
+    );
+    let msgs = run(&mut c, &gc(GcAction::DeleteSpecific, Some(&[]), u64::MAX)).await;
+    assert!(
+        !msgs
+            .iter()
+            .any(|m| matches!(m, StderrMessage::StartActivityStringly { .. })),
+        "{msgs:?}"
+    );
+
+    // A stock client sees no named activity.
+    let mut plain = d.connect().await;
+    let msgs = run(&mut plain, &gc(GcAction::ReturnDead, None, u64::MAX)).await;
+    assert!(
+        !msgs
+            .iter()
+            .any(|m| matches!(m, StderrMessage::StartActivityStringly { .. })),
+        "{msgs:?}"
+    );
 }

@@ -476,15 +476,19 @@ pub(crate) fn check_ingested(
     let nar = ing.nar();
     if nar.hash != i.nar_hash {
         return Err(OpError::new(format!(
-            "hash mismatch importing path '{p}';\n  specified: {}\n  got:       {}",
-            i.nar_hash.to_string_as(HashFormat::Sri, true),
-            nar.hash.to_string_as(HashFormat::Sri, true)
+            // Every argument in magenta, as upstream's `HintFmt` (concern 274).
+            "hash mismatch importing path '{}';\n  specified: {}\n  got:       {}",
+            ekabuild_wire::daemon::magenta(&p),
+            ekabuild_wire::daemon::magenta(i.nar_hash.to_string_as(HashFormat::Sri, true)),
+            ekabuild_wire::daemon::magenta(nar.hash.to_string_as(HashFormat::Sri, true))
         )));
     }
     if nar.size != i.nar_size {
         return Err(OpError::new(format!(
-            "size mismatch importing path '{p}';\n  specified: {}\n  got:       {}",
-            i.nar_size, nar.size
+            "size mismatch importing path '{}';\n  specified: {}\n  got:       {}",
+            ekabuild_wire::daemon::magenta(&p),
+            ekabuild_wire::daemon::magenta(i.nar_size),
+            ekabuild_wire::daemon::magenta(nar.size)
         )));
     }
     if let Some(ca) = &i.ca {
@@ -531,9 +535,10 @@ pub(crate) fn check_ca_of(
         };
     if actual != ca.hash {
         return Err(OpError::new(format!(
-            "ca hash mismatch importing path '{p}';\n  specified: {}\n  got:       {}",
-            ca.hash.to_string_as(HashFormat::Nix32, true),
-            actual.to_string_as(HashFormat::Nix32, true)
+            "ca hash mismatch importing path '{}';\n  specified: {}\n  got:       {}",
+            ekabuild_wire::daemon::magenta(&p),
+            ekabuild_wire::daemon::magenta(ca.hash.to_string_as(HashFormat::Nix32, true)),
+            ekabuild_wire::daemon::magenta(actual.to_string_as(HashFormat::Nix32, true))
         )));
     }
     // `LocalStore::addValidPath` (`nix:src/libstore/local-store.cc`): the
@@ -579,10 +584,28 @@ pub(crate) fn prepare_add_unchecked(
     roots: &TempRootSession,
     info: &ValidPathInfo,
 ) -> Result<Prepared, OpError> {
+    prepare_locked(daemon, roots, info, Daemon::path_lock)
+}
+
+/// [`prepare_add_unchecked`] for an add a client asked for: also the
+/// scheduler's lock, so it waits for a build of the same path
+/// ([`Daemon::add_path_lock`], concern 165).
+pub(crate) fn prepare_client_add(
+    daemon: &Daemon,
+    roots: &TempRootSession,
+    info: &ValidPathInfo,
+) -> Result<Prepared, OpError> {
+    prepare_locked(daemon, roots, info, Daemon::add_path_lock)
+}
+
+fn prepare_locked(
+    daemon: &Daemon,
+    roots: &TempRootSession,
+    info: &ValidPathInfo,
+    lock: impl FnOnce(&Daemon, &StorePath) -> crate::state::PathGuard,
+) -> Result<Prepared, OpError> {
     roots.add(&info.path);
-    let guard = daemon
-        .path_lock(&info.path)
-        .with_lock_file(&daemon.store_dir_path);
+    let guard = lock(daemon, &info.path).with_lock_file(&daemon.store_dir_path);
     if daemon.is_valid(&info.path)? {
         return Ok(Prepared::Valid);
     }
@@ -626,7 +649,7 @@ pub(crate) fn add_nar_with_info(
     reader: impl Read,
     optimise: bool,
 ) -> Result<(), OpError> {
-    let Prepared::Go(guard) = prepare_add(daemon, roots, &info)? else {
+    let Prepared::Go(guard) = prepare_client_add(daemon, roots, &info)? else {
         return Ok(());
     };
     let ing = daemon
@@ -637,6 +660,10 @@ pub(crate) fn add_nar_with_info(
         )
         .map_err(|e| store_err(daemon, &info.path, e))?;
     check_ingested(daemon, &ing, &info)?;
+    // References after the NAR, as upstream: `addToStore` checks the
+    // hash and size while reading, and an invalid reference fails only at
+    // `registerValidPaths` (`nix:src/libstore/local-store.cc`, concern 275).
+    check_references(daemon, &info)?;
     finish_add(daemon, &info, ing, optimise)?;
     drop(guard);
     Ok(())
@@ -658,7 +685,7 @@ pub(crate) fn add_nar_repair(
     roots.add(&info.path);
     {
         let _guard = daemon
-            .path_lock(&info.path)
+            .add_path_lock(&info.path)
             .with_lock_file(&daemon.store_dir_path);
         if daemon.is_valid(&info.path)? {
             daemon.check_writable()?;
@@ -792,11 +819,12 @@ impl AddBatch {
         if self.names.contains(&info.path) {
             return Ok(());
         }
-        let guard = match daemon.try_path_lock(&info.path) {
+        // A client's add: the scheduler's lock too (concern 165).
+        let guard = match daemon.try_add_path_lock(&info.path) {
             Some(g) => g,
             None => {
                 self.commit(daemon)?;
-                daemon.path_lock(&info.path)
+                daemon.add_path_lock(&info.path)
             }
         }
         .with_lock_file(&daemon.store_dir_path);
@@ -805,11 +833,6 @@ impl AddBatch {
         }
         daemon.check_writable()?;
         crate::autogc::auto_gc_sync(daemon);
-        for r in &info.info.references {
-            if *r != info.path && !self.names.contains(r) && !daemon.is_valid(r)? {
-                return Err(daemon.invalid_path(r));
-            }
-        }
         let ing = daemon
             .store
             .ingest_nar(
@@ -818,6 +841,13 @@ impl AddBatch {
             )
             .map_err(|e| store_err(daemon, &info.path, e))?;
         check_ingested(daemon, &ing, &info)?;
+        // References after the NAR's hash and size, as upstream's
+        // per-path `addToStore` (concern 275).
+        for r in &info.info.references {
+            if *r != info.path && !self.names.contains(r) && !daemon.is_valid(r)? {
+                return Err(daemon.invalid_path(r));
+            }
+        }
         let (drv_outputs, text) = drv_outputs_pending(daemon, &info.path, ing.root(), &self.drvs)?;
         if info.path.is_derivation() {
             self.drvs.insert(info.path.clone(), text);
@@ -966,7 +996,7 @@ pub(crate) fn add_dump(
     let (info, ing, drv_text) = ingest_dump(daemon, reader, dump, method, algo, name, references)?;
     roots.add(&info.path);
     let _guard = daemon
-        .path_lock(&info.path)
+        .add_path_lock(&info.path)
         .with_lock_file(&daemon.store_dir_path);
     if daemon.is_valid(&info.path)?
         && let Some(rec) = daemon.valid_record(&info.path)?
@@ -1000,7 +1030,7 @@ pub(crate) fn add_dump_repair(
         ingest_dump(daemon, &mut spooled, dump, method, algo, name, references)?;
     roots.add(&info.path);
     let _guard = daemon
-        .path_lock(&info.path)
+        .add_path_lock(&info.path)
         .with_lock_file(&daemon.store_dir_path);
     if !daemon.is_valid(&info.path)? {
         return register_dump(daemon, info, ing, optimise, drv_text);
@@ -1201,7 +1231,7 @@ pub(crate) fn add_tree(
         return Ok(TreeAdded::Valid(v));
     }
     let _guard = daemon
-        .path_lock(&info.path)
+        .add_path_lock(&info.path)
         .with_lock_file(&daemon.store_dir_path);
     if let Some(v) = valid(&info)? {
         return Ok(TreeAdded::Valid(v));
@@ -1523,9 +1553,9 @@ fn store_err(daemon: &Daemon, path: &StorePath, e: StoreError) -> OpError {
             expected, actual, ..
         } => OpError::new(format!(
             "hash mismatch importing path '{}';\n  specified: {}\n  got:       {}",
-            daemon.print(path),
-            expected.hash.to_string_as(HashFormat::Sri, true),
-            actual.hash.to_string_as(HashFormat::Sri, true)
+            ekabuild_wire::daemon::magenta(daemon.print(path)),
+            ekabuild_wire::daemon::magenta(expected.hash.to_string_as(HashFormat::Sri, true)),
+            ekabuild_wire::daemon::magenta(actual.hash.to_string_as(HashFormat::Sri, true))
         )),
         e => OpError::new(format!("while adding '{}': {e}", daemon.print(path))),
     }

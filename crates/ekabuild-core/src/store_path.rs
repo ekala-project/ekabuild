@@ -189,8 +189,10 @@ impl StoreDir {
 /// Error computing a store path (`makeFixedOutputPath` and friends).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum MakeStorePathError {
+    /// The name in magenta, as upstream's `HintFmt` bakes it into the
+    /// message (`nix:src/libstore/store-dir-config.cc`, concern 274).
     #[error(
-        "fixed output derivation '{0}' is not allowed to refer to other store paths.\nYou may need to use the 'unsafeDiscardReferences' derivation attribute, see the manual for more details."
+        "fixed output derivation '\x1b[35;1m{0}\x1b[0m' is not allowed to refer to other store paths.\nYou may need to use the 'unsafeDiscardReferences' derivation attribute, see the manual for more details."
     )]
     ReferencesNotAllowed(String),
     #[error("Git file ingestion must use SHA-1 or SHA-256 hash, but instead using: {0}")]

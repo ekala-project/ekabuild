@@ -61,27 +61,6 @@ concern = 273
 reason = "upstream's GC also frees what failed adds and builds left in the store dir"
 backend = "ekabuild"
 
-# With both a wrong NAR hash and a reference that is not valid, upstream
-# reports the hash mismatch (it hashes the NAR first); ekabuildd reports the
-# reference (class N).
-[[divergence]]
-op = "AddToStoreNar"
-field = "error.msg"
-concern = 275
-reason = "which check wins: upstream's hash mismatch vs ekabuildd's invalid reference"
-backend = "ekabuild"
-reference_contains = "hash mismatch importing path"
-candidate_contains = "is not valid"
-
-[[divergence]]
-op = "AddMultipleToStore"
-field = "error.msg"
-concern = 275
-reason = "which check wins: upstream's hash mismatch vs ekabuildd's invalid reference"
-backend = "ekabuild"
-reference_contains = "hash mismatch importing path"
-candidate_contains = "is not valid"
-
 # DeleteSpecific of a path in use by another process: upstream silently
 # skips it, ekabuildd (as Determinate Nix) reports it as still alive.
 [[divergence]]
@@ -101,15 +80,3 @@ backend = "ekabuild"
 reference_contains = "last"
 candidate_contains = "error"
 
-# actOptimiseStore starts at level Info; upstream's short Activity
-# constructor uses lvlError (`Activity act(*logger, actOptimiseStore)`,
-# nix:src/libstore/optimise-store.cc). Open: fix in
-# crates/ekabuildd/src/optimise.rs, then drop this entry.
-[[divergence]]
-op = "OptimiseStore"
-field = "stderr.activities"
-concern = 391
-reason = "actOptimiseStore's start level: Info instead of upstream's Error"
-backend = "ekabuild"
-reference_contains = "type=106 level=Error"
-candidate_contains = "type=106 level=Info"

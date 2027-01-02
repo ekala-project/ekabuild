@@ -19,9 +19,14 @@
 //!   seconds per input byte of recent runs, times the job's input
 //!   closure bytes) once enough runs have sizes. Otherwise none: the
 //!   caller uses `default_est`.
-//! - The store keeps the rows (`ekabuild-store/src/history.rs`, migration
-//!   v6); [`HistoryBook`] is the same thing in memory, for tests and the
-//!   placement simulator.
+//! - **Peak memory** ([`memory_estimate`], Decision 42 (e), concern 227):
+//!   every run also records its build cgroup's `memory.peak` (0 when
+//!   unknown); the estimate is the largest known peak of the newest runs
+//!   at the most specific key that has any. Memory admission
+//!   (`build-memory-admission`) and reservations on remote builders use it.
+//! - The store keeps the rows (`ekabuild-store/src/history.rs`, migrations
+//!   v6 and v9); [`HistoryBook`] is the same thing in memory, for tests and
+//!   the placement simulator.
 
 use std::collections::VecDeque;
 
@@ -96,11 +101,14 @@ impl HistoryKey {
     }
 }
 
-/// One past run: normalised seconds, and the executor it ran on.
+/// One past run: normalised seconds, the executor it ran on, and its peak
+/// memory.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PastRun {
     pub norm: f64,
     pub machine: String,
+    /// Peak memory, bytes (0: unknown).
+    pub peak_mem: u64,
 }
 
 impl PastRun {
@@ -108,7 +116,14 @@ impl PastRun {
         Self {
             norm,
             machine: machine.into(),
+            peak_mem: 0,
         }
+    }
+
+    /// With the run's peak memory (bytes, 0: unknown).
+    pub fn with_peak(mut self, peak_mem: u64) -> Self {
+        self.peak_mem = peak_mem;
+        self
     }
 }
 
@@ -239,6 +254,26 @@ pub fn estimate(rows: &HistoryRows, input_bytes: u64) -> Option<Estimate> {
     })
 }
 
+/// The estimated peak memory of a job with `rows` of history, bytes: the
+/// largest known `memory.peak` among the newest runs at the most specific
+/// key (derivation, family, pname) that has one. A peak is a safety
+/// bound, so the largest rather than the median; `None` if no run has one.
+pub fn memory_estimate(rows: &HistoryRows) -> Option<u64> {
+    [
+        (&rows.drv, DRV_RUNS),
+        (&rows.family, FAMILY_RUNS),
+        (&rows.pname, PNAME_RUNS),
+    ]
+    .into_iter()
+    .find_map(|(runs, keep)| {
+        runs.iter()
+            .take(keep)
+            .map(|r| r.peak_mem)
+            .filter(|&m| m > 0)
+            .max()
+    })
+}
+
 /// A finished build, as recorded into the history.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BuildRecord {
@@ -255,6 +290,8 @@ pub struct BuildRecord {
     /// persisted so a restart keeps them.
     pub speed: f64,
     pub speed_samples: u32,
+    /// The build cgroup's `memory.peak`, bytes (0: unknown).
+    pub peak_mem: u64,
 }
 
 /// The build history in memory, bounded like the store's: tests and
@@ -288,7 +325,7 @@ impl HistoryBook {
         let mut rows = HistoryRows::default();
         for r in self.runs.iter().rev() {
             if r.key.system == key.system {
-                let run = || PastRun::new(r.norm, r.machine.clone());
+                let run = || PastRun::new(r.norm, r.machine.clone()).with_peak(r.peak_mem);
                 if r.key.drv == key.drv && rows.drv.len() < DRV_RUNS {
                     rows.drv.push(run());
                 }
@@ -339,6 +376,7 @@ mod tests {
             input_bytes: bytes,
             speed: 1.0,
             speed_samples: 0,
+            peak_mem: 0,
         }
     }
 
@@ -444,5 +482,29 @@ mod tests {
         let e = estimate(&rows, 0).unwrap();
         assert_eq!(e.secs, MIN_EST);
         assert_eq!(e.duration(), std::time::Duration::from_secs_f64(MIN_EST));
+    }
+
+    /// Decision 42 (e): the largest known peak at the most specific key
+    /// that has one; unknown peaks (0) are skipped.
+    #[test]
+    fn memory_estimate_takes_the_largest_peak_at_the_closest_key() {
+        let mut b = HistoryBook::default();
+        let k = HistoryKey::new("aaa", "gcc-13.2.0", "x86_64-linux");
+        assert_eq!(memory_estimate(&b.rows(&k)), None);
+        let with = |drv: &str, name: &str, peak: u64| BuildRecord {
+            peak_mem: peak,
+            ..rec(drv, name, 10.0, 0)
+        };
+        b.record(with("zzz", "gcc-12.3.0", 9 << 30));
+        assert_eq!(memory_estimate(&b.rows(&k)), Some(9 << 30));
+        b.record(with("yyy", "gcc-13.1.0", 4 << 30));
+        b.record(with("xxx", "gcc-13.1.1", 5 << 30));
+        assert_eq!(memory_estimate(&b.rows(&k)), Some(5 << 30));
+        // A run of the derivation itself without a known peak does not
+        // count; one with a peak wins over the family.
+        b.record(with("aaa", "gcc-13.2.0", 0));
+        assert_eq!(memory_estimate(&b.rows(&k)), Some(5 << 30));
+        b.record(with("aaa", "gcc-13.2.0", 2 << 30));
+        assert_eq!(memory_estimate(&b.rows(&k)), Some(2 << 30));
     }
 }

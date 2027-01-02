@@ -470,6 +470,9 @@ impl Drop for RunGuard {
 /// were all valid at home.
 pub type HookRun = (StorePath, Vec<StorePath>, bool);
 
+/// A run's name and the `peak_mem` estimate its job carried.
+pub type JobPeak = (String, Option<u64>);
+
 #[derive(Debug)]
 pub struct FakeExecutor {
     pub pool: TokenPool,
@@ -486,6 +489,10 @@ pub struct FakeExecutor {
     /// [`Executor::after_remotes`] for every job (an `external-builders`
     /// local executor).
     pub after_remotes: AtomicBool,
+    /// A peak memory to report (`BuildEvent::MemoryPeak`), by name.
+    pub peaks: Mutex<HashMap<String, u64>>,
+    /// Each run's name and the `peak_mem` estimate its job carried.
+    pub job_peaks: Arc<Mutex<Vec<JobPeak>>>,
 }
 
 impl FakeExecutor {
@@ -501,6 +508,8 @@ impl FakeExecutor {
             hook: Mutex::new(None),
             hook_runs: Arc::default(),
             after_remotes: AtomicBool::new(false),
+            peaks: Mutex::new(HashMap::new()),
+            job_peaks: Arc::default(),
         })
     }
 
@@ -562,6 +571,8 @@ impl Executor for FakeExecutor {
             *n += 1;
             *n - 1
         };
+        let peak_mem = self.peaks.lock().get(&name).copied();
+        self.job_peaks.lock().push((name.clone(), job.peak_mem));
         let n = stats.running.fetch_add(1, Ordering::SeqCst) + 1;
         stats.peak.fetch_max(n, Ordering::SeqCst);
         stats.cores.lock().push((name.clone(), grant.cores()));
@@ -612,6 +623,9 @@ impl Executor for FakeExecutor {
                         events.log(format!("{l}\n"));
                     }
                     tokio::time::sleep(d).await;
+                    if let Some(p) = peak_mem {
+                        events.send(BuildEvent::MemoryPeak(p));
+                    }
                     RunOutcome::Registered(register(), timings)
                 }
                 Behaviour::Fail(d, lines) => {

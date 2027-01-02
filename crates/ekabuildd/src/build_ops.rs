@@ -83,26 +83,161 @@ impl std::fmt::Debug for Builds {
 }
 
 /// `experimental-features` of `s`, as names.
-/// The named fields of Determinate's build result
-/// (`research/upstream/determinate-nix.md` §2.1, §2.4), sent with
-/// `STDERR_RESULT_STRINGLY` on a build's `actBuild` as it ends:
-/// `nix.build.result`, a JSON object with upstream's `BuildResult` JSON
-/// keys `success` and `status` (`nix:src/libstore/build-result.cc`,
-/// `to_json`), and on failure `error.type`, the failure status (the
-/// OpenTelemetry attribute Determinate uses).
+/// The named fields of Determinate's build result (`logBuildResult`,
+/// `det:src/libstore/build-result.cc`), sent with `STDERR_RESULT_STRINGLY`
+/// on a build's `actBuild` as it ends: `nix.build.result`, the
+/// `KeyedBuildResult` as JSON (`build_result_json`, the path being the
+/// derivation with all outputs, as its `reportResult`), and on a failure
+/// other than `NoSubstituters`, `error.type` (the status) and
+/// `error.message` (the message without ANSI escapes, `filterANSIEscapes`).
 pub(crate) fn build_result_metadata(
+    drv: &StorePath,
     status: &Result<ekabuild_core::BuildSuccessStatus, BuildFailureStatus>,
+    result: Option<&ekabuild_core::BuildResult>,
 ) -> Vec<(String, Field)> {
-    let (success, name) = match status {
-        Ok(s) => (true, format!("{s:?}")),
-        Err(f) => (false, format!("{f:?}")),
+    let fallback;
+    let result = match result {
+        Some(r) => r,
+        None => {
+            fallback = match status {
+                Ok(s) => ekabuild_core::BuildResult::success(*s),
+                Err(f) => ekabuild_core::BuildResult::failure(*f, ""),
+            };
+            &fallback
+        }
     };
     let mut out = vec![(
         "nix.build.result".to_owned(),
-        Field::Json(serde_json::json!({ "status": name, "success": success }).to_string()),
+        Field::Json(build_result_json(drv, result).to_string()),
     )];
-    if !success {
-        out.push(("error.type".to_owned(), Field::String(name)));
+    if let ekabuild_core::BuildOutcome::Failure(f) = &result.outcome
+        && f.status != BuildFailureStatus::NoSubstituters
+    {
+        out.push((
+            "error.type".to_owned(),
+            Field::String(format!("{:?}", f.status)),
+        ));
+        out.push((
+            "error.message".to_owned(),
+            Field::String(filter_ansi_escapes(&f.msg)),
+        ));
+    }
+    out
+}
+
+/// Upstream's JSON of a `KeyedBuildResult` for derivation `drv` (all
+/// outputs), as `adl_serializer<KeyedBuildResult>::to_json`
+/// (`det:src/libstore/build-result.cc`): store paths as base names,
+/// realisations as `{outPath, signatures}`, signatures as `{keyName, sig}`.
+/// serde_json's objects sort their keys, as nlohmann's do.
+fn build_result_json(drv: &StorePath, r: &ekabuild_core::BuildResult) -> serde_json::Value {
+    use serde_json::{Value, json};
+    let t = &r.timings;
+    let mut o = serde_json::Map::new();
+    o.insert("timesBuilt".into(), json!(t.times_built));
+    o.insert("startTime".into(), json!(t.start_time));
+    o.insert("stopTime".into(), json!(t.stop_time));
+    if let Some(u) = t.cpu_user {
+        o.insert("cpuUser".into(), json!(u));
+    }
+    if let Some(s) = t.cpu_system {
+        o.insert("cpuSystem".into(), json!(s));
+    }
+    match &r.outcome {
+        ekabuild_core::BuildOutcome::Success(s) => {
+            o.insert("success".into(), json!(true));
+            o.insert("status".into(), json!(format!("{:?}", s.status)));
+            let outputs: serde_json::Map<String, Value> = s
+                .built_outputs
+                .iter()
+                .map(|(name, real)| {
+                    let sigs: Vec<Value> = real
+                        .signatures
+                        .iter()
+                        .map(|sig| {
+                            let text = sig.to_string();
+                            let b64 = text.split_once(':').map_or("", |(_, b)| b).to_owned();
+                            json!({ "keyName": sig.key_name, "sig": b64 })
+                        })
+                        .collect();
+                    (
+                        name.clone(),
+                        json!({ "outPath": real.out_path.base_name(), "signatures": sigs }),
+                    )
+                })
+                .collect();
+            o.insert("builtOutputs".into(), Value::Object(outputs));
+        }
+        ekabuild_core::BuildOutcome::Failure(f) => {
+            o.insert("success".into(), json!(false));
+            o.insert("status".into(), json!(format!("{:?}", f.status)));
+            o.insert("errorMsg".into(), json!(f.msg));
+            o.insert("isNonDeterministic".into(), json!(f.is_non_deterministic));
+        }
+    }
+    o.insert(
+        "path".into(),
+        json!({ "drvPath": drv.base_name(), "outputs": ["*"] }),
+    );
+    Value::Object(o)
+}
+
+/// `filterANSIEscapes(s, true)` (`nix:src/libutil/terminal.cc`, no width
+/// limit): escape sequences (`eatEscape`) and `\r`/`\a` removed, tabs
+/// expanded to the next multiple of 8 columns, counted over the whole
+/// string as upstream. Upstream counts East Asian wide characters as two
+/// columns; here every character is one (tab stops after them differ).
+fn filter_ansi_escapes(s: &str) -> String {
+    let c: Vec<char> = s.chars().collect();
+    let mut out = String::with_capacity(s.len());
+    let mut w = 0usize;
+    let mut i = 0;
+    while i < c.len() {
+        match c[i] {
+            '\x1b' => {
+                i += 1;
+                if i < c.len() && c[i] == '[' {
+                    i += 1;
+                    while i < c.len() && ('\x30'..='\x3f').contains(&c[i]) {
+                        i += 1;
+                    }
+                    while i < c.len() && ('\x20'..='\x2f').contains(&c[i]) {
+                        i += 1;
+                    }
+                    if i < c.len() && ('\x40'..='\x7e').contains(&c[i]) {
+                        i += 1;
+                    }
+                } else if i < c.len() && c[i] == ']' {
+                    i += 1;
+                    while i < c.len() && c[i] != '\x1b' && c[i] != '\x07' {
+                        i += 1;
+                    }
+                    if i < c.len() {
+                        let v = c[i];
+                        i += 1;
+                        if i < c.len() && v == '\x1b' && c[i] == '\\' {
+                            i += 1;
+                        }
+                    }
+                }
+            }
+            '\t' => {
+                loop {
+                    w += 1;
+                    out.push(' ');
+                    if w.is_multiple_of(8) {
+                        break;
+                    }
+                }
+                i += 1;
+            }
+            '\r' | '\x07' => i += 1,
+            ch => {
+                w += 1;
+                out.push(ch);
+                i += 1;
+            }
+        }
     }
     out
 }
@@ -432,6 +567,77 @@ fn probe_pasta(s: &DaemonSettings, sandbox: bool) -> Option<PathBuf> {
     pasta
 }
 
+/// Memory admission's view of the host (Decision 42 (e)): `MemAvailable`
+/// from `/proc/meminfo`, and what the builds use from the builds root's
+/// `memory.current` (with per-build cgroups).
+#[derive(Debug)]
+struct HostMemory {
+    builds_root: Option<PathBuf>,
+}
+
+impl ekabuild_sched::MemoryProbe for HostMemory {
+    fn available(&self) -> Option<u64> {
+        let t = std::fs::read_to_string("/proc/meminfo").ok()?;
+        meminfo_bytes(&t, "MemAvailable")
+    }
+
+    fn builds_using(&self) -> Option<u64> {
+        let root = self.builds_root.as_ref()?;
+        std::fs::read_to_string(root.join("memory.current"))
+            .ok()?
+            .trim()
+            .parse()
+            .ok()
+    }
+}
+
+/// A `/proc/meminfo` field (`<key>: <n> kB`) in bytes.
+fn meminfo_bytes(text: &str, key: &str) -> Option<u64> {
+    text.lines().find_map(|l| {
+        let v = l.strip_prefix(key)?.strip_prefix(':')?;
+        let kb: u64 = v.trim().trim_end_matches("kB").trim().parse().ok()?;
+        kb.checked_mul(1024)
+    })
+}
+
+/// `build-memory-admission` and `build-memory-headroom` (Decision 42 (e),
+/// `ekabuild_sched::pool` docs): the local pool's memory gate, or `None`
+/// (the default: admission as before).
+fn memory_gate(
+    s: &DaemonSettings,
+    cgroups: Option<&ekabuild_build::cgroup::CgroupRoot>,
+) -> Option<ekabuild_sched::MemoryGate> {
+    if !other_bool(s, "build-memory-admission", false) {
+        return None;
+    }
+    let headroom =
+        match other(s, "build-memory-headroom").map(ekabuild_build::cgroup::parse_memory_max) {
+            None | Some(Ok(None)) => 0,
+            Some(Ok(Some(n))) => n,
+            Some(Err(_)) => {
+                eprintln!(
+                    "warning: invalid 'build-memory-headroom' '{}'; using 0",
+                    other(s, "build-memory-headroom").unwrap_or_default()
+                );
+                0
+            }
+        };
+    if cgroups.is_none() {
+        eprintln!(
+            "warning: 'build-memory-admission' learns each build's peak memory from its cgroup, \
+             but builds run without cgroups ('use-cgroups'): builds without a recorded peak are \
+             admitted as without it"
+        );
+    }
+    Some(ekabuild_sched::MemoryGate {
+        probe: Arc::new(HostMemory {
+            builds_root: cgroups.map(|c| c.dir().to_owned()),
+        }),
+        headroom,
+        recheck: ekabuild_sched::DEFAULT_MEMORY_RECHECK,
+    })
+}
+
 /// Per-build cgroups (`use-cgroups`, design §4.4): the builds root, or
 /// `None` (with one warning when they were asked for but are impossible
 /// here, e.g. without systemd's `Delegate=yes`).
@@ -646,6 +852,7 @@ pub(crate) fn init(daemon: &Arc<Daemon>) -> Builds {
     // order (e.g. the first of several targets with `-j1`).
     let pool =
         TokenPool::new(s.max_jobs, build_cpus(s)).with_settle(std::time::Duration::from_millis(50));
+    pool.set_memory_gate(memory_gate(s, config.cgroups.as_deref()));
     let signer = KeySigner::load(s, daemon.store_dir().clone());
     signer.warn_unusable();
     let host = Arc::new(Host {
@@ -938,9 +1145,9 @@ impl StoreView for View {
                 .store
                 .build_history(&key.drv, &key.family, &key.pname, &key.system)
                 .map_err(|e| e.to_string())?;
-            let runs = |v: Vec<(f64, String)>| {
+            let runs = |v: Vec<(f64, String, u64)>| {
                 v.into_iter()
-                    .map(|(n, m)| ekabuild_sched::place::PastRun::new(n, m))
+                    .map(|(n, m, peak)| ekabuild_sched::place::PastRun::new(n, m).with_peak(peak))
                     .collect()
             };
             Ok(ekabuild_sched::place::HistoryRows {
@@ -969,6 +1176,7 @@ impl StoreView for View {
                     input_bytes: r.input_bytes,
                     speed: r.speed,
                     speed_samples: r.speed_samples,
+                    peak_mem: r.peak_mem,
                 })
                 .map_err(|e| e.to_string())
         })
@@ -1498,6 +1706,8 @@ struct Activities<'a> {
     builds_act: ActivityId,
     copies_act: ActivityId,
     builds: BTreeMap<StorePath, BuildAct>,
+    /// Each build's whole result, until its `Finished` (concern 423).
+    outcomes: BTreeMap<StorePath, ekabuild_core::BuildResult>,
     waiting: HashMap<StorePath, ActivityId>,
     /// Builds that count as expected (seen waiting or running, not
     /// finished), and those running.
@@ -1538,6 +1748,7 @@ impl<'a> Activities<'a> {
             builds_act: builds,
             copies_act: copies,
             builds: BTreeMap::new(),
+            outcomes: BTreeMap::new(),
             waiting: HashMap::new(),
             pending: BTreeSet::new(),
             running: BTreeSet::new(),
@@ -1644,13 +1855,17 @@ impl<'a> Activities<'a> {
         if let Some(b) = self.builds.get_mut(drv) {
             b.parser.finish(&mut lines);
         }
+        if self.builds.get(drv).is_none_or(|b| b.id == 0) {
+            self.outcomes.remove(drv);
+        }
         self.lines(drv, lines).await;
         if let Some(b) = self.builds.get(drv)
             && b.id != 0
         {
             // Determinate's `nix.build.result` (stringly-results only).
+            let outcome = self.outcomes.remove(drv);
             self.logger
-                .named_result(b.id, build_result_metadata(&status))
+                .named_result(b.id, build_result_metadata(drv, &status, outcome.as_ref()))
                 .await;
         }
         if let Some(b) = self.builds.remove(drv) {
@@ -1751,6 +1966,9 @@ impl<'a> Activities<'a> {
                 }
                 self.update_progress().await;
             }
+            BuildEvent::Outcome(r) => {
+                self.outcomes.insert(drv, r);
+            }
             BuildEvent::Finished(status) => self.build_finished(&drv, status).await,
             BuildEvent::Log(data) => {
                 let Some(b) = self.builds.get_mut(&drv) else {
@@ -1772,6 +1990,8 @@ impl<'a> Activities<'a> {
                     let _ = self.json(&drv, &v, true).await;
                 }
             }
+            // Kept by the scheduler; never reaches a request.
+            BuildEvent::MemoryPeak(_) => {}
         }
     }
 
@@ -2318,6 +2538,29 @@ mod tests {
         assert_eq!(download_attempts(&s), 0);
     }
 
+    /// Decision 42 (e): `build-memory-admission` is off by default; on, it
+    /// takes the headroom; `MemAvailable` is read in bytes.
+    #[test]
+    fn memory_admission_settings() {
+        let mut s = DaemonSettings::default();
+        assert!(memory_gate(&s, None).is_none());
+        s.set("build-memory-admission", "true").unwrap();
+        let g = memory_gate(&s, None).unwrap();
+        assert_eq!(g.headroom, 0);
+        s.set("build-memory-headroom", "512M").unwrap();
+        assert_eq!(memory_gate(&s, None).unwrap().headroom, 512 << 20);
+        s.set("build-memory-headroom", "lots").unwrap();
+        assert_eq!(memory_gate(&s, None).unwrap().headroom, 0);
+        s.set("build-memory-admission", "false").unwrap();
+        assert!(memory_gate(&s, None).is_none());
+        let t =
+            "MemTotal:       32768000 kB\nMemFree:         1000 kB\nMemAvailable:   16384000 kB\n";
+        assert_eq!(meminfo_bytes(t, "MemAvailable"), Some(16_384_000 * 1024));
+        assert_eq!(meminfo_bytes(t, "MemTotal"), Some(32_768_000 * 1024));
+        assert_eq!(meminfo_bytes(t, "Mem"), None);
+        assert_eq!(meminfo_bytes("", "MemAvailable"), None);
+    }
+
     /// Decision 42 (d): only a lone derivation build after evaluation-style
     /// traffic, by `BuildPaths`/`BuildDerivation`, in normal mode, from a
     /// local client.
@@ -2368,6 +2611,56 @@ mod tests {
         assert_eq!(
             request_priority(Paths, &[], n, true, false),
             Priority::Interactive
+        );
+    }
+}
+
+#[cfg(test)]
+mod determinate_result_tests {
+    use super::*;
+
+    #[test]
+    fn filters_escapes_like_upstream() {
+        assert_eq!(
+            filter_ansi_escapes("a\x1b[35;1mb\x1b[0m\tc\r\x07"),
+            "ab      c"
+        );
+        // A lone ESC eats nothing else; an OSC ends at BEL or ESC \\.
+        assert_eq!(filter_ansi_escapes("\x1bx"), "x");
+        assert_eq!(filter_ansi_escapes("\x1b]8;;u\x07t\x1b]8;;\x1b\\e"), "te");
+        // Tab stops count over the whole string.
+        assert_eq!(filter_ansi_escapes("ab\ncd\te"), "ab\ncd   e");
+    }
+
+    #[test]
+    fn keyed_build_result_json_as_determinate() {
+        let drv = StorePath::from_base_name("7rjj86a15146cq1d9aqcjhb3xfbyy0lc-x.drv").unwrap();
+        let out = StorePath::from_base_name("8rjj86a15146cq1d9aqcjhb3xfbyy0lc-x").unwrap();
+        let sig = ekabuild_core::Signature::parse("k1:YWJj").unwrap();
+        let mut r = ekabuild_core::BuildResult::success(ekabuild_core::BuildSuccessStatus::Built);
+        if let ekabuild_core::BuildOutcome::Success(s) = &mut r.outcome {
+            let mut real = ekabuild_core::UnkeyedRealisation::new(out);
+            real.signatures.insert(sig);
+            s.built_outputs.insert("out".into(), real);
+        }
+        r.timings.times_built = 1;
+        r.timings.cpu_user = Some(5);
+        assert_eq!(
+            build_result_json(&drv, &r).to_string(),
+            r#"{"builtOutputs":{"out":{"outPath":"8rjj86a15146cq1d9aqcjhb3xfbyy0lc-x","signatures":[{"keyName":"k1","sig":"YWJj"}]}},"cpuUser":5,"path":{"drvPath":"7rjj86a15146cq1d9aqcjhb3xfbyy0lc-x.drv","outputs":["*"]},"startTime":0,"status":"Built","stopTime":0,"success":true,"timesBuilt":1}"#
+        );
+        let f = ekabuild_core::BuildResult::failure(
+            BuildFailureStatus::PermanentFailure,
+            "builder for '\x1b[35;1mx\x1b[0m' failed",
+        );
+        let m = build_result_metadata(&drv, &Err(BuildFailureStatus::PermanentFailure), Some(&f));
+        let names: Vec<&str> = m.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(names, ["nix.build.result", "error.type", "error.message"]);
+        assert_eq!(m[2].1, Field::String("builder for 'x' failed".into()));
+        let n = ekabuild_core::BuildResult::failure(BuildFailureStatus::NoSubstituters, "none");
+        assert_eq!(
+            build_result_metadata(&drv, &Err(BuildFailureStatus::NoSubstituters), Some(&n)).len(),
+            1
         );
     }
 }

@@ -11,6 +11,13 @@
 #    build completes peer to peer, and the bytes A received from B (its
 #    iptables counter) stay within the intermediate's size plus one 64 MiB
 #    commit window per cut: the transfer never restarts from zero.
+# 1b. **E2 on a bump: a `CasSync` stream cut twice** (concern 303). A
+#    holds v1 of a 512 MiB path (fetched from B); B builds v2, one 1 MiB
+#    block in four replaced, and A fetches it by sync against v1 (B's
+#    egress at 40 Mbit/s). While it runs the A↔B link is dropped for 20 s,
+#    then B's daemon is killed and restarted. The build completes peer to
+#    peer, A's journal shows a `by sync` fetch, and A received about the
+#    new blocks plus one 64 MiB window per cut, far from the whole path.
 # 2. **A lying peer** (`EKABUILD_TEST_LIE_TO_GRANTEES` on B, a test-only
 #    hook: B lies to peers that read under a grant, never to home).
 #    (a) `chunk`: every object record B streams to A is corrupted; A
@@ -64,6 +71,12 @@ let
       mid-use = mk "mid-use-''${tag}" [ "on-a" ] "sha256sum $mid | cut -c1-64 > $out" { inherit mid; };
       gcmid = mk "gcmid-''${tag}" [ "on-b" ] "head -c 67108864 /dev/urandom > $out" { };
       gcmid-use = mk "gcmid-use-''${tag}" [ "on-a" ] "sha256sum $gcmid | cut -c1-64 > $out" { inherit gcmid; };
+      # A version bump: the same name without its version (CasSync's base
+      # match), a quarter of the 1 MiB blocks new.
+      bump1 = mk "bump-1-''${tag}" [ "on-b" ] "head -c ${toString (mib * 1024 * 1024)} /dev/urandom > $out" { };
+      bump1-use = mk "bump1-use-''${tag}" [ "on-a" ] "wc -c < $bump1 > $out" { inherit bump1; };
+      bump2 = mk "bump-2-''${tag}" [ "on-b" ] "i=0; while [ $i -lt ${toString mib} ]; do if [ $((i % 4)) -eq 0 ]; then head -c 1048576 /dev/urandom; else dd if=$bump1 bs=1048576 skip=$i count=1 2>/dev/null; fi; i=$((i + 1)); done > $out" { inherit bump1; };
+      bump2-use = mk "bump2-use-''${tag}" [ "on-a" ] "wc -c < $bump2 > $out" { inherit bump2; };
     }
   '';
 
@@ -72,7 +85,8 @@ let
     { ... }:
     {
       imports = [ (pl.peer { inherit name; }) ];
-      virtualisation.diskSize = 4096;
+      # E2 and its bump: B holds four 512 MiB paths and their CAS objects.
+      virtualisation.diskSize = 8192;
       virtualisation.memorySize = lib.mkForce 3072;
     };
 in
@@ -116,6 +130,9 @@ testers.runNixOSTest {
         return home.succeed(eka(f"nix-store -q --outputs {d}")).strip()
 
     results = {}
+
+    def journal_since(m, since, pattern):
+        return m.succeed(f"journalctl -u ekabuild --no-pager --since '{since}' | grep -E '{pattern}' || true")
 
     with subtest("warm up: inputs staged, counters on A"):
         build("warm-a")
@@ -188,6 +205,66 @@ testers.runNixOSTest {
         # re-sent 70%.
         assert total < size * 1.5, results["e2"]
 
+    with subtest("E2 on a bump: a CasSync stream cut twice resumes"):
+        size = ${toString mib} * 1024 * 1024
+        new = size // 4
+        # A holds v1 (a whole fetch, not measured).
+        assert home.succeed(f"cat ${pl.rl.root}{build('bump1-use')}").strip() == str(size)
+        assert a.execute(f"test -e ${pl.rl.root}{drv_out('bump1')}")[0] == 0, "v1 is not on A"
+        # v2 is built on B as an intermediate of `bump2-use` (requesting it
+        # would copy 512 MiB home); the waits below cover that build.
+        b.succeed("tc qdisc del dev eth1 root", "tc qdisc add dev eth1 root tbf rate 40mbit burst 256kb latency 400ms")
+        since = a.succeed("date '+%Y-%m-%d %H:%M:%S'").strip()
+        reset_links(a)
+        build_in_background("bump2-use")
+
+        def received2():
+            return link_bytes(a, [b])["b"][0]
+
+        def wait_received2(n, timeout=600):
+            for _ in range(timeout * 2):
+                r = received2()
+                if r >= n:
+                    return r
+                if home.execute("test -s /tmp/bump2-use.rc")[0] == 0:
+                    raise Exception(f"the build ended after {r} bytes: {home.succeed('cat /tmp/bump2-use.err')}")
+                time.sleep(0.5)
+            raise Exception(f"only {received2()} bytes after {timeout} s")
+
+        cuts = []
+        r = wait_received2(new // 4)
+        cuts.append({"cut": "link drop 20 s", "atBytes": r})
+        a.succeed(f"iptables -I INPUT 1 -s {ip(b)} -j DROP", f"iptables -I OUTPUT 1 -d {ip(b)} -j DROP")
+        time.sleep(20)
+        a.succeed(f"iptables -D INPUT -s {ip(b)} -j DROP", f"iptables -D OUTPUT -d {ip(b)} -j DROP")
+        r = wait_received2(new * 6 // 10)
+        cuts.append({"cut": "sender (B) SIGKILL", "atBytes": r})
+        b.succeed("systemctl kill -s KILL ekabuild.service")
+        b.wait_until_succeeds("systemctl is-active ekabuild.service", timeout=60)
+
+        out = finished("bump2-use")
+        assert home.succeed(f"cat ${pl.rl.root}{out}").strip() == str(size)
+        total = received2()
+        s = status(home)
+        synced = journal_since(a, since, "by sync")
+        results["e2-bump"] = {
+            "pathBytes": size,
+            "newBytes": new,
+            "cuts": cuts,
+            "receivedFromB": total,
+            "relayedBytes": s["homeLink"]["relayedBytes"],
+        }
+        print("E2 bump", json.dumps(results["e2-bump"], indent=1))
+        print(synced)
+        print(journal_since(a, since, "resum|interrupted|fetched|repair"))
+        assert synced.strip(), "no CasSync fetch on A"
+        assert s["homeLink"]["relayedBytes"] == 0, s["homeLink"]
+        # The new blocks (with framing), one window per cut, and slack for
+        # chunk boundaries around each changed block: far below the path.
+        assert total <= new * 1.15 + 2 * (64 << 20), results["e2-bump"]
+        assert total < size * 0.6, results["e2-bump"]
+        b.succeed("tc qdisc del dev eth1 root", "tc qdisc add dev eth1 root tbf rate 150mbit burst 256kb latency 400ms")
+
     def out_of(attr, tag):
         d = home.succeed(eka(f"nix-instantiate ${expr} -A {attr} --argstr tag {tag}")).strip()
         return home.succeed(eka(f"nix-store -q --outputs {d}")).strip()
@@ -207,9 +284,6 @@ testers.runNixOSTest {
         b.succeed("systemctl daemon-reload", "systemctl restart ekabuild.service")
         b.wait_for_unit("ekabuild.service")
         b.wait_until_succeeds(f"ss -uln | grep -q ':{PORT} '")
-
-    def journal_since(m, since, pattern):
-        return m.succeed(f"journalctl -u ekabuild --no-pager --since '{since}' | grep -E '{pattern}' || true")
 
     with subtest("a lying peer: corrupted chunks are rejected, home relays"):
         set_lie("chunk")

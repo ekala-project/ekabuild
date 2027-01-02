@@ -942,7 +942,10 @@ impl SubstCx {
     }
 
     fn no_substituters(&self, p: &StorePath) -> (BuildFailureStatus, String) {
-        failure(&SubstError::NoSubstituters(self.daemon.print(p)))
+        // The path in magenta, as upstream's `HintFmt` (concern 274).
+        failure(&SubstError::NoSubstituters(ekabuild_wire::daemon::magenta(
+            self.daemon.print(p),
+        )))
     }
 
     /// A repairing substitution of `path` (`bmRepair`,

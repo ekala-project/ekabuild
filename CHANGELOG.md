@@ -65,6 +65,13 @@ C++ daemon give identical outputs apart from upstream's own non-determinism.
   (`LocalStore::queryReferrers` does no validity check), instead of failing with "path '…'
   is not valid" (concern 280).
 
+- **Error text, activity levels and lock order as upstream** (concerns 165, 274, 275, 391, 471):
+  operation errors show paths and hashes in magenta as `HintFmt` does; `AddToStoreNar` and
+  `AddMultipleToStore` report a hash mismatch before an invalid reference; `actOptimiseStore`
+  starts at level Error and its per-path activities have no parent; and a client's add of a
+  path waits for a build producing it (one lock per path, as `<path>.lock`), instead of
+  making an unsandboxed build fail.
+
 ### Privileges and isolation
 
 - **Unprivileged daemon:** ekabuildd runs as its own user; no `nixbld` users (Decisions 15, 23).
@@ -175,6 +182,13 @@ C++ daemon give identical outputs apart from upstream's own non-determinism.
   `Priority::Evaluation`. `nix build` (`BuildPathsWithResults`) and builds of several derivations
   are never prioritised; aging still promotes waiting interactive builds after a minute
   (concern 460).
+- **Memory admission** (`build-memory-admission`, off by default; `build-memory-headroom`, bytes
+  kept free) (Decision 42 (e)): the build history records each local build's peak memory (its
+  cgroup's `memory.peak`, with `use-cgroups`), and a build whose estimated peak does not fit in
+  free memory, minus the headroom and the unused part of the running builds' estimates, waits.
+  Builds without an estimate are admitted as before, and a build always runs when nothing else
+  does. Orchestrators also state the estimate in their slot reservations on remote builders
+  (concerns 227, 461).
 
 ### Remote builds and orchestration
 
@@ -263,17 +277,21 @@ Nix reads the same feature set as from upstream's daemon and sees no change at a
   from `AddToStore`/`AddToStoreNar`/`AddMultipleToStore`, sent with every path info, kept by
   `nix copy` to the daemon, served as a `Provenance:` narinfo line by the HTTP cache and
   published by `ekabuild push`. Local builds record a `build` record (`host-name`,
-  `build-provenance-tags`) whose `next` is the derivation's provenance; substitutions from a
-  binary cache record `copied{from}` around the narinfo's (concerns 420, 421).
+  `build-provenance-tags`, a JSON object of strings as Determinate's, e.g.
+  `build-provenance-tags = {"ci": "1"}`) whose `next` is the derivation's provenance;
+  substitutions from a binary cache record `copied{from}` around the narinfo's (concerns 420,
+  421, 424).
 - **`versionedAddToStoreMultiple`:** `AddMultipleToStore`'s path infos at the negotiated
   version, so provenance survives `nix copy` (concern 421).
 - **`open-telemetry`:** the client's W3C `traceparent` (once per session, once per
   operation) is read and logged as `trace_id`/`parent_span_id` on the daemon's per-operation
   `tracing` span (`EKABUILD_LOG=ekabuild_wire=debug`); there is no exporter (concern 422).
 - **`named-activities` / `stringly-results`:** `STDERR_START_ACTIVITY_STRINGLY` and
-  `STDERR_RESULT_STRINGLY` with JSON fields (tag 2): `nix.build.result` (and `error.type`)
-  as each build ends, and a `nix.gc` activity with `nix.gc.deleted_paths`/`freed_bytes`
-  (concern 423).
+  `STDERR_RESULT_STRINGLY` with JSON fields (tag 2): `nix.build.result` (the
+  `KeyedBuildResult` JSON, with `error.type` and `error.message` on a failure) as each build
+  ends, and Determinate's `CollectGarbage` activity (level Debug, `nix.gc.dry_run`) with
+  `nix.gc.alive_paths`, `deleted_paths` or `dead_paths`, and `freed_bytes`; checked against
+  Determinate's source (concerns 423, 424).
 
 ### Coexistence and deployment
 
@@ -290,6 +308,9 @@ Nix reads the same feature set as from upstream's daemon and sees no change at a
   device, while `/proc/locks` prints the superblock's; no `big-lock`, `gc.lock` or
   `temproots/*` holder was ever seen there. Files are now matched by inode and their mount's
   superblock device from `/proc/self/mountinfo` (concern 360).
+- **`MALLOC_ARENA_MAX=2` in the units:** the NixOS module's `ekabuild.service` and the user
+  unit run ekabuildd with two glibc malloc arenas, which bounds the RSS growth the 2 h smoke
+  soak failed on (`services.ekabuild.envVars` can override it; concern 470).
 
 ### Evaluator co-design (internal)
 

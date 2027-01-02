@@ -268,6 +268,17 @@ pub static KNOWN_SETTINGS: &[SettingInfo] = &[
     o("grpc-listen", &[], false),
     // ekabuild: `memory.max` of each build's cgroup (with `use-cgroups`).
     o("build-memory-max", &[], false),
+    // ekabuild's own: memory admission (Decision 42 (e), concern 227).
+    // `build-memory-admission` (bool, default `false`): a local build whose
+    // estimated peak memory (the largest `memory.peak` of its recent runs
+    // in the build history, which needs `use-cgroups`) exceeds the free
+    // memory (`MemAvailable`) minus `build-memory-headroom` and minus the
+    // unused part of the running builds' estimates waits for memory; a
+    // build without an estimate, or with nothing else running, is admitted
+    // as without it. `build-memory-headroom` (bytes with an optional
+    // `K`/`M`/`G`/`T` suffix, default `0`): memory kept free. Daemon-wide.
+    o("build-memory-admission", &[], false),
+    o("build-memory-headroom", &[], false),
     // ekabuild's own: the network of fixed-output and impure builds
     // (Decision 27, docs/m7-design.md M7b WP6): `host` or `pasta` (unset:
     // `pasta` when found, else `host` with a startup warning), and where
@@ -362,6 +373,8 @@ pub fn is_ekabuild_only(name: &str) -> bool {
         "build-cpus",
         "grpc-listen",
         "build-memory-max",
+        "build-memory-admission",
+        "build-memory-headroom",
         "fod-network",
         "pasta-path",
         "sandbox-landlock-filesystem",

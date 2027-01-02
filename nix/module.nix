@@ -1284,7 +1284,18 @@ in
           # As nixpkgs' nix-daemon.nix: `nix.envVars`, the CA bundle and the
           # proxy (concern 246); ekabuild's own variables win.
           environment =
-            awsCredentialEnv
+            {
+              # Concern 470: glibc gives each thread that allocates under
+              # contention its own arena (up to 8 per core) and returns
+              # little of a non-main arena's freed memory, so the ingest
+              # pipeline's transient buffers (chunks, zstd contexts, pack
+              # records) on the daemon's many short-lived threads left RSS
+              # growing ~25 MB/min in the soak while the live heap stayed
+              # flat. Two arenas keep RSS flat at no measured throughput
+              # cost. `envVars` can override it.
+              MALLOC_ARENA_MAX = "2";
+            }
+            // awsCredentialEnv
             // cfg.envVars
             // {
               CURL_CA_BUNDLE = config.security.pki.caBundle;

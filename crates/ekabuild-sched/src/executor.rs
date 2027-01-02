@@ -88,6 +88,10 @@ pub struct JobShape {
     pub input_closure: Arc<[StorePath]>,
     /// Expected duration from build history, if any.
     pub est: Option<Duration>,
+    /// Estimated peak memory from build history, bytes, if any
+    /// (`place::memory_estimate`): memory admission on the local pool and
+    /// the `memory` of reservations on remote builders.
+    pub peak_mem: Option<u64>,
 }
 
 impl JobShape {
@@ -103,6 +107,7 @@ impl JobShape {
             no_chroot: false,
             input_closure: Arc::from(Vec::new()),
             est: None,
+            peak_mem: None,
         }
     }
 }
@@ -181,6 +186,9 @@ pub struct BuildJob {
     /// placed there (late binding, `docs/m7-design.md` §5.2): the remote
     /// binds the build to it instead of reserving anew. `None` otherwise.
     pub reservation: Option<ReservationToken>,
+    /// Estimated peak memory, bytes ([`JobShape::peak_mem`]): stated in
+    /// the remote's slot reservation.
+    pub peak_mem: Option<u64>,
 }
 
 /// The log file of a speculative run (M7e, concern 232 (a)).
@@ -338,6 +346,14 @@ pub enum BuildEvent {
     /// build as done or failed (`derivation-building-goal.cc`, `init`).
     /// Not sent for a cancelled build.
     Finished(Result<BuildSuccessStatus, BuildFailureStatus>),
+    /// The node's whole result, sent just before [`BuildEvent::Finished`]
+    /// (Determinate's `nix.build.result`, concern 423).
+    Outcome(ekabuild_core::BuildResult),
+    /// The build's peak memory in bytes (its cgroup's `memory.peak`), sent
+    /// by the local executor when the builder is gone. The scheduler keeps
+    /// it for the build history (Decision 42 (e)) and does not forward it
+    /// to requests.
+    MemoryPeak(u64),
 }
 
 /// Where an executor sends a build's [`BuildEvent`]s.

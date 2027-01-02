@@ -23,7 +23,7 @@ pub use cost::{
 pub use estimate::{
     BuildRecord, DRV_RUNS, Estimate, EstimateSource, Estimates, FAMILY_RUNS, HistoryBook,
     HistoryKey, HistoryRows, MAX_EST, MIN_EST, MIN_SIZED, PNAME_RUNS, PastRun, SIZED_RUNS,
-    estimate, family, speed_reference, split_name,
+    estimate, family, memory_estimate, speed_reference, split_name,
 };
 pub use hedge::{HedgeBook, HedgeConfig, HedgeEnd, HedgeEvent, HedgeStats, HedgeWhy, Speculative};
 pub use inventory::{

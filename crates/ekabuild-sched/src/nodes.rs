@@ -28,7 +28,7 @@ use crate::monitor::{self, Monitored, Tail};
 use crate::place::hedge::{self, HedgeEnd, HedgeEvent, HedgeSlot, Speculative};
 use crate::place::{
     BuildRecord, Estimate, Estimates, HistoryKey, HistoryRows, PathMeta, PlaceJob, estimate,
-    speed_reference,
+    memory_estimate, speed_reference,
 };
 use crate::store::{SubstOutcome, SubstRef};
 use crate::{BuildMode, Inner, RequestResult, RootGuard, Target, msg};
@@ -1946,12 +1946,30 @@ async fn build_node(
     // M7d (`docs/m7-design.md` §5.1): `est(j)` from the build history,
     // needed only when there is a choice (and for a lease's drain rule).
     let system = String::from_utf8_lossy(&drv.platform).into_owned();
-    let history_key = (set.config().estimates == Estimates::History)
+    // Memory admission (Decision 42 (e)) records and reads the history too,
+    // for the local pool, whether or not placement uses it.
+    let local_pool = set.local().pool();
+    let history_on = set.config().estimates == Estimates::History;
+    let mem_gated = local_pool.memory_gated();
+    let history_key = (history_on || mem_gated)
         .then(|| HistoryKey::new(drv_path.hash_part(), &drv.name, &system));
     let input_bytes: u64 = meta.values().map(|m| m.nar_size).sum();
     let (est, rows): (Option<Estimate>, Option<HistoryRows>) = match &history_key {
-        Some(k) if multi => job_estimate(&inner, &set, k, input_bytes).await,
+        Some(k) if multi && history_on => job_estimate(&inner, &set, k, input_bytes).await,
         _ => (None, None),
+    };
+    // Peak memory (concern 227): from the rows placement read, else (memory
+    // admission without a choice of executor) read for it.
+    let peak_mem = match (&rows, &history_key) {
+        (Some(r), _) => memory_estimate(r),
+        (None, Some(k)) if mem_gated => match inner.store.build_history(k.clone()).await {
+            Ok(r) => memory_estimate(&r),
+            Err(e) => {
+                tracing::warn!(target: "ekabuild::place", "reading build history: {e}");
+                None
+            }
+        },
+        _ => None,
     };
     let shape = JobShape {
         system,
@@ -1965,6 +1983,7 @@ async fn build_node(
         no_chroot: options.no_chroot,
         input_closure: Arc::from(closure),
         est: est.map(|e| e.duration()),
+        peak_mem,
     };
     // `speed(e)` learns from the same derivation's (or family's) runs on
     // other executors.
@@ -1972,7 +1991,11 @@ async fn build_node(
         let id = set.get(idx)?.id();
         speed_reference(rows.as_ref()?, &id.0).map(std::time::Duration::from_secs_f64)
     };
-    let record = |idx: usize, took: std::time::Duration, speed_before: f64, after: (f64, u32)| {
+    let record = |idx: usize,
+                  took: std::time::Duration,
+                  speed_before: f64,
+                  after: (f64, u32),
+                  peak_mem: Option<u64>| {
         let (Some(key), Some(exec)) = (&history_key, set.get(idx)) else {
             return;
         };
@@ -1985,6 +2008,7 @@ async fn build_node(
             input_bytes,
             speed: after.0,
             speed_samples: after.1,
+            peak_mem: peak_mem.unwrap_or(0),
         };
         let fut = inner.store.record_build(rec);
         tokio::spawn(async move {
@@ -1999,7 +2023,6 @@ async fn build_node(
         set.get(i)
             .is_some_and(|e| e.eligible(&shape).is_ok() && e.class().admits(&shape))
     };
-    let local_pool = set.local().pool();
     let shown = sd.display(&drv_path);
     // `verified` executors (§5.1): their outputs count only once a second
     // executor of another machine agrees. Fixed-output derivations are
@@ -2347,13 +2370,20 @@ async fn build_node(
             } else {
                 &[]
             };
+            // Memory admission (Decision 42 (e)) on the local pool only;
+            // a remote builder hears the estimate in its reservation.
+            let mem = if exec.remote().is_none() {
+                shape.peak_mem
+            } else {
+                None
+            };
             // Again on every pass: leaving the queue (a policy change, which
             // the requests' shares make more frequent) forgets the rank.
             pool.set_rank(ticket, cx.rank.clone());
-            if let Some(reason) = pool.wait_reason_for(shares) {
+            if let Some(reason) = pool.wait_reason_with(shares, mem) {
                 cx.emit(&BuildEvent::Waiting(reason.to_owned()));
             }
-            let acq = pool.acquire_shared(ticket, p.priority, p.cores, shares);
+            let acq = pool.acquire_with(ticket, p.priority, p.cores, shares, mem);
             tokio::pin!(acq);
             loop {
                 tokio::select! {
@@ -2477,6 +2507,7 @@ async fn build_node(
                 .as_mut()
                 .filter(|h| set.index_of(&h.exec().id()) == Some(idx))
                 .and_then(|h| h.take()),
+            peak_mem: shape.peak_mem,
         };
         drop(held);
         let mut tail = Tail::default();
@@ -2614,7 +2645,13 @@ async fn build_node(
             Monitored::Done(crate::RunOutcome::Registered(outs, timings)) => {
                 let took = started.elapsed();
                 let speed = set.speed(idx);
-                record(idx, took, speed, set.ran(idx, teach(idx), Some(took)));
+                record(
+                    idx,
+                    took,
+                    speed,
+                    set.ran(idx, teach(idx), Some(took)),
+                    tail.memory_peak,
+                );
                 // A local run confirms (or, being trusted, overrides) a
                 // verified run: its outputs are home already.
                 verify.lock().first = None;
@@ -2629,7 +2666,13 @@ async fn build_node(
             Monitored::Done(crate::RunOutcome::BuiltRemote(outs, timings)) => {
                 let took = started.elapsed();
                 let speed = set.speed(idx);
-                record(idx, took, speed, set.ran(idx, teach(idx), Some(took)));
+                record(
+                    idx,
+                    took,
+                    speed,
+                    set.ran(idx, teach(idx), Some(took)),
+                    tail.memory_peak,
+                );
                 let class = exec.class();
                 // `verified` agreement (§5.1): hold the first verified run
                 // back until a second executor of another machine agrees.

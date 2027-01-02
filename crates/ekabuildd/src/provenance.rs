@@ -56,11 +56,17 @@ fn build_provenance(s: &DaemonSettings) -> BuildProvenance {
         });
     BuildProvenance {
         build_host: host,
+        // Determinate refuses a bad value at startup and a bad tag name
+        // fails the build; here it is a warning and no tags.
         tags: ekabuild_core::provenance::parse_tags(
             s.other
                 .get("build-provenance-tags")
                 .map_or("", String::as_str),
-        ),
+        )
+        .unwrap_or_else(|e| {
+            tracing::warn!("{e}; recording builds without tags");
+            std::collections::BTreeMap::new()
+        }),
     }
 }
 
@@ -94,7 +100,8 @@ mod tests {
     fn build_settings_from_config() {
         let mut s = DaemonSettings::default();
         s.set("host-name", "builder-1").unwrap();
-        s.set("build-provenance-tags", "ci=1 team=core").unwrap();
+        s.set("build-provenance-tags", r#"{"ci": "1", "team": "core"}"#)
+            .unwrap();
         let p = build_provenance(&s);
         assert_eq!(p.build_host.as_deref(), Some("builder-1"));
         assert_eq!(p.tags.len(), 2);

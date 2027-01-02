@@ -115,9 +115,11 @@ fn optimise_store(
 /// progress and `resFileLinked` results, then upstream's notice.
 pub(crate) async fn serve(daemon: &Arc<Daemon>, roots: &Roots, cx: &OpContext) -> OpResult<()> {
     let logger = &cx.logger;
+    // Upstream's short `Activity(logger, type)` constructor starts it at
+    // `lvlError` (`nix:src/libstore/optimise-store.cc`, concern 391).
     let act = logger
         .start_activity(
-            Verbosity::Info,
+            Verbosity::Error,
             ActivityType::OPTIMISE_STORE,
             "",
             Vec::new(),
@@ -134,12 +136,15 @@ pub(crate) async fn serve(daemon: &Arc<Daemon>, roots: &Roots, cx: &OpContext) -
             Event::Path(text) => {
                 path_act = Some(
                     logger
+                        // No parent: upstream never pushes `actOptimiseStore`
+                        // as the current activity (`optimise-store.cc`), so
+                        // its per-path activities start at the top level.
                         .start_activity(
                             Verbosity::Talkative,
                             ActivityType::UNKNOWN,
                             &text,
                             Vec::new(),
-                            act,
+                            0,
                         )
                         .await,
                 );

@@ -340,6 +340,7 @@ fn job(root: &Path, drv_path: &StorePath, inputs: &[StorePath]) -> BuildJob {
         staging: Some(plan(inputs)),
         speculative: None,
         reservation: None,
+        peak_mem: None,
     }
 }
 

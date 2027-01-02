@@ -274,7 +274,7 @@ fn collect(d: &Daemon, s: &DaemonSettings, max_freed: u64) -> bool {
         ignore_liveness: false,
         max_freed,
     };
-    let r = crate::gc::collect_garbage(d, s, opts);
+    let r = crate::gc::collect_garbage(d, s, opts, None);
     // The run is for free space: its trash (`gc-trash`) is unlinked before
     // the free space after it is measured and the waiting adds go on.
     if let Some(t) = &d.gc_trash {

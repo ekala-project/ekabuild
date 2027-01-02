@@ -31,7 +31,8 @@
 //!   peers push with their inventories ([`Store::samples_since`],
 //!   [`Store::path_samples`]).
 //! - M7d (`docs/m7-design.md` §5.1): [`history`], the build history and
-//!   learnt machine speeds behind placement estimates (migration v6).
+//!   learnt machine speeds behind placement estimates (migration v6), and
+//!   each run's peak memory for memory admission (migration v10, Decision 42 (e)).
 //! - Decision 42 (i): [`provenance`], Determinate Nix's unsigned provenance
 //!   JSON per path ([`Store::path_provenance`], migration v9).
 //!

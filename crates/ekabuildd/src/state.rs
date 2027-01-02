@@ -92,6 +92,9 @@ pub(crate) struct PathGuard {
     path: StorePath,
     /// `<store>/<path>.lock`, removed on drop ([`PathGuard::with_lock_file`]).
     lock_file: Option<PathBuf>,
+    /// The scheduler's lock on the path ([`Daemon::add_path_lock`]),
+    /// released after the daemon's (fields drop after `Drop::drop`).
+    sched: Option<ekabuild_sched::PathLockGuard>,
 }
 
 impl PathGuard {
@@ -283,7 +286,36 @@ impl Daemon {
             locks: Arc::clone(locks),
             path: path.clone(),
             lock_file: None,
+            sched: None,
         })
+    }
+
+    /// [`path_lock`](Self::path_lock) for an add a client asked for: the
+    /// scheduler's lock on `path` first, so the add waits while a build
+    /// produces the same path, as upstream's single `<path>.lock` makes it
+    /// (concern 165). Not for the imports and substitutions the scheduler
+    /// runs for a goal, which holds that lock already. Without a scheduler
+    /// yet, no build holds one. Call from a blocking context.
+    pub(crate) fn add_path_lock(&self, path: &StorePath) -> PathGuard {
+        let sched = self
+            .builds
+            .get()
+            .map(|b| b.scheduler.path_locks().lock_blocking(path));
+        let mut g = self.path_lock(path);
+        g.sched = sched;
+        g
+    }
+
+    /// [`add_path_lock`](Self::add_path_lock) without waiting: `None` if a
+    /// build or another add holds `path`.
+    pub(crate) fn try_add_path_lock(&self, path: &StorePath) -> Option<PathGuard> {
+        let sched = match self.builds.get() {
+            Some(b) => Some(b.scheduler.path_locks().try_lock(path)?),
+            None => None,
+        };
+        let mut g = self.try_path_lock(path)?;
+        g.sched = sched;
+        Some(g)
     }
 
     /// Takes the lock for `path`, blocking while someone else holds it.
@@ -299,6 +331,7 @@ impl Daemon {
             locks: Arc::clone(locks),
             path: path.clone(),
             lock_file: None,
+            sched: None,
         }
     }
 
@@ -336,8 +369,13 @@ impl Daemon {
             .ok_or_else(|| self.invalid_path(p))
     }
 
+    /// Upstream's `InvalidPath`, the path in magenta as `HintFmt` prints
+    /// it (concern 274).
     pub(crate) fn invalid_path(&self, p: &StorePath) -> OpError {
-        OpError::new(format!("path '{}' is not valid", self.print(p)))
+        OpError::new(format!(
+            "path '{}' is not valid",
+            ekabuild_wire::daemon::magenta(self.print(p))
+        ))
     }
 
     /// The valid subset of `paths`.
@@ -362,6 +400,7 @@ mod tests {
             locks: Arc::clone(&locks),
             path: path.clone(),
             lock_file: None,
+            sched: None,
         }
         .with_lock_file(dir.path());
         assert!(lock_file.is_file());
@@ -373,6 +412,7 @@ mod tests {
             locks,
             path,
             lock_file: None,
+            sched: None,
         }
         .with_lock_file(&dir.path().join("missing"));
         assert!(guard.lock_file.is_none());
