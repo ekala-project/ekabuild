@@ -65,11 +65,12 @@ C++ daemon give identical outputs apart from upstream's own non-determinism.
   (`LocalStore::queryReferrers` does no validity check), instead of failing with "path '…'
   is not valid" (concern 280).
 
-- **Error text, activity levels and lock order as upstream** (concerns 165, 274, 275, 391):
+- **Error text, activity levels and lock order as upstream** (concerns 165, 274, 275, 391, 471):
   operation errors show paths and hashes in magenta as `HintFmt` does; `AddToStoreNar` and
   `AddMultipleToStore` report a hash mismatch before an invalid reference; `actOptimiseStore`
-  starts at level Error; and a client's add of a path waits for a build producing it (one lock
-  per path, as `<path>.lock`), instead of making an unsandboxed build fail.
+  starts at level Error and its per-path activities have no parent; and a client's add of a
+  path waits for a build producing it (one lock per path, as `<path>.lock`), instead of
+  making an unsandboxed build fail.
 
 ### Privileges and isolation
 

@@ -136,12 +136,15 @@ pub(crate) async fn serve(daemon: &Arc<Daemon>, roots: &Roots, cx: &OpContext) -
             Event::Path(text) => {
                 path_act = Some(
                     logger
+                        // No parent: upstream never pushes `actOptimiseStore`
+                        // as the current activity (`optimise-store.cc`), so
+                        // its per-path activities start at the top level.
                         .start_activity(
                             Verbosity::Talkative,
                             ActivityType::UNKNOWN,
                             &text,
                             Vec::new(),
-                            act,
+                            0,
                         )
                         .await,
                 );
